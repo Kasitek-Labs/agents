@@ -109,6 +109,8 @@ export interface AppDependencies {
   approvalClassifier?: ApprovalClassifier;
   generateSessionTitles?: boolean;
   webSearch?: WebSearchService;
+  /** Optional observer used by contract tests to inventory registered routes. */
+  onRoute?: (route: { method: string | string[]; url: string }) => void;
 }
 
 interface AgentBody {
@@ -453,6 +455,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     throw new Error("UI_SESSION_SECRET (32+ characters) is required in production");
   }
   const app = Fastify({ logger: deps.logger ?? false, bodyLimit: 1024 * 1024 });
+  if (deps.onRoute) {
+    const observe = deps.onRoute;
+    app.addHook("onRoute", (route) => {
+      observe({ method: route.method, url: route.url });
+    });
+  }
   const knowledge =
     deps.knowledge ??
     createKnowledgeService(deps.db, deps.config, { workerId: deps.config.workerId });

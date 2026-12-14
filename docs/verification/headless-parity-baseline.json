@@ -1,0 +1,141 @@
+{
+  "reviewedAt": "2026-12-15",
+  "card": "AGT-01",
+  "description": "Reviewed operations that Fastify registers outside the public versioned contract in docs/openapi.json. Entries are intentionally not public API. A new gap fails CI until it is documented or added here with a disposition, owner and reason; stale entries fail CI too.",
+  "allowedDispositions": ["internal", "transport", "browser-adapter"],
+  "entries": [
+    {
+      "method": "GET",
+      "path": "/metrics",
+      "disposition": "internal",
+      "owner": "agents-ops",
+      "reason": "Prometheus scrape endpoint for operations; not part of the versioned tenant API."
+    },
+    {
+      "method": "POST",
+      "path": "/oauth/token",
+      "disposition": "transport",
+      "owner": "agents-oauth",
+      "reason": "OAuth 2.0 token endpoint used by the first-party OAuth bridge; protocol transport rather than a /v1 management operation."
+    },
+    {
+      "method": "POST",
+      "path": "/oauth/revoke",
+      "disposition": "transport",
+      "owner": "agents-oauth",
+      "reason": "OAuth 2.0 token revocation transport endpoint."
+    },
+    {
+      "method": "GET",
+      "path": "/ui/activity/stream",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Cookie-session SSE adapter for the console activity timeline; public equivalents are GET /v1/activity/stream and GET /v1/sessions/{id}/activity."
+    },
+    {
+      "method": "GET",
+      "path": "/ui/run-events/stream",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Cookie-session SSE adapter for console run events; public equivalents are GET /v1/runs/{id}/events/stream and GET /v1/sessions/{id}/events/stream."
+    },
+    {
+      "method": "GET",
+      "path": "/ui/app.js",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Console static asset."
+    },
+    {
+      "method": "GET",
+      "path": "/ui/styles.css",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Console static asset."
+    },
+    {
+      "method": "GET",
+      "path": "/ui/auth/config",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Console sign-in page configuration adapter."
+    },
+    {
+      "method": "POST",
+      "path": "/ui/login",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Console cookie-session login adapter for human accounts."
+    },
+    {
+      "method": "POST",
+      "path": "/ui/register",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Console first-run account registration adapter."
+    },
+    {
+      "method": "GET",
+      "path": "/ui/oauth/authorize",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "OAuth consent screen served for the first-party OAuth bridge."
+    },
+    {
+      "method": "GET",
+      "path": "/ui/oauth/login.js",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "OAuth consent page script asset."
+    },
+    {
+      "method": "GET",
+      "path": "/ui/oauth/styles.css",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "OAuth consent page stylesheet asset."
+    },
+    {
+      "method": "GET",
+      "path": "/ui/vendor/{file}",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Console vendored browser assets."
+    },
+    {
+      "method": "GET",
+      "path": "/ui/api/*",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Console cookie-session same-origin proxy that forwards to /v1 operations; it confers no extra authority and uses CSRF protection."
+    },
+    {
+      "method": "POST",
+      "path": "/ui/api/*",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Console cookie-session same-origin proxy that forwards to /v1 operations; it confers no extra authority and uses CSRF protection."
+    },
+    {
+      "method": "PUT",
+      "path": "/ui/api/*",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Console cookie-session same-origin proxy that forwards to /v1 operations; it confers no extra authority and uses CSRF protection."
+    },
+    {
+      "method": "PATCH",
+      "path": "/ui/api/*",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Console cookie-session same-origin proxy that forwards to /v1 operations; it confers no extra authority and uses CSRF protection."
+    },
+    {
+      "method": "DELETE",
+      "path": "/ui/api/*",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Console cookie-session same-origin proxy that forwards to /v1 operations; it confers no extra authority and uses CSRF protection."
+    }
+  ]
+}

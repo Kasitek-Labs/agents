@@ -44,10 +44,22 @@ describe("OpenAPI contract", () => {
       paths: Record<string, Record<string, unknown>>;
     };
     const expected: Array<[string, string]> = [
+      ["/v1/auth/me", "get"],
+      ["/v1/audit", "get"],
       ["/v1/agents", "get"],
       ["/v1/agents", "post"],
       ["/v1/agents/{id}/deploy", "post"],
+      ["/v1/api-keys", "get"],
+      ["/v1/api-keys", "post"],
+      ["/v1/api-keys/{hash}/rotate", "post"],
+      ["/v1/api-keys/{hash}", "delete"],
+      ["/v1/secret-refs", "get"],
+      ["/v1/secret-refs", "post"],
       ["/v1/tools", "get"],
+      ["/v1/tools", "post"],
+      ["/v1/tools/{id}", "get"],
+      ["/v1/tools/{id}/versions", "post"],
+      ["/v1/sessions/{id}/events/stream", "get"],
       ["/v1/mcp/catalogue", "get"],
       ["/v1/mcp/connections", "get"],
       ["/v1/mcp/connections", "post"],

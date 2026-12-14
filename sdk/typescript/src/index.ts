@@ -312,6 +312,70 @@ export class AgentServerClient {
 
   listAgents() { return this.request<{ agents: Agent[] }>("GET", "/v1/agents"); }
 
+  getAuthMe() {
+    return this.request<{
+      tenantId: string;
+      principalId: string;
+      role: "admin" | "user";
+      grants: string[];
+      serverVersion: string;
+    }>("GET", "/v1/auth/me");
+  }
+
+  getTool(id: string) {
+    return this.request<{ tool: Record<string, unknown>; versions: Array<Record<string, unknown>> }>(
+      "GET",
+      `/v1/tools/${encodeURIComponent(id)}`,
+    );
+  }
+
+  createToolVersion(id: string, input: { schema: Record<string, unknown>; config?: Record<string, unknown> }) {
+    return this.request<{ id: string; toolId: string; version: number }>(
+      "POST",
+      `/v1/tools/${encodeURIComponent(id)}/versions`,
+      input,
+    );
+  }
+
+  listApiKeys() {
+    return this.request<{ keys: Array<Record<string, unknown>> }>("GET", "/v1/api-keys");
+  }
+
+  createApiKey(input: { label?: string; expiresAt?: string } = {}) {
+    return this.request<{ key: string; hash: string; label: string; expiresAt: string | null }>(
+      "POST",
+      "/v1/api-keys",
+      input,
+    );
+  }
+
+  rotateApiKey(hash: string) {
+    return this.request<{ key: string; hash: string; rotatedFrom: string; expiresAt: string | null }>(
+      "POST",
+      `/v1/api-keys/${encodeURIComponent(hash)}/rotate`,
+      {},
+    );
+  }
+
+  revokeApiKey(hash: string) {
+    return this.request<{ revoked: boolean; hash: string }>(
+      "DELETE",
+      `/v1/api-keys/${encodeURIComponent(hash)}`,
+    );
+  }
+
+  listSecretRefs() {
+    return this.request<{ secretRefs: Array<Record<string, unknown>> }>("GET", "/v1/secret-refs");
+  }
+
+  createSecretRef(input: { name: string; provider: "env" | "file" | "vault"; reference: string }) {
+    return this.request<{ id: string; name: string; provider: string }>("POST", "/v1/secret-refs", input);
+  }
+
+  listAudit() {
+    return this.request<{ entries: Array<Record<string, unknown>> }>("GET", "/v1/audit");
+  }
+
   createKnowledgeBase(name: string, options: {
     description?: string;
     embeddingProvider?: string;
@@ -622,7 +686,19 @@ export class AgentServerClient {
       signal: options.signal,
     });
     if (!response.ok || !response.body) {
-      throw new Error(`agent server stream failed: HTTP ${response.status}`);
+      const payload = await response.json().catch(() => null);
+      const error = new Error(`agent server stream failed: HTTP ${response.status}`) as AgentServerError;
+      error.status = response.status;
+      error.body = payload;
+      error.code =
+        typeof payload === "object" && payload && "error" in payload
+          ? (payload as { error?: { code?: string } }).error?.code
+          : undefined;
+      error.requestId =
+        typeof payload === "object" && payload && "error" in payload
+          ? (payload as { error?: { requestId?: string } }).error?.requestId
+          : undefined;
+      throw error;
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();

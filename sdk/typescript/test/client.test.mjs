@@ -130,3 +130,57 @@ test("generated typed client calls a schema path", async () => {
   assert.deepEqual(result.data, { agents: [] });
   assert.equal(auth, "Bearer typed-key");
 });
+
+test("exposes identity, tool, key, secret-ref and audit helpers", async () => {
+  const calls = [];
+  const client = new AgentServerClient({
+    baseUrl: "https://agent.example",
+    apiKey: "key",
+    fetchImpl: async (url, init) => {
+      calls.push([init.method, String(url).replace("https://agent.example", "")]);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+  await client.getAuthMe();
+  await client.getTool("tool 1");
+  await client.createToolVersion("t1", { schema: { type: "object" } });
+  await client.listApiKeys();
+  await client.createApiKey({ label: "sdk" });
+  await client.rotateApiKey("h1");
+  await client.revokeApiKey("h1");
+  await client.listSecretRefs();
+  await client.createSecretRef({ name: "n", provider: "env", reference: "ENV_REF" });
+  await client.listAudit();
+  assert.deepEqual(calls, [
+    ["GET", "/v1/auth/me"],
+    ["GET", "/v1/tools/tool%201"],
+    ["POST", "/v1/tools/t1/versions"],
+    ["GET", "/v1/api-keys"],
+    ["POST", "/v1/api-keys"],
+    ["POST", "/v1/api-keys/h1/rotate"],
+    ["DELETE", "/v1/api-keys/h1"],
+    ["GET", "/v1/secret-refs"],
+    ["POST", "/v1/secret-refs"],
+    ["GET", "/v1/audit"],
+  ]);
+});
+
+test("session event streams preserve error status, code and request id", async () => {
+  const client = new AgentServerClient({
+    baseUrl: "https://agent.example",
+    apiKey: "key",
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({ error: { code: "NOT_FOUND", message: "session not found", requestId: "req-1" } }),
+        { status: 404, headers: { "content-type": "application/json" } },
+      ),
+  });
+  await assert.rejects(
+    async () => {
+      for await (const _event of client.streamSessionEvents("missing")) {
+        // no events
+      }
+    },
+    (error) => error.status === 404 && error.code === "NOT_FOUND" && error.requestId === "req-1",
+  );
+});
