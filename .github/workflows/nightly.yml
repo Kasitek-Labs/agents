@@ -1,0 +1,73 @@
+name: Nightly checks
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backup-and-load:
+    name: Backup/restore drill and load smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: kasitek_agent_server_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build
+        run: pnpm build
+      - name: Migrate
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/kasitek_agent_server_test
+        run: pnpm migrate
+      - name: Backup/restore drill
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/kasitek_agent_server_test
+        # Run the drill inside a postgres:16 client container: the runner's
+        # apt postgresql-client is v18, whose psql emits
+        # `SET transaction_timeout` that a PG16 server rejects.
+        run: |
+          docker run --rm --network host -e DATABASE_URL="$DATABASE_URL" postgres:16 bash -c '
+            set -euo pipefail
+            RESTORE_DB=kasitek_agent_server_restore_check
+            BASE_URL="${DATABASE_URL%/*}/postgres"
+            RESTORE_URL="${DATABASE_URL%/*}/$RESTORE_DB"
+            psql "$BASE_URL" -v ON_ERROR_STOP=1 -c "drop database if exists $RESTORE_DB" >/dev/null
+            psql "$BASE_URL" -v ON_ERROR_STOP=1 -c "create database $RESTORE_DB" >/dev/null
+            pg_dump "$DATABASE_URL" --no-owner --no-acl > /tmp/agent-server-backup.sql
+            psql "$RESTORE_URL" -v ON_ERROR_STOP=1 < /tmp/agent-server-backup.sql >/dev/null
+            COUNT=$(psql "$RESTORE_URL" -tAc "select count(*) from pg_tables where schemaname = current_schema();")
+            echo "backup_restore_ok tables=$COUNT"
+          '
+      - name: Load smoke
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/kasitek_agent_server_test
+        run: |
+          (pnpm start:api > /tmp/server.log 2>&1 & echo $! > /tmp/server.pid)
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:3100/health >/dev/null && break; sleep 1; done
+          curl -sf http://127.0.0.1:3100/health >/dev/null || { cat /tmp/server.log; exit 1; }
+          REQUESTS=100 CONCURRENCY=10 node scripts/load-smoke.mjs || { cat /tmp/server.log; exit 1; }
+          kill $(cat /tmp/server.pid) 2>/dev/null || true
