@@ -6051,11 +6051,13 @@ async function setReleasePaused(paused) {
   if (!deploymentId) return;
   setReleaseStatus(paused ? "Pausing…" : "Resuming…");
   try {
-    await api(
-      "POST",
-      `/v1/deployments/${encodeURIComponent(deploymentId)}/${paused ? "pause" : "resume"}`,
-      paused ? { reason: "paused from release panel" } : {},
-    );
+    if (paused) {
+      await api("POST", `/v1/deployments/${encodeURIComponent(deploymentId)}/pause`, {
+        reason: "paused from release panel",
+      });
+    } else {
+      await api("POST", `/v1/deployments/${encodeURIComponent(deploymentId)}/resume`, {});
+    }
     setReleaseStatus(paused ? "Deployment paused." : "Deployment resumed.");
     await loadReleaseState();
   } catch (error) {
