@@ -19,8 +19,10 @@ import {
 } from "./errors.js";
 import { McpOAuthProvider, mcpClientMetadataUrl, mcpOAuthCallbackUrl } from "./oauth-provider.js";
 import { McpSdkTransport } from "./transport.js";
+import { canonicalManifestJson } from "../applications.js";
 import type {
   McpAuthType,
+  McpCapabilityDiffEntry,
   McpCatalogueEntry,
   McpConnectionInput,
   McpConnectionPatch,
@@ -30,8 +32,13 @@ import type {
   McpConnectionToolView,
   McpConnectionView,
   McpCredentials,
+  McpDiscoveredTool,
+  McpDiscoveryDiff,
+  McpDiscoverySnapshotView,
+  McpDiscoveryState,
   McpOAuthCallbackResult,
   McpOAuthStartResult,
+  McpPreflightBlocker,
   McpToolDescriptor,
   McpTransportType,
 } from "./types.js";
@@ -107,7 +114,53 @@ function mapTool(row: McpConnectionToolRow): McpConnectionToolView {
     output_schema: row.output_schema,
     annotations: row.annotations,
     security_schemes: row.security_schemes,
+    digest: row.digest ?? null,
+    effect: row.effect ?? null,
   };
+}
+
+function toolDigest(tool: {
+  name: string;
+  title?: string | null;
+  description?: string | null;
+  inputSchema?: unknown;
+  outputSchema?: unknown;
+  annotations?: unknown;
+  securitySchemes?: unknown;
+}): string {
+  return createHash("sha256")
+    .update(
+      canonicalManifestJson({
+        name: tool.name,
+        title: tool.title ?? null,
+        description: tool.description ?? null,
+        inputSchema: tool.inputSchema ?? EMPTY_SCHEMA,
+        outputSchema: tool.outputSchema ?? null,
+        annotations: tool.annotations ?? {},
+        securitySchemes: tool.securitySchemes ?? [],
+      }),
+    )
+    .digest("hex");
+}
+
+function toolEffect(tool: McpToolDescriptor): string {
+  const annotations = (tool.annotations ?? {}) as Record<string, unknown>;
+  if (annotations.readOnlyHint === true) return "read";
+  if (annotations.destructiveHint === true) return "destructive";
+  return "write";
+}
+
+function discoveredTool(tool: McpToolDescriptor): McpDiscoveredTool {
+  const descriptor = {
+    name: tool.name,
+    title: tool.title ?? null,
+    description: tool.description ?? null,
+    inputSchema: tool.inputSchema ?? EMPTY_SCHEMA,
+    outputSchema: tool.outputSchema ?? null,
+    annotations: tool.annotations ?? {},
+    securitySchemes: tool.securitySchemes ?? [],
+  };
+  return { ...descriptor, digest: toolDigest(descriptor), effect: toolEffect(tool) };
 }
 
 export class McpConnectionService {
@@ -242,7 +295,7 @@ export class McpConnectionService {
       ],
     );
     if (authType !== "oauth") {
-      await this.discover(tenantId, id).catch(async (error) => {
+      await this.discover(tenantId, id, principalId).catch(async (error) => {
         await this.setStatus(tenantId, id, "error", error instanceof Error ? error.message : String(error));
       });
     }
@@ -306,15 +359,31 @@ export class McpConnectionService {
     return { deleted: true, disabled: false, references: 0 };
   }
 
-  async discover(tenantId: string, id: string): Promise<McpConnectionView> {
+  async discover(
+    tenantId: string,
+    id: string,
+    principalId?: string,
+  ): Promise<McpConnectionView> {
     const row = await this.getRow(tenantId, id);
     if (!row) throw new McpError("MCP_NOT_FOUND", "MCP connection not found", 404);
     if (row.status === "disabled") throw new McpConnectionDisabled();
     const transport = await this.transportFor(row);
     try {
       const tools = await transport.listTools();
-      await this.replaceTools(row, tools);
-      await this.materializeTool(tenantId, row);
+      // AGT-11: stage a versioned snapshot. Only the first snapshot for a
+      // connection is auto-accepted (preserving legacy create flows); later
+      // discoveries stay pending until an admin accepts selected changes,
+      // so newly discovered tools remain unavailable and failed expansion
+      // cannot silently widen existing grants.
+      const staged = await this.stageSnapshot(row, tools, principalId);
+      const accepted = await this.acceptedSnapshot(row.id);
+      const acceptedTools = await this.db.query<McpConnectionToolRow>(
+        `select * from mcp_connection_tools where connection_id = $1`,
+        [row.id],
+      );
+      if (!accepted && acceptedTools.length === 0) {
+        await this.applySnapshot(row, String(staged.id), undefined, principalId);
+      }
       await this.setStatus(tenantId, id, "connected", null);
       return (await this.get(tenantId, id))!;
     } catch (error) {
@@ -332,6 +401,403 @@ export class McpConnectionService {
     } finally {
       await transport.close();
     }
+  }
+
+  async getDiscoveryState(tenantId: string, id: string): Promise<McpDiscoveryState | undefined> {
+    const row = await this.getRow(tenantId, id);
+    if (!row) return undefined;
+    const accepted = await this.acceptedSnapshot(id);
+    const pending = await this.stagedSnapshot(id);
+    return {
+      accepted: accepted ? this.snapshotView(accepted) : null,
+      pending: pending ? this.snapshotView(pending) : null,
+      diff: pending ? this.snapshotView(pending).diff : null,
+      affectedDeployments: pending ? this.snapshotView(pending).diff.affectedDeployments : [],
+    };
+  }
+
+  async acceptDiscovery(
+    tenantId: string,
+    id: string,
+    input: { snapshotId?: string; names?: string[]; principalId?: string },
+  ): Promise<{ snapshot: McpDiscoverySnapshotView; connection: McpConnectionView }> {
+    const row = await this.getRow(tenantId, id);
+    if (!row) throw new McpError("MCP_NOT_FOUND", "MCP connection not found", 404);
+    if (row.status === "disabled") throw new McpConnectionDisabled();
+    const staged =
+      (input.snapshotId
+        ? await this.db.one<Record<string, unknown>>(
+            `select * from mcp_discovery_snapshots where id = $1 and tenant_id = $2 and connection_id = $3`,
+            [input.snapshotId, tenantId, id],
+          )
+        : await this.stagedSnapshot(id)) ?? undefined;
+    if (!staged || staged.status !== "staged") {
+      throw new McpError("MCP_DISCOVERY_NOT_PENDING", "No staged discovery snapshot is pending acceptance", 409);
+    }
+    const snapshot = await this.applySnapshot(row, String(staged.id), input.names, input.principalId);
+    return {
+      snapshot: this.snapshotView(snapshot),
+      connection: (await this.get(tenantId, id))!,
+    };
+  }
+
+  async rejectDiscovery(
+    tenantId: string,
+    id: string,
+    input: { snapshotId?: string } = {},
+  ): Promise<McpDiscoverySnapshotView> {
+    const connection = await this.getRow(tenantId, id);
+    if (!connection) throw new McpError("MCP_NOT_FOUND", "MCP connection not found", 404);
+    const staged =
+      (input.snapshotId
+        ? await this.db.one<Record<string, unknown>>(
+            `select * from mcp_discovery_snapshots where id = $1 and tenant_id = $2 and connection_id = $3`,
+            [input.snapshotId, tenantId, id],
+          )
+        : await this.stagedSnapshot(id)) ?? undefined;
+    if (!staged || staged.status !== "staged") {
+      throw new McpError("MCP_DISCOVERY_NOT_PENDING", "No staged discovery snapshot is pending review", 409);
+    }
+    await this.db.query(
+      `update mcp_discovery_snapshots set status = 'rejected' where id = $1`,
+      [staged.id],
+    );
+    return this.snapshotView({ ...staged, status: "rejected" });
+  }
+
+  /**
+   * Deploy preflight (AGT-11): a version binding explicit MCP tool names
+   * cannot deploy when an accepted snapshot no longer contains them, or a
+   * staged snapshot removes/changes them incompatibly.
+   */
+  async deploymentPreflightBlockers(
+    tenantId: string,
+    versionId: string,
+  ): Promise<McpPreflightBlocker[]> {
+    const bound = await this.db.query<{ name: string; config: Record<string, unknown>; connection_id: string }>(
+      `select t.name, tv.config, t.connection_id
+       from agent_version_tools avt
+       join tools t on t.id = avt.tool_id
+       join tool_versions tv on tv.id = avt.tool_version_id
+       where avt.version_id = $1 and t.tenant_id = $2 and t.connection_id is not null`,
+      [versionId, tenantId],
+    );
+    const blockers: McpPreflightBlocker[] = [];
+    for (const tool of bound) {
+      const mcp = (tool.config?.mcp ?? {}) as { includeTools?: unknown };
+      const explicitNames = Array.isArray(mcp.includeTools)
+        ? mcp.includeTools.filter(
+            (entry): entry is string => typeof entry === "string" && !entry.includes("*"),
+          )
+        : [];
+      if (explicitNames.length === 0) continue;
+      const acceptedRows = await this.db.query<{ name: string }>(
+        `select name from mcp_connection_tools where connection_id = $1`,
+        [tool.connection_id],
+      );
+      const acceptedNames = new Set(acceptedRows.map((entry) => entry.name));
+      const hasAcceptedSnapshot = (await this.acceptedSnapshot(tool.connection_id)) !== undefined;
+      if (hasAcceptedSnapshot) {
+        for (const name of explicitNames) {
+          if (!acceptedNames.has(name)) {
+            blockers.push({ connectionId: tool.connection_id, toolName: name, reason: "removed" });
+          }
+        }
+      }
+      const staged = await this.stagedSnapshot(tool.connection_id);
+      if (staged) {
+        const view = this.snapshotView(staged);
+        for (const entry of view.diff.removed) {
+          if (explicitNames.includes(entry.name)) {
+            blockers.push({ connectionId: tool.connection_id, toolName: entry.name, reason: "removed" });
+          }
+        }
+        for (const entry of view.diff.changed) {
+          if (entry.incompatible && explicitNames.includes(entry.name)) {
+            blockers.push({ connectionId: tool.connection_id, toolName: entry.name, reason: "incompatible" });
+          }
+        }
+      }
+    }
+    return blockers;
+  }
+
+  private snapshotView(row: Record<string, unknown>): McpDiscoverySnapshotView {
+    const tools = (Array.isArray(row.tools) ? row.tools : []) as McpDiscoveredTool[];
+    const diff = (row.diff ?? {
+      added: [],
+      changed: [],
+      removed: [],
+      unchanged: [],
+      affectedDeployments: [],
+    }) as McpDiscoveryDiff;
+    return {
+      id: String(row.id),
+      connectionId: String(row.connection_id),
+      digest: String(row.digest),
+      status: row.status as McpDiscoverySnapshotView["status"],
+      tools,
+      diff,
+      createdBy: (row.created_by as string | null) ?? null,
+      acceptedBy: (row.accepted_by as string | null) ?? null,
+      acceptedAt:
+        row.accepted_at instanceof Date
+          ? row.accepted_at.toISOString()
+          : ((row.accepted_at as string | null) ?? null),
+      acceptedNames: Array.isArray(row.accepted_names)
+        ? (row.accepted_names as string[])
+        : null,
+      createdAt:
+        row.created_at instanceof Date
+          ? row.created_at.toISOString()
+          : String(row.created_at),
+    };
+  }
+
+  private async acceptedSnapshot(connectionId: string): Promise<Record<string, unknown> | undefined> {
+    return this.db.one(
+      `select * from mcp_discovery_snapshots where connection_id = $1 and status = 'accepted'`,
+      [connectionId],
+    );
+  }
+
+  private async stagedSnapshot(connectionId: string): Promise<Record<string, unknown> | undefined> {
+    return this.db.one(
+      `select * from mcp_discovery_snapshots where connection_id = $1 and status = 'staged'
+       order by created_at desc limit 1`,
+      [connectionId],
+    );
+  }
+
+  private async affectedDeploymentsFor(
+    tenantId: string,
+    connectionId: string,
+  ): Promise<McpDiscoveryDiff["affectedDeployments"]> {
+    const rows = await this.db.query<{
+      deployment_id: string;
+      deployment_name: string;
+      agent_id: string;
+      agent_name: string;
+    }>(
+      `select distinct d.id as deployment_id, d.name as deployment_name, a.id as agent_id, a.name as agent_name
+       from deployments d
+       join agents a on a.id = d.agent_id
+       join agent_version_tools avt on avt.version_id = d.version_id
+       join tools t on t.id = avt.tool_id
+       where t.connection_id = $1 and t.tenant_id = $2`,
+      [connectionId, tenantId],
+    );
+    return rows.map((row) => ({
+      deploymentId: row.deployment_id,
+      deploymentName: row.deployment_name,
+      agentId: row.agent_id,
+      agentName: row.agent_name,
+    }));
+  }
+
+  private async stageSnapshot(
+    row: McpConnectionRow,
+    tools: readonly McpToolDescriptor[],
+    principalId?: string,
+  ): Promise<Record<string, unknown>> {
+    const discovered = tools.map(discoveredTool);
+    const byName = new Map<string, McpDiscoveredTool>();
+    for (const tool of discovered) byName.set(tool.name, tool);
+    const acceptedRows = await this.db.query<McpConnectionToolRow>(
+      `select * from mcp_connection_tools where connection_id = $1 order by name asc`,
+      [row.id],
+    );
+    const previous = new Map<string, McpDiscoveredTool>();
+    for (const accepted of acceptedRows) {
+      const descriptor: McpDiscoveredTool = {
+        name: accepted.name,
+        title: accepted.title,
+        description: accepted.description,
+        inputSchema: accepted.input_schema,
+        outputSchema: accepted.output_schema,
+        annotations: accepted.annotations,
+        securitySchemes: accepted.security_schemes,
+        digest:
+          accepted.digest ??
+          toolDigest({
+            name: accepted.name,
+            title: accepted.title,
+            description: accepted.description,
+            inputSchema: accepted.input_schema,
+            outputSchema: accepted.output_schema,
+            annotations: accepted.annotations,
+            securitySchemes: accepted.security_schemes,
+          }),
+        effect: accepted.effect ?? toolEffect({
+          name: accepted.name,
+          inputSchema: accepted.input_schema,
+          annotations: accepted.annotations,
+        } as McpToolDescriptor),
+      };
+      previous.set(accepted.name, descriptor);
+    }
+
+    const added: McpCapabilityDiffEntry[] = [];
+    const changed: McpCapabilityDiffEntry[] = [];
+    const removed: McpCapabilityDiffEntry[] = [];
+    const unchanged: string[] = [];
+    for (const tool of byName.values()) {
+      const before = previous.get(tool.name);
+      if (!before) {
+        added.push({ name: tool.name, digest: tool.digest, effect: tool.effect });
+      } else if (before.digest !== tool.digest) {
+        const incompatible =
+          canonicalManifestJson(before.inputSchema) !== canonicalManifestJson(tool.inputSchema);
+        changed.push({
+          name: tool.name,
+          digest: tool.digest,
+          previousDigest: before.digest,
+          effect: tool.effect,
+          incompatible,
+        });
+      } else {
+        unchanged.push(tool.name);
+      }
+    }
+    for (const before of previous.values()) {
+      if (!byName.has(before.name)) {
+        removed.push({ name: before.name, digest: before.digest, effect: before.effect });
+      }
+    }
+    const needsAffected =
+      removed.length > 0 || changed.some((entry) => entry.incompatible);
+    const diff: McpDiscoveryDiff = {
+      added,
+      changed,
+      removed,
+      unchanged: unchanged.sort(),
+      affectedDeployments: needsAffected
+        ? await this.affectedDeploymentsFor(row.tenant_id, row.id)
+        : [],
+    };
+    const digest = createHash("sha256")
+      .update(
+        canonicalManifestJson(
+          [...byName.values()]
+            .map((tool) => ({ name: tool.name, digest: tool.digest }))
+            .sort((a, b) => a.name.localeCompare(b.name)),
+        ),
+      )
+      .digest("hex");
+    const id = randomUUID();
+    return this.db.tx(async (client) => {
+      await client.query(
+        `update mcp_discovery_snapshots set status = 'superseded'
+         where connection_id = $1 and status = 'staged'`,
+        [row.id],
+      );
+      const inserted = await client.query<Record<string, unknown>>(
+        `insert into mcp_discovery_snapshots(
+           id, tenant_id, connection_id, digest, status, tools, diff, created_by
+         ) values ($1, $2, $3, $4, 'staged', $5::jsonb, $6::jsonb, $7)
+         returning *`,
+        [
+          id,
+          row.tenant_id,
+          row.id,
+          digest,
+          JSON.stringify([...byName.values()]),
+          JSON.stringify(diff),
+          principalId ?? null,
+        ],
+      );
+      return inserted.rows[0]!;
+    });
+  }
+
+  private async applySnapshot(
+    row: McpConnectionRow,
+    snapshotId: string,
+    names: string[] | undefined,
+    principalId?: string,
+  ): Promise<Record<string, unknown>> {
+    const updatedRow = await this.db.tx(async (client) => {
+      const locked = await client.query<Record<string, unknown>>(
+        `select * from mcp_discovery_snapshots
+         where id = $1 and tenant_id = $2 and connection_id = $3 and status = 'staged'
+         for update`,
+        [snapshotId, row.tenant_id, row.id],
+      );
+      const snapshot = locked.rows[0];
+      if (!snapshot) {
+        throw new McpError("MCP_DISCOVERY_NOT_PENDING", "No staged discovery snapshot is pending acceptance", 409);
+      }
+      const stagedTools = (Array.isArray(snapshot.tools) ? snapshot.tools : []) as McpDiscoveredTool[];
+      const stagedNames = new Set(stagedTools.map((tool) => tool.name));
+      const selected = names ? new Set(names) : new Set(stagedNames);
+
+      await client.query(
+        `update mcp_discovery_snapshots set status = 'superseded'
+         where connection_id = $1 and status = 'accepted'`,
+        [row.id],
+      );
+      // Removals always apply: the server no longer offers those tools.
+      await client.query(
+        `delete from mcp_connection_tools where connection_id = $1 and name <> all($2::text[])`,
+        [row.id, [...stagedNames]],
+      );
+      for (const tool of stagedTools) {
+        if (!selected.has(tool.name)) continue;
+        await client.query(
+          `insert into mcp_connection_tools(
+             connection_id, name, title, description, input_schema, output_schema,
+             annotations, security_schemes, digest, effect
+           ) values ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10)
+           on conflict (connection_id, name) do update set
+             title = excluded.title,
+             description = excluded.description,
+             input_schema = excluded.input_schema,
+             output_schema = excluded.output_schema,
+             annotations = excluded.annotations,
+             security_schemes = excluded.security_schemes,
+             digest = excluded.digest,
+             effect = excluded.effect,
+             discovered_at = now()`,
+          [
+            row.id,
+            tool.name,
+            tool.title,
+            tool.description,
+            JSON.stringify(tool.inputSchema ?? EMPTY_SCHEMA),
+            tool.outputSchema ? JSON.stringify(tool.outputSchema) : null,
+            JSON.stringify(tool.annotations ?? {}),
+            JSON.stringify(tool.securitySchemes ?? []),
+            tool.digest,
+            tool.effect,
+          ],
+        );
+      }
+      const acceptedNow = await client.query<{ name: string }>(
+        `select name from mcp_connection_tools where connection_id = $1 order by name asc`,
+        [row.id],
+      );
+      const acceptedNames = acceptedNow.rows.map((entry) => entry.name);
+      const updated = await client.query<Record<string, unknown>>(
+        `update mcp_discovery_snapshots
+         set status = 'accepted', accepted_by = $2, accepted_at = now(), accepted_names = $3::jsonb
+         where id = $1
+         returning *`,
+        [snapshotId, principalId ?? null, JSON.stringify(acceptedNames)],
+      );
+      // Materialize with explicit accepted names only: discovery can never
+      // widen an existing grant through a glob or an implicit expansion.
+      const authConfig = asAuthConfig(row.auth_config);
+      authConfig.includeTools = acceptedNames;
+      await client.query(
+        `update mcp_connections set auth_config = $3::jsonb, updated_at = now()
+         where id = $1 and tenant_id = $2`,
+        [row.id, row.tenant_id, JSON.stringify(authConfig)],
+      );
+      return updated.rows[0]!;
+    });
+    const fresh = await this.getRow(row.tenant_id, row.id);
+    if (fresh) await this.materializeTool(row.tenant_id, fresh);
+    return updatedRow;
   }
 
   async startOAuth(

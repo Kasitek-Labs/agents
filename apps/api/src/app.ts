@@ -3209,6 +3209,20 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "agent version not found" } };
     }
+    // AGT-11 preflight: a removed or incompatibly changed MCP tool bound by
+    // this version blocks deployment until the discovery change is reviewed.
+    const mcpBlockers = await mcp.deploymentPreflightBlockers(scope.tenantId, version.id);
+    if (mcpBlockers.length > 0) {
+      reply.code(409);
+      return {
+        error: {
+          code: "MCP_TOOL_REMOVED",
+          message: "A bound MCP tool was removed or incompatibly changed",
+          requestId: request.id,
+          details: { blockers: mcpBlockers },
+        },
+      };
+    }
     const deploymentId = randomUUID();
     await deps.db.tx(async (client) => {
       await client.query(
@@ -3448,11 +3462,83 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     const { id } = request.params as { id: string };
     try {
-      const connection = await mcp.discover(auth.tenantId, id);
+      const connection = await mcp.discover(auth.tenantId, id, auth.principalId);
+      const discovery = await mcp.getDiscoveryState(auth.tenantId, id);
       await audit(deps.db, auth, "mcp.tools.discover", "mcp_connection", id, {
         toolCount: connection.tool_count,
+        pendingSnapshotId: discovery?.pending?.id ?? null,
+        added: discovery?.diff?.added.map((entry) => entry.name) ?? [],
+        changed: discovery?.diff?.changed.map((entry) => entry.name) ?? [],
+        removed: discovery?.diff?.removed.map((entry) => entry.name) ?? [],
       });
-      return { connection };
+      return { connection, discovery };
+    } catch (error) {
+      return mcpError(reply, error);
+    }
+  });
+
+  app.get("/v1/mcp/connections/:id/discovery", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const discovery = await mcp.getDiscoveryState(auth.tenantId, id);
+    if (!discovery) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "MCP connection not found" } };
+    }
+    return { discovery };
+  });
+
+  app.post("/v1/mcp/connections/:id/discovery/accept", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin") {
+      reply.code(403);
+      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+    }
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { snapshotId?: unknown; names?: unknown };
+    const snapshotId = typeof body.snapshotId === "string" && body.snapshotId ? body.snapshotId : undefined;
+    const names =
+      Array.isArray(body.names) && body.names.every((entry): entry is string => typeof entry === "string")
+        ? body.names
+        : undefined;
+    if (body.names !== undefined && !names) {
+      reply.code(400);
+      return { error: { code: "INVALID_REQUEST", message: "names must be an array of strings" } };
+    }
+    try {
+      const result = await mcp.acceptDiscovery(auth.tenantId, id, {
+        snapshotId,
+        names,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "mcp.discovery.accept", "mcp_connection", id, {
+        snapshotId: result.snapshot.id,
+        acceptedNames: result.snapshot.acceptedNames ?? [],
+        affectedDeployments: result.snapshot.diff.affectedDeployments.map(
+          (entry) => entry.deploymentId,
+        ),
+      });
+      return { discovery: result.snapshot, connection: result.connection };
+    } catch (error) {
+      return mcpError(reply, error);
+    }
+  });
+
+  app.post("/v1/mcp/connections/:id/discovery/reject", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin") {
+      reply.code(403);
+      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+    }
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { snapshotId?: unknown };
+    const snapshotId = typeof body.snapshotId === "string" && body.snapshotId ? body.snapshotId : undefined;
+    try {
+      const snapshot = await mcp.rejectDiscovery(auth.tenantId, id, { snapshotId });
+      await audit(deps.db, auth, "mcp.discovery.reject", "mcp_connection", id, {
+        snapshotId: snapshot.id,
+      });
+      return { discovery: snapshot };
     } catch (error) {
       return mcpError(reply, error);
     }

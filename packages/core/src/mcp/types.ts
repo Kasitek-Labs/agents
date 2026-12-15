@@ -32,7 +32,71 @@ export interface McpConnectionToolRow {
   output_schema: JsonSchema | null;
   annotations: JsonObject;
   security_schemes: JsonObject[];
+  digest?: string | null;
+  effect?: string | null;
   discovered_at: Date;
+}
+
+export type McpDiscoverySnapshotStatus = "staged" | "accepted" | "rejected" | "superseded";
+
+export interface McpDiscoveredTool {
+  name: string;
+  title: string | null;
+  description: string | null;
+  inputSchema: JsonSchema;
+  outputSchema: JsonSchema | null;
+  annotations: JsonObject;
+  securitySchemes: JsonObject[];
+  digest: string;
+  effect: string;
+}
+
+export interface McpCapabilityDiffEntry {
+  name: string;
+  digest: string;
+  previousDigest?: string;
+  effect: string;
+  incompatible?: boolean;
+}
+
+export interface McpDiscoveryDiff {
+  added: McpCapabilityDiffEntry[];
+  changed: McpCapabilityDiffEntry[];
+  removed: McpCapabilityDiffEntry[];
+  unchanged: string[];
+  affectedDeployments: Array<{
+    deploymentId: string;
+    deploymentName: string;
+    agentId: string;
+    agentName: string;
+  }>;
+}
+
+export interface McpDiscoverySnapshotView {
+  id: string;
+  connectionId: string;
+  digest: string;
+  status: McpDiscoverySnapshotStatus;
+  tools: McpDiscoveredTool[];
+  diff: McpDiscoveryDiff;
+  createdBy: string | null;
+  acceptedBy: string | null;
+  acceptedAt: string | null;
+  acceptedNames: string[] | null;
+  createdAt: string;
+}
+
+export interface McpDiscoveryState {
+  accepted: McpDiscoverySnapshotView | null;
+  pending: McpDiscoverySnapshotView | null;
+  diff: McpDiscoveryDiff | null;
+  affectedDeployments: McpDiscoveryDiff["affectedDeployments"];
+}
+
+export interface McpPreflightBlocker {
+  connectionId: string;
+  toolName: string;
+  reason: "removed" | "incompatible";
 }
 
 export interface McpConnectionView {
@@ -64,6 +128,8 @@ export interface McpConnectionToolView {
   output_schema: JsonSchema | null;
   annotations: JsonObject;
   security_schemes: JsonObject[];
+  digest?: string | null;
+  effect?: string | null;
 }
 
 export interface McpCatalogueIcon {

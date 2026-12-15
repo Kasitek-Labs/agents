@@ -830,6 +830,21 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/applications/{id}/disable",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/mcp/connections/{id}/discovery",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/mcp/connections/{id}/discovery/accept",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/mcp/connections/{id}/discovery/reject",
+    "description": null
   }
 ] as const;
 

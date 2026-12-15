@@ -216,6 +216,33 @@ export interface McpTool {
   [key: string]: unknown;
 }
 
+export interface McpDiscoverySnapshot {
+  id: string;
+  connectionId: string;
+  digest: string;
+  status: "staged" | "accepted" | "rejected" | "superseded";
+  tools: Array<Record<string, unknown>>;
+  diff: {
+    added: Array<{ name: string; digest: string; effect: string }>;
+    changed: Array<{ name: string; digest: string; previousDigest?: string; effect: string; incompatible?: boolean }>;
+    removed: Array<{ name: string; digest: string; effect: string }>;
+    unchanged: string[];
+    affectedDeployments: Array<{ deploymentId: string; deploymentName: string; agentId: string; agentName: string }>;
+  };
+  createdBy: string | null;
+  acceptedBy: string | null;
+  acceptedAt: string | null;
+  acceptedNames: string[] | null;
+  createdAt: string;
+}
+
+export interface McpDiscoveryState {
+  accepted: McpDiscoverySnapshot | null;
+  pending: McpDiscoverySnapshot | null;
+  diff: McpDiscoverySnapshot["diff"] | null;
+  affectedDeployments: McpDiscoverySnapshot["diff"]["affectedDeployments"];
+}
+
 export interface McpCatalogueEntry {
   id: string;
   name: string;
@@ -813,7 +840,22 @@ export class AgentServerClient {
   getMcpConnection(id: string) { return this.request<{ connection: McpConnection }>("GET", `/v1/mcp/connections/${encodeURIComponent(id)}`); }
   updateMcpConnection(id: string, patch: Record<string, unknown>) { return this.request<{ connection: McpConnection }>("PATCH", `/v1/mcp/connections/${encodeURIComponent(id)}`, patch); }
   deleteMcpConnection(id: string) { return this.request<{ deleted: boolean; disabled: boolean; references: number }>("DELETE", `/v1/mcp/connections/${encodeURIComponent(id)}`); }
-  discoverMcpConnection(id: string) { return this.request<{ connection: McpConnection }>("POST", `/v1/mcp/connections/${encodeURIComponent(id)}/discover`, {}); }
+  discoverMcpConnection(id: string) { return this.request<{ connection: McpConnection; discovery?: McpDiscoveryState }>("POST", `/v1/mcp/connections/${encodeURIComponent(id)}/discover`, {}); }
+  getMcpDiscovery(id: string) { return this.request<{ discovery: McpDiscoveryState }>("GET", `/v1/mcp/connections/${encodeURIComponent(id)}/discovery`); }
+  acceptMcpDiscovery(id: string, input: { snapshotId?: string; names?: string[] } = {}) {
+    return this.request<{ discovery: McpDiscoverySnapshot; connection: McpConnection }>(
+      "POST",
+      `/v1/mcp/connections/${encodeURIComponent(id)}/discovery/accept`,
+      input,
+    );
+  }
+  rejectMcpDiscovery(id: string, input: { snapshotId?: string } = {}) {
+    return this.request<{ discovery: McpDiscoverySnapshot }>(
+      "POST",
+      `/v1/mcp/connections/${encodeURIComponent(id)}/discovery/reject`,
+      input,
+    );
+  }
   listMcpConnectionTools(id: string) { return this.request<{ tools: McpTool[] }>("GET", `/v1/mcp/connections/${encodeURIComponent(id)}/tools`); }
   startMcpOAuth(id: string) { return this.request<{ status: string; authorizationUrl?: string; connection: McpConnection }>("POST", `/v1/mcp/connections/${encodeURIComponent(id)}/oauth/start`, {}); }
   updateMcpOAuthClient(id: string, input: { clientId?: string; clientSecret?: string; scope?: string }) { return this.request<{ connection: McpConnection }>("PATCH", `/v1/mcp/connections/${encodeURIComponent(id)}/oauth/client`, input); }
