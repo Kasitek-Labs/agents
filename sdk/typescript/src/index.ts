@@ -216,6 +216,24 @@ export interface McpTool {
   [key: string]: unknown;
 }
 
+export interface AgentDraft {
+  id: string;
+  tenantId: string;
+  agentId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  name: string;
+  config: Record<string, unknown>;
+  configHash: string;
+  baseVersionId: string | null;
+  baseVersion: number | null;
+  revision: number;
+  archivedAt: string | null;
+  createdByPrincipalId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ConnectionSummary {
   id: string;
   kind: "provider" | "web-search" | "secret-ref" | "mcp" | "http";
@@ -1259,6 +1277,85 @@ export class AgentServerClient {
   createAgent(name: string, config: Record<string, unknown>, scope: ScopeOptions = {}) {
     return this.request<Agent>("POST", "/v1/agents", { name, config }, { headers: this.scopeHeaders(scope) });
   }
+  createAgentDraft(
+    input: {
+      agentId: string;
+      name?: string;
+      config?: Record<string, unknown>;
+      template?: string;
+      cloneVersionId?: string;
+    },
+    options: RequestOptions & ScopeOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
+    return this.request<{ draft: AgentDraft }>("POST", "/v1/agent-drafts", input, {
+      ...requestOptions,
+      headers: {
+        ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+        ...(requestOptions.headers ?? {}),
+      },
+    });
+  }
+
+  listAgentDrafts(options: ScopeOptions & { agentId?: string; archived?: string; limit?: number; cursor?: string } = {}) {
+    const query = new URLSearchParams();
+    if (options.agentId) query.set("agentId", options.agentId);
+    if (options.archived) query.set("archived", options.archived);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.cursor) query.set("cursor", options.cursor);
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ drafts: AgentDraft[]; nextCursor?: string }>(
+      "GET",
+      `/v1/agent-drafts${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getAgentDraft(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ draft: AgentDraft }>(
+      "GET",
+      `/v1/agent-drafts/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  updateAgentDraft(
+    id: string,
+    input: { config: Record<string, unknown>; revision?: number },
+    options: RequestOptions & { ifMatch?: number | string } = {},
+  ) {
+    const { ifMatch, ...requestOptions } = options;
+    return this.request<{ draft: AgentDraft }>("PUT", `/v1/agent-drafts/${encodeURIComponent(id)}`, input, {
+      ...requestOptions,
+      ...(ifMatch !== undefined
+        ? { headers: { "if-match": String(ifMatch), ...(requestOptions.headers ?? {}) } }
+        : {}),
+    });
+  }
+
+  archiveAgentDraft(
+    id: string,
+    input: { revision?: number } = {},
+    options: RequestOptions & { ifMatch?: number | string } = {},
+  ) {
+    const { ifMatch, ...requestOptions } = options;
+    return this.request<{ draft: AgentDraft }>(
+      "POST",
+      `/v1/agent-drafts/${encodeURIComponent(id)}/archive`,
+      input,
+      {
+        ...requestOptions,
+        ...(ifMatch !== undefined
+          ? { headers: { "if-match": String(ifMatch), ...(requestOptions.headers ?? {}) } }
+          : {}),
+      },
+    );
+  }
+
   createVersion(id: string, config: Record<string, unknown>, scope: ScopeOptions = {}) {
     return this.request<{ id: string; version: number }>(
       "POST",

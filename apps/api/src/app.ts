@@ -766,6 +766,23 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
     updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
   });
+  const serializeAgentDraft = (row: Record<string, unknown>) => ({
+    id: row.id,
+    tenantId: row.tenant_id,
+    agentId: row.agent_id,
+    projectId: row.project_id ?? null,
+    environmentId: row.environment_id ?? null,
+    name: row.name,
+    config: row.config,
+    configHash: row.config_hash,
+    baseVersionId: row.base_version_id ?? null,
+    baseVersion: row.base_version ?? null,
+    revision: Number(row.revision),
+    archivedAt: row.archived_at instanceof Date ? row.archived_at.toISOString() : row.archived_at ?? null,
+    createdByPrincipalId: row.created_by_principal_id ?? null,
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
+  });
   const uiSecureCookies = deps.config.ui?.secureCookies ?? false;
   const sessionPayload = (
     session: { csrfToken: string; expiresAt: Date },
@@ -3190,6 +3207,343 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { error: { code: "VERSION_CONFLICT", message: error instanceof Error ? error.message : String(error) } };
     }
     return { id: versionId, agentId: id, version };
+  });
+
+  // ---------------------------------------------------------------------------
+  // Revisioned agent drafts (AGT-19): saving a draft never publishes a version
+  // or moves a deployment; optimistic revision guards concurrent editors.
+  // ---------------------------------------------------------------------------
+
+  const AGENT_DRAFT_TEMPLATES: Record<string, Record<string, unknown>> = {
+    blank: {
+      instructions: "Describe what this agent should do.",
+      model: { model: "gpt-4.1-mini" },
+    },
+    echo: {
+      instructions: "Echo the user's message back to them.",
+      model: { model: "deterministic" },
+      tools: [
+        {
+          name: "echo",
+          description: "Echo text back",
+          kind: "echo",
+          inputSchema: { type: "object", properties: { text: { type: "string" } } },
+        },
+      ],
+    },
+    research: {
+      instructions: "Research the topic and summarize with sources.",
+      model: { model: "gpt-4.1-mini" },
+      builtinTools: ["web_search", "web_fetch"],
+    },
+  };
+
+  app.post("/v1/agent-drafts", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const body = (request.body ?? {}) as {
+      agentId?: unknown;
+      name?: unknown;
+      config?: unknown;
+      template?: unknown;
+      cloneVersionId?: unknown;
+    };
+    const agentId = typeof body.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : "";
+    if (!agentId) {
+      throw new ApiHttpError(400, "INVALID_AGENT_DRAFT", "agentId is required", { fieldPath: "agentId", retryable: false });
+    }
+    const sources = [
+      body.config !== undefined ? "config" : undefined,
+      typeof body.template === "string" && body.template ? "template" : undefined,
+      typeof body.cloneVersionId === "string" && body.cloneVersionId ? "cloneVersionId" : undefined,
+    ].filter(Boolean);
+    if (sources.length !== 1) {
+      throw new ApiHttpError(400, "INVALID_AGENT_DRAFT", "specify exactly one of config, template, or cloneVersionId", {
+        fieldPath: "config",
+        retryable: false,
+      });
+    }
+    const agent = await deps.db.one<{
+      id: string;
+      name: string;
+      tenant_id: string;
+      project_id: string | null;
+      environment_id: string | null;
+    }>(`select id, name, tenant_id, project_id, environment_id from agents where id = $1 and tenant_id = $2`, [
+      agentId,
+      scope.tenantId,
+    ]);
+    if (!agent || !resourceInScope(agent, scope)) {
+      throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
+    }
+    let configRaw: unknown;
+    let baseVersionId: string | null = null;
+    let baseVersion: number | null = null;
+    if (body.template !== undefined) {
+      const template = AGENT_DRAFT_TEMPLATES[body.template as string];
+      if (!template) {
+        throw new ApiHttpError(400, "INVALID_AGENT_DRAFT", `unknown template "${String(body.template)}"`, {
+          fieldPath: "template",
+          retryable: false,
+          details: { templates: Object.keys(AGENT_DRAFT_TEMPLATES) },
+        });
+      }
+      configRaw = template;
+    } else if (body.cloneVersionId !== undefined) {
+      const version = await deps.db.one<{ id: string; version: number; config: Record<string, unknown> }>(
+        `select id, version, config from agent_versions where id = $1 and agent_id = $2`,
+        [body.cloneVersionId, agentId],
+      );
+      if (!version) {
+        throw new ApiHttpError(400, "INVALID_AGENT_DRAFT", "cloneVersionId does not belong to this agent", {
+          fieldPath: "cloneVersionId",
+          retryable: false,
+        });
+      }
+      configRaw = version.config;
+      baseVersionId = version.id;
+      baseVersion = version.version;
+    } else {
+      configRaw = body.config;
+    }
+    const parsed = agentConfigSchema.safeParse(configRaw);
+    if (!parsed.success) {
+      throw new ApiHttpError(400, "INVALID_AGENT_DRAFT", parsed.error.issues.map((issue) => issue.message).join("; "), {
+        fieldPath: "config",
+        retryable: false,
+      });
+    }
+    const config = parsed.data as AgentVersionConfig;
+    const name =
+      typeof body.name === "string" && body.name.trim() ? body.name.trim() : `${agent.name} draft`;
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: "POST /v1/agent-drafts",
+      payload: { agentId, name, template: body.template ?? null, cloneVersionId: body.cloneVersionId ?? null, config },
+      run: async (client) => {
+        const id = randomUUID();
+        const inserted = await client.query<Record<string, unknown>>(
+          `insert into agent_drafts(
+             id, tenant_id, agent_id, project_id, environment_id, name, config, config_hash,
+             base_version_id, base_version, created_by_principal_id
+           ) values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11)
+           returning *`,
+          [
+            id,
+            scope.tenantId,
+            agentId,
+            agent.project_id,
+            agent.environment_id,
+            name,
+            JSON.stringify(config),
+            hashConfig(config),
+            baseVersionId,
+            baseVersion,
+            auth.principalId,
+          ],
+        );
+        await auditScoped(client, auth, scope, "agent_draft.create", "agent_draft", id, {
+          agentId,
+          baseVersion,
+          template: body.template ?? null,
+        });
+        return { status: 201, resourceId: id, body: { draft: serializeAgentDraft(inserted.rows[0]!) } };
+      },
+    });
+    reply.code(result.status);
+    reply.header("etag", etagForRevision(1));
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.get("/v1/agent-drafts", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const { limit, cursor } = parsePagination(query);
+    const agentIdFilter = typeof query.agentId === "string" && query.agentId ? query.agentId : null;
+    const archivedFilter =
+      query.archived === "true" || query.archived === "archived" ? "archived" : query.archived === "all" ? "all" : "active";
+    const binding = scopedCursorBinding(
+      auth,
+      scope.environmentId,
+      { projectId: scope.projectId, workspaceTenantId: scope.tenantId, agentId: agentIdFilter, archived: archivedFilter },
+      scope.grantIds,
+    );
+    const position = cursor ? cursorCodec.decode(cursor, binding) : undefined;
+    const rows = await deps.db.query<Record<string, unknown>>(
+      `select * from agent_drafts d
+       where ${scopeFilterSql(scope, "d", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}
+         and ($8::text is null or d.agent_id = $8)
+         and (
+           $9 = 'all'
+           or ($9 = 'active' and d.archived_at is null)
+           or ($9 = 'archived' and d.archived_at is not null)
+         )
+         and (
+           $5::timestamptz is null
+           or d.created_at < $5::timestamptz
+           or (d.created_at = $5::timestamptz and d.id < $6)
+         )
+       order by d.created_at desc, d.id desc
+       limit $7`,
+      [
+        scope.tenantId,
+        scope.projectId,
+        scope.environmentId,
+        legacyDefaultAllowed(scope),
+        position?.sort ?? null,
+        position?.id ?? null,
+        limit + 1,
+        agentIdFilter,
+        archivedFilter,
+      ],
+    );
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page.at(-1);
+    return {
+      drafts: page.map(serializeAgentDraft),
+      ...(hasMore && last
+        ? {
+            nextCursor: cursorCodec.encode(binding, {
+              sort: new Date(last.created_at as string | Date).toISOString(),
+              id: String(last.id),
+            }),
+          }
+        : {}),
+    };
+  });
+
+  app.get("/v1/agent-drafts/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const row = await deps.db.one<Record<string, unknown>>(
+      `select * from agent_drafts d
+       where d.id = $1 and ${scopeFilterSql(scope, "d", {
+         tenant: 2,
+         project: 3,
+         environment: 4,
+         legacyDefault: 5,
+       })}`,
+      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
+    );
+    if (!row) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "agent draft not found" } };
+    }
+    reply.header("etag", etagForRevision(Number(row.revision)));
+    return { draft: serializeAgentDraft(row) };
+  });
+
+  app.put("/v1/agent-drafts/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { config?: unknown; revision?: unknown };
+    const expected = parseExpectedRevision(request, body);
+    if (expected === undefined) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "If-Match or revision is required", {
+        fieldPath: "revision",
+        retryable: false,
+      });
+    }
+    const parsed = agentConfigSchema.safeParse(body.config);
+    if (!parsed.success) {
+      throw new ApiHttpError(400, "INVALID_AGENT_DRAFT", parsed.error.issues.map((issue) => issue.message).join("; "), {
+        fieldPath: "config",
+        retryable: false,
+      });
+    }
+    const config = parsed.data as AgentVersionConfig;
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: `PUT /v1/agent-drafts/${id}`,
+      payload: { config, expected },
+      run: async (client) => {
+        const current = await client.query<Record<string, unknown>>(
+          `select * from agent_drafts where id = $1 for update`,
+          [id],
+        );
+        const row = current.rows[0];
+        if (!row || row.tenant_id !== scope.tenantId) {
+          throw new ApiHttpError(404, "NOT_FOUND", "agent draft not found", { retryable: false });
+        }
+        if (row.archived_at) {
+          throw new ApiHttpError(409, "DRAFT_ARCHIVED", "archived drafts cannot be edited", { retryable: false });
+        }
+        if (Number(row.revision) !== expected) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "draft was updated concurrently", {
+            retryable: false,
+            details: { currentRevision: Number(row.revision) },
+          });
+        }
+        const updated = await client.query<Record<string, unknown>>(
+          `update agent_drafts
+           set config = $2::jsonb, config_hash = $3, revision = revision + 1, updated_at = now()
+           where id = $1 and revision = $4
+           returning *`,
+          [id, JSON.stringify(config), hashConfig(config), expected],
+        );
+        if (updated.rows.length === 0) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "draft was updated concurrently", { retryable: false });
+        }
+        const next = updated.rows[0]!;
+        await auditScoped(client, auth, scope, "agent_draft.update", "agent_draft", id, {
+          agentId: String(next.agent_id),
+          revision: Number(next.revision),
+        });
+        return { status: 200, resourceId: id, body: { draft: serializeAgentDraft(next) } };
+      },
+    });
+    reply.code(result.status);
+    reply.header("etag", etagForRevision(Number((result.body as { draft: Record<string, unknown> }).draft.revision)));
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.post("/v1/agent-drafts/:id/archive", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { revision?: unknown };
+    const expected = parseExpectedRevision(request, body);
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: `POST /v1/agent-drafts/${id}/archive`,
+      payload: { expected: expected ?? null },
+      run: async (client) => {
+        const current = await client.query<Record<string, unknown>>(
+          `select * from agent_drafts where id = $1 for update`,
+          [id],
+        );
+        const row = current.rows[0];
+        if (!row || row.tenant_id !== scope.tenantId) {
+          throw new ApiHttpError(404, "NOT_FOUND", "agent draft not found", { retryable: false });
+        }
+        if (expected !== undefined && Number(row.revision) !== expected) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "draft was updated concurrently", {
+            retryable: false,
+            details: { currentRevision: Number(row.revision) },
+          });
+        }
+        if (row.archived_at) {
+          return { status: 200, resourceId: id, body: { draft: serializeAgentDraft(row) } };
+        }
+        const updated = await client.query<Record<string, unknown>>(
+          `update agent_drafts set archived_at = now(), revision = revision + 1, updated_at = now()
+           where id = $1 returning *`,
+          [id],
+        );
+        const next = updated.rows[0]!;
+        await auditScoped(client, auth, scope, "agent_draft.archive", "agent_draft", id, {
+          agentId: String(next.agent_id),
+          revision: Number(next.revision),
+        });
+        return { status: 200, resourceId: id, body: { draft: serializeAgentDraft(next) } };
+      },
+    });
+    reply.code(result.status);
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
   });
 
   app.post("/v1/agents/:id/deploy", async (request, reply) => {

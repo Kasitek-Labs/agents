@@ -905,6 +905,31 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/connections/{id}/revoke",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/agent-drafts",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agent-drafts",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/agent-drafts/{id}",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/agent-drafts/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agent-drafts/{id}/archive",
+    "description": null
   }
 ] as const;
 
