@@ -573,6 +573,8 @@ describe("AGT-04 UI and SDK parity release check", () => {
         "/v1/embedded-sessions",
         "/v1/frontend-tools/registrations",
         "/v1/interactions",
+        "/v1/principals",
+        "/v1/api-keys/{hash}/preview",
         "/v1/interactions/pending",
         "/v1/interactions/{id}",
         "/v1/interactions/{id}/respond",

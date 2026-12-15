@@ -6976,6 +6976,205 @@ async function revokeApiKey(hash) {
   }
 }
 
+function clearGovernanceReveal() {
+  const reveal = $("govKeyReveal");
+  const input = $("govKeyRevealInput");
+  if (input) input.value = "";
+  if (reveal) reveal.hidden = true;
+}
+
+function revealGovernanceKey(secret) {
+  clearGovernanceReveal();
+  $("govKeyRevealInput").value = secret;
+  $("govKeyReveal").hidden = false;
+}
+
+async function loadGovernance() {
+  await Promise.all([
+    loadGovernanceKeys().catch((error) => {
+      $("govKeyStatus").textContent = `error: ${error.message}`;
+    }),
+    loadGovernanceUsers().catch(() => undefined),
+    loadGovernanceAudit().catch(() => undefined),
+  ]);
+}
+
+async function loadGovernanceKeys() {
+  const principals = await api("GET", "/v1/principals");
+  const select = $("govKeyPrincipal");
+  const previous = select.value;
+  select.replaceChildren();
+  for (const principal of principals.principals || []) {
+    const option = document.createElement("option");
+    option.value = principal.id;
+    option.textContent = `${principal.id} (${principal.role})`;
+    select.append(option);
+  }
+  if (previous) select.value = previous;
+
+  const payload = await api("GET", "/v1/api-keys");
+  const list = $("govKeysList");
+  list.replaceChildren();
+  const keys = payload.keys || [];
+  if (keys.length === 0) {
+    list.textContent = "No developer keys yet.";
+    return;
+  }
+  for (const key of keys) {
+    const row = document.createElement("div");
+    row.className = "team-member";
+    const label = document.createElement("span");
+    const grants = Array.isArray(key.grants) ? key.grants.join(", ") : "inherited";
+    label.textContent = `${key.label || "api-key"} · ${key.principal_id} · ${key.key_hash.slice(0, 8)}… · grants: ${grants}`;
+    const meta = document.createElement("span");
+    meta.textContent = key.revoked_at
+      ? "revoked"
+      : key.expires_at
+        ? `expires ${relativeTime(key.expires_at)}`
+        : key.last_used_at
+          ? `last used ${relativeTime(key.last_used_at)}`
+          : "active";
+    row.append(label, meta);
+    if (!key.revoked_at) {
+      const reach = document.createElement("button");
+      reach.type = "button";
+      reach.className = "text-button";
+      reach.textContent = "Validate reach";
+      reach.addEventListener("click", () => void previewGovernanceKey(key.key_hash));
+      const rotate = document.createElement("button");
+      rotate.type = "button";
+      rotate.className = "text-button";
+      rotate.textContent = "Rotate";
+      rotate.addEventListener("click", () => void rotateGovernanceKey(key.key_hash));
+      const revoke = document.createElement("button");
+      revoke.type = "button";
+      revoke.className = "text-button danger";
+      revoke.textContent = "Revoke";
+      revoke.addEventListener("click", () => void revokeGovernanceKey(key.key_hash));
+      row.append(reach, rotate, revoke);
+    }
+    list.appendChild(row);
+  }
+}
+
+async function createGovernanceKey(event) {
+  event?.preventDefault();
+  const status = $("govKeyStatus");
+  status.textContent = "";
+  const grants = [...document.querySelectorAll(".gov-grant:checked")].map((input) => input.value);
+  const days = Number($("govKeyExpiryDays").value);
+  const body = {
+    label: $("govKeyLabel").value.trim() || "dev-key",
+    principalId: $("govKeyPrincipal").value,
+    ...(grants.length > 0 ? { grants } : {}),
+    ...(Number.isFinite(days) && days > 0
+      ? { expiresAt: new Date(Date.now() + days * 86_400_000).toISOString() }
+      : {}),
+  };
+  try {
+    const payload = await api("POST", "/v1/api-keys", body);
+    revealGovernanceKey(payload.key);
+    $("govKeyLabel").value = "";
+    document.querySelectorAll(".gov-grant").forEach((input) => {
+      input.checked = false;
+    });
+    status.textContent = "Scoped key provisioned.";
+    await loadGovernanceKeys();
+  } catch (error) {
+    status.textContent = `error: ${error.message}`;
+  }
+}
+
+async function rotateGovernanceKey(hash) {
+  try {
+    const payload = await api("POST", `/v1/api-keys/${encodeURIComponent(hash)}/rotate`, {});
+    revealGovernanceKey(payload.key);
+    $("govKeyStatus").textContent = "Key rotated; the previous key is revoked.";
+    await loadGovernanceKeys();
+  } catch (error) {
+    $("govKeyStatus").textContent = `error: ${error.message}`;
+  }
+}
+
+async function revokeGovernanceKey(hash) {
+  try {
+    await api("DELETE", `/v1/api-keys/${encodeURIComponent(hash)}`);
+    $("govKeyStatus").textContent = "Key revoked.";
+    await loadGovernanceKeys();
+  } catch (error) {
+    $("govKeyStatus").textContent = `error: ${error.message}`;
+  }
+}
+
+async function previewGovernanceKey(hash) {
+  const node = $("govKeyReach");
+  try {
+    const payload = await api("GET", `/v1/api-keys/${encodeURIComponent(hash)}/preview`);
+    const preview = payload.preview;
+    const lines = [
+      `key ${preview.hashPrefix} · ${preview.label ?? "api-key"} · principal ${preview.principalId} (${preview.role})`,
+      `grants: ${preview.grants.length ? preview.grants.join(", ") : "(none)"}${preview.grantsInherited ? " (inherited)" : ""}`,
+      `revoked: ${preview.revoked}${preview.expiresAt ? ` · expires ${preview.expiresAt}` : ""}`,
+      "",
+      ...Object.entries(preview.reach).map(([capability, allowed]) => `${allowed ? "✓" : "✗"} ${capability}`),
+    ];
+    node.textContent = lines.join("\n");
+    node.hidden = false;
+  } catch (error) {
+    $("govKeyStatus").textContent = `error: ${error.message}`;
+  }
+}
+
+async function loadGovernanceUsers() {
+  const payload = await api("GET", "/v1/users");
+  const list = $("govUsersList");
+  list.replaceChildren();
+  const users = payload.users || [];
+  if (users.length === 0) {
+    list.textContent = "No workspace accounts yet.";
+    return;
+  }
+  for (const user of users) {
+    const row = document.createElement("div");
+    row.className = "team-member";
+    const label = document.createElement("span");
+    label.textContent = `${user.display_name || user.email} · ${user.principal_id}`;
+    const meta = document.createElement("span");
+    meta.textContent = `${user.role} · ${user.status}`;
+    row.append(label, meta);
+    list.appendChild(row);
+  }
+}
+
+async function loadGovernanceAudit() {
+  const action = $("govAuditAction")?.value.trim();
+  const payload = action
+    ? await api("GET", `/v1/audit?action=${encodeURIComponent(action)}&limit=100`)
+    : await api("GET", "/v1/audit?limit=100");
+  const list = $("govAuditList");
+  list.replaceChildren();
+  const entries = payload.entries || [];
+  if (entries.length === 0) {
+    list.textContent = "No audit entries match.";
+    return;
+  }
+  for (const entry of entries) {
+    const row = document.createElement("div");
+    row.className = "team-member";
+    const label = document.createElement("span");
+    label.textContent = `${entry.action} · ${entry.resource_type}/${entry.resource_id ?? ""}`;
+    const meta = document.createElement("span");
+    meta.textContent = `${relativeTime(entry.created_at)} · ${entry.principal_id ?? ""}`;
+    const details = document.createElement("details");
+    const pre = document.createElement("pre");
+    pre.className = "draft-compare";
+    pre.textContent = JSON.stringify(entry.metadata ?? {}, null, 2);
+    details.append(pre);
+    row.append(label, meta, details);
+    list.appendChild(row);
+  }
+}
+
 async function loadCredentials() {
   const secretsPayload = await api("GET", "/v1/secret-refs");
   const secrets = $("credentialsList");
@@ -7885,6 +8084,7 @@ async function removeWebSearchKey() {
 }
 
 function showSettingsTab(tab) {
+  if (tab !== "governance") clearGovernanceReveal();
   for (const button of document.querySelectorAll(".settings-tab")) {
     button.classList.toggle("active", button.dataset.settingsTab === tab);
   }
@@ -7899,7 +8099,7 @@ function openSystem(tab) {
     ? `${state.session.email || state.session.principalId} · ${state.session.role} · ${state.session.tenantId}`
     : "";
   const admin = state.session?.role === "admin";
-  for (const id of ["tabProvider", "tabApiKeys", "tabTools", "tabWebSearch", "tabTeam", "tabSystem"]) {
+  for (const id of ["tabProvider", "tabApiKeys", "tabGovernance", "tabTools", "tabWebSearch", "tabTeam", "tabSystem"]) {
     $(id).hidden = !admin;
   }
   showSettingsTab(tab ?? (admin ? "provider" : "advanced"));
@@ -7915,6 +8115,7 @@ function openSystem(tab) {
     loadCredentials().catch(() => undefined);
     loadSystem().catch(() => undefined);
     loadWebSearch().catch(() => undefined);
+    loadGovernance().catch(() => undefined);
     if (tab === "tools") loadMcp().catch(() => undefined);
   }
   if (!$("systemDialog").open) $("systemDialog").showModal();
@@ -7968,6 +8169,19 @@ function bindEvents() {
     $("webSearchConnectShow").textContent = show ? "Hide" : "Show";
   });
   $("createApiKeyButton").addEventListener("click", () => openDialog("apiKeyDialog"));
+  $("govKeyForm")?.addEventListener("submit", (event) => void createGovernanceKey(event));
+  $("govKeyRevealCopy")?.addEventListener("click", () => {
+    void navigator.clipboard?.writeText($("govKeyRevealInput").value);
+    $("govKeyRevealCopy").textContent = "Copied";
+  });
+  $("govKeyRevealDismiss")?.addEventListener("click", () => clearGovernanceReveal());
+  $("govAuditLoad")?.addEventListener("click", () => void loadGovernanceAudit());
+  document.addEventListener("click", (event) => {
+    const button = typeof event.target?.closest === "function" ? event.target.closest(".gov-copy") : null;
+    if (!button) return;
+    const target = document.getElementById(button.getAttribute("data-target") ?? "");
+    if (target) void navigator.clipboard?.writeText(target.textContent ?? "");
+  });
   $("addCredentialButton").addEventListener("click", () => openDialog("credentialDialog"));
   $("inviteButton").addEventListener("click", openInviteDialog);
   $("openIdButton").addEventListener("click", () => openDialog("openIdDialog"));

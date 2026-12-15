@@ -6904,34 +6904,133 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return document;
   });
 
+  app.get("/v1/api-keys/:hash/preview", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin") {
+      reply.code(403);
+      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+    }
+    const { hash } = request.params as { hash: string };
+    const row = await deps.db.one<{
+      key_hash: string;
+      label: string | null;
+      principal_id: string;
+      grants: string[] | null;
+      expires_at: Date | null;
+      revoked_at: Date | null;
+      principal_grants: string[];
+      role: string;
+    }>(
+      `select k.key_hash, k.label, k.principal_id, k.grants, k.expires_at, k.revoked_at,
+              p.grants as principal_grants, p.role
+       from api_keys k join principals p on p.id = k.principal_id
+       where k.key_hash = $1 and k.tenant_id = $2`,
+      [hash, auth.tenantId],
+    );
+    if (!row) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "api key not found" } };
+    }
+    const effectiveGrants = row.grants ?? row.principal_grants ?? [];
+    const has = (permission: string) => grantsSatisfy(effectiveGrants, [permission]);
+    return {
+      preview: {
+        hashPrefix: `${row.key_hash.slice(0, 8)}…`,
+        label: row.label,
+        principalId: row.principal_id,
+        role: row.role,
+        grants: effectiveGrants,
+        grantsInherited: row.grants === null,
+        expiresAt: row.expires_at instanceof Date ? row.expires_at.toISOString() : null,
+        revoked: row.revoked_at !== null,
+        reach: {
+          canReadAgents: has("agents:read"),
+          canWriteAgents: has("agents:write"),
+          canActivateDeployments: has("agents:write"),
+          canMintEmbeddedSessions: has("agents:write"),
+          canManageApiKeys: row.role === "admin",
+          canReadAudit: row.role === "admin",
+          canManageUsers: row.role === "admin",
+        },
+      },
+    };
+  });
+
+  app.get("/v1/principals", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin") {
+      reply.code(403);
+      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+    }
+    const principals = await deps.db.query(
+      `select id, tenant_id, name, grants, role, created_at from principals
+       where tenant_id = $1 order by created_at asc`,
+      [auth.tenantId],
+    );
+    return { principals };
+  });
+
+  const ACTIVE_GRANT_PATTERN = /^(\*|[a-z][a-z0-9_-]*:[a-z*_][a-z0-9_*-]*)$/;
+
   app.post("/v1/api-keys", async (request, reply) => {
     const auth = request.auth!;
     if (auth.role !== "admin") {
       reply.code(403);
       return { error: { code: "FORBIDDEN", message: "admin role required" } };
     }
-    const body = (request.body ?? {}) as { label?: string; expiresAt?: string };
+    const body = (request.body ?? {}) as {
+      label?: string;
+      expiresAt?: string;
+      principalId?: string;
+      grants?: string[];
+    };
     let expiresAt: Date | undefined;
     try {
       expiresAt = parseApiKeyExpiry(body.expiresAt);
     } catch (error) {
       return uiError(reply, 400, "INVALID_EXPIRY", error instanceof Error ? error.message : String(error));
     }
+    const principalId =
+      typeof body.principalId === "string" && body.principalId ? body.principalId : auth.principalId;
+    const principal = await deps.db.one<{ id: string }>(
+      `select id from principals where id = $1 and tenant_id = $2`,
+      [principalId, auth.tenantId],
+    );
+    if (!principal) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "principal not found" } };
+    }
+    let keyGrants: string[] | null = null;
+    if (body.grants !== undefined) {
+      if (!Array.isArray(body.grants) || body.grants.some((grant) => typeof grant !== "string" || !ACTIVE_GRANT_PATTERN.test(grant))) {
+        reply.code(400);
+        return { error: { code: "INVALID_GRANTS", message: "grants must be an array of permission strings" } };
+      }
+      keyGrants = [...new Set(body.grants)];
+      if (auth.role !== "admin" && !grantsSatisfy(auth.grants, keyGrants)) {
+        reply.code(403);
+        return { error: { code: "FORBIDDEN", message: "cannot grant permissions the caller does not hold" } };
+      }
+    }
     const raw = `sk_${crypto.randomUUID().replace(/-/g, "")}`;
     const hash = hashApiKey(raw);
     await deps.db.query(
-      `insert into api_keys(key_hash, tenant_id, principal_id, label, expires_at)
-       values ($1, $2, $3, $4, $5)`,
-      [hash, auth.tenantId, auth.principalId, body.label ?? "api-key", expiresAt ?? null],
+      `insert into api_keys(key_hash, tenant_id, principal_id, label, expires_at, grants)
+       values ($1, $2, $3, $4, $5, $6::jsonb)`,
+      [hash, auth.tenantId, principalId, body.label ?? "api-key", expiresAt ?? null, keyGrants ? JSON.stringify(keyGrants) : null],
     );
     await audit(deps.db, auth, "api_key.create", "api_key", hash, {
       label: body.label ?? "api-key",
+      principalId,
+      grants: keyGrants,
       expiresAt: expiresAt?.toISOString() ?? null,
     });
     return {
       key: raw,
       hash,
       label: body.label ?? "api-key",
+      principalId,
+      grants: keyGrants,
       expiresAt: expiresAt?.toISOString() ?? null,
     };
   });
@@ -6944,7 +7043,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     return {
       keys: await deps.db.query(
-        `select key_hash, label, created_at, revoked_at, expires_at, last_used_at
+        `select key_hash, label, principal_id, grants, created_at, revoked_at, expires_at, last_used_at
          from api_keys where tenant_id = $1 and label <> 'ui-login'
          order by created_at desc`,
         [auth.tenantId],
@@ -6959,8 +7058,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { error: { code: "FORBIDDEN", message: "admin role required" } };
     }
     const { hash } = request.params as { hash: string };
-    const existing = await deps.db.one<{ principal_id: string; label: string | null; expires_at: Date | null }>(
-      `select principal_id, label, expires_at from api_keys
+    const existing = await deps.db.one<{ principal_id: string; label: string | null; expires_at: Date | null; grants: string[] | null }>(
+      `select principal_id, label, expires_at, grants from api_keys
        where key_hash = $1 and tenant_id = $2 and revoked_at is null`,
       [hash, auth.tenantId],
     );
@@ -6973,9 +7072,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     await deps.db.tx(async (client) => {
       await client.query(`update api_keys set revoked_at = now() where key_hash = $1`, [hash]);
       await client.query(
-        `insert into api_keys(key_hash, tenant_id, principal_id, label, expires_at)
-         values ($1, $2, $3, $4, $5)`,
-        [newHash, auth.tenantId, existing.principal_id, existing.label ?? "rotated", existing.expires_at],
+        `insert into api_keys(key_hash, tenant_id, principal_id, label, expires_at, grants)
+         values ($1, $2, $3, $4, $5, $6::jsonb)`,
+        [newHash, auth.tenantId, existing.principal_id, existing.label ?? "rotated", existing.expires_at, existing.grants ? JSON.stringify(existing.grants) : null],
       );
     });
     return {
@@ -8400,18 +8499,45 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { deleted: true, tenantId: auth.tenantId };
   });
 
+  const AUDIT_SENSITIVE_KEY = /secret|token|apikey|api_key|password|authorization|credential/i;
+  const redactAuditValue = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(redactAuditValue);
+    if (value && typeof value === "object") {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>).map(([key, entry]) => [
+          key,
+          AUDIT_SENSITIVE_KEY.test(key) ? "[redacted]" : redactAuditValue(entry),
+        ]),
+      );
+    }
+    return value;
+  };
+
   app.get("/v1/audit", async (request, reply) => {
     const auth = request.auth!;
     if (auth.role !== "admin") {
       reply.code(403);
       return { error: { code: "FORBIDDEN", message: "admin role required" } };
     }
+    const query = request.query as Record<string, unknown>;
+    const limit = Math.min(Math.max(Number(query.limit ?? 200), 1), 500);
+    const action = typeof query.action === "string" && query.action ? query.action : null;
+    const resourceType = typeof query.resourceType === "string" && query.resourceType ? query.resourceType : null;
+    const principalId = typeof query.principalId === "string" && query.principalId ? query.principalId : null;
+    const beforeId = typeof query.beforeId === "string" && query.beforeId ? Number(query.beforeId) : null;
+    const rows = await deps.db.query<Record<string, unknown>>(
+      `select id, principal_id, action, resource_type, resource_id, metadata, created_at
+       from audit_log
+       where tenant_id = $1
+         and ($2::text is null or action = $2)
+         and ($3::text is null or resource_type = $3)
+         and ($4::text is null or principal_id = $4)
+         and ($5::bigint is null or id < $5)
+       order by id desc limit $6`,
+      [auth.tenantId, action, resourceType, principalId, beforeId, limit],
+    );
     return {
-      entries: await deps.db.query(
-        `select id, action, resource_type, resource_id, metadata, created_at
-         from audit_log where tenant_id = $1 order by id desc limit 200`,
-        [auth.tenantId],
-      ),
+      entries: rows.map((row) => ({ ...row, metadata: redactAuditValue(row.metadata ?? {}) })),
     };
   });
 

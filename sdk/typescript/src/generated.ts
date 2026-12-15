@@ -1105,6 +1105,16 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/interactions/expire",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/principals",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/api-keys/{hash}/preview",
+    "description": null
   }
 ] as const;
 

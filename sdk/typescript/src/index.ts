@@ -1190,12 +1190,45 @@ export class AgentServerClient {
     return this.request<{ keys: Array<Record<string, unknown>> }>("GET", "/v1/api-keys");
   }
 
-  createApiKey(input: { label?: string; expiresAt?: string } = {}) {
-    return this.request<{ key: string; hash: string; label: string; expiresAt: string | null }>(
-      "POST",
-      "/v1/api-keys",
-      input,
-    );
+  createApiKey(input: { label?: string; expiresAt?: string; principalId?: string; grants?: string[] } = {}) {
+    return this.request<{
+      key: string;
+      hash: string;
+      label: string;
+      principalId: string;
+      grants: string[] | null;
+      expiresAt: string | null;
+    }>("POST", "/v1/api-keys", input);
+  }
+
+  previewApiKey(hash: string) {
+    return this.request<{
+      preview: {
+        hashPrefix: string;
+        label: string | null;
+        principalId: string;
+        role: string;
+        grants: string[];
+        grantsInherited: boolean;
+        expiresAt: string | null;
+        revoked: boolean;
+        reach: {
+          canReadAgents: boolean;
+          canWriteAgents: boolean;
+          canActivateDeployments: boolean;
+          canMintEmbeddedSessions: boolean;
+          canManageApiKeys: boolean;
+          canReadAudit: boolean;
+          canManageUsers: boolean;
+        };
+      };
+    }>("GET", `/v1/api-keys/${encodeURIComponent(hash)}/preview`);
+  }
+
+  listPrincipals() {
+    return this.request<{
+      principals: Array<{ id: string; tenant_id: string; name: string; grants: string[]; role: string; created_at: string }>;
+    }>("GET", "/v1/principals");
   }
 
   rotateApiKey(hash: string) {
@@ -1221,8 +1254,17 @@ export class AgentServerClient {
     return this.request<{ id: string; name: string; provider: string }>("POST", "/v1/secret-refs", input);
   }
 
-  listAudit() {
-    return this.request<{ entries: Array<Record<string, unknown>> }>("GET", "/v1/audit");
+  listAudit(filters: { action?: string; resourceType?: string; principalId?: string; limit?: number; beforeId?: number } = {}) {
+    const query = new URLSearchParams();
+    if (filters.action) query.set("action", filters.action);
+    if (filters.resourceType) query.set("resourceType", filters.resourceType);
+    if (filters.principalId) query.set("principalId", filters.principalId);
+    if (filters.limit) query.set("limit", String(filters.limit));
+    if (filters.beforeId) query.set("beforeId", String(filters.beforeId));
+    return this.request<{ entries: Array<Record<string, unknown>> }>(
+      "GET",
+      `/v1/audit${query.size ? `?${query}` : ""}`,
+    );
   }
 
   createKnowledgeBase(name: string, options: {

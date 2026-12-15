@@ -66,10 +66,11 @@ export async function authenticate(db: Database, header: string | undefined): Pr
     tenant_id: string;
     principal_id: string;
     grants: string[];
+    key_grants: string[] | null;
     role: string;
     expires_at: Date | null;
   }>(
-    `select k.tenant_id, k.principal_id, p.grants, p.role, k.expires_at
+    `select k.tenant_id, k.principal_id, p.grants, k.grants as key_grants, p.role, k.expires_at
      from api_keys k
      join principals p on p.id = k.principal_id
      where k.key_hash = $1 and k.revoked_at is null`,
@@ -124,7 +125,8 @@ export async function authenticate(db: Database, header: string | undefined): Pr
   return {
     tenantId: row.tenant_id,
     principalId: row.principal_id,
-    grants: row.grants ?? [],
+    // Scoped developer keys carry their own grant set (AGT-49); null inherits.
+    grants: row.key_grants ?? row.grants ?? [],
     role: row.role === "admin" ? "admin" : "user",
   };
 }

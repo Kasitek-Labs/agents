@@ -94,6 +94,8 @@ describe("OpenAPI contract", () => {
       ["/v1/embedded-sessions", "post"],
       ["/v1/frontend-tools/registrations", "post"],
       ["/v1/interactions", "post"],
+      ["/v1/principals", "get"],
+      ["/v1/api-keys/{hash}/preview", "get"],
       ["/v1/interactions/pending", "get"],
       ["/v1/interactions/{id}", "get"],
       ["/v1/interactions/{id}/respond", "post"],
