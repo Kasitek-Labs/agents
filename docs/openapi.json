@@ -1983,7 +1983,135 @@
       "post": {
         "responses": {
           "200": {
-            "description": "created"
+            "description": "created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "versionId": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string"
+                    },
+                    "version": {
+                      "type": "integer"
+                    },
+                    "httpConnectionId": {
+                      "type": "string",
+                      "nullable": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid tool or managed HTTP validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Register a tool, optionally as a managed HTTP tool bound to an approved connection",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "kind",
+                  "inputSchema"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "echo",
+                      "http",
+                      "mcp",
+                      "custom"
+                    ]
+                  },
+                  "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "config": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "connectionId": {
+                    "type": "string"
+                  },
+                  "outputSchema": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "risk": {
+                    "type": "string"
+                  },
+                  "retry": {
+                    "type": "object",
+                    "properties": {
+                      "mode": {
+                        "type": "string",
+                        "enum": [
+                          "deduplicated",
+                          "manual",
+                          "none"
+                        ]
+                      },
+                      "maxAttempts": {
+                        "type": "integer"
+                      },
+                      "backoffMs": {
+                        "type": "number"
+                      }
+                    },
+                    "additionalProperties": true
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "allowedHosts": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "idempotencyHeader": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -6871,7 +6999,7 @@
     },
     "/v1/tools/{id}/versions": {
       "post": {
-        "summary": "Create a new tool version",
+        "summary": "Create a new tool version, optionally rebinding managed HTTP connection, destination, output schema and retry metadata",
         "parameters": [
           {
             "name": "id",
@@ -6899,6 +7027,48 @@
                   "config": {
                     "type": "object",
                     "additionalProperties": true
+                  },
+                  "connectionId": {
+                    "type": "string"
+                  },
+                  "outputSchema": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "risk": {
+                    "type": "string"
+                  },
+                  "retry": {
+                    "type": "object",
+                    "properties": {
+                      "mode": {
+                        "type": "string",
+                        "enum": [
+                          "deduplicated",
+                          "manual",
+                          "none"
+                        ]
+                      },
+                      "maxAttempts": {
+                        "type": "integer"
+                      },
+                      "backoffMs": {
+                        "type": "number"
+                      }
+                    },
+                    "additionalProperties": true
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "allowedHosts": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "idempotencyHeader": {
+                    "type": "string"
                   }
                 }
               }

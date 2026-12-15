@@ -40,7 +40,12 @@ export interface ToolConfig {
   authToken?: string;
   signingSecretRef?: string;
   signingSecret?: string;
-  retry?: { maxAttempts?: number; backoffMs?: number };
+  outputSchema?: JsonSchema;
+  retry?: {
+    mode?: "deduplicated" | "manual" | "none";
+    maxAttempts?: number;
+    backoffMs?: number;
+  };
   idempotencyHeader?: string;
   mcp?: JsonObject;
 }

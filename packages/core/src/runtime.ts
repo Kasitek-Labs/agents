@@ -124,6 +124,7 @@ function toolDefinition(tool: ToolConfig, effectStore?: ToolEffectStore): ToolDe
     name: tool.name,
     description: tool.description,
     inputSchema: tool.inputSchema,
+    ...(tool.outputSchema ? { outputSchema: tool.outputSchema } : {}),
     source,
     ...(risk ? { risk } : {}),
     displayName: tool.displayName ?? tool.name,
@@ -185,10 +186,12 @@ async function invokeTool(
         const timeout = setTimeout(() => controller.abort(new Error("tool timeout")), tool.timeoutMs ?? 30_000);
         const signal = AbortSignal.any([ctx.signal, controller.signal]);
         try {
+          const method = (tool.method ?? "POST").toUpperCase();
+          const hasBody = method !== "GET" && method !== "HEAD";
           const response = await fetch(target, {
-            method: tool.method ?? "POST",
+            method,
             headers: {
-              "content-type": "application/json",
+              ...(hasBody ? { "content-type": "application/json" } : {}),
               ...(tool.authToken ? { authorization: `Bearer ${tool.authToken}` } : {}),
               [tool.idempotencyHeader ?? "idempotency-key"]: ctx.idempotencyKey ?? `${ctx.runId}:${ctx.callId}`,
               "x-run-id": ctx.runId,
@@ -197,7 +200,7 @@ async function invokeTool(
               "x-timestamp": timestamp,
               ...(signature ? { "x-signature": signature } : {}),
             },
-            body,
+            ...(hasBody ? { body } : {}),
             signal,
           });
           if (response.ok) {

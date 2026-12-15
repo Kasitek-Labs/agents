@@ -950,7 +950,45 @@ export class AgentServerClient {
     );
   }
 
-  createToolVersion(id: string, input: { schema: Record<string, unknown>; config?: Record<string, unknown> }) {
+  createTool(input: {
+    name: string;
+    kind: string;
+    inputSchema: Record<string, unknown>;
+    config?: Record<string, unknown>;
+    connectionId?: string;
+    outputSchema?: Record<string, unknown>;
+    risk?: string;
+    retry?: Record<string, unknown>;
+    url?: string;
+    allowedHosts?: string[];
+    idempotencyHeader?: string;
+  }) {
+    return this.request<{
+      id: string;
+      versionId: string;
+      name: string;
+      kind: string;
+      version: number;
+      httpConnectionId: string | null;
+      projectId?: string;
+      environmentId?: string;
+    }>("POST", "/v1/tools", input);
+  }
+
+  createToolVersion(
+    id: string,
+    input: {
+      schema: Record<string, unknown>;
+      config?: Record<string, unknown>;
+      connectionId?: string;
+      outputSchema?: Record<string, unknown>;
+      risk?: string;
+      retry?: Record<string, unknown>;
+      url?: string;
+      allowedHosts?: string[];
+      idempotencyHeader?: string;
+    },
+  ) {
     return this.request<{ id: string; toolId: string; version: number }>(
       "POST",
       `/v1/tools/${encodeURIComponent(id)}/versions`,

@@ -109,7 +109,7 @@ import { createEngineClientForTenant } from "../../../packages/core/src/engine-e
 import { EngineSessionPort } from "../../../packages/core/src/engine-session.js";
 import { FixedWindowRateLimiter, PgRateLimiter, type RateLimiter } from "../../../packages/core/src/rate-limit.js";
 import { QuotaExceededError, checkQuota } from "../../../packages/core/src/quotas.js";
-import { redactSecrets } from "../../../packages/core/src/security.js";
+import { assertSafeToolUrl, redactSecrets } from "../../../packages/core/src/security.js";
 import {
   createSpanId,
   createTraceId,
@@ -3262,6 +3262,175 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     };
   });
 
+  /**
+   * Managed HTTP tool registration rules (AGT-12). A connection-bound tool
+   * resolves to one approved HTTP connection, its destination must stay on
+   * that connection's origin, and write effects must explicitly declare
+   * deduplicated retry (with an idempotency header) or manual reconciliation.
+   */
+  const validateManagedHttpTool = async (input: {
+    tenantId: string;
+    kind: string;
+    config: Record<string, unknown>;
+    connectionId?: unknown;
+    outputSchema?: unknown;
+    risk?: unknown;
+    retry?: unknown;
+    url?: unknown;
+    allowedHosts?: unknown;
+    idempotencyHeader?: unknown;
+  }): Promise<{ config: Record<string, unknown>; httpConnectionId: string | null }> => {
+    const config: Record<string, unknown> = { ...(input.config ?? {}) };
+    const connectionId =
+      typeof input.connectionId === "string" && input.connectionId.trim()
+        ? input.connectionId.trim()
+        : typeof config.connectionId === "string" && config.connectionId.trim()
+          ? config.connectionId.trim()
+          : undefined;
+    const outputSchema = input.outputSchema ?? config.outputSchema;
+    if (outputSchema !== undefined) {
+      if (
+        typeof outputSchema !== "object" ||
+        outputSchema === null ||
+        Array.isArray(outputSchema) ||
+        typeof (outputSchema as Record<string, unknown>).type !== "string"
+      ) {
+        throw new ApiHttpError(400, "INVALID_TOOL", "outputSchema must be a JSON Schema object with a type", {
+          fieldPath: "outputSchema",
+          retryable: false,
+        });
+      }
+      config.outputSchema = outputSchema;
+    }
+    if (input.kind !== "http") {
+      if (connectionId) config.connectionId = connectionId;
+      return { config, httpConnectionId: null };
+    }
+
+    let connection: { id: string; base_url: string; status: string } | undefined;
+    if (connectionId) {
+      connection = await deps.db.one<{ id: string; base_url: string; status: string }>(
+        `select id, base_url, status from http_connections where id = $1 and tenant_id = $2`,
+        [connectionId, input.tenantId],
+      );
+      if (!connection) {
+        throw new ApiHttpError(400, "INVALID_TOOL", "connectionId does not resolve to an approved HTTP connection in this workspace", {
+          fieldPath: "connectionId",
+          retryable: false,
+        });
+      }
+      if (connection.status === "disabled") {
+        throw new ApiHttpError(400, "INVALID_TOOL", "connectionId resolves to a disabled HTTP connection", {
+          fieldPath: "connectionId",
+          retryable: false,
+        });
+      }
+      config.connectionId = connection.id;
+    }
+
+    const urlValue =
+      typeof input.url === "string" && input.url.trim()
+        ? input.url.trim()
+        : typeof config.url === "string" && config.url.trim()
+          ? config.url.trim()
+          : undefined;
+    if (urlValue) config.url = urlValue;
+    const allowedHostsRaw = input.allowedHosts ?? config.allowedHosts;
+    const allowedHosts = Array.isArray(allowedHostsRaw)
+      ? allowedHostsRaw.filter((entry): entry is string => typeof entry === "string")
+      : undefined;
+    if (allowedHosts) config.allowedHosts = allowedHosts;
+
+    const effectiveUrl =
+      urlValue === undefined
+        ? connection?.base_url
+        : /^https?:\/\//i.test(urlValue)
+          ? urlValue
+          : connection
+            ? new URL(urlValue.replace(/^\//, ""), `${connection.base_url.replace(/\/$/, "")}/`).toString()
+            : urlValue;
+    if (effectiveUrl) {
+      try {
+        assertSafeToolUrl(
+          effectiveUrl,
+          allowedHosts ??
+            (connection ? [new URL(connection.base_url).hostname] : undefined),
+        );
+      } catch (error) {
+        throw new ApiHttpError(
+          400,
+          "INVALID_TOOL",
+          error instanceof Error ? error.message : "Tool destination is not approved",
+          { fieldPath: "config.url", retryable: false },
+        );
+      }
+      if (connection && urlValue && /^https?:\/\//i.test(urlValue)) {
+        const destinationOrigin = new URL(urlValue).origin;
+        const connectionOrigin = new URL(connection.base_url).origin;
+        if (destinationOrigin !== connectionOrigin) {
+          throw new ApiHttpError(
+            400,
+            "INVALID_TOOL",
+            "Tool destination must stay on the approved connection origin",
+            { fieldPath: "config.url", retryable: false },
+          );
+        }
+      }
+    }
+
+    const method =
+      typeof config.method === "string" && config.method.trim() ? config.method.trim().toUpperCase() : "POST";
+    const risk =
+      typeof input.risk === "string" && input.risk.trim()
+        ? input.risk.trim()
+        : typeof config.risk === "string" && config.risk.trim()
+          ? config.risk.trim()
+          : method === "GET"
+            ? "read"
+            : "write";
+    config.risk = risk;
+
+    const retryRaw = input.retry ?? config.retry;
+    const retry = retryRaw && typeof retryRaw === "object" && !Array.isArray(retryRaw)
+      ? (retryRaw as Record<string, unknown>)
+      : undefined;
+    const idempotencyHeader =
+      typeof input.idempotencyHeader === "string" && input.idempotencyHeader.trim()
+        ? input.idempotencyHeader.trim()
+        : typeof config.idempotencyHeader === "string" && config.idempotencyHeader.trim()
+          ? config.idempotencyHeader.trim()
+          : undefined;
+    if (idempotencyHeader) config.idempotencyHeader = idempotencyHeader;
+
+    if (risk !== "read") {
+      const mode = typeof retry?.mode === "string" ? retry.mode : undefined;
+      if (mode === "manual") {
+        config.retry = retry;
+        config.requiresApproval = config.requiresApproval ?? true;
+      } else if (mode === "deduplicated" || (mode === undefined && typeof retry?.maxAttempts === "number")) {
+        if (!idempotencyHeader) {
+          throw new ApiHttpError(
+            400,
+            "INVALID_TOOL",
+            "Deduplicated write tools must declare an idempotencyHeader",
+            { fieldPath: "retry", retryable: false },
+          );
+        }
+        config.retry = { mode: "deduplicated", ...(retry ?? {}) };
+      } else {
+        throw new ApiHttpError(
+          400,
+          "INVALID_TOOL",
+          "Write tools must declare retry as deduplicated (with idempotencyHeader) or manual reconciliation",
+          { fieldPath: "retry", retryable: false },
+        );
+      }
+    } else if (retry) {
+      config.retry = retry;
+    }
+    return { config, httpConnectionId: connection?.id ?? null };
+  };
+
   app.post("/v1/tools", async (request) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "tools:write", requestedScope(request));
@@ -3271,12 +3440,25 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     const id = randomUUID();
     const versionId = randomUUID();
-    const config = body.config ?? {};
+    const rawBody = body as unknown as Record<string, any>;
+    const validated = await validateManagedHttpTool({
+      tenantId: scope.tenantId,
+      kind: body.kind,
+      config: body.config ?? {},
+      connectionId: rawBody.connectionId,
+      outputSchema: rawBody.outputSchema,
+      risk: rawBody.risk,
+      retry: rawBody.retry,
+      url: rawBody.url,
+      allowedHosts: rawBody.allowedHosts,
+      idempotencyHeader: rawBody.idempotencyHeader,
+    });
+    const config = validated.config;
     await deps.db.tx(async (client) => {
       await client.query(
-        `insert into tools(id, tenant_id, name, kind, schema, config, project_id, environment_id)
-         values ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8)`,
-        [id, scope.tenantId, body.name, body.kind, JSON.stringify(body.inputSchema), JSON.stringify(config), scope.projectId, scope.environmentId],
+        `insert into tools(id, tenant_id, name, kind, schema, config, project_id, environment_id, http_connection_id)
+         values ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9)`,
+        [id, scope.tenantId, body.name, body.kind, JSON.stringify(body.inputSchema), JSON.stringify(config), scope.projectId, scope.environmentId, validated.httpConnectionId],
       );
       await client.query(
         `insert into ownership_links(
@@ -3292,14 +3474,24 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       );
       await auditScoped(client, auth, scope, "tool.create", "tool", id, { versionId });
     });
-    return { id, versionId, name: body.name, kind: body.kind, version: 1, projectId: scope.projectId, environmentId: scope.environmentId };
+    return { id, versionId, name: body.name, kind: body.kind, version: 1, projectId: scope.projectId, environmentId: scope.environmentId, httpConnectionId: validated.httpConnectionId };
   });
 
   app.post("/v1/tools/:id/versions", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "tools:write", requestedScope(request));
     const { id } = request.params as { id: string };
-    const body = request.body as { schema?: ToolConfig["inputSchema"]; config?: Record<string, unknown> };
+    const body = request.body as {
+      schema?: ToolConfig["inputSchema"];
+      config?: Record<string, unknown>;
+      connectionId?: unknown;
+      outputSchema?: unknown;
+      risk?: unknown;
+      retry?: unknown;
+      url?: unknown;
+      allowedHosts?: unknown;
+      idempotencyHeader?: unknown;
+    };
     const tool = await deps.db.one<{
       id: string;
       kind: ToolConfig["kind"];
@@ -3318,17 +3510,36 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(400);
       return { error: { code: "INVALID_TOOL", message: "schema is required" } };
     }
-    const latest = await deps.db.one<{ version: number }>(
-      `select coalesce(max(version), 0) as version from tool_versions where tool_id = $1`,
+    const latest = await deps.db.one<{ version: number; config: Record<string, unknown> }>(
+      `select version, config from tool_versions where tool_id = $1 order by version desc limit 1`,
       [id],
     );
+    // Draft edits inherit retry/idempotency declarations from the previous
+    // published version when the new version omits them.
+    const validated = await validateManagedHttpTool({
+      tenantId: scope.tenantId,
+      kind: tool.kind,
+      config: body.config ?? {},
+      connectionId: body.connectionId,
+      outputSchema: body.outputSchema,
+      risk: body.risk,
+      retry: body.retry ?? latest?.config?.retry,
+      url: body.url,
+      allowedHosts: body.allowedHosts,
+      idempotencyHeader: body.idempotencyHeader ?? latest?.config?.idempotencyHeader,
+    });
     const version = (latest?.version ?? 0) + 1;
     const versionId = randomUUID();
-    await deps.db.query(
-      `insert into tool_versions(id, tool_id, version, schema, config, config_hash)
-       values ($1, $2, $3, $4::jsonb, $5::jsonb, $6)`,
-      [versionId, id, version, JSON.stringify(body.schema), JSON.stringify(body.config ?? {}), hashConfig({ schema: body.schema, config: body.config ?? {} })],
-    );
+    await deps.db.tx(async (client) => {
+      await client.query(
+        `insert into tool_versions(id, tool_id, version, schema, config, config_hash)
+         values ($1, $2, $3, $4::jsonb, $5::jsonb, $6)`,
+        [versionId, id, version, JSON.stringify(body.schema), JSON.stringify(validated.config), hashConfig({ schema: body.schema, config: validated.config })],
+      );
+      if (validated.httpConnectionId) {
+        await client.query(`update tools set http_connection_id = $2 where id = $1`, [id, validated.httpConnectionId]);
+      }
+    });
     return { id: versionId, toolId: id, version };
   });
 
@@ -3356,7 +3567,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const scope = await resolveScope(deps.db, auth, "tools:read", requestedScope(request));
     const { id } = request.params as { id: string };
     const tool = await deps.db.one<Record<string, unknown>>(
-      `select id, name, kind, schema, config, tenant_id, project_id, environment_id
+      `select id, name, kind, schema, config, tenant_id, project_id, environment_id, http_connection_id
        from tools where id = $1 and tenant_id = $2`,
       [id, scope.tenantId],
     );
@@ -3379,6 +3590,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         kind: tool.kind,
         schema: tool.schema,
         config: JSON.parse(redactSecrets(JSON.stringify(tool.config))),
+        httpConnectionId: tool.http_connection_id ?? null,
       },
       versions: versions.map((version) => ({
         ...version,

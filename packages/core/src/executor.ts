@@ -195,8 +195,42 @@ interface ToolRow {
   schema: ToolConfig["inputSchema"];
   config: Record<string, unknown>;
   tool_version_id?: string;
+  http_connection_id?: string | null;
   grants?: string[] | null;
   policy?: Record<string, unknown> | null;
+}
+
+/**
+ * Resolve a managed HTTP tool against its approved connection at load time
+ * (AGT-12): destination path joins the connection base URL and the current
+ * rotated secret is resolved per run, so credential rotation applies to the
+ * next call without republishing the agent or tool version.
+ */
+async function resolveManagedHttpTool(
+  db: Database,
+  tenantId: string,
+  tool: ToolConfig,
+): Promise<ToolConfig> {
+  if (tool.kind !== "http" || !tool.connectionId) return tool;
+  const connection = await db.one<{ id: string; base_url: string; auth_secret_ref_id: string | null; status: string }>(
+    `select id, base_url, auth_secret_ref_id, status from http_connections where id = $1 and tenant_id = $2`,
+    [tool.connectionId, tenantId],
+  );
+  if (!connection) throw new Error(`Unknown HTTP connection for tool ${tool.name}`);
+  if (connection.status === "disabled") {
+    throw new Error(`HTTP connection for tool ${tool.name} is disabled`);
+  }
+  const rawUrl = tool.url ?? "";
+  const absolute = /^https?:\/\//i.test(rawUrl);
+  const base = connection.base_url.endsWith("/") ? connection.base_url : `${connection.base_url}/`;
+  const url = !rawUrl ? connection.base_url : absolute ? rawUrl : new URL(rawUrl.replace(/^\//, ""), base).toString();
+  let authToken = tool.authToken;
+  if (!authToken && connection.auth_secret_ref_id) {
+    authToken = await resolveStoredSecret(db, tenantId, connection.auth_secret_ref_id).catch(() => undefined);
+  }
+  // The approved connection origin is the allowlist entry for this tool.
+  const allowedHosts = [...new Set([...(tool.allowedHosts ?? []), new URL(url).hostname])];
+  return { ...tool, url, allowedHosts, ...(authToken ? { authToken } : {}) };
 }
 
 async function toolFromRow(db: Database, tenantId: string, row: ToolRow): Promise<ToolConfig> {
@@ -215,6 +249,8 @@ async function toolFromRow(db: Database, tenantId: string, row: ToolRow): Promis
     source?: ToolConfig["source"];
     risk?: ToolConfig["risk"];
     connectionId?: string;
+    method?: ToolConfig["method"];
+    outputSchema?: ToolConfig["outputSchema"];
     target?: string;
     displayName?: string;
     annotations?: ToolConfig["annotations"];
@@ -232,6 +268,7 @@ async function toolFromRow(db: Database, tenantId: string, row: ToolRow): Promis
     ...(extra.displayName ? { displayName: extra.displayName } : {}),
     ...(extra.annotations ? { annotations: extra.annotations } : {}),
     ...(extra.url ? { url: extra.url } : {}),
+    ...(extra.method ? { method: extra.method } : {}),
     ...(extra.requiredGrants ?? row.grants ? { requiredGrants: extra.requiredGrants ?? row.grants ?? [] } : {}),
     ...(extra.requiresApproval !== undefined
       ? { requiresApproval: extra.requiresApproval as never }
@@ -242,6 +279,10 @@ async function toolFromRow(db: Database, tenantId: string, row: ToolRow): Promis
     ...(extra.secretRef ? { secretRef: extra.secretRef, authToken: await resolveSecret(db, tenantId, extra.secretRef) } : {}),
     ...(extra.signingSecretRef ? { signingSecretRef: extra.signingSecretRef, signingSecret: await resolveSecret(db, tenantId, extra.signingSecretRef) } : {}),
     ...(extra.retry ? { retry: extra.retry } : {}),
+    ...(extra.outputSchema ? { outputSchema: extra.outputSchema } : {}),
+    ...(extra.connectionId ?? row.http_connection_id
+      ? { connectionId: extra.connectionId ?? row.http_connection_id ?? undefined }
+      : {}),
     ...(extra.idempotencyHeader ? { idempotencyHeader: extra.idempotencyHeader } : {}),
     ...(extra.allowedHosts ? { allowedHosts: extra.allowedHosts } : {}),
     ...(row.kind === "mcp" ? { mcp: extra.mcp } : {}),
@@ -276,7 +317,8 @@ async function loadTools(
   const alwaysByName = new Map<string, ToolConfig>();
   const catalogByName = new Map<string, ToolConfig>();
   const closers: Array<() => Promise<void>> = [];
-  const add = async (tool: ToolConfig): Promise<void> => {
+  const add = async (rawTool: ToolConfig): Promise<void> => {
+    const tool = await resolveManagedHttpTool(db, tenantId, rawTool);
     const resolved = mcp ? await mcp.resolveToolConfig(tenantId, tool) : { close: async () => undefined };
     try {
       const loaded = await mcpTools(tool, undefined, resolved.transport);
@@ -324,7 +366,7 @@ async function loadTools(
   }
   if (agentVersionId) {
     const bound = await db.query<ToolRow>(
-      `select t.name, t.kind, tv.schema, tv.config, tv.id as tool_version_id,
+      `select t.name, t.kind, tv.schema, tv.config, tv.id as tool_version_id, t.http_connection_id,
          avt.grants, avt.policy
        from agent_version_tools avt
        join tools t on t.id = avt.tool_id
@@ -344,7 +386,7 @@ async function loadTools(
     return finish();
   }
   const rows = await db.query<ToolRow>(
-    `select t.name, t.kind, tv.schema, tv.config, tv.id as tool_version_id
+    `select t.name, t.kind, tv.schema, tv.config, tv.id as tool_version_id, t.http_connection_id
      from tools t
      join tool_versions tv on tv.tool_id = t.id
      where t.tenant_id = $1 and t.id = any($2::text[])

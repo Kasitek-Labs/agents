@@ -287,6 +287,7 @@ export interface paths {
             };
         };
         put?: never;
+        /** Register a tool, optionally as a managed HTTP tool bound to an approved connection */
         post: {
             parameters: {
                 query?: never;
@@ -294,14 +295,71 @@ export interface paths {
                 path?: never;
                 cookie?: never;
             };
-            requestBody?: never;
+            requestBody: {
+                content: {
+                    "application/json": {
+                        name: string;
+                        /** @enum {string} */
+                        kind: "echo" | "http" | "mcp" | "custom";
+                        inputSchema: {
+                            [key: string]: unknown;
+                        };
+                        config?: {
+                            [key: string]: unknown;
+                        };
+                        connectionId?: string;
+                        outputSchema?: {
+                            [key: string]: unknown;
+                        };
+                        risk?: string;
+                        retry?: {
+                            /** @enum {string} */
+                            mode?: "deduplicated" | "manual" | "none";
+                            maxAttempts?: number;
+                            backoffMs?: number;
+                        } & {
+                            [key: string]: unknown;
+                        };
+                        url?: string;
+                        allowedHosts?: string[];
+                        idempotencyHeader?: string;
+                    };
+                };
+            };
             responses: {
                 /** @description created */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": {
+                            id?: string;
+                            versionId?: string;
+                            name?: string;
+                            kind?: string;
+                            version?: number;
+                            httpConnectionId?: string | null;
+                        };
+                    };
+                };
+                /** @description invalid tool or managed HTTP validation failed */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
                 };
             };
         };
@@ -6346,7 +6404,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Create a new tool version */
+        /** Create a new tool version, optionally rebinding managed HTTP connection, destination, output schema and retry metadata */
         post: {
             parameters: {
                 query?: never;
@@ -6365,6 +6423,22 @@ export interface paths {
                         config?: {
                             [key: string]: unknown;
                         };
+                        connectionId?: string;
+                        outputSchema?: {
+                            [key: string]: unknown;
+                        };
+                        risk?: string;
+                        retry?: {
+                            /** @enum {string} */
+                            mode?: "deduplicated" | "manual" | "none";
+                            maxAttempts?: number;
+                            backoffMs?: number;
+                        } & {
+                            [key: string]: unknown;
+                        };
+                        url?: string;
+                        allowedHosts?: string[];
+                        idempotencyHeader?: string;
                     };
                 };
             };
