@@ -79,6 +79,13 @@ const state = {
   homeLoading: false,
   view: "home",
   agentDialogDirty: false,
+  applications: [],
+  selectedApplication: null,
+  discovery: null,
+  discoveryError: null,
+  connections: [],
+  httpConnections: [],
+  secretRefsForHttp: [],
 };
 
 const $ = (id) => document.getElementById(id);
@@ -420,6 +427,14 @@ async function bootWorkspace() {
     await selectAgent(requestedAgent);
     return;
   }
+  if (view === "applications") {
+    await showApplicationsView({
+      updateLocation: false,
+      applicationId: params.get("application"),
+      connectionId: params.get("connection"),
+    });
+    return;
+  }
   if (view === "settings") {
     openSystem(params.get("tab") || undefined);
     return;
@@ -655,6 +670,16 @@ function clearScopeState() {
   state.readiness = null;
   state.readinessError = null;
   state.homeLoading = false;
+  state.applications = [];
+  state.selectedApplication = null;
+  state.discovery = null;
+  state.discoveryError = null;
+  state.connections = [];
+  state.httpConnections = [];
+  renderApplications();
+  renderConnections();
+  renderHttpConnections();
+  renderDiscovery();
   renderAgents();
   renderHome();
   renderConversations();
@@ -787,6 +812,9 @@ function renderHome() {
 
 function showHomeView({ updateLocation = true } = {}) {
   state.view = "home";
+  $("applicationsView").hidden = true;
+  $("openApplications")?.removeAttribute("aria-current");
+  $("openHome")?.setAttribute("aria-current", "page");
   $("homeView").hidden = false;
   $("agentHome").hidden = true;
   $("chatScroll").hidden = true;
@@ -795,6 +823,603 @@ function showHomeView({ updateLocation = true } = {}) {
   renderHome();
   renderHeaderTitle();
   if (updateLocation) updateUrl(null, { view: "home" });
+}
+
+function isConsoleAdmin() {
+  return state.session?.role === "admin";
+}
+
+async function showApplicationsView({ updateLocation = true, applicationId = null, connectionId = null } = {}) {
+  state.view = "applications";
+  $("homeView").hidden = true;
+  $("agentHome").hidden = true;
+  $("chatScroll").hidden = true;
+  $("composerWrap").hidden = true;
+  $("inlineApprovals").hidden = true;
+  $("applicationsView").hidden = false;
+  $("openHome").removeAttribute("aria-current");
+  $("openApplications").setAttribute("aria-current", "page");
+  const project = state.scope?.project;
+  const environment = state.scope?.environment;
+  $("applicationsScopeSummary").textContent =
+    project && environment ? `${project.name} / ${environment.name}` : "No environment selected";
+  $("applicationRegisterCard").hidden = !isConsoleAdmin();
+  if (updateLocation) updateUrl(null, { view: "applications", applicationId, connectionId });
+  await Promise.all([
+    loadApplications().catch((error) => showApplicationsError(error)),
+    loadDiscoveryConnections(connectionId).catch(() => undefined),
+  ]);
+  const selectedId = applicationId ?? state.selectedApplication?.id;
+  if (selectedId) {
+    await selectApplication(selectedId).catch(() => undefined);
+  }
+}
+
+function showApplicationsError(error) {
+  const box = $("applicationsError");
+  box.hidden = false;
+  box.textContent = `${error.message || "Applications unavailable."}${error.requestId ? ` Request ID: ${error.requestId}` : ""}`;
+}
+
+async function loadApplications() {
+  const payload = await api("GET", "/v1/applications?limit=100");
+  state.applications = payload.applications || [];
+  renderApplications();
+  return state.applications;
+}
+
+function renderApplications() {
+  const list = $("applicationsList");
+  if (!list) return;
+  list.replaceChildren();
+  $("applicationsEmpty").hidden = state.applications.length > 0;
+  for (const application of state.applications) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "application-item" + (state.selectedApplication?.id === application.id ? " active" : "");
+    button.dataset.applicationId = application.id;
+    const title = document.createElement("span");
+    title.className = "item-title";
+    title.textContent = `${application.name}@${application.version}`;
+    const meta = document.createElement("span");
+    meta.className = "item-meta";
+    meta.textContent = application.enabled ? "Enabled" : "Disabled";
+    button.append(title, meta);
+    button.addEventListener("click", () => {
+      void selectApplication(application.id);
+    });
+    list.appendChild(button);
+  }
+}
+
+async function selectApplication(applicationId) {
+  const payload = await api("GET", `/v1/applications/${encodeURIComponent(applicationId)}`);
+  state.selectedApplication = payload.application;
+  renderApplications();
+  renderApplicationDetail(payload.application);
+  if (state.view === "applications") {
+    updateUrl(null, { view: "applications", applicationId });
+  }
+}
+
+function renderApplicationDetail(application) {
+  $("applicationDetailCard").hidden = false;
+  $("applicationName").textContent = `${application.name}@${application.version}`;
+  $("applicationMeta").textContent =
+    `Pinned version ${application.version} · Digest ${String(application.digest).slice(0, 12)}… · ` +
+    `Owner ${application.tenantId} · ${application.enabled ? "Enabled" : "Disabled"} · Revision ${application.revision}`;
+  const toolsBox = $("applicationTools");
+  toolsBox.replaceChildren();
+  const manifest = application.manifest ?? {};
+  const rows = [];
+  for (const tool of manifest.tools ?? []) {
+    rows.push(`${tool.name} — ${tool.transport} — ${tool.effect} — ${tool.input} → ${tool.output}`);
+  }
+  for (const tool of manifest.clientTools ?? []) {
+    rows.push(`${tool.name} — client tool — ${tool.input}`);
+  }
+  for (const component of manifest.components ?? []) {
+    rows.push(`${component.name} — component — ${component.props} → ${component.response}`);
+  }
+  if (rows.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "meta";
+    empty.textContent = "No tools declared in this manifest.";
+    toolsBox.appendChild(empty);
+  } else {
+    const list = document.createElement("ul");
+    list.className = "application-tools";
+    for (const row of rows) {
+      const item = document.createElement("li");
+      item.textContent = row;
+      list.appendChild(item);
+    }
+    toolsBox.appendChild(list);
+  }
+  const agentNames = (state.agents ?? []).map((agent) => agent.name).join(", ");
+  $("applicationAffected").textContent =
+    `Agents in this environment: ${(state.agents ?? []).length}${agentNames ? ` (${agentNames})` : ""}`;
+  const disable = $("applicationDisable");
+  disable.hidden = !isConsoleAdmin() || !application.enabled;
+}
+
+function parseManifestInput() {
+  const raw = $("applicationManifest").value.trim();
+  if (!raw) throw new Error("Paste a manifest JSON document first.");
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error("Manifest is not valid JSON.");
+  }
+}
+
+function showManifestErrors(errors) {
+  const box = $("applicationValidationErrors");
+  if (!errors?.length) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  box.hidden = false;
+  box.replaceChildren();
+  for (const error of errors) {
+    const line = document.createElement("div");
+    line.textContent = `${error.path}: ${error.message} (${error.code})`;
+    box.appendChild(line);
+  }
+}
+
+async function validateApplicationFromUI() {
+  $("applicationsError").hidden = true;
+  try {
+    const manifest = parseManifestInput();
+    const result = await api("POST", "/v1/applications/validate", { manifest });
+    showManifestErrors(result.errors);
+    if (result.valid) toast(`Manifest valid. Digest ${String(result.digest).slice(0, 12)}…`);
+  } catch (error) {
+    showManifestErrors([{ path: "/", code: error.code ?? "ERROR", message: error.message }]);
+  }
+}
+
+async function registerApplicationFromUI() {
+  $("applicationsError").hidden = true;
+  try {
+    const manifest = parseManifestInput();
+    const result = await api("POST", "/v1/applications", { manifest });
+    showManifestErrors([]);
+    await loadApplications();
+    await selectApplication(result.application.id);
+    toast(`Registered ${result.application.name}@${result.application.version}.`);
+  } catch (error) {
+    if (Array.isArray(error.details?.errors)) {
+      showManifestErrors(error.details.errors);
+    } else {
+      showManifestErrors([{ path: "/", code: error.code ?? "ERROR", message: error.message }]);
+    }
+  }
+}
+
+async function disableSelectedApplication() {
+  const application = state.selectedApplication;
+  if (!application) return;
+  if (!window.confirm(`Disable ${application.name}@${application.version}? Agents will no longer resolve it.`)) return;
+  try {
+    const result = await api("POST", `/v1/applications/${encodeURIComponent(application.id)}/disable`, {
+      revision: application.revision,
+    });
+    state.selectedApplication = result.application;
+    await loadApplications();
+    renderApplicationDetail(result.application);
+    toast("Application disabled.");
+  } catch (error) {
+    showApplicationsError(error);
+  }
+}
+
+async function loadDiscoveryConnections(preferredId = null) {
+  const payload = await api("GET", "/v1/mcp/connections");
+  state.mcpConnections = payload.connections || [];
+  const select = $("discoveryConnectionSelect");
+  select.replaceChildren();
+  for (const connection of state.mcpConnections) {
+    const option = document.createElement("option");
+    option.value = connection.id;
+    option.textContent = `${connection.name} · ${connection.status}`;
+    select.appendChild(option);
+  }
+  const chosen = preferredId && state.mcpConnections.some((c) => c.id === preferredId)
+    ? preferredId
+    : state.mcpDetailId && state.mcpConnections.some((c) => c.id === state.mcpDetailId)
+      ? state.mcpDetailId
+      : state.mcpConnections[0]?.id;
+  if (chosen) {
+    select.value = chosen;
+    await loadDiscoveryState(chosen);
+  } else {
+    state.discovery = { connectionId: null, accepted: null, pending: null, diff: null, affectedDeployments: [] };
+    renderDiscovery();
+  }
+}
+
+async function loadDiscoveryState(connectionId) {
+  const payload = await api("GET", `/v1/mcp/connections/${encodeURIComponent(connectionId)}/discovery`);
+  state.discovery = { connectionId, ...payload.discovery };
+  state.discoveryError = null;
+  renderDiscovery();
+  return payload.discovery;
+}
+
+function renderDiscovery() {
+  const acceptedBox = $("discoveryAcceptedTools");
+  const diffBox = $("discoveryDiff");
+  if (!acceptedBox || !diffBox) return;
+  const discovery = state.discovery ?? {};
+  const accepted = discovery.accepted;
+  acceptedBox.replaceChildren();
+  if (!accepted) {
+    const empty = document.createElement("span");
+    empty.textContent = "No accepted snapshot yet.";
+    acceptedBox.appendChild(empty);
+  } else {
+    for (const tool of accepted.tools ?? []) {
+      const line = document.createElement("div");
+      line.textContent = `${tool.name} — ${tool.effect} — ${String(tool.digest).slice(0, 10)}`;
+      acceptedBox.appendChild(line);
+    }
+  }
+
+  diffBox.replaceChildren();
+  const diff = discovery.diff;
+  const pending = discovery.pending;
+  if (!pending || !diff) {
+    const empty = document.createElement("span");
+    empty.textContent = "No pending changes.";
+    diffBox.appendChild(empty);
+  } else {
+    for (const entry of diff.added ?? []) {
+      diffBox.appendChild(discoveryDiffRow(entry, "added"));
+    }
+    for (const entry of diff.changed ?? []) {
+      diffBox.appendChild(discoveryDiffRow(entry, entry.incompatible ? "changed (incompatible)" : "changed"));
+    }
+    for (const entry of diff.removed ?? []) {
+      const line = document.createElement("div");
+      line.className = "discovery-diff-row";
+      line.textContent = `${entry.name} — removed`;
+      diffBox.appendChild(line);
+    }
+    if (!(diff.added?.length || diff.changed?.length || diff.removed?.length)) {
+      const empty = document.createElement("span");
+      empty.textContent = "No pending changes.";
+      diffBox.appendChild(empty);
+    }
+  }
+  const affected = discovery.affectedDeployments ?? diff?.affectedDeployments ?? [];
+  $("discoveryAffected").textContent = affected.length
+    ? `Affected deployments: ${affected.map((entry) => `${entry.agentName}/${entry.deploymentName}`).join(", ")}`
+    : "";
+  const admin = isConsoleAdmin();
+  const hasPending = Boolean(pending);
+  for (const id of ["discoveryAcceptSelected", "discoveryAcceptAll", "discoveryReject"]) {
+    $(id).hidden = !admin || !hasPending;
+  }
+  const errorBox = $("discoveryError");
+  if (state.discoveryError) {
+    errorBox.hidden = false;
+    errorBox.textContent = state.discoveryError;
+  } else {
+    errorBox.hidden = true;
+    errorBox.textContent = "";
+  }
+}
+
+function discoveryDiffRow(entry, label) {
+  const row = document.createElement("label");
+  row.className = "discovery-diff-row";
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.checked = true;
+  checkbox.dataset.discoveryName = entry.name;
+  checkbox.disabled = !isConsoleAdmin();
+  const text = document.createElement("span");
+  text.textContent = `${entry.name} — ${label} — ${entry.effect}`;
+  row.append(checkbox, text);
+  return row;
+}
+
+async function refreshDiscovery() {
+  const connectionId = $("discoveryConnectionSelect").value;
+  if (!connectionId) return;
+  try {
+    await api("POST", `/v1/mcp/connections/${encodeURIComponent(connectionId)}/discover`, {});
+    state.discoveryError = null;
+    await loadDiscoveryState(connectionId);
+  } catch (error) {
+    const accepted = state.discovery?.accepted;
+    state.discoveryError =
+      `Discovery failed${accepted ? ` — showing previous accepted snapshot from ${accepted.createdAt}` : ""}. ${error.message}`;
+    renderDiscovery();
+  }
+}
+
+async function acceptDiscovery(names) {
+  const connectionId = $("discoveryConnectionSelect").value;
+  if (!connectionId) return;
+  try {
+    await api("POST", `/v1/mcp/connections/${encodeURIComponent(connectionId)}/discovery/accept`, {
+      ...(names ? { names } : {}),
+    });
+    state.discoveryError = null;
+    await loadDiscoveryState(connectionId);
+    toast("Discovery accepted.");
+  } catch (error) {
+    state.discoveryError = error.message;
+    renderDiscovery();
+  }
+}
+
+async function rejectDiscovery() {
+  const connectionId = $("discoveryConnectionSelect").value;
+  if (!connectionId) return;
+  try {
+    await api("POST", `/v1/mcp/connections/${encodeURIComponent(connectionId)}/discovery/reject`, {});
+    await loadDiscoveryState(connectionId);
+    toast("Pending discovery rejected.");
+  } catch (error) {
+    state.discoveryError = error.message;
+    renderDiscovery();
+  }
+}
+
+function connectionStatusLabel(status) {
+  return {
+    available: "Available",
+    unavailable: "Unavailable",
+    needs_auth: "Needs authorization",
+    error: "Error",
+    disabled: "Disabled",
+  }[status] ?? status;
+}
+
+async function loadConnections() {
+  const payload = await api("GET", "/v1/connections?limit=200");
+  state.connections = payload.connections || [];
+  renderConnections();
+  return state.connections;
+}
+
+async function loadHttpConnectionsList() {
+  const payload = await api("GET", "/v1/http-connections?limit=100");
+  state.httpConnections = payload.connections || [];
+  renderHttpConnections();
+  return state.httpConnections;
+}
+
+async function loadSecretRefOptions() {
+  if (!isConsoleAdmin()) return;
+  try {
+    const payload = await api("GET", "/v1/secret-refs");
+    state.secretRefsForHttp = payload.secretRefs || [];
+  } catch {
+    state.secretRefsForHttp = [];
+  }
+  const select = $("httpSecretRefSelect");
+  if (!select) return;
+  select.replaceChildren();
+  const none = document.createElement("option");
+  none.value = "";
+  none.textContent = "No credential";
+  select.appendChild(none);
+  for (const ref of state.secretRefsForHttp) {
+    const option = document.createElement("option");
+    option.value = ref.id;
+    option.textContent = ref.name;
+    select.appendChild(option);
+  }
+}
+
+function renderConnections() {
+  const list = $("connectionsList");
+  if (!list) return;
+  list.replaceChildren();
+  const admin = isConsoleAdmin();
+  for (const connection of state.connections) {
+    const row = document.createElement("div");
+    row.className = "connection-row";
+    row.dataset.connectionId = connection.id;
+    const main = document.createElement("div");
+    main.className = "connection-main";
+    const name = document.createElement("strong");
+    name.textContent = connection.name;
+    const kind = document.createElement("span");
+    kind.className = "connection-kind";
+    kind.textContent = connection.kind;
+    const status = document.createElement("span");
+    status.className = `connection-status status-${connection.status}`;
+    status.textContent = connectionStatusLabel(connection.status);
+    main.append(name, kind, status);
+
+    const actions = document.createElement("div");
+    actions.className = "connection-actions";
+    const mkButton = (label, action, visible = true) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn secondary connection-action";
+      button.textContent = label;
+      button.dataset.action = action;
+      button.hidden = !visible;
+      actions.appendChild(button);
+      return button;
+    };
+    mkButton("Test", "test", admin);
+    mkButton("Details", "details");
+    mkButton("Rotate", "rotate", admin);
+    mkButton("Revoke", "revoke", admin);
+    mkButton("Reconnect", "reconnect", connection.kind === "mcp" && connection.status === "needs_auth");
+
+    const detail = document.createElement("div");
+    detail.className = "connection-detail";
+    detail.hidden = true;
+    const rotateBox = document.createElement("div");
+    rotateBox.className = "connection-rotate";
+    rotateBox.hidden = true;
+
+    row.append(main, actions, detail, rotateBox);
+    list.appendChild(row);
+  }
+}
+
+async function toggleConnectionDetails(row, connection) {
+  const detail = row.querySelector(".connection-detail");
+  if (!detail.hidden) {
+    detail.hidden = true;
+    return;
+  }
+  if (!detail.dataset.loaded) {
+    const payload = await api("GET", `/v1/connections/${encodeURIComponent(connection.id)}`);
+    const deps = payload.connection.dependencies ?? {};
+    detail.replaceChildren();
+    const safeDetail = document.createElement("pre");
+    safeDetail.className = "connection-detail-json";
+    safeDetail.textContent = JSON.stringify(payload.connection.detail ?? {}, null, 2);
+    const depLines = document.createElement("div");
+    depLines.className = "meta";
+    const fmt = (label, entries) =>
+      `${label}: ${entries?.length ? entries.map((e) => e.name).join(", ") : "none"}`;
+    depLines.textContent = [
+      fmt("Agents", deps.agents),
+      fmt("Deployments", deps.deployments),
+      fmt("Tools", deps.tools),
+    ].join(" · ");
+    detail.append(safeDetail, depLines);
+    detail.dataset.loaded = "true";
+  }
+  detail.hidden = false;
+}
+
+function buildRotateForm(row, connection) {
+  const box = row.querySelector(".connection-rotate");
+  box.replaceChildren();
+  const description = document.createElement("p");
+  description.className = "meta";
+  description.textContent = `Rotate credential (current version ${connection.credentialVersion}). The new credential is tested before it takes effect.`;
+  box.appendChild(description);
+  let readValue = () => "";
+  if (connection.kind === "http") {
+    const select = document.createElement("select");
+    select.dataset.rotateSecretRef = "true";
+    const none = document.createElement("option");
+    none.value = "";
+    none.textContent = "Select secret reference";
+    select.appendChild(none);
+    for (const ref of state.secretRefsForHttp ?? []) {
+      const option = document.createElement("option");
+      option.value = ref.id;
+      option.textContent = ref.name;
+      select.appendChild(option);
+    }
+    box.appendChild(select);
+    readValue = () => select.value;
+  } else if (connection.kind === "secret-ref") {
+    const input = document.createElement("input");
+    input.type = "text";
+    input.placeholder = "New reference (env var name or vault path)";
+    input.autocomplete = "off";
+    box.appendChild(input);
+    readValue = () => input.value.trim();
+  } else {
+    const input = document.createElement("input");
+    input.type = "password";
+    input.placeholder = connection.kind === "mcp" ? "New bearer token" : "New API key";
+    input.autocomplete = "off";
+    box.appendChild(input);
+    readValue = () => input.value;
+  }
+  const submit = document.createElement("button");
+  submit.type = "button";
+  submit.className = "btn primary";
+  submit.textContent = "Stage, test and rotate";
+  submit.addEventListener("click", () => void submitConnectionRotation(row, connection, readValue));
+  box.appendChild(submit);
+  box.hidden = false;
+}
+
+async function submitConnectionRotation(row, connection, readValue) {
+  const status = $("connectionsStatusMsg");
+  try {
+    const value = readValue();
+    const body = { expectedVersion: connection.credentialVersion };
+    if (connection.kind === "http") body.secretRefId = value;
+    else if (connection.kind === "secret-ref") body.reference = value;
+    else if (connection.kind === "mcp") body.token = value;
+    else body.apiKey = value;
+    const result = await api("POST", `/v1/connections/${encodeURIComponent(connection.id)}/rotate`, body);
+    status.textContent = `Credential rotated (version ${result.credentialVersion}).`;
+    row.querySelector(".connection-rotate").hidden = true;
+    await loadConnections();
+    await loadHttpConnectionsList().catch(() => undefined);
+  } catch (error) {
+    status.textContent = `Rotation failed: ${error.message}${error.requestId ? ` Request ID: ${error.requestId}` : ""} The current credential is unchanged.`;
+  }
+}
+
+function renderHttpConnections() {
+  const list = $("httpConnectionsList");
+  if (!list) return;
+  list.replaceChildren();
+  const admin = isConsoleAdmin();
+  for (const connection of state.httpConnections ?? []) {
+    const row = document.createElement("div");
+    row.className = "connection-row";
+    const main = document.createElement("div");
+    main.className = "connection-main";
+    const name = document.createElement("strong");
+    name.textContent = connection.name;
+    const status = document.createElement("span");
+    status.className = `connection-status status-${connection.status}`;
+    status.textContent = connectionStatusLabel(connection.status);
+    const meta = document.createElement("span");
+    meta.className = "meta";
+    meta.textContent = `${connection.baseUrl} · credential v${connection.revision}`;
+    main.append(name, status, meta);
+    row.appendChild(main);
+    if (admin) {
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "btn secondary connection-action";
+      remove.textContent = "Delete";
+      remove.addEventListener("click", () => void deleteHttpConnectionFromUI(connection));
+      row.appendChild(remove);
+    }
+    list.appendChild(row);
+  }
+}
+
+async function deleteHttpConnectionFromUI(connection) {
+  if (!window.confirm(`Delete HTTP connection ${connection.name}? Referenced connections are disabled instead.`)) return;
+  try {
+    await api("DELETE", `/v1/http-connections/${encodeURIComponent(connection.id)}`);
+    await Promise.all([loadHttpConnectionsList(), loadConnections()]);
+  } catch (error) {
+    $("connectionsStatusMsg").textContent = error.message;
+  }
+}
+
+async function createHttpConnectionFromUI(event) {
+  event?.preventDefault();
+  const status = $("connectionsStatusMsg");
+  try {
+    await api("POST", "/v1/http-connections", {
+      name: $("httpConnectionName").value.trim(),
+      baseUrl: $("httpBaseUrl").value.trim(),
+      healthPath: $("httpHealthPath").value.trim() || "/health",
+      ...($("httpSecretRefSelect").value ? { secretRefId: $("httpSecretRefSelect").value } : {}),
+    });
+    status.textContent = "HTTP connection created.";
+    await Promise.all([loadHttpConnectionsList(), loadConnections()]);
+  } catch (error) {
+    status.textContent = `Create failed: ${error.message}`;
+  }
 }
 
 async function loadAgents() {
@@ -1076,6 +1701,7 @@ function showAgentHome({ updateLocation = true } = {}) {
   renderChatModel();
   state.view = "agent";
   $("homeView").hidden = true;
+  $("applicationsView").hidden = true;
   $("agentHome").hidden = false;
   $("chatScroll").hidden = true;
   $("composerWrap").hidden = true;
@@ -1126,6 +1752,7 @@ async function selectConversation(conversationId, { updateLocation = true } = {}
   }
   state.view = "chat";
   $("homeView").hidden = true;
+  $("applicationsView").hidden = true;
   $("agentHome").hidden = true;
   $("chatScroll").hidden = false;
   $("composerWrap").hidden = false;
@@ -2348,7 +2975,11 @@ function updateUrl(conversationId, options = {}) {
   else url.searchParams.delete("agent");
   if (conversationId) url.searchParams.set("session", conversationId);
   else url.searchParams.delete("session");
-  if (view === "home") url.searchParams.set("view", "home");
+  if (options.applicationId) url.searchParams.set("application", options.applicationId);
+  else if (view !== "applications") url.searchParams.delete("application");
+  if (options.connectionId) url.searchParams.set("connection", options.connectionId);
+  else if (view !== "applications") url.searchParams.delete("connection");
+  if (view === "home" || view === "applications") url.searchParams.set("view", view);
   else url.searchParams.delete("view");
   history.replaceState({}, "", url);
 }
@@ -6424,6 +7055,11 @@ function openSystem(tab) {
     $(id).hidden = !admin;
   }
   showSettingsTab(tab ?? (admin ? "provider" : "advanced"));
+  if (tab === "connections") {
+    void loadConnections().catch((error) => { $("connectionsStatusMsg").textContent = error.message; });
+    void loadHttpConnectionsList().catch(() => undefined);
+    void loadSecretRefOptions();
+  }
   if (admin) {
     loadProvider().catch(() => undefined);
     loadTeam().catch(() => undefined);
@@ -6578,6 +7214,11 @@ function bindEvents() {
         resetMcpSearch();
         loadMcp().catch((error) => setMcpStatus(error.message));
       }
+      if (tab.dataset.settingsTab === "connections") {
+        loadConnections().catch((error) => { $("connectionsStatusMsg").textContent = error.message; });
+        loadHttpConnectionsList().catch(() => undefined);
+        loadSecretRefOptions();
+      }
     });
   }
   $("providerSelectButton").addEventListener("click", toggleProviderMenu);
@@ -6694,6 +7335,51 @@ function bindEvents() {
   $("openSystem").addEventListener("click", () => openSystem());
   $("systemClose").addEventListener("click", closeSystem);
   $("openHome").addEventListener("click", () => showHomeView());
+  $("openApplications").addEventListener("click", () => void showApplicationsView());
+  $("applicationsRefresh").addEventListener("click", () => void showApplicationsView());
+  $("applicationValidate").addEventListener("click", () => void validateApplicationFromUI());
+  $("applicationRegister").addEventListener("click", () => void registerApplicationFromUI());
+  $("applicationDisable").addEventListener("click", () => void disableSelectedApplication());
+  $("discoveryConnectionSelect").addEventListener("change", (event) => {
+    void loadDiscoveryState(event.target.value).catch((error) => {
+      state.discoveryError = error.message;
+      renderDiscovery();
+    });
+  });
+  $("discoveryRefresh").addEventListener("click", () => void refreshDiscovery());
+  $("discoveryAcceptSelected").addEventListener("click", () => {
+    const names = [...document.querySelectorAll("[data-discovery-name]:checked")].map((el) => el.dataset.discoveryName);
+    void acceptDiscovery(names);
+  });
+  $("discoveryAcceptAll").addEventListener("click", () => void acceptDiscovery(undefined));
+  $("discoveryReject").addEventListener("click", () => void rejectDiscovery());
+  $("httpConnectionForm").addEventListener("submit", (event) => void createHttpConnectionFromUI(event));
+  $("connectionsList").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-action]");
+    if (!button) return;
+    const row = button.closest("[data-connection-id]");
+    const connection = state.connections.find((entry) => entry.id === row?.dataset.connectionId);
+    if (!connection) return;
+    const status = $("connectionsStatusMsg");
+    if (button.dataset.action === "details") {
+      void toggleConnectionDetails(row, connection).catch((error) => { status.textContent = error.message; });
+    } else if (button.dataset.action === "test") {
+      void api("POST", `/v1/connections/${encodeURIComponent(connection.id)}/test`, {})
+        .then((payload) => { status.textContent = `Test: ${payload.result.message}`; return loadConnections(); })
+        .catch((error) => { status.textContent = `Test failed: ${error.message}`; });
+    } else if (button.dataset.action === "rotate") {
+      const box = row.querySelector(".connection-rotate");
+      if (box.hidden) buildRotateForm(row, connection);
+      else box.hidden = true;
+    } else if (button.dataset.action === "revoke") {
+      if (!window.confirm(`Revoke ${connection.name}? This cannot be undone by redeploying.`)) return;
+      void api("POST", `/v1/connections/${encodeURIComponent(connection.id)}/revoke`, {})
+        .then(() => { status.textContent = "Credential revoked."; return loadConnections(); })
+        .catch((error) => { status.textContent = `Revoke failed: ${error.message}`; });
+    } else if (button.dataset.action === "reconnect") {
+      void startMcpOAuth(connection.nativeId);
+    }
+  });
   $("homeRetry").addEventListener("click", () => void retryHome());
   $("homeRetryInline").addEventListener("click", () => void retryHome());
   $("homeCreateAgent").addEventListener("click", () => openAgentDialog("create"));

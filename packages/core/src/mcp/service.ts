@@ -777,12 +777,29 @@ export class McpConnectionService {
         [row.id],
       );
       const acceptedNames = acceptedNow.rows.map((entry) => entry.name);
+      const effectiveTools = (
+        await client.query<McpConnectionToolRow>(
+          `select * from mcp_connection_tools where connection_id = $1 order by name asc`,
+          [row.id],
+        )
+      ).rows.map((entry) => ({
+        name: entry.name,
+        title: entry.title,
+        description: entry.description,
+        inputSchema: entry.input_schema,
+        outputSchema: entry.output_schema,
+        annotations: entry.annotations,
+        securitySchemes: entry.security_schemes,
+        digest: entry.digest,
+        effect: entry.effect,
+      }));
       const updated = await client.query<Record<string, unknown>>(
         `update mcp_discovery_snapshots
-         set status = 'accepted', accepted_by = $2, accepted_at = now(), accepted_names = $3::jsonb
+         set status = 'accepted', accepted_by = $2, accepted_at = now(), accepted_names = $3::jsonb,
+             tools = $4::jsonb
          where id = $1
          returning *`,
-        [snapshotId, principalId ?? null, JSON.stringify(acceptedNames)],
+        [snapshotId, principalId ?? null, JSON.stringify(acceptedNames), JSON.stringify(effectiveTools)],
       );
       // Materialize with explicit accepted names only: discovery can never
       // widen an existing grant through a glob or an implicit expansion.
