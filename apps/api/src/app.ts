@@ -4064,7 +4064,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           : "Review the changed MCP tool schema before activating.",
       });
     }
-    return { blockers, planDigest: plan.digest };
+    return { blockers, planDigest: plan.digest, definitionDigest: plan.definitionDigest };
   }
 
   app.post("/v1/agents/:id/activate", async (request, reply) => {
@@ -4125,7 +4125,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             details: { currentRevision },
           });
         }
-        const { blockers, planDigest } = await activationPreflight(scope, auth, agent, versionId, version.config);
+        const { blockers, planDigest, definitionDigest } = await activationPreflight(scope, auth, agent, versionId, version.config);
         if (blockers.length > 0) {
           throw new ApiHttpError(409, "ACTIVATION_BLOCKED", "activation prerequisites are not ready; traffic is unchanged", {
             retryable: false,
@@ -4138,6 +4138,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             details: { expectedPlanDigest: body.planDigest, actualPlanDigest: planDigest },
           });
         }
+        const gateError = await evidenceGate(client, scope, id, definitionDigest);
+        if (gateError) throw gateError;
         const sourcePackageRef = typeof body.sourcePackageRef === "string" ? body.sourcePackageRef : null;
         const existingDeployment = await client.query<{ id: string }>(
           `select id from deployments
@@ -4315,13 +4317,15 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         if (!version) {
           throw new ApiHttpError(409, "ACTIVATION_BLOCKED", "rollback target version no longer exists; traffic is unchanged", { retryable: false });
         }
-        const { blockers, planDigest } = await activationPreflight(scope, auth, agent, target.version_id, version.config);
+        const { blockers, planDigest, definitionDigest } = await activationPreflight(scope, auth, agent, target.version_id, version.config);
         if (blockers.length > 0) {
           throw new ApiHttpError(409, "ACTIVATION_BLOCKED", "rollback target prerequisites are not ready; traffic is unchanged", {
             retryable: false,
             details: { blockers },
           });
         }
+        const rollbackGate = await evidenceGate(client, scope, id, definitionDigest);
+        if (rollbackGate) throw rollbackGate;
         const previousDeploymentId = String(pointer.deployment_id);
         const nextRevision = currentRevision + 1;
         const updated = await client.query<Record<string, unknown>>(
@@ -4452,6 +4456,326 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     return { deploymentId: id, paused: false };
   });
+
+  // ---------------------------------------------------------------------------
+  // Release evidence and gating (AGT-25). Evidence is digest-bound reviewer
+  // input; it never confers deployment authority by itself.
+  // ---------------------------------------------------------------------------
+
+  const serializeReleaseEvidence = (row: Record<string, unknown>) => ({
+    id: row.id,
+    tenantId: row.tenant_id,
+    projectId: row.project_id ?? null,
+    environmentId: row.environment_id ?? null,
+    agentId: row.agent_id,
+    definitionDigest: row.definition_digest,
+    suiteId: row.suite_id,
+    suiteHash: row.suite_hash ?? null,
+    fixtureVersions: row.fixture_versions ?? [],
+    testedAt: row.tested_at instanceof Date ? row.tested_at.toISOString() : row.tested_at,
+    verdict: row.verdict,
+    coverage: row.coverage ?? null,
+    eligibility: row.eligibility ?? null,
+    qualificationSummary: row.qualification_summary ?? null,
+    commitDigest: row.commit_digest ?? null,
+    source: row.source,
+    submittedByPrincipalId: row.submitted_by_principal_id ?? null,
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+  });
+
+  const projectQualificationSummary = (value: unknown): Record<string, unknown> | null => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const raw = value as Record<string, unknown>;
+    const picked: Record<string, unknown> = {};
+    for (const key of [
+      "schemaVersion",
+      "runId",
+      "suiteId",
+      "suiteHash",
+      "testedAt",
+      "evaluatorVersion",
+      "fixtureVersions",
+      "exercisedPermissions",
+      "coverage",
+      "eligibility",
+      "status",
+      "passAt1",
+      "meanScore",
+      "hardGateViolations",
+      "totalTrials",
+    ]) {
+      if (raw[key] !== undefined) picked[key] = raw[key];
+    }
+    return picked;
+  };
+
+  app.post("/v1/release-evidence", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWorkspaceAdmin(auth, scope.tenantId);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const agentId = typeof body.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : "";
+    if (!agentId) {
+      throw new ApiHttpError(400, "INVALID_EVIDENCE", "agentId is required", { fieldPath: "agentId", retryable: false });
+    }
+    const definitionDigest = typeof body.definitionDigest === "string" ? body.definitionDigest : "";
+    if (!/^[0-9a-f]{64}$/.test(definitionDigest)) {
+      throw new ApiHttpError(400, "INVALID_EVIDENCE", "definitionDigest must be a sha256 hex digest", {
+        fieldPath: "definitionDigest",
+        retryable: false,
+      });
+    }
+    const verdict = typeof body.verdict === "string" ? body.verdict : "";
+    if (!["passed", "failed", "incomplete", "cancelled", "invalid"].includes(verdict)) {
+      throw new ApiHttpError(400, "INVALID_EVIDENCE", "verdict must be passed, failed, incomplete, cancelled, or invalid", {
+        fieldPath: "verdict",
+        retryable: false,
+      });
+    }
+    const suiteId = typeof body.suiteId === "string" && body.suiteId.trim() ? body.suiteId.trim() : "";
+    if (!suiteId) {
+      throw new ApiHttpError(400, "INVALID_EVIDENCE", "suiteId is required", { fieldPath: "suiteId", retryable: false });
+    }
+    const testedAtRaw = typeof body.testedAt === "string" ? body.testedAt : "";
+    const testedAt = new Date(testedAtRaw);
+    if (!testedAtRaw || Number.isNaN(testedAt.getTime())) {
+      throw new ApiHttpError(400, "INVALID_EVIDENCE", "testedAt must be a valid timestamp", { fieldPath: "testedAt", retryable: false });
+    }
+    const commitDigest =
+      typeof body.commitDigest === "string" && body.commitDigest ? body.commitDigest : null;
+    if (commitDigest !== null && !/^[0-9a-f]{64}$/.test(commitDigest)) {
+      throw new ApiHttpError(400, "INVALID_EVIDENCE", "commitDigest must be a sha256 hex digest", {
+        fieldPath: "commitDigest",
+        retryable: false,
+      });
+    }
+    const agent = await deps.db.one<{ id: string; project_id: string | null; environment_id: string | null; tenant_id: string }>(
+      `select id, tenant_id, project_id, environment_id from agents where id = $1 and tenant_id = $2`,
+      [agentId, scope.tenantId],
+    );
+    if (!agent || !resourceInScope(agent, scope)) {
+      throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
+    }
+    const fixtureVersions = Array.isArray(body.fixtureVersions)
+      ? body.fixtureVersions.filter((entry): entry is string => typeof entry === "string")
+      : [];
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: "POST /v1/release-evidence",
+      payload: { agentId, definitionDigest, verdict, suiteId, testedAt: testedAt.toISOString(), commitDigest },
+      run: async (client) => {
+        const id = randomUUID();
+        const inserted = await client.query<Record<string, unknown>>(
+          `insert into release_evidence(
+             id, tenant_id, project_id, environment_id, agent_id, definition_digest, suite_id, suite_hash,
+             fixture_versions, tested_at, verdict, coverage, eligibility, qualification_summary,
+             commit_digest, source, submitted_by_principal_id
+           ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12::jsonb, $13::jsonb, $14::jsonb, $15, 'import', $16)
+           returning *`,
+          [
+            id,
+            scope.tenantId,
+            agent.project_id,
+            agent.environment_id,
+            agentId,
+            definitionDigest,
+            suiteId,
+            typeof body.suiteHash === "string" ? body.suiteHash : null,
+            JSON.stringify(fixtureVersions),
+            testedAt.toISOString(),
+            verdict,
+            body.coverage ? JSON.stringify(body.coverage) : null,
+            body.eligibility ? JSON.stringify(body.eligibility) : null,
+            (() => {
+              const projected = projectQualificationSummary(body.qualificationSummary);
+              return projected ? JSON.stringify(projected) : null;
+            })(),
+            commitDigest,
+            auth.principalId,
+          ],
+        );
+        await auditScoped(client, auth, scope, "release_evidence.submit", "release_evidence", id, {
+          agentId,
+          definitionDigest,
+          verdict,
+        });
+        return { status: 201, resourceId: id, body: { evidence: serializeReleaseEvidence(inserted.rows[0]!) } };
+      },
+    });
+    reply.code(result.status);
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.get("/v1/release-evidence", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const limit = Math.min(Math.max(Number(query.limit ?? 50), 1), 200);
+    const agentId = typeof query.agentId === "string" && query.agentId ? query.agentId : null;
+    const definitionDigest = typeof query.definitionDigest === "string" && query.definitionDigest ? query.definitionDigest : null;
+    const rows = await deps.db.query<Record<string, unknown>>(
+      `select * from release_evidence e
+       where ${scopeFilterSql(scope, "e", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}
+         and ($5::text is null or e.agent_id = $5)
+         and ($6::text is null or e.definition_digest = $6)
+       order by e.tested_at desc, e.created_at desc
+       limit $7`,
+      [
+        scope.tenantId,
+        scope.projectId,
+        scope.environmentId,
+        legacyDefaultAllowed(scope),
+        agentId,
+        definitionDigest,
+        limit,
+      ],
+    );
+    return { evidence: rows.map(serializeReleaseEvidence) };
+  });
+
+  app.get("/v1/release-evidence/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const row = await deps.db.one<Record<string, unknown>>(
+      `select * from release_evidence e
+       where e.id = $1 and ${scopeFilterSql(scope, "e", {
+         tenant: 2,
+         project: 3,
+         environment: 4,
+         legacyDefault: 5,
+       })}`,
+      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
+    );
+    if (!row) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "release evidence not found" } };
+    }
+    return { evidence: serializeReleaseEvidence(row) };
+  });
+
+  app.get("/v1/release-policies", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const row = await deps.db.one<Record<string, unknown>>(
+      `select * from release_policies
+       where tenant_id = $1 and coalesce(project_id, '') = $2 and coalesce(environment_id, '') = $3`,
+      [scope.tenantId, scope.projectId ?? "", scope.environmentId ?? ""],
+    );
+    return {
+      policy: row
+        ? {
+            requireEvidence: row.require_evidence === true,
+            maxAgeSeconds: row.max_age_seconds ?? null,
+            updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
+          }
+        : { requireEvidence: false, maxAgeSeconds: null, updatedAt: null },
+    };
+  });
+
+  app.put("/v1/release-policies", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWorkspaceAdmin(auth, scope.tenantId);
+    const body = (request.body ?? {}) as { requireEvidence?: unknown; maxAgeSeconds?: unknown };
+    if (typeof body.requireEvidence !== "boolean") {
+      throw new ApiHttpError(400, "INVALID_POLICY", "requireEvidence must be a boolean", { fieldPath: "requireEvidence", retryable: false });
+    }
+    const maxAgeSeconds =
+      body.maxAgeSeconds === undefined || body.maxAgeSeconds === null
+        ? null
+        : typeof body.maxAgeSeconds === "number" && Number.isInteger(body.maxAgeSeconds) && body.maxAgeSeconds > 0
+          ? body.maxAgeSeconds
+          : (() => {
+              throw new ApiHttpError(400, "INVALID_POLICY", "maxAgeSeconds must be a positive integer", {
+                fieldPath: "maxAgeSeconds",
+                retryable: false,
+              });
+            })();
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: "PUT /v1/release-policies",
+      payload: { requireEvidence: body.requireEvidence, maxAgeSeconds },
+      run: async (client) => {
+        const existing = await client.query<Record<string, unknown>>(
+          `select * from release_policies
+           where tenant_id = $1 and coalesce(project_id, '') = $2 and coalesce(environment_id, '') = $3
+           for update`,
+          [scope.tenantId, scope.projectId ?? "", scope.environmentId ?? ""],
+        );
+        let row = existing.rows[0];
+        if (row) {
+          const updated = await client.query<Record<string, unknown>>(
+            `update release_policies set require_evidence = $2, max_age_seconds = $3, updated_by_principal_id = $4, updated_at = now()
+             where id = $1 returning *`,
+            [row.id, body.requireEvidence, maxAgeSeconds, auth.principalId],
+          );
+          row = updated.rows[0];
+        } else {
+          const inserted = await client.query<Record<string, unknown>>(
+            `insert into release_policies(
+               id, tenant_id, project_id, environment_id, require_evidence, max_age_seconds, updated_by_principal_id
+             ) values ($1, $2, $3, $4, $5, $6, $7) returning *`,
+            [randomUUID(), scope.tenantId, scope.projectId, scope.environmentId, body.requireEvidence, maxAgeSeconds, auth.principalId],
+          );
+          row = inserted.rows[0];
+        }
+        await auditScoped(client, auth, scope, "release_policy.update", "release_policy", String(row!.id), {
+          requireEvidence: body.requireEvidence,
+          maxAgeSeconds,
+        });
+        return {
+          status: 200,
+          resourceId: String(row!.id),
+          body: {
+            policy: {
+              requireEvidence: row!.require_evidence === true,
+              maxAgeSeconds: row!.max_age_seconds ?? null,
+              updatedAt: row!.updated_at instanceof Date ? (row!.updated_at as Date).toISOString() : row!.updated_at,
+            },
+          },
+        };
+      },
+    });
+    reply.code(result.status);
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  async function evidenceGate(
+    client: { query: <T>(text: string, values?: unknown[]) => Promise<{ rows: T[] }> },
+    scope: Awaited<ReturnType<typeof resolveScope>>,
+    agentId: string,
+    definitionDigest: string,
+  ): Promise<ApiHttpError | null> {
+    const policy = (await client.query<Record<string, unknown>>(
+      `select * from release_policies
+       where tenant_id = $1 and coalesce(project_id, '') = $2 and coalesce(environment_id, '') = $3`,
+      [scope.tenantId, scope.projectId ?? "", scope.environmentId ?? ""],
+    )).rows[0];
+    if (!policy || policy.require_evidence !== true) return null;
+    const latest = (await client.query<Record<string, unknown>>(
+      `select * from release_evidence
+       where tenant_id = $1 and agent_id = $2 and definition_digest = $3
+       order by tested_at desc, created_at desc limit 1`,
+      [scope.tenantId, agentId, definitionDigest],
+    )).rows[0];
+    const blocked = (reason: string, message: string) =>
+      new ApiHttpError(409, "EVIDENCE_REQUIRED", message, {
+        retryable: false,
+        details: { reason, definitionDigest },
+      });
+    if (!latest) return blocked("missing", "this environment requires passing evals evidence for the exact definition digest");
+    if (latest.verdict !== "passed") return blocked("failed", `latest evidence verdict is "${String(latest.verdict)}", not "passed"`);
+    if (!latest.commit_digest) return blocked("uncommitted", "latest evidence has no bundle commit digest and cannot be verified");
+    const maxAge = policy.max_age_seconds as number | null;
+    if (maxAge !== null && maxAge !== undefined) {
+      const testedAt = latest.tested_at instanceof Date ? latest.tested_at.getTime() : new Date(String(latest.tested_at)).getTime();
+      if (Number.isFinite(testedAt) && Date.now() - testedAt > Number(maxAge) * 1000) {
+        return blocked("stale", "latest evidence is older than this environment's maximum evidence age");
+      }
+    }
+    return null;
+  }
 
   app.post("/v1/agents/:id/deploy", async (request, reply) => {
     const auth = request.auth!;

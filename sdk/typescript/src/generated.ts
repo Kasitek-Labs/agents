@@ -980,6 +980,31 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/deployments/{id}/resume",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/release-evidence",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/release-evidence",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/release-evidence/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/release-policies",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/release-policies",
+    "description": null
   }
 ] as const;
 

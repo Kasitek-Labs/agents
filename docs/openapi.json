@@ -2058,6 +2058,97 @@
             "format": "date-time"
           }
         }
+      },
+      "ReleaseEvidence": {
+        "type": "object",
+        "required": [
+          "id",
+          "tenantId",
+          "agentId",
+          "definitionDigest",
+          "suiteId",
+          "testedAt",
+          "verdict"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "tenantId": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string",
+            "nullable": true
+          },
+          "environmentId": {
+            "type": "string",
+            "nullable": true
+          },
+          "agentId": {
+            "type": "string"
+          },
+          "definitionDigest": {
+            "type": "string"
+          },
+          "suiteId": {
+            "type": "string"
+          },
+          "suiteHash": {
+            "type": "string",
+            "nullable": true
+          },
+          "fixtureVersions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "testedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "passed",
+              "failed",
+              "incomplete",
+              "cancelled",
+              "invalid"
+            ]
+          },
+          "coverage": {
+            "type": "object",
+            "nullable": true,
+            "additionalProperties": true
+          },
+          "eligibility": {
+            "type": "object",
+            "nullable": true,
+            "additionalProperties": true
+          },
+          "qualificationSummary": {
+            "type": "object",
+            "nullable": true,
+            "additionalProperties": true
+          },
+          "commitDigest": {
+            "type": "string",
+            "nullable": true
+          },
+          "source": {
+            "type": "string"
+          },
+          "submittedByPrincipalId": {
+            "type": "string",
+            "nullable": true
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
       }
     }
   },
@@ -12782,6 +12873,400 @@
           },
           "404": {
             "description": "deployment not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/release-evidence": {
+      "get": {
+        "summary": "List release evidence for an agent and definition digest",
+        "parameters": [
+          {
+            "name": "agentId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "definitionDigest",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Release evidence",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "evidence"
+                  ],
+                  "properties": {
+                    "evidence": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ReleaseEvidence"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Submit digest-bound release evidence (workspace admin)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "agentId",
+                  "definitionDigest",
+                  "suiteId",
+                  "testedAt",
+                  "verdict"
+                ],
+                "properties": {
+                  "agentId": {
+                    "type": "string"
+                  },
+                  "definitionDigest": {
+                    "type": "string"
+                  },
+                  "suiteId": {
+                    "type": "string"
+                  },
+                  "suiteHash": {
+                    "type": "string"
+                  },
+                  "fixtureVersions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "testedAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "verdict": {
+                    "type": "string",
+                    "enum": [
+                      "passed",
+                      "failed",
+                      "incomplete",
+                      "cancelled",
+                      "invalid"
+                    ]
+                  },
+                  "coverage": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "eligibility": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "qualificationSummary": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "commitDigest": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Evidence recorded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "evidence"
+                  ],
+                  "properties": {
+                    "evidence": {
+                      "$ref": "#/components/schemas/ReleaseEvidence"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid evidence",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "workspace admin required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "agent not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/release-evidence/{id}": {
+      "get": {
+        "summary": "Inspect one release evidence record",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Release evidence",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "evidence"
+                  ],
+                  "properties": {
+                    "evidence": {
+                      "$ref": "#/components/schemas/ReleaseEvidence"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "release evidence not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/release-policies": {
+      "get": {
+        "summary": "Read this environment's release evidence policy",
+        "responses": {
+          "200": {
+            "description": "Release policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "policy"
+                  ],
+                  "properties": {
+                    "policy": {
+                      "type": "object",
+                      "required": [
+                        "requireEvidence",
+                        "maxAgeSeconds"
+                      ],
+                      "properties": {
+                        "requireEvidence": {
+                          "type": "boolean"
+                        },
+                        "maxAgeSeconds": {
+                          "type": "integer",
+                          "nullable": true
+                        },
+                        "updatedAt": {
+                          "type": "string",
+                          "nullable": true
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Configure whether this environment requires passing evidence at activation (workspace admin)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "requireEvidence"
+                ],
+                "properties": {
+                  "requireEvidence": {
+                    "type": "boolean"
+                  },
+                  "maxAgeSeconds": {
+                    "type": "integer",
+                    "nullable": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Release policy updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "policy"
+                  ],
+                  "properties": {
+                    "policy": {
+                      "type": "object",
+                      "required": [
+                        "requireEvidence",
+                        "maxAgeSeconds"
+                      ],
+                      "properties": {
+                        "requireEvidence": {
+                          "type": "boolean"
+                        },
+                        "maxAgeSeconds": {
+                          "type": "integer",
+                          "nullable": true
+                        },
+                        "updatedAt": {
+                          "type": "string",
+                          "nullable": true
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "workspace admin required",
             "content": {
               "application/json": {
                 "schema": {

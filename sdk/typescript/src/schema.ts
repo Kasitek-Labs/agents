@@ -10845,6 +10845,308 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/release-evidence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List release evidence for an agent and definition digest */
+        get: {
+            parameters: {
+                query?: {
+                    agentId?: string;
+                    definitionDigest?: string;
+                    limit?: number;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Release evidence */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            evidence: components["schemas"]["ReleaseEvidence"][];
+                        };
+                    };
+                };
+                /** @description unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /** Submit digest-bound release evidence (workspace admin) */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        agentId: string;
+                        definitionDigest: string;
+                        suiteId: string;
+                        suiteHash?: string;
+                        fixtureVersions?: string[];
+                        /** Format: date-time */
+                        testedAt: string;
+                        /** @enum {string} */
+                        verdict: "passed" | "failed" | "incomplete" | "cancelled" | "invalid";
+                        coverage?: {
+                            [key: string]: unknown;
+                        };
+                        eligibility?: {
+                            [key: string]: unknown;
+                        };
+                        qualificationSummary?: {
+                            [key: string]: unknown;
+                        };
+                        commitDigest?: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description Evidence recorded */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            evidence: components["schemas"]["ReleaseEvidence"];
+                        };
+                    };
+                };
+                /** @description invalid evidence */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description workspace admin required */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description agent not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/release-evidence/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect one release evidence record */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Release evidence */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            evidence: components["schemas"]["ReleaseEvidence"];
+                        };
+                    };
+                };
+                /** @description unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description release evidence not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/release-policies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read this environment's release evidence policy */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Release policy */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            policy: {
+                                requireEvidence: boolean;
+                                maxAgeSeconds: number | null;
+                                updatedAt?: string | null;
+                            };
+                        };
+                    };
+                };
+                /** @description unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        /** Configure whether this environment requires passing evidence at activation (workspace admin) */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        requireEvidence: boolean;
+                        maxAgeSeconds?: number | null;
+                    };
+                };
+            };
+            responses: {
+                /** @description Release policy updated */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            policy: {
+                                requireEvidence: boolean;
+                                maxAgeSeconds: number | null;
+                                updatedAt?: string | null;
+                            };
+                        };
+                    };
+                };
+                /** @description invalid policy */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description workspace admin required */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -11489,6 +11791,35 @@ export interface components {
             sourcePackageRef?: string | null;
             planDigest?: string | null;
             createdByPrincipalId?: string | null;
+            /** Format: date-time */
+            createdAt?: string;
+        };
+        ReleaseEvidence: {
+            id: string;
+            tenantId: string;
+            projectId?: string | null;
+            environmentId?: string | null;
+            agentId: string;
+            definitionDigest: string;
+            suiteId: string;
+            suiteHash?: string | null;
+            fixtureVersions?: string[];
+            /** Format: date-time */
+            testedAt: string;
+            /** @enum {string} */
+            verdict: "passed" | "failed" | "incomplete" | "cancelled" | "invalid";
+            coverage?: {
+                [key: string]: unknown;
+            } | null;
+            eligibility?: {
+                [key: string]: unknown;
+            } | null;
+            qualificationSummary?: {
+                [key: string]: unknown;
+            } | null;
+            commitDigest?: string | null;
+            source?: string;
+            submittedByPrincipalId?: string | null;
             /** Format: date-time */
             createdAt?: string;
         };

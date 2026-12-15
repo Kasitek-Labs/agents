@@ -310,6 +310,33 @@ export interface DeploymentHistoryEntry {
   createdAt: string;
 }
 
+export interface ReleaseEvidence {
+  id: string;
+  tenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  agentId: string;
+  definitionDigest: string;
+  suiteId: string;
+  suiteHash: string | null;
+  fixtureVersions: string[];
+  testedAt: string;
+  verdict: "passed" | "failed" | "incomplete" | "cancelled" | "invalid";
+  coverage: Record<string, unknown> | null;
+  eligibility: Record<string, unknown> | null;
+  qualificationSummary: Record<string, unknown> | null;
+  commitDigest: string | null;
+  source: string;
+  submittedByPrincipalId: string | null;
+  createdAt: string;
+}
+
+export interface ReleasePolicy {
+  requireEvidence: boolean;
+  maxAgeSeconds: number | null;
+  updatedAt: string | null;
+}
+
 export interface ConnectionSummary {
   id: string;
   kind: "provider" | "web-search" | "secret-ref" | "mcp" | "http";
@@ -1486,6 +1513,77 @@ export class AgentServerClient {
       { headers: this.scopeHeaders(scope) },
     );
   }
+  submitReleaseEvidence(
+    input: {
+      agentId: string;
+      definitionDigest: string;
+      suiteId: string;
+      suiteHash?: string;
+      fixtureVersions?: string[];
+      testedAt: string;
+      verdict: "passed" | "failed" | "incomplete" | "cancelled" | "invalid";
+      coverage?: Record<string, unknown>;
+      eligibility?: Record<string, unknown>;
+      qualificationSummary?: Record<string, unknown>;
+      commitDigest?: string;
+    },
+    options: RequestOptions & ScopeOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
+    return this.request<{ evidence: ReleaseEvidence }>("POST", "/v1/release-evidence", input, {
+      ...requestOptions,
+      headers: {
+        ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+        ...(requestOptions.headers ?? {}),
+      },
+    });
+  }
+
+  listReleaseEvidence(options: ScopeOptions & { agentId?: string; definitionDigest?: string; limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.agentId) query.set("agentId", options.agentId);
+    if (options.definitionDigest) query.set("definitionDigest", options.definitionDigest);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ evidence: ReleaseEvidence[] }>(
+      "GET",
+      `/v1/release-evidence${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getReleaseEvidence(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ evidence: ReleaseEvidence }>(
+      "GET",
+      `/v1/release-evidence/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getReleasePolicy(scope: ScopeOptions = {}) {
+    return this.request<{ policy: ReleasePolicy }>("GET", "/v1/release-policies", undefined, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  updateReleasePolicy(
+    input: { requireEvidence: boolean; maxAgeSeconds?: number | null },
+    options: RequestOptions & ScopeOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
+    return this.request<{ policy: ReleasePolicy }>("PUT", "/v1/release-policies", input, {
+      ...requestOptions,
+      headers: {
+        ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+        ...(requestOptions.headers ?? {}),
+      },
+    });
+  }
+
   activateAgent(
     id: string,
     input: {
