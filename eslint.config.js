@@ -27,7 +27,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["scripts/**/*.mjs", "sdk/typescript/test/**/*.mjs", "reference/**/*.mjs"],
+    files: ["scripts/**/*.mjs", "sdk/typescript/test/**/*.mjs", "reference/**/*.mjs", "examples/**/*.mjs"],
     languageOptions: {
       globals: {
         console: "readonly",
@@ -40,6 +40,7 @@ export default tseslint.config(
         setTimeout: "readonly",
         clearTimeout: "readonly",
         URL: "readonly",
+        Buffer: "readonly",
         AbortController: "readonly",
         AbortSignal: "readonly",
       },

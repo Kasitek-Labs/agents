@@ -172,6 +172,19 @@ async function invokeTool(
       if (!tool.url) throw new Error(`HTTP tool "${tool.name}" requires a url`);
       const target = assertSafeToolUrl(tool.url, tool.allowedHosts);
       const body = JSON.stringify(args);
+      const method = (tool.method ?? "POST").toUpperCase();
+      if (method === "GET" || method === "HEAD") {
+        for (const [key, value] of Object.entries(args)) {
+          if (value === undefined || value === null) continue;
+          if (Array.isArray(value)) {
+            for (const item of value) target.searchParams.append(key, String(item));
+          } else if (typeof value === "object") {
+            target.searchParams.set(key, JSON.stringify(value));
+          } else {
+            target.searchParams.set(key, String(value));
+          }
+        }
+      }
       const timestamp = String(Date.now());
       const signature = tool.signingSecret
         ? createHmac("sha256", tool.signingSecret)
@@ -186,7 +199,6 @@ async function invokeTool(
         const timeout = setTimeout(() => controller.abort(new Error("tool timeout")), tool.timeoutMs ?? 30_000);
         const signal = AbortSignal.any([ctx.signal, controller.signal]);
         try {
-          const method = (tool.method ?? "POST").toUpperCase();
           const hasBody = method !== "GET" && method !== "HEAD";
           const response = await fetch(target, {
             method,
