@@ -362,3 +362,77 @@ describe("AGT-29 persisted interactions", () => {
     expect(JSON.stringify(transcript.body)).toContain("blue");
   }, 60_000);
 });
+
+describe("AGT-30 component descriptors on interactions", () => {
+  it("validates builtin components, rejects unknown/outdated/executable payloads, and normalizes picker fields", async () => {
+    const unknown = await request("POST", "/v1/interactions", {
+      sessionId,
+      kind: "input",
+      fields: [{ name: "choice" }],
+      component: { name: "mystery-widget", version: 1 },
+      responderPrincipalId: "user-a",
+    });
+    expect(unknown.status).toBe(400);
+    expect(unknown.body.error.code).toBe("COMPONENT_NOT_REGISTERED");
+
+    const outdated = await request("POST", "/v1/interactions", {
+      sessionId,
+      kind: "input",
+      fields: [{ name: "choice" }],
+      component: { name: "selection", version: 99 },
+      responderPrincipalId: "user-a",
+    });
+    expect(outdated.status).toBe(400);
+    expect(outdated.body.error.code).toBe("COMPONENT_VERSION_UNSUPPORTED");
+
+    const executable = await request("POST", "/v1/interactions", {
+      sessionId,
+      kind: "input",
+      fields: [{ name: "choice" }],
+      component: { name: "selection", version: 1, props: { onClick: "steal()" } },
+      responderPrincipalId: "user-a",
+    });
+    expect(executable.status).toBe(400);
+    expect(executable.body.error.code).toBe("COMPONENT_PAYLOAD_REJECTED");
+
+    const custom = await request("POST", "/v1/interactions", {
+      sessionId,
+      kind: "input",
+      fields: [{ name: "answer" }],
+      component: { name: "host-widget", version: 1, custom: true, props: { label: "Hi" } },
+      responderPrincipalId: "user-a",
+    });
+    expect(custom.status).toBe(201);
+    expect(custom.body.interaction.schemaSnapshot.component).toMatchObject({ name: "host-widget", custom: true });
+
+    const picker = await request("POST", "/v1/interactions", {
+      sessionId,
+      kind: "selection",
+      component: {
+        name: "technician-picker",
+        version: 1,
+        props: { technicians: [{ id: "tech-1", label: "Tech One" }, { id: "tech-2", label: "Tech Two" }] },
+      },
+      responderPrincipalId: "user-a",
+    });
+    expect(picker.status).toBe(201);
+    expect(picker.body.interaction.schemaSnapshot.fields).toEqual([
+      { name: "choice", required: true, options: ["tech-1", "tech-2"] },
+    ]);
+    const pickerId = picker.body.interaction.id as string;
+    const badChoice = await request(
+      "POST",
+      `/v1/interactions/${pickerId}/respond`,
+      { revision: 1, response: { choice: "mallory" } },
+      "test-key-user",
+    );
+    expect(badChoice.status).toBe(400);
+    const goodChoice = await request(
+      "POST",
+      `/v1/interactions/${pickerId}/respond`,
+      { revision: 1, response: { choice: "tech-2" } },
+      "test-key-user",
+    );
+    expect(goodChoice.status).toBe(200);
+  });
+});

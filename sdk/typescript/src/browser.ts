@@ -100,6 +100,88 @@ export interface FrontendInvocationHandle {
   processedInvocations(): string[];
 }
 
+export const BUILTIN_COMPONENT_VERSIONS: Record<string, number> = {
+  form: 1,
+  selection: 1,
+  "technician-picker": 1,
+  table: 1,
+  chart: 1,
+  confirmation: 1,
+};
+
+export interface ComponentDescriptorInput {
+  name: string;
+  version: number;
+  custom?: boolean;
+  props?: Record<string, unknown>;
+}
+
+const EXECUTABLE_PROP_KEYS = new Set([
+  "code",
+  "handler",
+  "script",
+  "html",
+  "__html",
+  "dangerouslysetinnerhtml",
+  "eval",
+  "function",
+]);
+
+/**
+ * Client-side mirror of the server component validation (AGT-30): unknown
+ * non-custom components and outdated versions are rejected, executable
+ * props are refused, and picker props are shape-checked before render.
+ */
+export function validateComponentProps(
+  component: ComponentDescriptorInput,
+): { valid: boolean; errors: string[] } {
+  const errors: string[] = [];
+  if (!/^[a-z][a-z0-9_-]{0,63}$/.test(component.name)) {
+    errors.push(`component name "${component.name}" must be a logical slug`);
+  }
+  if (!Number.isInteger(component.version) || component.version < 1) {
+    errors.push("component.version must be a positive integer");
+  }
+  const current = BUILTIN_COMPONENT_VERSIONS[component.name];
+  if (!component.custom) {
+    if (current === undefined) {
+      errors.push(`unknown component "${component.name}"; flag custom components explicitly`);
+    } else if (component.version !== current) {
+      errors.push(`component "${component.name}" version ${component.version} is outdated; current version is ${current}`);
+    }
+  }
+  const walk = (value: unknown, path: string): void => {
+    if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") return;
+    if (Array.isArray(value)) {
+      value.forEach((entry, index) => walk(entry, `${path}/${index}`));
+      return;
+    }
+    if (typeof value === "object") {
+      for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+        if (EXECUTABLE_PROP_KEYS.has(key.toLowerCase()) || key.startsWith("__") || /^on[A-Z]/.test(key)) {
+          errors.push(`executable component prop "${key}" is not allowed`);
+        }
+        walk(entry, `${path}/${key}`);
+      }
+      return;
+    }
+    errors.push(`component props must be plain JSON data at ${path}`);
+  };
+  if (component.props !== undefined) walk(component.props, "props");
+  const props = (component.props ?? {}) as Record<string, unknown>;
+  if (component.name === "selection" && props.options !== undefined) {
+    if (!Array.isArray(props.options) || props.options.some((o) => !o || typeof o !== "object" || typeof (o as any).value !== "string")) {
+      errors.push("selection props.options must be an array of {value,label}");
+    }
+  }
+  if (component.name === "technician-picker" && props.technicians !== undefined) {
+    if (!Array.isArray(props.technicians) || props.technicians.some((t) => !t || typeof t !== "object" || typeof (t as any).id !== "string")) {
+      errors.push("technician-picker props.technicians must be an array of {id,label}");
+    }
+  }
+  return { valid: errors.length === 0, errors };
+}
+
 export interface EmbeddedBrowserClient {
   /** Create a session on the token's bound deployment (no ids needed). */
   createSession(options?: { model?: string; title?: string }): Promise<BrowserSession>;

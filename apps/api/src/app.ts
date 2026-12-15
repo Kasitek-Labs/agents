@@ -4826,6 +4826,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         kind: (typeof body.kind === "string" ? body.kind : "input") as InteractionKind,
         prompt: typeof body.prompt === "string" ? body.prompt : null,
         fields: body.fields,
+        component: body.component,
         deadlineSeconds: typeof body.deadlineSeconds === "number" ? body.deadlineSeconds : null,
       });
       if (sessionId && runId) {

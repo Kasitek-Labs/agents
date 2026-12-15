@@ -42,7 +42,10 @@ export interface InteractionRecord {
   createdByPrincipalId: string | null;
   kind: InteractionKind;
   prompt: string | null;
-  schemaSnapshot: { fields: InteractionField[] };
+  schemaSnapshot: {
+    fields: InteractionField[];
+    component?: { name: string; version: number; custom?: boolean; props?: Record<string, unknown> };
+  };
   status: InteractionStatus;
   response: Record<string, unknown> | null;
   revision: number;
@@ -67,7 +70,7 @@ export function serializeInteraction(row: Record<string, unknown>): InteractionR
     createdByPrincipalId: (row.created_by_principal_id as string | null) ?? null,
     kind: row.kind as InteractionKind,
     prompt: (row.prompt as string | null) ?? null,
-    schemaSnapshot: (row.schema_snapshot as { fields: InteractionField[] }) ?? { fields: [] },
+    schemaSnapshot: (row.schema_snapshot as InteractionRecord["schemaSnapshot"]) ?? { fields: [] },
     status: row.status as InteractionStatus,
     response: (row.response as Record<string, unknown> | null) ?? null,
     revision: Number(row.revision),
@@ -123,6 +126,118 @@ function validateFields(fields: unknown): InteractionField[] {
   });
 }
 
+export const BUILTIN_COMPONENT_VERSIONS: Record<string, number> = {
+  form: 1,
+  selection: 1,
+  "technician-picker": 1,
+  table: 1,
+  chart: 1,
+  confirmation: 1,
+};
+
+export interface InteractionComponentDescriptor {
+  name: string;
+  version: number;
+  custom?: boolean;
+  props?: Record<string, unknown>;
+}
+
+const EXECUTABLE_PROP_KEYS = new Set([
+  "code",
+  "handler",
+  "script",
+  "html",
+  "__html",
+  "dangerouslysetinnerhtml",
+  "eval",
+  "function",
+]);
+
+function assertPlainComponentProps(value: unknown, path: string): void {
+  if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") return;
+  if (Array.isArray(value)) {
+    value.forEach((entry, index) => assertPlainComponentProps(entry, `${path}/${index}`));
+    return;
+  }
+  if (typeof value === "object") {
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      const lower = key.toLowerCase();
+      if (EXECUTABLE_PROP_KEYS.has(lower) || key.startsWith("__") || /^on[A-Z]/.test(key)) {
+        throw new InteractionError(
+          400,
+          "COMPONENT_PAYLOAD_REJECTED",
+          `executable component prop "${key}" is not allowed`,
+          path,
+        );
+      }
+      assertPlainComponentProps(entry, `${path}/${key}`);
+    }
+    return;
+  }
+  throw new InteractionError(400, "COMPONENT_PAYLOAD_REJECTED", "component props must be plain JSON data", path);
+}
+
+/**
+ * Validate a component descriptor server-side (AGT-30): builtins must match
+ * a known name+current version; custom components must be explicitly flagged
+ * by the host; executable payloads are always rejected.
+ */
+export function validateComponentDescriptor(raw: unknown): InteractionComponentDescriptor {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new InteractionError(400, "INVALID_COMPONENT", "component must be an object", "component");
+  }
+  const component = raw as Record<string, unknown>;
+  const name = component.name;
+  if (typeof name !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(name)) {
+    throw new InteractionError(400, "INVALID_COMPONENT", "component.name must be a logical slug", "component/name");
+  }
+  const version = component.version;
+  if (typeof version !== "number" || !Number.isInteger(version) || version < 1) {
+    throw new InteractionError(400, "INVALID_COMPONENT", "component.version must be a positive integer", "component/version");
+  }
+  const custom = component.custom === true;
+  const current = BUILTIN_COMPONENT_VERSIONS[name];
+  if (!custom) {
+    if (current === undefined) {
+      throw new InteractionError(400, "COMPONENT_NOT_REGISTERED", `unknown component "${name}"; flag custom components explicitly`, "component/name");
+    }
+    if (version !== current) {
+      throw new InteractionError(
+        400,
+        "COMPONENT_VERSION_UNSUPPORTED",
+        `component "${name}" version ${version} is outdated; current version is ${current}`,
+        "component/version",
+      );
+    }
+  }
+  let props: Record<string, unknown> | undefined;
+  if (component.props !== undefined) {
+    if (typeof component.props !== "object" || component.props === null || Array.isArray(component.props)) {
+      throw new InteractionError(400, "INVALID_COMPONENT", "component.props must be an object", "component/props");
+    }
+    assertPlainComponentProps(component.props, "component/props");
+    props = component.props as Record<string, unknown>;
+  }
+  return { name, version, ...(custom ? { custom: true } : {}), ...(props ? { props } : {}) };
+}
+
+function choiceOptionsForComponent(component: InteractionComponentDescriptor): string[] | undefined {
+  const props = component.props ?? {};
+  if (Array.isArray(props.options)) {
+    const values = (props.options as Array<Record<string, unknown>>)
+      .map((option) => (typeof option?.value === "string" ? option.value : undefined))
+      .filter((value): value is string => typeof value === "string");
+    return values.length ? values : undefined;
+  }
+  if (Array.isArray(props.technicians)) {
+    const values = (props.technicians as Array<Record<string, unknown>>)
+      .map((tech) => (typeof tech?.id === "string" ? tech.id : undefined))
+      .filter((value): value is string => typeof value === "string");
+    return values.length ? values : undefined;
+  }
+  return undefined;
+}
+
 export async function createInteraction(
   db: Database,
   input: {
@@ -134,13 +249,23 @@ export async function createInteraction(
     kind: InteractionKind;
     prompt?: string | null;
     fields?: unknown;
+    component?: unknown;
     deadlineSeconds?: number | null;
   },
 ): Promise<Record<string, unknown>> {
   if (!["input", "selection", "approval"].includes(input.kind)) {
     throw new InteractionError(400, "INVALID_INTERACTION", "kind must be input, selection, or approval", "kind");
   }
-  const fields = validateFields(input.fields);
+  const component = input.component !== undefined ? validateComponentDescriptor(input.component) : undefined;
+  let fields = validateFields(input.fields);
+  if (component && (component.name === "selection" || component.name === "technician-picker") && !component.custom) {
+    // Both pickers return the same choice schema (AGT-30).
+    if (fields.length > 0 && !(fields.length === 1 && fields[0]?.name === "choice")) {
+      throw new InteractionError(400, "INVALID_INTERACTION", `${component.name} interactions must use the shared choice field`, "fields");
+    }
+    const options = choiceOptionsForComponent(component) ?? fields[0]?.options;
+    fields = [{ name: "choice", required: true, ...(options ? { options } : {}) }];
+  }
   const deadlineAt =
     input.deadlineSeconds === null || input.deadlineSeconds === undefined
       ? null
@@ -159,7 +284,7 @@ export async function createInteraction(
       input.createdByPrincipalId,
       input.kind,
       input.prompt ?? null,
-      JSON.stringify({ fields }),
+      JSON.stringify({ fields, ...(component ? { component } : {}) }),
       deadlineAt?.toISOString() ?? null,
     ],
   );
@@ -401,17 +526,23 @@ export async function requestInteractionViaDb(
     if (!existing) return typedError("INTERACTION_NOT_FOUND", "interaction not found for this responder", adoptId);
     row = await expireIfDue(db, existing);
   } else {
-    row = await createInteraction(db, {
-      tenantId: input.tenantId,
-      principalId: input.principalId,
-      createdByPrincipalId: input.principalId,
-      sessionId: input.sessionId,
-      runId: input.runId,
-      kind,
-      prompt: typeof args.prompt === "string" ? args.prompt : null,
-      fields: args.fields,
-      deadlineSeconds: typeof args.deadlineSeconds === "number" ? args.deadlineSeconds : 300,
-    });
+    try {
+      row = await createInteraction(db, {
+        tenantId: input.tenantId,
+        principalId: input.principalId,
+        createdByPrincipalId: input.principalId,
+        sessionId: input.sessionId,
+        runId: input.runId,
+        kind,
+        prompt: typeof args.prompt === "string" ? args.prompt : null,
+        fields: args.fields,
+        component: args.component,
+        deadlineSeconds: typeof args.deadlineSeconds === "number" ? args.deadlineSeconds : 300,
+      });
+    } catch (error) {
+      if (error instanceof InteractionError) return typedError(error.code, error.message);
+      throw error;
+    }
     await db.query(
       `insert into run_events(tenant_id, run_id, session_id, type, data)
        values ($1, $2, $3, 'interaction.requested', $4::jsonb)`,
