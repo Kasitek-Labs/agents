@@ -36,6 +36,36 @@ export interface EmbeddedSession {
   token?: string;
 }
 
+export interface Interaction {
+  id: string;
+  tenantId: string;
+  sessionId: string | null;
+  runId: string | null;
+  principalId: string;
+  createdByPrincipalId: string | null;
+  kind: "input" | "selection" | "approval";
+  prompt: string | null;
+  schemaSnapshot: { fields: Array<{ name: string; type?: string; required?: boolean; options?: string[] }> };
+  status: "pending" | "responded" | "cancelled" | "expired";
+  response: Record<string, unknown> | null;
+  revision: number;
+  deadlineAt: string | null;
+  deliveredAt: string | null;
+  respondedByPrincipalId: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  respondedAt: string | null;
+}
+
+export interface InteractionReceipt {
+  interactionId: string;
+  status: string;
+  revision: number;
+  response: Record<string, unknown> | null;
+  respondedByPrincipalId: string | null;
+  respondedAt: string | null;
+}
+
 export interface Session {
   id: string;
   sessionId?: string;
@@ -1721,6 +1751,71 @@ export class AgentServerClient {
       { headers: this.scopeHeaders(scope) },
     );
   }
+  createInteraction(
+    input: {
+      sessionId?: string;
+      runId?: string;
+      kind?: "input" | "selection" | "approval";
+      prompt?: string;
+      fields?: Array<{ name: string; type?: string; required?: boolean; options?: string[] }>;
+      deadlineSeconds?: number | null;
+      responderPrincipalId?: string;
+    },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ interaction: Interaction }>("POST", "/v1/interactions", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  getInteraction(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ interaction: Interaction }>(
+      "GET",
+      `/v1/interactions/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  listPendingInteractions(options: ScopeOptions & { sessionId?: string; principalId?: string } = {}) {
+    const query = new URLSearchParams();
+    if (options.sessionId) query.set("sessionId", options.sessionId);
+    if (options.principalId) query.set("principalId", options.principalId);
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ interactions: Interaction[] }>(
+      "GET",
+      `/v1/interactions/pending${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  respondToInteraction(id: string, input: { revision: number; response: Record<string, unknown> }, scope: ScopeOptions = {}) {
+    return this.request<{ receipt: InteractionReceipt }>(
+      "POST",
+      `/v1/interactions/${encodeURIComponent(id)}/respond`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  cancelInteraction(id: string, input: { revision?: number } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ receipt: InteractionReceipt }>(
+      "POST",
+      `/v1/interactions/${encodeURIComponent(id)}/cancel`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  expireInteractions(input: { sessionId?: string } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ expired: number }>("POST", "/v1/interactions/expire", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
   createEmbeddedSession(
     input: {
       audience: string;

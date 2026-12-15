@@ -1075,6 +1075,36 @@ export const openapiOperations = [
     "method": "PUT",
     "path": "/v1/frontend-tools/state",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/interactions",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/interactions/pending",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/interactions/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/interactions/{id}/respond",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/interactions/{id}/cancel",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/interactions/expire",
+    "description": null
   }
 ] as const;
 

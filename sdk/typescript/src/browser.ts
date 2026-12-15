@@ -123,6 +123,15 @@ export interface EmbeddedBrowserClient {
   /** Publish one allowlisted state value at a newer allowlisted version. */
   publishState(input: { audience: string; key: string; value: unknown; version: number }): Promise<Record<string, unknown>>;
   getState(audience: string): Promise<Array<{ key: string; value: unknown; version: number }>>;
+  /** List this browser user's pending interactions (marks them delivered). */
+  listPendingInteractions(sessionId?: string): Promise<Array<Record<string, unknown>>>;
+  getInteraction(interactionId: string): Promise<Record<string, unknown>>;
+  /** Commit a response under revision control; identical retries return the stored receipt. */
+  respondToInteraction(
+    interactionId: string,
+    revision: number,
+    response: Record<string, unknown>,
+  ): Promise<Record<string, unknown>>;
   /**
    * Execute frontend tool invocations delivered over the session stream.
    * Each invocation is acknowledged by ID exactly once; duplicate delivery
@@ -184,6 +193,22 @@ export function createBrowserClient(options: BrowserClientOptions): EmbeddedBrow
     },
     async publishState(input) {
       return request("PUT", "/v1/frontend-tools/state", input);
+    },
+    async listPendingInteractions(sessionId) {
+      const suffix = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : "";
+      const payload = await request("GET", `/v1/interactions/pending${suffix}`);
+      return payload.interactions ?? [];
+    },
+    async getInteraction(interactionId) {
+      const payload = await request("GET", `/v1/interactions/${encodeURIComponent(interactionId)}`);
+      return payload.interaction;
+    },
+    async respondToInteraction(interactionId, revision, response) {
+      const payload = await request("POST", `/v1/interactions/${encodeURIComponent(interactionId)}/respond`, {
+        revision,
+        response,
+      });
+      return payload.receipt;
     },
     async getState(audience) {
       const payload = await request("GET", `/v1/frontend-tools/state?audience=${encodeURIComponent(audience)}`);

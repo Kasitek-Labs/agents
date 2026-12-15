@@ -43,6 +43,18 @@ import {
   validateFrontendRegistration,
 } from "../../../packages/core/src/frontend-tools.js";
 import {
+  cancelInteraction,
+  createInteraction,
+  expireOverdueInteractions,
+  InteractionError,
+  interactionReceipt,
+  listPendingInteractions,
+  loadInteractionForResponder,
+  respondToInteraction,
+  serializeInteraction,
+  type InteractionKind,
+} from "../../../packages/core/src/interactions.js";
+import {
   CredentialRotationError,
   getUnifiedConnection,
   listConnectionRotations,
@@ -429,6 +441,9 @@ const EMBEDDED_ROUTE_ALLOWLIST: Array<{ method: string; pattern: RegExp }> = [
   { method: "POST", pattern: /^\/v1\/frontend-tools\/invocations\/[^/]+\/result$/ },
   { method: "GET", pattern: /^\/v1\/frontend-tools\/state$/ },
   { method: "PUT", pattern: /^\/v1\/frontend-tools\/state$/ },
+  { method: "GET", pattern: /^\/v1\/interactions\/pending$/ },
+  { method: "GET", pattern: /^\/v1\/interactions\/[^/]+$/ },
+  { method: "POST", pattern: /^\/v1\/interactions\/[^/]+\/respond$/ },
 ];
 
 /**
@@ -4746,6 +4761,211 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     });
     return { state: values };
   });
+
+  // ---------------------------------------------------------------------------
+  // Interaction requests (AGT-29): durable scoped requests with schema
+  // snapshot, deadline and revision. Only the responder can see or answer;
+  // responses commit exactly once under revision control.
+  // ---------------------------------------------------------------------------
+
+  const interactionApiError = (error: unknown): never => {
+    if (error instanceof InteractionError) {
+      throw new ApiHttpError(error.status, error.code, error.message, {
+        fieldPath: error.fieldPath,
+        retryable: false,
+      });
+    }
+    throw error;
+  };
+
+  const interactionResponder = (auth: AuthContext, requested?: unknown): string => {
+    const principalId = typeof requested === "string" && requested ? requested : auth.principalId;
+    if (
+      !auth.embedded &&
+      principalId !== auth.principalId &&
+      auth.role !== "admin" &&
+      !grantsSatisfy(auth.grants, ["agents:write"])
+    ) {
+      throw new ApiHttpError(403, "FORBIDDEN", "cannot assign interactions to another principal without agents:write", {
+        retryable: false,
+      });
+    }
+    return auth.embedded ? auth.principalId : principalId;
+  };
+
+  app.post("/v1/interactions", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const sessionId = typeof body.sessionId === "string" && body.sessionId ? body.sessionId : null;
+    let runId = typeof body.runId === "string" && body.runId ? body.runId : null;
+    if (sessionId) {
+      const session = await deps.db.one<{ session_id: string }>(
+        `select session_id from sessions where session_id = $1 and tenant_id = $2`,
+        [sessionId, scope.tenantId],
+      );
+      if (!session) {
+        reply.code(404);
+        return { error: { code: "NOT_FOUND", message: "session not found" } };
+      }
+      if (!runId) {
+        const latest = await deps.db.one<{ id: string }>(
+          `select id from runs where session_id = $1 and tenant_id = $2 order by created_at desc limit 1`,
+          [sessionId, scope.tenantId],
+        );
+        runId = latest?.id ?? null;
+      }
+    }
+    try {
+      const row = await createInteraction(deps.db, {
+        tenantId: scope.tenantId,
+        principalId: interactionResponder(auth, body.responderPrincipalId),
+        createdByPrincipalId: auth.principalId,
+        sessionId,
+        runId,
+        kind: (typeof body.kind === "string" ? body.kind : "input") as InteractionKind,
+        prompt: typeof body.prompt === "string" ? body.prompt : null,
+        fields: body.fields,
+        deadlineSeconds: typeof body.deadlineSeconds === "number" ? body.deadlineSeconds : null,
+      });
+      if (sessionId && runId) {
+        await deps.db.query(
+          `insert into run_events(tenant_id, run_id, session_id, type, data)
+           values ($1, $2, $3, 'interaction.requested', $4::jsonb)`,
+          [
+            scope.tenantId,
+            runId,
+            sessionId,
+            JSON.stringify({ interactionId: row.id, kind: row.kind, prompt: row.prompt ?? null }),
+          ],
+        );
+      }
+      await audit(deps.db, auth, "interaction.create", "interaction", String(row.id), {
+        kind: row.kind,
+        sessionId,
+      });
+      reply.code(201);
+      return { interaction: serializeInteraction(row) };
+    } catch (error) {
+      return interactionApiError(error);
+    }
+  });
+
+  app.get("/v1/interactions/pending", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const principalId = interactionResponder(
+      auth,
+      typeof query.principalId === "string" ? query.principalId : undefined,
+    );
+    const sessionId = typeof query.sessionId === "string" && query.sessionId ? query.sessionId : null;
+    const rows = await listPendingInteractions(deps.db, {
+      tenantId: scope.tenantId,
+      principalId,
+      sessionId,
+    });
+    return { interactions: rows.map(serializeInteraction) };
+  });
+
+  app.get("/v1/interactions/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const row = await loadInteractionForResponder(deps.db, {
+        tenantId: scope.tenantId,
+        interactionId: id,
+        principalId: auth.principalId,
+        markDelivered: true,
+      });
+      return { interaction: serializeInteraction(row) };
+    } catch (error) {
+      // Creators and admins may also inspect their own requests.
+      if (error instanceof InteractionError && error.code === "NOT_FOUND") {
+        const row = await deps.db.one<Record<string, unknown>>(
+          `select * from interaction_requests where id = $1 and tenant_id = $2`,
+          [id, scope.tenantId],
+        );
+        if (row && (row.created_by_principal_id === auth.principalId || auth.role === "admin")) {
+          return { interaction: serializeInteraction(row) };
+        }
+      }
+      return interactionApiError(error);
+    }
+  });
+
+  app.post("/v1/interactions/:id/respond", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { revision?: unknown; response?: unknown };
+    if (typeof body.revision !== "number" || !Number.isInteger(body.revision)) {
+      throw new ApiHttpError(400, "INVALID_INTERACTION", "revision (integer) is required", {
+        fieldPath: "revision",
+        retryable: false,
+      });
+    }
+    if (!body.response || typeof body.response !== "object" || Array.isArray(body.response)) {
+      throw new ApiHttpError(400, "INVALID_INTERACTION", "response must be an object", {
+        fieldPath: "response",
+        retryable: false,
+      });
+    }
+    try {
+      const row = await respondToInteraction(deps.db, {
+        tenantId: scope.tenantId,
+        interactionId: id,
+        principalId: auth.principalId,
+        revision: body.revision,
+        response: body.response as Record<string, unknown>,
+      });
+      return { receipt: interactionReceipt(row) };
+    } catch (error) {
+      return interactionApiError(error);
+    }
+  });
+
+  app.post("/v1/interactions/:id/cancel", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { revision?: unknown };
+    const row = await deps.db.one<Record<string, unknown>>(
+      `select * from interaction_requests where id = $1 and tenant_id = $2`,
+      [id, scope.tenantId],
+    );
+    if (!row) {
+      throw new ApiHttpError(404, "NOT_FOUND", "interaction not found", { retryable: false });
+    }
+    if (
+      row.principal_id !== auth.principalId &&
+      row.created_by_principal_id !== auth.principalId &&
+      auth.role !== "admin"
+    ) {
+      throw new ApiHttpError(404, "NOT_FOUND", "interaction not found", { retryable: false });
+    }
+    try {
+      const cancelled = await cancelInteraction(deps.db, {
+        tenantId: scope.tenantId,
+        interactionId: id,
+        revision: typeof body.revision === "number" ? body.revision : undefined,
+      });
+      return { receipt: interactionReceipt(cancelled) };
+    } catch (error) {
+      return interactionApiError(error);
+    }
+  });
+
+  app.post("/v1/interactions/expire", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    const body = (request.body ?? {}) as { sessionId?: unknown };
+    const sessionId = typeof body.sessionId === "string" && body.sessionId ? body.sessionId : null;
+    const expired = await expireOverdueInteractions(deps.db, scope.tenantId, sessionId);
+    return { expired };
+  });
+
 
   app.post("/v1/agents/:id/activate", async (request, reply) => {
     const auth = request.auth!;

@@ -44,6 +44,7 @@ import {
 import type { ServerTracer } from "./telemetry.js";
 import { recordUsageCosts, workspaceSpendUsd, type UsageCostRecordInput } from "./usage.js";
 import { invokeFrontendToolViaDb } from "./frontend-tools.js";
+import { requestInteractionViaDb } from "./interactions.js";
 import { redactSecrets } from "./security.js";
 import { PgToolEffectStore } from "./tool-effects.js";
 import { resolveStoredSecret } from "./secrets.js";
@@ -247,6 +248,7 @@ async function toolFromRow(db: Database, tenantId: string, row: ToolRow): Promis
     retry?: { maxAttempts?: number; backoffMs?: number };
     costPerCallUsd?: number;
     frontend?: boolean;
+    interaction?: boolean;
     idempotencyHeader?: string;
     allowedHosts?: string[];
     mcp?: ToolConfig["mcp"];
@@ -285,6 +287,7 @@ async function toolFromRow(db: Database, tenantId: string, row: ToolRow): Promis
     ...(extra.retry ? { retry: extra.retry } : {}),
     ...(extra.costPerCallUsd !== undefined ? { costPerCallUsd: extra.costPerCallUsd } : {}),
     ...(extra.frontend ? { frontend: true } : {}),
+    ...(extra.interaction ? { interaction: true } : {}),
     ...(extra.outputSchema ? { outputSchema: extra.outputSchema } : {}),
     ...(extra.connectionId ?? row.http_connection_id
       ? { connectionId: extra.connectionId ?? row.http_connection_id ?? undefined }
@@ -794,6 +797,17 @@ export class LocalRunExecutor implements RunExecutor {
       });
   }
 
+  private interactionRequester(run: RunRow) {
+    return async (input: { toolName: string; args: Record<string, unknown>; runId: string; callId: string }) =>
+      requestInteractionViaDb(this.options.db, {
+        tenantId: run.tenant_id,
+        principalId: run.principal_id,
+        sessionId: run.session_id ?? null,
+        runId: input.runId,
+        args: input.args,
+      });
+  }
+
   private usageRecordsFor(input: {
     run: RunRow;
     outcome: RunOutcome;
@@ -1117,6 +1131,7 @@ export class LocalRunExecutor implements RunExecutor {
             systemHealth,
             onExternalCost: (record) => externalCosts.push(record),
             invokeFrontendTool: this.frontendToolInvoker(run),
+            requestInteraction: this.interactionRequester(run),
             ...(this.options.webSearch
               ? { webSearch: this.options.webSearch, tenantId: run.tenant_id }
               : {}),
@@ -1282,6 +1297,7 @@ export class LocalRunExecutor implements RunExecutor {
           systemHealth,
             onExternalCost: (record) => externalCosts.push(record),
             invokeFrontendTool: this.frontendToolInvoker(run),
+            requestInteraction: this.interactionRequester(run),
           ...(this.options.webSearch
             ? { webSearch: this.options.webSearch, tenantId: run.tenant_id }
             : {}),
@@ -1526,6 +1542,7 @@ export class LocalRunExecutor implements RunExecutor {
           ...(resumeKnowledge.citationMode ? { citationMode: resumeKnowledge.citationMode } : {}),
           onExternalCost: (record) => resumeExternalCosts.push(record),
           invokeFrontendTool: this.frontendToolInvoker(run),
+          requestInteraction: this.interactionRequester(run),
           ...(this.options.webSearch
             ? { webSearch: this.options.webSearch, tenantId: run.tenant_id }
             : {}),
