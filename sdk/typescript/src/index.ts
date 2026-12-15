@@ -432,6 +432,33 @@ export class AgentServerClient {
     return this.request<CapabilityDiscovery>("GET", "/v1/capabilities");
   }
 
+  getReadiness(scope: ScopeOptions = {}) {
+    return this.request<{
+      ready: boolean;
+      scope: {
+        tenantId: string;
+        projectId: string;
+        projectName: string;
+        environmentId: string;
+        environmentName: string;
+        isDefaultProject: boolean;
+        isDefaultEnvironment: boolean;
+        isProduction: boolean;
+        access: "member" | "operator-grant";
+      };
+      identity: { tenantId: string; principalId: string; role: "admin" | "user"; canManage: boolean };
+      execution: {
+        mode: string;
+        enabledModes: string[];
+        engineConfigured: boolean;
+        queueConfigured: boolean;
+      };
+      counts: { agents: number; deployedAgents: number; tools: number; sessions: number };
+      setup: { complete: boolean; items: Array<{ id: string; label: string; done: boolean }> };
+      capabilities: { resourceKinds: string[] };
+    }>("GET", "/v1/readiness", undefined, { headers: this.scopeHeaders(scope) });
+  }
+
   listProjects(options: { limit?: number; cursor?: string; workspaceTenantId?: string } = {}) {
     const query = new URLSearchParams();
     if (options.limit) query.set("limit", String(options.limit));

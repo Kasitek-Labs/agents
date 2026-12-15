@@ -1184,6 +1184,16 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (typeof contentType === "string") headers["content-type"] = contentType;
     const accept = request.headers.accept;
     if (typeof accept === "string") headers.accept = accept;
+    for (const name of [
+      "x-project-id",
+      "x-environment-id",
+      "x-workspace-tenant-id",
+      "if-match",
+      "idempotency-key",
+    ]) {
+      const value = request.headers[name];
+      if (typeof value === "string" && value) headers[name] = value;
+    }
     const injected = await app.inject({
       method: request.method as "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS",
       url: target,
@@ -1400,6 +1410,107 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       defaultScope: {
         projectId: defaultScope.projectId,
         environmentId: defaultScope.environmentId,
+      },
+    };
+  });
+
+  app.get("/v1/readiness", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "projects:read", requestedScope(request));
+    const legacyDefault = legacyDefaultAllowed(scope);
+    const scopeParams = [scope.tenantId, scope.projectId, scope.environmentId, legacyDefault];
+    const agentCounts = await deps.db.one<{ agents: number; deployed: number }>(
+      `select count(*)::int as agents,
+              count(distinct d.agent_id)::int as deployed
+       from agents a
+       left join deployments d on d.agent_id = a.id and d.tenant_id = a.tenant_id
+         and d.project_id = a.project_id and d.environment_id = a.environment_id
+       where ${scopeFilterSql(scope, "a", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}`,
+      scopeParams,
+    );
+    const toolCount = await deps.db.one<{ count: number }>(
+      `select count(*)::int as count from tools t
+       where ${scopeFilterSql(scope, "t", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}`,
+      scopeParams,
+    );
+    const sessionCount = await deps.db.one<{ count: number }>(
+      `select count(*)::int as count from sessions s
+       where ${scopeFilterSql(scope, "s", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}`,
+      scopeParams,
+    );
+    const deterministicModel = deps.config.model.mode === "deterministic";
+    let providerConfigured = deterministicModel;
+    if (!providerConfigured) {
+      try {
+        const credential = await getProviderCredential(deps.db, scope.tenantId, secretsKeyFor(deps.config));
+        providerConfigured = Boolean(credential);
+      } catch {
+        providerConfigured = false;
+      }
+    }
+    const agents = agentCounts?.agents ?? 0;
+    const deployed = agentCounts?.deployed ?? 0;
+    const setupItems = [
+      { id: "workspace", label: "Workspace bootstrap identity", done: true },
+      { id: "scope", label: "Project and environment selected", done: true },
+      {
+        id: "model",
+        label: deterministicModel ? "Deterministic model enabled" : "Model provider configured",
+        done: providerConfigured,
+      },
+      { id: "agent", label: "Create a first agent", done: agents > 0 },
+      { id: "deployment", label: "Deploy an agent", done: deployed > 0 },
+    ];
+    const canManage = auth.role === "admin";
+    return {
+      ready: true,
+      scope: {
+        tenantId: scope.tenantId,
+        projectId: scope.projectId,
+        projectName: scope.projectName,
+        environmentId: scope.environmentId,
+        environmentName: scope.environmentName,
+        isDefaultProject: scope.isDefaultProject,
+        isDefaultEnvironment: scope.isDefaultEnvironment,
+        isProduction: scope.isProduction,
+        access: scope.via,
+      },
+      identity: {
+        tenantId: auth.tenantId,
+        principalId: auth.principalId,
+        role: auth.role,
+        canManage,
+      },
+      execution: {
+        mode: deps.config.executionMode,
+        enabledModes: [deps.config.executionMode],
+        engineConfigured: Boolean(deps.config.engine || deps.config.engines),
+        queueConfigured: deps.config.executionMode === "queue",
+      },
+      counts: {
+        agents,
+        deployedAgents: deployed,
+        tools: toolCount?.count ?? 0,
+        sessions: sessionCount?.count ?? 0,
+      },
+      setup: {
+        complete: setupItems.every((item) => item.done),
+        items: setupItems,
+      },
+      capabilities: {
+        resourceKinds: [
+          "project",
+          "environment",
+          "agent",
+          "deployment",
+          "tool",
+          "knowledge_base",
+          "mcp_connection",
+          "session",
+          "run",
+          "operator_grant",
+          "template_reference",
+        ],
       },
     };
   });

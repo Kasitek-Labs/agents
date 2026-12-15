@@ -795,6 +795,11 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/template-references/{id}/revoke",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/readiness",
+    "description": null
   }
 ] as const;
 
