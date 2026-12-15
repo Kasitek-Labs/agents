@@ -29,6 +29,7 @@ import {
   validatePortableDefinition,
 } from "../../../packages/core/src/agent-definition.js";
 import { preflightAgentDefinition } from "../../../packages/core/src/preflight.js";
+import { listUsageCosts } from "../../../packages/core/src/usage.js";
 import {
   CredentialRotationError,
   getUnifiedConnection,
@@ -4776,6 +4777,20 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     return null;
   }
+
+
+  app.get("/v1/usage-costs", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const records = await listUsageCosts(deps.db, {
+      tenantId: scope.tenantId,
+      runId: typeof query.runId === "string" ? query.runId : null,
+      agentId: typeof query.agentId === "string" ? query.agentId : null,
+      limit: typeof query.limit === "string" ? Number(query.limit) : undefined,
+    });
+    return { records };
+  });
 
   app.post("/v1/agents/:id/deploy", async (request, reply) => {
     const auth = request.auth!;

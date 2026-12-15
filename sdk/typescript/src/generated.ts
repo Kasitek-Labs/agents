@@ -1005,6 +1005,11 @@ export const openapiOperations = [
     "method": "PUT",
     "path": "/v1/release-policies",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/usage-costs",
+    "description": null
   }
 ] as const;
 

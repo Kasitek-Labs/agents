@@ -569,6 +569,7 @@ describe("AGT-04 UI and SDK parity release check", () => {
         "/v1/agent-drafts/{id}/archive",
         "/v1/agent-drafts/{id}/test-runs",
         "/v1/agent-drafts/{id}/publish",
+        "/v1/usage-costs",
         "/v1/release-evidence",
         "/v1/release-evidence/{id}",
         "/v1/release-policies",

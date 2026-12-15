@@ -78,10 +78,13 @@ export function createDefaultModelFactory(
   resolveProvider?: (tenantId: string) => Promise<ModelProviderOverride | undefined>,
 ): ModelFactory {
   if (config.model.mode === "deterministic") return createDeterministicModelFactory();
-  return async (_agentConfig, tenantId) => {
+  return async (agentConfig, tenantId) => {
     const provider = resolveProvider ? await resolveProvider(tenantId) : undefined;
     const apiKey = provider?.apiKey ?? config.model.apiKey;
     const baseUrl = provider?.baseUrl ?? config.model.baseUrl;
+    const agentFallbacks = (agentConfig.model.fallbacks ?? []).map((entry) =>
+      typeof entry === "string" ? entry : entry.model,
+    );
     return createResilientModelProvider(
       createOpenAICompatibleFetchAdapter({
         apiKey,
@@ -91,6 +94,7 @@ export function createDefaultModelFactory(
         timeoutMs: config.model.timeoutMs,
         maxRetries: config.model.maxRetries,
         ...(config.model.fallbackModel ? { fallbackModel: config.model.fallbackModel } : {}),
+        ...(agentFallbacks.length ? { fallbackModels: agentFallbacks } : {}),
         circuitFailureThreshold: config.model.circuitFailureThreshold,
         circuitCooldownMs: config.model.circuitCooldownMs,
       },
@@ -115,7 +119,11 @@ function defaultToolRisk(tool: ToolConfig): ToolDefinition["risk"] {
   return "write";
 }
 
-function toolDefinition(tool: ToolConfig, effectStore?: ToolEffectStore): ToolDefinition {
+function toolDefinition(
+  tool: ToolConfig,
+  effectStore?: ToolEffectStore,
+  onExternalCost?: (record: { toolName: string; costUsd: number }) => void,
+): ToolDefinition {
   const source =
     tool.source ??
     (tool.kind === "mcp" ? "mcp" : tool.kind === "http" ? "http" : "custom");
@@ -136,7 +144,11 @@ function toolDefinition(tool: ToolConfig, effectStore?: ToolEffectStore): ToolDe
     ...(tool.requiresApproval !== undefined ? { requiresApproval: tool.requiresApproval } : {}),
     ...(tool.timeoutMs !== undefined ? { timeoutMs: tool.timeoutMs } : {}),
     async execute(args, ctx): Promise<JsonValue> {
-      if (!effectStore) return invokeTool(tool, args, ctx);
+      if (!effectStore) {
+        const output = await invokeTool(tool, args, ctx);
+        if (tool.costPerCallUsd) onExternalCost?.({ toolName: tool.name, costUsd: tool.costPerCallUsd });
+        return output;
+      }
       const key = ctx.idempotencyKey ?? `${ctx.runId}:${ctx.callId}`;
       const claim = await effectStore.begin(tool.name, key, args as JsonValue);
       if (claim.state === "completed") return claim.output;
@@ -147,6 +159,7 @@ function toolDefinition(tool: ToolConfig, effectStore?: ToolEffectStore): ToolDe
       try {
         const output = await invokeTool(tool, args, ctx);
         await effectStore.complete(tool.name, key, output);
+        if (tool.costPerCallUsd) onExternalCost?.({ toolName: tool.name, costUsd: tool.costPerCallUsd });
         return output;
       } catch (error) {
         await effectStore.fail(tool.name, key, error instanceof Error ? error.message : String(error));
@@ -236,6 +249,7 @@ export interface SystemHealthPort {
 }
 
 export interface AgentKnowledgeOptions {
+  onExternalCost?: (record: { toolName: string; costUsd: number }) => void;
   knowledge?: KnowledgePort;
   retrieval?: RetrievalConfig;
   citationMode?: CitationMode;
@@ -257,8 +271,8 @@ export function buildAgentDefinition(
   catalog: readonly ToolConfig[] = [],
   runtimeContext?: ContextPolicy,
 ): AgentDefinition {
-  const definitions: ToolDefinition[] = tools.map((tool) => toolDefinition(tool, effectStore));
-  const catalogDefinitions: ToolDefinition[] = catalog.map((tool) => toolDefinition(tool, effectStore));
+  const definitions: ToolDefinition[] = tools.map((tool) => toolDefinition(tool, effectStore, knowledgeOptions?.onExternalCost));
+  const catalogDefinitions: ToolDefinition[] = catalog.map((tool) => toolDefinition(tool, effectStore, knowledgeOptions?.onExternalCost));
   if (
     knowledgeOptions?.knowledge &&
     !definitions.some((definition) => definition.name === "search_knowledge")

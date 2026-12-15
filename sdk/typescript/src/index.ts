@@ -337,6 +337,24 @@ export interface ReleasePolicy {
   updatedAt: string | null;
 }
 
+export interface UsageCostRecord {
+  id: string;
+  tenantId: string;
+  runId: string | null;
+  agentId: string | null;
+  deploymentId: string | null;
+  sourcePackageRef: string | null;
+  kind: "model" | "execution" | "external";
+  model: string | null;
+  provider: string | null;
+  channel: string | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  costUsd: number;
+  durationMs: number | null;
+  createdAt: string;
+}
+
 export interface ConnectionSummary {
   id: string;
   kind: "provider" | "web-search" | "secret-ref" | "mcp" | "http";
@@ -1380,6 +1398,22 @@ export class AgentServerClient {
   createAgent(name: string, config: Record<string, unknown>, scope: ScopeOptions = {}) {
     return this.request<Agent>("POST", "/v1/agents", { name, config }, { headers: this.scopeHeaders(scope) });
   }
+  listUsageCosts(options: ScopeOptions & { runId?: string; agentId?: string; limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.runId) query.set("runId", options.runId);
+    if (options.agentId) query.set("agentId", options.agentId);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ records: UsageCostRecord[] }>(
+      "GET",
+      `/v1/usage-costs${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
   preflightAgentDefinition(definition: PortableAgentDefinition, scope: ScopeOptions = {}) {
     return this.request<{ plan: PreflightPlan }>("POST", "/v1/agent-definitions/preflight", { definition }, {
       headers: this.scopeHeaders(scope),

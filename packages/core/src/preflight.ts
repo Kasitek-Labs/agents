@@ -4,6 +4,7 @@ import type { ServerConfig } from "./config.js";
 import { canonicalManifestJson } from "./applications.js";
 import { derivedPermissions, portableDefinitionDigest, type PortableAgentDefinition } from "./agent-definition.js";
 import { grantsSatisfy } from "./access.js";
+import { workspaceSpendUsd } from "./usage.js";
 
 /**
  * Side-effect-free dependency preflight (AGT-21). Resolves every reference
@@ -103,6 +104,45 @@ export async function preflightAgentDefinition(
     bindings.providerConfigured = Boolean(row) || Boolean(config.model.apiKey);
     if (!bindings.providerConfigured) {
       block("/config/model/model", "PROVIDER_NOT_CONFIGURED", `no provider credential is configured for model "${modelName}"`, "Configure a model provider connection in Settings, or use the deterministic model.");
+    }
+  }
+
+  // Model routing (AGT-58): bounded fallbacks, capability compatibility,
+  // data-location policy and workspace budget — all read-only checks.
+  const modelCfg = (cfg.model ?? {}) as Record<string, unknown>;
+  const hasToolRequirements =
+    (cfg.tools?.length ?? 0) > 0 || (cfg.toolRefs?.length ?? 0) > 0 || (cfg.delegates?.length ?? 0) > 0;
+  if (modelCfg.fallbacks !== undefined || modelCfg.structuredOutput !== undefined || modelCfg.toolSupport !== undefined || modelCfg.dataLocation !== undefined) {
+    capabilities.add("model-routing");
+  }
+  if (modelCfg.fallbacks !== undefined) {
+    const fallbacks = modelCfg.fallbacks;
+    if (
+      !Array.isArray(fallbacks) ||
+      fallbacks.length > 3 ||
+      fallbacks.some((entry) => !entry || typeof entry !== "object" || typeof (entry as { model?: unknown }).model !== "string" || !(entry as { model: string }).model.trim())
+    ) {
+      block("/config/model/fallbacks", "FALLBACK_BOUNDS", "fallbacks must be at most 3 entries of { model }", "Keep at most three bounded fallback models.");
+    }
+  }
+  if (modelCfg.structuredOutput === true && modelName === "deterministic") {
+    block("/config/model/structuredOutput", "INCOMPATIBLE_MODEL", "the deterministic model does not support structured output", "Use a structured-output-capable model or drop the structured output requirement.");
+  }
+  if (modelCfg.toolSupport === false && hasToolRequirements) {
+    block("/config/model/toolSupport", "INCOMPATIBLE_MODEL", "definition requires tools but the model routing declares no tool support", "Use a tool-capable model or remove the tool requirements.");
+  }
+  if (modelCfg.toolSupport === true && modelName === "deterministic" && hasToolRequirements) {
+    block("/config/model/toolSupport", "INCOMPATIBLE_MODEL", "the deterministic model does not execute tool calls", "Use a tool-capable model for definitions that require tools.");
+  }
+  if (typeof modelCfg.dataLocation === "string" && config.model.allowedDataLocations?.length) {
+    if (!config.model.allowedDataLocations.includes(modelCfg.dataLocation)) {
+      block("/config/model/dataLocation", "DATA_LOCATION_DENIED", `data location "${modelCfg.dataLocation}" is not permitted in this workspace`, "Route to an approved data location or remove the location constraint.");
+    }
+  }
+  if (config.model.workspaceBudgetUsd !== undefined) {
+    const spend = await workspaceSpendUsd(db, scope.tenantId, 30);
+    if (spend >= config.model.workspaceBudgetUsd) {
+      block("/config/model", "BUDGET_EXHAUSTED", `workspace spend $${spend.toFixed(2)} has reached the $${config.model.workspaceBudgetUsd} budget`, "Raise the workspace budget or wait for the spend window to roll over.");
     }
   }
 
