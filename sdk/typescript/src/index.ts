@@ -216,6 +216,16 @@ export interface McpTool {
   [key: string]: unknown;
 }
 
+export interface PortableAgentDefinition {
+  schemaVersion: "1.0";
+  kind: "AgentDefinition";
+  name: string;
+  title?: string;
+  declaredPermissions: string[];
+  sourcePackageRef?: string;
+  config: Record<string, unknown>;
+}
+
 export interface AgentDraft {
   id: string;
   tenantId: string;
@@ -1277,6 +1287,22 @@ export class AgentServerClient {
   createAgent(name: string, config: Record<string, unknown>, scope: ScopeOptions = {}) {
     return this.request<Agent>("POST", "/v1/agents", { name, config }, { headers: this.scopeHeaders(scope) });
   }
+  parseAgentDefinition(input: { text: string; format?: "json" | "yaml" }) {
+    return this.request<{ definition: PortableAgentDefinition; digest: string }>(
+      "POST",
+      "/v1/agent-definitions/parse",
+      input,
+    );
+  }
+
+  serializeAgentDefinition(input: { definition: PortableAgentDefinition; format?: "json" | "yaml" }) {
+    return this.request<{ text: string; digest: string; definition: PortableAgentDefinition }>(
+      "POST",
+      "/v1/agent-definitions/serialize",
+      input,
+    );
+  }
+
   createAgentDraft(
     input: {
       agentId: string;

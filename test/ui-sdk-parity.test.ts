@@ -561,6 +561,8 @@ describe("AGT-04 UI and SDK parity release check", () => {
         "/v1/applications/validate",
         "/v1/applications/{id}",
         "/v1/applications/{id}/disable",
+        "/v1/agent-definitions/parse",
+        "/v1/agent-definitions/serialize",
         "/v1/agent-drafts",
         "/v1/agent-drafts/{id}",
         "/v1/agent-drafts/{id}/archive",

@@ -930,6 +930,16 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/agent-drafts/{id}/archive",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agent-definitions/parse",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agent-definitions/serialize",
+    "description": null
   }
 ] as const;
 

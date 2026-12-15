@@ -10066,6 +10066,136 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agent-definitions/parse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Parse and validate a portable agent definition from JSON or safe YAML text */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        text: string;
+                        /** @enum {string} */
+                        format?: "json" | "yaml";
+                    };
+                };
+            };
+            responses: {
+                /** @description Parsed definition */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            definition: components["schemas"]["PortableAgentDefinition"];
+                            digest: string;
+                        };
+                    };
+                };
+                /** @description invalid or unsafe definition */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/agent-definitions/serialize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Serialize a validated portable agent definition deterministically */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        definition: components["schemas"]["PortableAgentDefinition"];
+                        /** @enum {string} */
+                        format?: "json" | "yaml";
+                    };
+                };
+            };
+            responses: {
+                /** @description Serialized definition */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            text: string;
+                            digest: string;
+                        };
+                    };
+                };
+                /** @description invalid definition */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -10655,6 +10785,19 @@ export interface components {
             createdAt?: string;
             /** Format: date-time */
             updatedAt?: string;
+        };
+        PortableAgentDefinition: {
+            /** @enum {string} */
+            schemaVersion: "1.0";
+            /** @enum {string} */
+            kind: "AgentDefinition";
+            name: string;
+            title?: string;
+            declaredPermissions: string[];
+            sourcePackageRef?: string;
+            config: {
+                [key: string]: unknown;
+            };
         };
     };
     responses: never;

@@ -17,6 +17,12 @@ import {
 } from "../../../packages/core/src/access.js";
 import { validateApplicationManifest } from "../../../packages/core/src/applications.js";
 import {
+  PortableDefinitionError,
+  parsePortableDefinition,
+  portableDefinitionDigest,
+  serializePortableDefinition,
+} from "../../../packages/core/src/agent-definition.js";
+import {
   CredentialRotationError,
   getUnifiedConnection,
   listConnectionRotations,
@@ -3237,6 +3243,52 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       builtinTools: ["web_search", "web_fetch"],
     },
   };
+
+  // ---------------------------------------------------------------------------
+  // Portable agent definitions (AGT-20): pure parse/serialize, no DB writes.
+  // ---------------------------------------------------------------------------
+
+  app.post("/v1/agent-definitions/parse", async (request) => {
+    const auth = request.auth!;
+    await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as { text?: unknown; format?: unknown };
+    const format = body.format === "yaml" ? "yaml" : "json";
+    if (typeof body.text !== "string" || !body.text.trim()) {
+      throw new ApiHttpError(400, "INVALID_DEFINITION", "text is required", { fieldPath: "text", retryable: false });
+    }
+    try {
+      const definition = parsePortableDefinition(body.text, format);
+      return { definition, digest: portableDefinitionDigest(definition) };
+    } catch (error) {
+      if (error instanceof PortableDefinitionError) {
+        throw new ApiHttpError(400, error.code, error.message, {
+          retryable: false,
+          details: { issues: error.issues },
+        });
+      }
+      throw error;
+    }
+  });
+
+  app.post("/v1/agent-definitions/serialize", async (request) => {
+    const auth = request.auth!;
+    await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as { definition?: unknown; format?: unknown };
+    const format = body.format === "yaml" ? "yaml" : "json";
+    try {
+      const text = serializePortableDefinition(body.definition as never, format);
+      const definition = parsePortableDefinition(text, format);
+      return { text, digest: portableDefinitionDigest(definition), definition };
+    } catch (error) {
+      if (error instanceof PortableDefinitionError) {
+        throw new ApiHttpError(400, error.code, error.message, {
+          retryable: false,
+          details: { issues: error.issues },
+        });
+      }
+      throw error;
+    }
+  });
 
   app.post("/v1/agent-drafts", async (request, reply) => {
     const auth = request.auth!;

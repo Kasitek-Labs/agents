@@ -52,6 +52,8 @@ describe("OpenAPI contract", () => {
       ["/v1/applications", "post"],
       ["/v1/applications/{id}", "get"],
       ["/v1/applications/{id}/disable", "post"],
+      ["/v1/agent-definitions/parse", "post"],
+      ["/v1/agent-definitions/serialize", "post"],
       ["/v1/agent-drafts", "get"],
       ["/v1/agent-drafts", "post"],
       ["/v1/agent-drafts/{id}", "get"],
