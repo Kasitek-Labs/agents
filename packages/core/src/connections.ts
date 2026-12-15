@@ -374,7 +374,7 @@ export async function getUnifiedConnection(
   if (!parsed) return undefined;
   const secret = secretsKeyFor(config);
   let summary: ConnectionSummary | undefined;
-  let detail: Record<string, unknown> = {};
+  let detail: Record<string, unknown>;
 
   if (parsed.kind === "provider") {
     summary = await providerSummary(db, tenantId, secret);
