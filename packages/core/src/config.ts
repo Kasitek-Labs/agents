@@ -93,6 +93,8 @@ export interface ServerConfig {
     maxRetries?: number;
     fallbackModel?: string;
     circuitFailureThreshold?: number;
+    allowedDataLocations?: string[];
+    workspaceBudgetUsd?: number;
     circuitCooldownMs?: number;
   };
   workerId: string;
@@ -108,6 +110,8 @@ export interface ServerConfig {
   ui?: UiConfig;
   registrationMode: "setup" | "invite" | "open" | "closed";
   secretsKey?: string;
+  /** Optional memory subsystem (capability discovery only; absent = disabled). */
+  memory?: { enabled?: boolean };
   knowledge?: KnowledgeConfig;
   mcp?: McpConfig;
   publicBaseUrl?: string;
@@ -143,6 +147,8 @@ const envSchema = z.object({
   MODEL_TIMEOUT_MS: z.coerce.number().int().positive().default(60_000),
   MODEL_MAX_RETRIES: z.coerce.number().int().nonnegative().default(1),
   MODEL_FALLBACK: z.string().min(1).optional(),
+  ALLOWED_DATA_LOCATIONS: z.string().optional(),
+  WORKSPACE_BUDGET_USD: z.coerce.number().positive().optional(),
   MODEL_CIRCUIT_FAILURES: z.coerce.number().int().positive().default(5),
   MODEL_CIRCUIT_COOLDOWN_MS: z.coerce.number().int().positive().default(30_000),
   KASIAI_MODEL: z.string().min(1).optional(),
@@ -328,6 +334,10 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
       timeoutMs: parsed.MODEL_TIMEOUT_MS,
       maxRetries: parsed.MODEL_MAX_RETRIES,
       ...(parsed.MODEL_FALLBACK ? { fallbackModel: parsed.MODEL_FALLBACK } : {}),
+      ...(parsed.ALLOWED_DATA_LOCATIONS
+        ? { allowedDataLocations: parsed.ALLOWED_DATA_LOCATIONS.split(",").map((v) => v.trim()).filter(Boolean) }
+        : {}),
+      ...(parsed.WORKSPACE_BUDGET_USD !== undefined ? { workspaceBudgetUsd: parsed.WORKSPACE_BUDGET_USD } : {}),
       circuitFailureThreshold: parsed.MODEL_CIRCUIT_FAILURES,
       circuitCooldownMs: parsed.MODEL_CIRCUIT_COOLDOWN_MS,
     },

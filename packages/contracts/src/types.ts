@@ -6,6 +6,7 @@ import type {
   JsonObject,
   JsonSchema,
   ModelCapabilities,
+  ModelFallback,
   RetrievalConfig,
   RunIdentity,
   ToolDefinition,
@@ -36,6 +37,8 @@ export interface ToolConfig {
   requiredGrants?: readonly string[];
   requiresApproval?: boolean | ((args: JsonObject, identity: RunIdentity) => boolean);
   timeoutMs?: number;
+  /** Declared external cost per execution, recorded as usage (AGT-58). */
+  costPerCallUsd?: number;
   secretRef?: string;
   authToken?: string;
   signingSecretRef?: string;
@@ -71,6 +74,14 @@ export interface AgentVersionConfig {
     provider?: string;
     maxOutputTokens?: number;
     temperature?: number;
+    /** Ordered fallback models tried once each after the primary fails (AGT-58). */
+    fallbacks?: readonly ModelFallback[];
+    /** Require structured-output support from the served model. */
+    structuredOutput?: boolean;
+    /** Require tool-calling support from the served model. */
+    toolSupport?: boolean;
+    /** Data-residency constraint for the served model (e.g. "eu"). */
+    dataLocation?: string;
     /** Resolved model context window. Persisted when the model is selected. */
     contextWindow?: number;
     /** Resolved model capability metadata. */

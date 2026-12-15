@@ -1,0 +1,353 @@
+import { createHash } from "node:crypto";
+import type { Database } from "../../db/src/db.js";
+import type { ServerConfig } from "./config.js";
+import { canonicalManifestJson } from "./applications.js";
+import { derivedPermissions, portableDefinitionDigest, type PortableAgentDefinition } from "./agent-definition.js";
+import { grantsSatisfy } from "./access.js";
+import { workspaceSpendUsd } from "./usage.js";
+import { documentAclAllows, isDocumentExpired } from "./knowledge/access.js";
+
+/**
+ * Side-effect-free dependency preflight (AGT-21). Resolves every reference
+ * in a portable definition against one destination workspace using only
+ * existence/status reads — no resource creation and no secret resolution —
+ * and returns a destination-specific plan digest with field-precise
+ * blockers and authorized remediations.
+ */
+export interface PreflightBlocker {
+  path: string;
+  code: string;
+  message: string;
+  remedy: string;
+}
+
+export interface PreflightWarning {
+  path: string;
+  code: string;
+  message: string;
+  remedy: string;
+}
+
+export interface PreflightBindings {
+  tools: Array<{ ref: string; kind: string | null; toolId: string; name: string }>;
+  connections: Array<{ ref: string; kind: "http" | "mcp"; connectionId: string; status: string }>;
+  knowledgeBases: Array<{ id: string; name: string; status: string; accessibleDocuments: number }>;
+  delegates: Array<{ logical: string; agentId: string; name: string }>;
+  providerConfigured: boolean;
+  webSearchEnabled: boolean;
+}
+
+export interface PreflightPlan {
+  digest: string;
+  definitionDigest: string;
+  ready: boolean;
+  blockers: PreflightBlocker[];
+  warnings: PreflightWarning[];
+  requiredCapabilities: string[];
+  bindings: PreflightBindings;
+  expectedRevisions: {
+    tools: Record<string, { toolId: string; version: number }>;
+    httpConnections: Record<string, { status: string; revision: number }>;
+    mcpConnections: Record<string, { status: string }>;
+  };
+  scope: { tenantId: string; projectId: string | null; environmentId: string | null };
+}
+
+export interface PreflightScope {
+  tenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  legacyDefault: boolean;
+}
+
+export async function preflightAgentDefinition(
+  db: Database,
+  config: ServerConfig,
+  input: {
+    definition: PortableAgentDefinition;
+    scope: PreflightScope;
+    principalGrants: readonly string[];
+    principalId?: string;
+  },
+): Promise<PreflightPlan> {
+  const { definition, scope } = input;
+  const cfg = definition.config;
+  const blockers: PreflightBlocker[] = [];
+  const warnings: PreflightWarning[] = [];
+  const capabilities = new Set<string>();
+  const bindings: PreflightBindings = {
+    tools: [],
+    connections: [],
+    knowledgeBases: [],
+    delegates: [],
+    providerConfigured: false,
+    webSearchEnabled: false,
+  };
+  const expectedRevisions: PreflightPlan["expectedRevisions"] = {
+    tools: {},
+    httpConnections: {},
+    mcpConnections: {},
+  };
+  const block = (path: string, code: string, message: string, remedy: string) =>
+    blockers.push({ path, code, message, remedy });
+  const warn = (path: string, code: string, message: string, remedy: string) =>
+    warnings.push({ path, code, message, remedy });
+
+  // Provider: presence only — never decrypt or read the credential value.
+  const modelName = String(cfg.model?.model ?? "");
+  if (modelName === "deterministic") {
+    bindings.providerConfigured = true;
+  } else {
+    capabilities.add("provider");
+    const row = await db.one(
+      `select 1 as ok from provider_credentials where tenant_id = $1`,
+      [scope.tenantId],
+    );
+    bindings.providerConfigured = Boolean(row) || Boolean(config.model.apiKey);
+    if (!bindings.providerConfigured) {
+      block("/config/model/model", "PROVIDER_NOT_CONFIGURED", `no provider credential is configured for model "${modelName}"`, "Configure a model provider connection in Settings, or use the deterministic model.");
+    }
+  }
+
+  // Model routing (AGT-58): bounded fallbacks, capability compatibility,
+  // data-location policy and workspace budget — all read-only checks.
+  const modelCfg = (cfg.model ?? {}) as Record<string, unknown>;
+  const hasToolRequirements =
+    (cfg.tools?.length ?? 0) > 0 || (cfg.toolRefs?.length ?? 0) > 0 || (cfg.delegates?.length ?? 0) > 0;
+  if (modelCfg.fallbacks !== undefined || modelCfg.structuredOutput !== undefined || modelCfg.toolSupport !== undefined || modelCfg.dataLocation !== undefined) {
+    capabilities.add("model-routing");
+  }
+  if (modelCfg.fallbacks !== undefined) {
+    const fallbacks = modelCfg.fallbacks;
+    if (
+      !Array.isArray(fallbacks) ||
+      fallbacks.length > 3 ||
+      fallbacks.some((entry) => !entry || typeof entry !== "object" || typeof (entry as { model?: unknown }).model !== "string" || !(entry as { model: string }).model.trim())
+    ) {
+      block("/config/model/fallbacks", "FALLBACK_BOUNDS", "fallbacks must be at most 3 entries of { model }", "Keep at most three bounded fallback models.");
+    }
+  }
+  if (modelCfg.structuredOutput === true && modelName === "deterministic") {
+    block("/config/model/structuredOutput", "INCOMPATIBLE_MODEL", "the deterministic model does not support structured output", "Use a structured-output-capable model or drop the structured output requirement.");
+  }
+  if (modelCfg.toolSupport === false && hasToolRequirements) {
+    block("/config/model/toolSupport", "INCOMPATIBLE_MODEL", "definition requires tools but the model routing declares no tool support", "Use a tool-capable model or remove the tool requirements.");
+  }
+  if (modelCfg.toolSupport === true && modelName === "deterministic" && hasToolRequirements) {
+    block("/config/model/toolSupport", "INCOMPATIBLE_MODEL", "the deterministic model does not execute tool calls", "Use a tool-capable model for definitions that require tools.");
+  }
+  if (typeof modelCfg.dataLocation === "string" && config.model.allowedDataLocations?.length) {
+    if (!config.model.allowedDataLocations.includes(modelCfg.dataLocation)) {
+      block("/config/model/dataLocation", "DATA_LOCATION_DENIED", `data location "${modelCfg.dataLocation}" is not permitted in this workspace`, "Route to an approved data location or remove the location constraint.");
+    }
+  }
+  if (config.model.workspaceBudgetUsd !== undefined) {
+    const spend = await workspaceSpendUsd(db, scope.tenantId, 30);
+    if (spend >= config.model.workspaceBudgetUsd) {
+      block("/config/model", "BUDGET_EXHAUSTED", `workspace spend $${spend.toFixed(2)} has reached the $${config.model.workspaceBudgetUsd} budget`, "Raise the workspace budget or wait for the spend window to roll over.");
+    }
+  }
+
+  // Web search: settings presence/enabled only.
+  if (cfg.builtinTools?.some((tool) => tool === "web_search" || tool === "web_fetch")) {
+    capabilities.add("web-search");
+    const settings = await db.one<{ enabled: boolean }>(
+      `select enabled from web_search_settings where tenant_id = $1`,
+      [scope.tenantId],
+    );
+    bindings.webSearchEnabled = settings?.enabled === true;
+    if (!bindings.webSearchEnabled) {
+      block("/config/builtinTools", "WEB_SEARCH_DISABLED", "web search tools are requested but web search is not enabled in this workspace", "Enable web search in Settings, or remove the builtin web tools.");
+    }
+  }
+
+  // Tools: inline definitions and logical references resolve by scoped name.
+  const resolveTool = async (logical: string, expectedKind: string | undefined, path: string) => {
+    const params: unknown[] = [scope.tenantId, scope.projectId, scope.environmentId, scope.legacyDefault, logical];
+    const clause = `(t.tenant_id = $1 and ((t.project_id = $2 and t.environment_id = $3) or ($4::boolean and t.project_id is null and t.environment_id is null)) and t.name = $5)`;
+    const row = await db.one<{ id: string; name: string; kind: string }>(
+      `select t.id, t.name, t.kind from tools t where ${clause}`,
+      params,
+    );
+    if (!row) {
+      block(path, "TOOL_NOT_FOUND", `tool "${logical}" was not found in this workspace`, "Create the tool in this environment, fix the logical name, or remove the reference.");
+      return;
+    }
+    if (expectedKind && row.kind !== expectedKind) {
+      block(path, "TOOL_KIND_MISMATCH", `tool "${logical}" is kind "${row.kind}", not "${expectedKind}"`, "Use a tool of the declared kind or update the definition.");
+      return;
+    }
+    const versionRow = await db.one<{ version: number }>(
+      `select coalesce(max(version), 0) as version from tool_versions where tool_id = $1`,
+      [row.id],
+    );
+    const version = Number(versionRow?.version ?? 0);
+    bindings.tools.push({ ref: logical, kind: row.kind, toolId: row.id, name: row.name });
+    expectedRevisions.tools[logical] = { toolId: row.id, version };
+  };
+
+  capabilities.add("tools");
+  for (const [index, tool] of (cfg.tools ?? []).entries()) {
+    const name = String(tool.name ?? "");
+    await resolveTool(name, typeof tool.kind === "string" ? tool.kind : undefined, `/config/tools/${index}/name`);
+    const connectionId =
+      typeof tool.connectionId === "string"
+        ? tool.connectionId
+        : isRecord(tool.mcp) && typeof tool.mcp.connectionId === "string"
+          ? tool.mcp.connectionId
+          : undefined;
+    if (!connectionId) continue;
+    if (tool.kind === "mcp") {
+      const row = await db.one<{ id: string; status: string }>(
+        `select id, status from mcp_connections where id = $1 and tenant_id = $2`,
+        [connectionId, scope.tenantId],
+      );
+      if (!row) {
+        block(`/config/tools/${index}/connectionId`, "CONNECTION_NOT_FOUND", "MCP connection was not found in this workspace", "Create or select the MCP connection in this environment.");
+      } else {
+        bindings.connections.push({ ref: name, kind: "mcp", connectionId: row.id, status: row.status });
+        expectedRevisions.mcpConnections[row.id] = { status: row.status };
+        if (row.status === "disabled") {
+          block(`/config/tools/${index}/connectionId`, "CONNECTION_DISABLED", "MCP connection is disabled", "Re-enable the connection, then rediscover its tools.");
+        } else if (row.status !== "connected") {
+          block(`/config/tools/${index}/connectionId`, "CONNECTION_NOT_CONNECTED", `MCP connection status is "${row.status}"`, "Reconnect and rediscover the MCP connection before deploying.");
+        }
+      }
+    } else {
+      const row = await db.one<{ id: string; status: string; revision: number }>(
+        `select id, status, revision from http_connections where id = $1 and tenant_id = $2`,
+        [connectionId, scope.tenantId],
+      );
+      if (!row) {
+        block(`/config/tools/${index}/connectionId`, "CONNECTION_NOT_FOUND", "HTTP connection was not found in this workspace", "Create the managed HTTP connection in this environment.");
+      } else {
+        bindings.connections.push({ ref: name, kind: "http", connectionId: row.id, status: row.status });
+        expectedRevisions.httpConnections[row.id] = { status: row.status, revision: Number(row.revision) };
+        if (row.status === "disabled") {
+          block(`/config/tools/${index}/connectionId`, "CONNECTION_DISABLED", "HTTP connection is disabled", "Re-enable the connection or remove the tool binding.");
+        } else if (row.status !== "available") {
+          warn(`/config/tools/${index}/connectionId`, "CONNECTION_UNAVAILABLE", `HTTP connection status is "${row.status}"`, "Run a connection test; unavailable connections can recover before deployment.");
+        }
+      }
+    }
+  }
+  for (const [index, ref] of (cfg.toolRefs ?? []).entries()) {
+    await resolveTool(ref, undefined, `/config/toolRefs/${index}`);
+  }
+
+  // Knowledge bases: presence + readiness (no document reads).
+  if (cfg.knowledgeBaseIds?.length) {
+    capabilities.add("knowledge");
+    for (const [index, kbId] of cfg.knowledgeBaseIds.entries()) {
+      const row = await db.one<{ id: string; name: string; status: string }>(
+        `select id, name, status from knowledge_bases kb
+         where kb.id = $1 and kb.tenant_id = $2
+           and ((kb.project_id = $3 and kb.environment_id = $4) or ($5::boolean and kb.project_id is null and kb.environment_id is null))`,
+        [kbId, scope.tenantId, scope.projectId, scope.environmentId, scope.legacyDefault],
+      );
+      if (!row) {
+        block(`/config/knowledgeBaseIds/${index}`, "KNOWLEDGE_BASE_NOT_FOUND", `knowledge base "${kbId}" was not found in this workspace`, "Create the knowledge base in this environment or remove the reference.");
+      } else {
+        // AGT-59: count documents the deploying principal can actually
+        // retrieve (ready, unexpired, ACL-visible). Zero visibility is a
+        // warning, not a blocker: deployment may still be intended.
+        const identity = { principalId: input.principalId ?? "", grants: input.principalGrants };
+        const documents = await db.query<{ acl: Record<string, unknown>; expires_at: Date | null }>(
+          `select acl, expires_at from knowledge_documents
+           where tenant_id = $1 and kb_id = $2 and status = 'ready'`,
+          [scope.tenantId, row.id],
+        );
+        const accessibleDocuments = documents.filter(
+          (doc) => !isDocumentExpired(doc.expires_at) && documentAclAllows(doc.acl as never, identity),
+        ).length;
+        bindings.knowledgeBases.push({ id: row.id, name: row.name, status: row.status, accessibleDocuments });
+        if (row.status !== "ready") {
+          block(`/config/knowledgeBaseIds/${index}`, "KNOWLEDGE_BASE_NOT_READY", `knowledge base is not ready (status "${row.status}")`, "Finish indexing the knowledge base before deploying.");
+        }
+        if (accessibleDocuments === 0) {
+          warn(`/config/knowledgeBaseIds/${index}`, "KNOWLEDGE_NO_ACCESS", `knowledge base "${row.name}" has no documents accessible to the deploying principal`, "Grant the deploying principal access to documents in this knowledge base or remove the reference.");
+        }
+      }
+    }
+  }
+
+  // Delegates/handoffs resolve by logical agent name in scope.
+  const delegateEntries = [...(cfg.delegates ?? []), ...(cfg.handoffs ?? [])];
+  if (delegateEntries.length) capabilities.add("delegation");
+  for (const [collection, entries] of [["delegates", cfg.delegates ?? []], ["handoffs", cfg.handoffs ?? []]] as const) {
+    for (const [index, entry] of entries.entries()) {
+      const logical = String((entry as { agentId?: unknown }).agentId ?? "");
+      const agentRow = await db.one<{ id: string; name: string }>(
+        `select id, name from agents a
+         where a.tenant_id = $1 and a.name = $2
+           and ((a.project_id = $3 and a.environment_id = $4) or ($5::boolean and a.project_id is null and a.environment_id is null))
+         order by a.created_at asc limit 1`,
+        [scope.tenantId, logical, scope.projectId, scope.environmentId, scope.legacyDefault],
+      );
+      if (!agentRow) {
+        block(`/config/${collection}/${index}/agentId`, "DELEGATE_NOT_FOUND", `agent "${logical}" was not found in this workspace`, "Create the delegate agent in this environment or fix the logical name.");
+      } else {
+        bindings.delegates.push({ logical, agentId: agentRow.id, name: agentRow.name });
+      }
+      const recoveryMode = (entry as { recoveryMode?: unknown }).recoveryMode;
+      if (recoveryMode !== undefined) {
+        capabilities.add("recovery");
+        block(
+          `/config/${collection}/${index}/recoveryMode`,
+          "RECOVERY_MODE_UNAVAILABLE",
+          `recovery mode ${JSON.stringify(recoveryMode)} is not available in this workspace`,
+          "Remove the recovery requirement or use parent-routed delegation.",
+        );
+      }
+    }
+  }
+
+  // Permissions: the caller must hold every derived permission.
+  for (const required of derivedPermissions(cfg)) {
+    if (!grantsSatisfy(input.principalGrants, [required])) {
+      block("/declaredPermissions", "MISSING_PERMISSION", `caller does not hold required permission "${required}"`, "Ask a workspace admin to grant this permission, or remove the feature that requires it.");
+    }
+  }
+
+  // Unsupported optional contracts can never be treated as ready.
+  const metadata = isRecord(cfg.metadata) ? cfg.metadata : {};
+  const context = isRecord(cfg.context) ? cfg.context : {};
+  if (metadata.memory !== undefined || context.memory !== undefined || metadata.memoryEnabled === true) {
+    capabilities.add("memory");
+    block("/config/metadata/memory", "UNSUPPORTED_CAPABILITY", "memory contracts are not available in this workspace yet", "Remove the memory contract; memory-enabled variants ship in a later lane.");
+  }
+  if (metadata.workflow !== undefined) {
+    capabilities.add("workflow");
+    block("/config/metadata/workflow", "UNSUPPORTED_CAPABILITY", "workflow contracts are not available in this workspace yet", "Remove the workflow contract until workflow support ships.");
+  }
+  if (metadata.ui !== undefined) capabilities.add("ui");
+
+  const definitionDigest = portableDefinitionDigest(definition);
+  const digest = createHash("sha256")
+    .update(
+      canonicalManifestJson({
+        definitionDigest,
+        scope,
+        bindings,
+        expectedRevisions,
+        requiredCapabilities: [...capabilities].sort(),
+        blockerCodes: blockers.map((b) => `${b.path}:${b.code}`),
+      }),
+    )
+    .digest("hex");
+  return {
+    digest,
+    definitionDigest,
+    ready: blockers.length === 0,
+    blockers,
+    warnings,
+    requiredCapabilities: [...capabilities].sort(),
+    bindings,
+    expectedRevisions,
+    scope: { tenantId: scope.tenantId, projectId: scope.projectId, environmentId: scope.environmentId },
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}

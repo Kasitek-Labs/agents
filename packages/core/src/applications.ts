@@ -117,6 +117,13 @@ function requireStringList(
   }
 }
 
+/** Scan any JSON value for embedded secrets/executable payloads (shared with portable definitions). */
+export function findEmbeddedSecrets(value: unknown): ApplicationError[] {
+  const errors: ApplicationError[] = [];
+  scanForSecretsAndExecutables(value, "", errors);
+  return errors;
+}
+
 /**
  * Validate a manifest completely before anything is persisted. Every
  * referenced schema must be defined in the bundled `schemas` map, names must

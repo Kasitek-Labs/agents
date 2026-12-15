@@ -905,6 +905,121 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/connections/{id}/revoke",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/agent-drafts",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agent-drafts",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/agent-drafts/{id}",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/agent-drafts/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agent-drafts/{id}/archive",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agent-definitions/parse",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agent-definitions/serialize",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agent-definitions/preflight",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agent-drafts/{id}/test-runs",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agent-drafts/{id}/publish",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agents/{id}/activate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agents/{id}/rollback",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/agents/{id}/activation",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/deployments/{id}/pause",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/deployments/{id}/resume",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/release-evidence",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/release-evidence",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/release-evidence/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/release-policies",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/release-policies",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/usage-costs",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/knowledge/citations/access",
+    "description": null
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/knowledge-bases/{id}/documents/{documentId}/retention",
+    "description": null
   }
 ] as const;
 

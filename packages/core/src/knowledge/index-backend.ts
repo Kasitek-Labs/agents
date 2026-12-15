@@ -81,6 +81,7 @@ export class PgVectorKnowledgeIndex implements KnowledgeIndex {
          and c.metadata->>'kind' = 'child'
          and dv.version = d.current_version
          and d.status = 'ready'
+         and (d.expires_at is null or d.expires_at > now())
          and c.embedding is not null
          and ($5::jsonb = '{}'::jsonb or c.metadata @> $5::jsonb)
          and (

@@ -21,6 +21,8 @@ export interface ResilientModelOptions {
   circuitFailureThreshold?: number;
   circuitCooldownMs?: number;
   fallbackModel?: string;
+  /** Ordered fallback chain tried once each after the primary (AGT-58). */
+  fallbackModels?: string[];
 }
 
 /**
@@ -40,6 +42,8 @@ export class ResilientModelProvider implements ModelProviderPort {
   private readonly threshold: number;
   private readonly cooldownMs: number;
   private readonly fallbackModel?: string;
+  private readonly fallbackChain: string[];
+  lastServedModel?: string;
   private budgetGuard?: () => boolean | Promise<boolean>;
 
   setBudgetGuard(guard: () => boolean | Promise<boolean>): void {
@@ -63,6 +67,10 @@ export class ResilientModelProvider implements ModelProviderPort {
     this.threshold = options.circuitFailureThreshold ?? 5;
     this.cooldownMs = options.circuitCooldownMs ?? 30_000;
     this.fallbackModel = options.fallbackModel;
+    this.fallbackChain = [
+      ...(options.fallbackModel ? [options.fallbackModel] : []),
+      ...(options.fallbackModels ?? []),
+    ].slice(0, 4);
   }
 
   private async attempt(
@@ -108,9 +116,15 @@ export class ResilientModelProvider implements ModelProviderPort {
   ): Promise<ModelResponse> {
     providerMetrics.requests += 1;
     if (Date.now() < this.openUntil) {
-      if (this.fallbackModel) {
-        providerMetrics.fallbacks += 1;
-        return this.attempt(request, options, this.fallbackModel);
+      for (const fallback of this.fallbackChain) {
+        try {
+          providerMetrics.fallbacks += 1;
+          const response = await this.attempt(request, options, fallback);
+          this.lastServedModel = fallback;
+          return response;
+        } catch {
+          continue;
+        }
       }
       throw new Error("model provider circuit is open");
     }
@@ -120,6 +134,7 @@ export class ResilientModelProvider implements ModelProviderPort {
       try {
         const response = await this.attempt(request, options, request.model);
         this.failures = 0;
+        this.lastServedModel = request.model;
         return response;
       } catch (error) {
         lastError = error;
@@ -145,12 +160,19 @@ export class ResilientModelProvider implements ModelProviderPort {
       this.openUntil = Date.now() + this.cooldownMs;
       providerMetrics.circuitOpens += 1;
     }
-    if (this.fallbackModel) {
+    for (const fallback of this.fallbackChain) {
       if (!(await this.budgetAllows())) {
         throw new Error("budget exhausted before provider failover");
       }
       providerMetrics.fallbacks += 1;
-      return this.attempt(request, options, this.fallbackModel);
+      try {
+        const response = await this.attempt(request, options, fallback);
+        this.lastServedModel = fallback;
+        return response;
+      } catch (error) {
+        lastError = error;
+        continue;
+      }
     }
     throw lastError instanceof Error ? lastError : new Error("model provider failed");
   }

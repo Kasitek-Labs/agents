@@ -12,6 +12,7 @@ import type { Database } from "../../../db/src/db.js";
 import type { KnowledgeConfig } from "../config.js";
 import type { ServerTracer } from "../telemetry.js";
 import { ActivityStore, activityFromRunEvent } from "./activity.js";
+import { documentAclAllows, isDocumentExpired } from "./access.js";
 import { LruTtlCache, cacheKey } from "./cache.js";
 import {
   buildChunkGroups,
@@ -86,6 +87,7 @@ export interface KnowledgeDocumentRow {
   scan_status: string;
   indexed_at: Date | null;
   deduplicated_from: string | null;
+  expires_at: Date | null;
   error: string | null;
   created_at: Date;
   updated_at: Date;
@@ -339,12 +341,7 @@ function canAccessKnowledge(
   acl: JsonObject | undefined,
   identity: { principalId: string; grants: readonly string[] },
 ): boolean {
-  const value = acl ?? {};
-  if (Object.keys(value).length === 0 || value.public === true) return true;
-  const principals = Array.isArray(value.principals) ? value.principals : [];
-  if (principals.includes(identity.principalId)) return true;
-  const grants = Array.isArray(value.grants) ? value.grants : [];
-  return grants.some((grant) => identity.grants.includes(String(grant)));
+  return documentAclAllows(acl, identity);
 }
 
 function matchesKnowledgeFilter(
@@ -353,6 +350,7 @@ function matchesKnowledgeFilter(
   identity: { principalId: string; grants: readonly string[] },
 ): boolean {
   if (!canAccessKnowledge(row.acl, identity)) return false;
+  if (isDocumentExpired(row.document_expires_at)) return false;
   if (parts.language && row.language !== parts.language) return false;
   if (parts.createdAfter && new Date(row.document_created_at).getTime() < new Date(parts.createdAfter).getTime()) {
     return false;
@@ -393,6 +391,7 @@ interface CandidateRow {
   version: number;
   language: string | null;
   document_created_at: Date;
+  document_expires_at: Date | null;
   parent_content: string | null;
   parent_metadata: JsonObject | null;
   parent_token_count: number | null;
@@ -1340,16 +1339,40 @@ export class KnowledgeService {
   async listDocuments(
     tenantId: string,
     kbId: string,
-    options: { limit?: number; cursor?: string; status?: string; q?: string } = {},
+    options: {
+      limit?: number;
+      cursor?: string;
+      status?: string;
+      q?: string;
+      identity?: { principalId: string; grants: readonly string[] };
+      includeExpired?: boolean;
+    } = {},
   ): Promise<{ documents: KnowledgeDocumentRow[]; nextCursor?: string }> {
     const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
     const cursor = decodeCursor(options.cursor);
+    // AGT-59: when an identity is supplied, listing only surfaces documents
+    // that are unexpired and ACL-visible to that identity (same clause the
+    // retrieval backends use, evaluated before pagination).
+    const identityClause = options.identity
+      ? `and (${options.includeExpired ? "true" : "expires_at is null or expires_at > now()"})
+         and (
+           acl = '{}'::jsonb
+           or acl->>'public' = 'true'
+           or jsonb_exists(acl->'principals', $8)
+           or exists (
+             select 1
+             from jsonb_array_elements_text(coalesce(acl->'grants', '[]'::jsonb)) as g(value)
+             where g.value = any($9::text[])
+           )
+         )`
+      : "";
     const rows = await this.db.query<KnowledgeDocumentRow>(
       `select * from knowledge_documents
        where tenant_id = $1 and kb_id = $2
          and ($3::text is null or status = $3)
          and ($4::text is null or filename ilike '%' || $4 || '%')
          and ($5::timestamptz is null or (created_at, id) < ($5::timestamptz, $6))
+         ${identityClause}
        order by created_at desc, id desc
        limit $7`,
       [
@@ -1360,6 +1383,8 @@ export class KnowledgeService {
         cursor?.createdAt ?? null,
         cursor?.id ?? "",
         limit + 1,
+        options.identity?.principalId ?? null,
+        options.identity?.grants ?? [],
       ],
     );
     const hasMore = rows.length > limit;
@@ -1383,6 +1408,34 @@ export class KnowledgeService {
        where id = $1 and kb_id = $2 and tenant_id = $3 and status <> 'deleted'`,
       [documentId, kbId, tenantId],
     );
+  }
+
+  async getDocumentById(
+    tenantId: string,
+    documentId: string,
+  ): Promise<KnowledgeDocumentRow | undefined> {
+    return this.db.one<KnowledgeDocumentRow>(
+      `select * from knowledge_documents
+       where id = $1 and tenant_id = $2 and status <> 'deleted'`,
+      [documentId, tenantId],
+    );
+  }
+
+  async setDocumentRetention(
+    tenantId: string,
+    kbId: string,
+    documentId: string,
+    expiresAt: Date | null,
+  ): Promise<KnowledgeDocumentRow | undefined> {
+    const document = await this.db.one<KnowledgeDocumentRow>(
+      `update knowledge_documents
+       set expires_at = $4, updated_at = now()
+       where id = $1 and kb_id = $2 and tenant_id = $3 and status <> 'deleted'
+       returning *`,
+      [documentId, kbId, tenantId, expiresAt],
+    );
+    if (document) this.cache.clear();
+    return document;
   }
 
   async listDocumentVersions(
@@ -3010,6 +3063,7 @@ export class KnowledgeService {
          and c.metadata->>'kind' = 'child'
          and dv.version = d.current_version
          and d.status = 'ready'
+         and (d.expires_at is null or d.expires_at > now())
          and ($3::jsonb = '{}'::jsonb or c.metadata @> $3::jsonb)
          and (
            d.acl = '{}'::jsonb
@@ -3049,7 +3103,7 @@ export class KnowledgeService {
          c.parent_chunk_id, c.ordinal, c.content, c.token_count, c.metadata,
          c.index_version, c.content_hash, d.filename, d.mime_type, d.acl,
          d.metadata as document_metadata, dv.version, c.language,
-         d.created_at as document_created_at,
+         d.created_at as document_created_at, d.expires_at as document_expires_at,
          p.content as parent_content, p.metadata as parent_metadata,
          p.token_count as parent_token_count
        from knowledge_chunks c

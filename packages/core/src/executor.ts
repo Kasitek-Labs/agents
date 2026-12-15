@@ -42,6 +42,7 @@ import {
   type RunExecutor,
 } from "./run-executor.js";
 import type { ServerTracer } from "./telemetry.js";
+import { recordUsageCosts, workspaceSpendUsd, type UsageCostRecordInput } from "./usage.js";
 import { redactSecrets } from "./security.js";
 import { PgToolEffectStore } from "./tool-effects.js";
 import { resolveStoredSecret } from "./secrets.js";
@@ -243,6 +244,7 @@ async function toolFromRow(db: Database, tenantId: string, row: ToolRow): Promis
     secretRef?: string;
     signingSecretRef?: string;
     retry?: { maxAttempts?: number; backoffMs?: number };
+    costPerCallUsd?: number;
     idempotencyHeader?: string;
     allowedHosts?: string[];
     mcp?: ToolConfig["mcp"];
@@ -279,6 +281,7 @@ async function toolFromRow(db: Database, tenantId: string, row: ToolRow): Promis
     ...(extra.secretRef ? { secretRef: extra.secretRef, authToken: await resolveSecret(db, tenantId, extra.secretRef) } : {}),
     ...(extra.signingSecretRef ? { signingSecretRef: extra.signingSecretRef, signingSecret: await resolveSecret(db, tenantId, extra.signingSecretRef) } : {}),
     ...(extra.retry ? { retry: extra.retry } : {}),
+    ...(extra.costPerCallUsd !== undefined ? { costPerCallUsd: extra.costPerCallUsd } : {}),
     ...(extra.outputSchema ? { outputSchema: extra.outputSchema } : {}),
     ...(extra.connectionId ?? row.http_connection_id
       ? { connectionId: extra.connectionId ?? row.http_connection_id ?? undefined }
@@ -767,6 +770,65 @@ export class LocalRunExecutor implements RunExecutor {
     }
   }
 
+  private async assertWorkspaceBudget(run: RunRow): Promise<void> {
+    const budget = this.options.config.model.workspaceBudgetUsd;
+    if (budget === undefined) return;
+    const spend = await workspaceSpendUsd(this.options.db, run.tenant_id, 30);
+    if (spend >= budget) {
+      throw new Error(`workspace budget exhausted (${spend.toFixed(2)} >= ${budget} USD over 30 days)`);
+    }
+  }
+
+  private usageRecordsFor(input: {
+    run: RunRow;
+    outcome: RunOutcome;
+    model: unknown;
+    externalCosts: ReadonlyArray<{ toolName: string; costUsd: number }>;
+    deploymentId: string | null;
+    sourcePackageRef: string | null;
+  }): UsageCostRecordInput[] {
+    const counters = input.outcome.counters ?? {};
+    const servedModel =
+      (input.model as { lastServedModel?: string } | undefined)?.lastServedModel ??
+      (input.model as { id?: string } | undefined)?.id ??
+      "model";
+    const durationMs = Math.max(0, Date.now() - new Date(input.run.created_at).getTime());
+    return [
+      {
+        tenantId: input.run.tenant_id,
+        runId: input.run.id,
+        agentId: input.run.agent_id,
+        deploymentId: input.deploymentId,
+        sourcePackageRef: input.sourcePackageRef,
+        kind: "model",
+        model: servedModel,
+        inputTokens: counters.inputTokens ?? null,
+        outputTokens: counters.outputTokens ?? null,
+        costUsd: counters.costUsd ?? 0,
+      },
+      {
+        tenantId: input.run.tenant_id,
+        runId: input.run.id,
+        agentId: input.run.agent_id,
+        deploymentId: input.deploymentId,
+        sourcePackageRef: input.sourcePackageRef,
+        kind: "execution",
+        costUsd: 0,
+        durationMs,
+      },
+      ...input.externalCosts.map((cost) => ({
+        tenantId: input.run.tenant_id,
+        runId: input.run.id,
+        agentId: input.run.agent_id,
+        deploymentId: input.deploymentId,
+        sourcePackageRef: input.sourcePackageRef,
+        kind: "external" as const,
+        channel: cost.toolName,
+        costUsd: cost.costUsd,
+      })),
+    ];
+  }
+
   private async knowledgeFor(
     tenantId: string,
     agentVersionId: string,
@@ -886,6 +948,14 @@ export class LocalRunExecutor implements RunExecutor {
       principalId: run.principal_id,
       deploymentId: session.deployment_id ?? null,
     });
+    await this.assertWorkspaceBudget(run);
+    const externalCosts: Array<{ toolName: string; costUsd: number }> = [];
+    const deploymentSourcePackageRef = session.deployment_id
+      ? (await db.one<{ source_package_ref: string | null }>(
+          `select source_package_ref from deployments where id = $1 and tenant_id = $2`,
+          [session.deployment_id, run.tenant_id],
+        ))?.source_package_ref ?? null
+      : null;
     const spanContext = parseTraceparent(
       options.traceparent ??
         (typeof run.input?.traceparent === "string" ? run.input.traceparent : undefined),
@@ -1030,6 +1100,7 @@ export class LocalRunExecutor implements RunExecutor {
             ...(targetKnowledge.retrieval ? { retrieval: targetKnowledge.retrieval } : {}),
             ...(targetKnowledge.citationMode ? { citationMode: targetKnowledge.citationMode } : {}),
             systemHealth,
+            onExternalCost: (record) => externalCosts.push(record),
             ...(this.options.webSearch
               ? { webSearch: this.options.webSearch, tenantId: run.tenant_id }
               : {}),
@@ -1193,6 +1264,7 @@ export class LocalRunExecutor implements RunExecutor {
           ...(mainKnowledge.retrieval ? { retrieval: mainKnowledge.retrieval } : {}),
           ...(mainKnowledge.citationMode ? { citationMode: mainKnowledge.citationMode } : {}),
           systemHealth,
+            onExternalCost: (record) => externalCosts.push(record),
           ...(this.options.webSearch
             ? { webSearch: this.options.webSearch, tenantId: run.tenant_id }
             : {}),
@@ -1272,7 +1344,14 @@ export class LocalRunExecutor implements RunExecutor {
               ) as unknown as typeof outcome.citations,
             }
           : outcome;
-      await this.commitOutcome(run, sanitizedOutcome, claim);
+      await this.commitOutcome(run, sanitizedOutcome, claim, this.usageRecordsFor({
+        run,
+        outcome: sanitizedOutcome,
+        model,
+        externalCosts,
+        deploymentId: session.deployment_id ?? null,
+        sourcePackageRef: deploymentSourcePackageRef,
+      }));
       await this.commitTranscript(run, transcriptStore, sanitizedOutcome);
       await this.maybeGenerateSessionTitle(run, version.config, sanitizedOutcome);
       if (run.session_id) {
@@ -1395,6 +1474,14 @@ export class LocalRunExecutor implements RunExecutor {
         principalId: run.principal_id,
         deploymentId: resumeDeployment?.deployment_id ?? null,
       });
+      await this.assertWorkspaceBudget(run);
+      const resumeExternalCosts: Array<{ toolName: string; costUsd: number }> = [];
+      const resumeSourcePackageRef = resumeDeployment?.deployment_id
+        ? (await db.one<{ source_package_ref: string | null }>(
+            `select source_package_ref from deployments where id = $1 and tenant_id = $2`,
+            [resumeDeployment.deployment_id, run.tenant_id],
+          ))?.source_package_ref ?? null
+        : null;
       const model = await this.options.modelFactory(version.config, run.tenant_id);
       const resumeKnowledge = await this.knowledgeFor(
         run.tenant_id,
@@ -1420,6 +1507,7 @@ export class LocalRunExecutor implements RunExecutor {
           ...(resumeKnowledge.port ? { knowledge: resumeKnowledge.port } : {}),
           ...(resumeKnowledge.retrieval ? { retrieval: resumeKnowledge.retrieval } : {}),
           ...(resumeKnowledge.citationMode ? { citationMode: resumeKnowledge.citationMode } : {}),
+          onExternalCost: (record) => resumeExternalCosts.push(record),
           ...(this.options.webSearch
             ? { webSearch: this.options.webSearch, tenantId: run.tenant_id }
             : {}),
@@ -1463,7 +1551,14 @@ export class LocalRunExecutor implements RunExecutor {
               ) as unknown as typeof outcome.citations,
             }
           : outcome;
-      await this.commitOutcome(run, sanitizedOutcome);
+      await this.commitOutcome(run, sanitizedOutcome, undefined, this.usageRecordsFor({
+        run,
+        outcome: sanitizedOutcome,
+        model,
+        externalCosts: resumeExternalCosts,
+        deploymentId: resumeDeployment?.deployment_id ?? null,
+        sourcePackageRef: resumeSourcePackageRef,
+      }));
       const resumeTranscript = new PgSessionTranscriptStore(db, run.tenant_id);
       await this.commitTranscript(run, resumeTranscript, sanitizedOutcome);
       await this.maybeGenerateSessionTitle(run, version.config, sanitizedOutcome);
@@ -1797,6 +1892,7 @@ export class LocalRunExecutor implements RunExecutor {
     run: RunRow,
     outcome: RunOutcome,
     claim?: RunClaim,
+    usageRecords?: readonly UsageCostRecordInput[],
   ): Promise<boolean> {
     const { db } = this.options;
     const status = outcome.status.toLowerCase();
@@ -1832,6 +1928,9 @@ export class LocalRunExecutor implements RunExecutor {
         ],
       );
       if (updated.rows.length === 0) return false;
+      if (usageRecords?.length) {
+        await recordUsageCosts(client as never, usageRecords);
+      }
       if (outcome.status === "Waiting" && pendingApprovals.length > 0) {
         const pendingCount = await client.query<{ count: string }>(
           `select count(*)::text as count from approval_requests

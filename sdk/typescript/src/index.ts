@@ -162,6 +162,7 @@ export interface CapabilityDiscovery {
   tenantId: string;
   principalId: string;
   role: "admin" | "user";
+  memory: { enabled: boolean };
   execution: {
     mode: string;
     enabledModes: string[];
@@ -214,6 +215,145 @@ export interface McpTool {
   annotations?: Record<string, unknown>;
   security_schemes?: Record<string, unknown>[];
   [key: string]: unknown;
+}
+
+export interface PortableAgentDefinition {
+  schemaVersion: "1.0";
+  kind: "AgentDefinition";
+  name: string;
+  title?: string;
+  declaredPermissions: string[];
+  sourcePackageRef?: string;
+  config: Record<string, unknown>;
+}
+
+export interface PreflightPlan {
+  digest: string;
+  definitionDigest: string;
+  ready: boolean;
+  blockers: Array<{ path: string; code: string; message: string; remedy: string }>;
+  warnings: Array<{ path: string; code: string; message: string; remedy: string }>;
+  requiredCapabilities: string[];
+  bindings: {
+    tools: Array<{ ref: string; kind: string | null; toolId: string; name: string }>;
+    connections: Array<{ ref: string; kind: "http" | "mcp"; connectionId: string; status: string }>;
+    knowledgeBases: Array<{ id: string; name: string; status: string }>;
+    delegates: Array<{ logical: string; agentId: string; name: string }>;
+    providerConfigured: boolean;
+    webSearchEnabled: boolean;
+  };
+  expectedRevisions: {
+    tools: Record<string, { toolId: string; version: number }>;
+    httpConnections: Record<string, { status: string; revision: number }>;
+    mcpConnections: Record<string, { status: string }>;
+  };
+  scope: { tenantId: string; projectId: string | null; environmentId: string | null };
+}
+
+export interface AgentDraftTestRun {
+  id: string;
+  draftId: string;
+  agentId: string;
+  configHash: string;
+  mode: "fixture" | "live";
+  status: string;
+  runId: string | null;
+  output: string | null;
+  resultDigest: string | null;
+  sideEffects: Array<{ tool: string; mode: string }>;
+  createdByPrincipalId: string | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface AgentDraft {
+  id: string;
+  tenantId: string;
+  agentId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  name: string;
+  config: Record<string, unknown>;
+  configHash: string;
+  baseVersionId: string | null;
+  baseVersion: number | null;
+  revision: number;
+  archivedAt: string | null;
+  publishedVersionId?: string | null;
+  publishedAt?: string | null;
+  lastTestRun?: AgentDraftTestRun | null;
+  testStale?: boolean;
+  createdByPrincipalId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EnvironmentPointer {
+  agentId: string;
+  deploymentId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  revision: number;
+  updatedByPrincipalId: string | null;
+  updatedAt: string;
+}
+
+export interface DeploymentHistoryEntry {
+  id: string;
+  agentId: string;
+  deploymentId: string;
+  previousDeploymentId: string | null;
+  action: "activated" | "promoted" | "rolled_back" | "paused" | "resumed";
+  pointerRevision: number | null;
+  sourcePackageRef: string | null;
+  planDigest: string | null;
+  createdByPrincipalId: string | null;
+  createdAt: string;
+}
+
+export interface ReleaseEvidence {
+  id: string;
+  tenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  agentId: string;
+  definitionDigest: string;
+  suiteId: string;
+  suiteHash: string | null;
+  fixtureVersions: string[];
+  testedAt: string;
+  verdict: "passed" | "failed" | "incomplete" | "cancelled" | "invalid";
+  coverage: Record<string, unknown> | null;
+  eligibility: Record<string, unknown> | null;
+  qualificationSummary: Record<string, unknown> | null;
+  commitDigest: string | null;
+  source: string;
+  submittedByPrincipalId: string | null;
+  createdAt: string;
+}
+
+export interface ReleasePolicy {
+  requireEvidence: boolean;
+  maxAgeSeconds: number | null;
+  updatedAt: string | null;
+}
+
+export interface UsageCostRecord {
+  id: string;
+  tenantId: string;
+  runId: string | null;
+  agentId: string | null;
+  deploymentId: string | null;
+  sourcePackageRef: string | null;
+  kind: "model" | "execution" | "external";
+  model: string | null;
+  provider: string | null;
+  channel: string | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  costUsd: number;
+  durationMs: number | null;
+  createdAt: string;
 }
 
 export interface ConnectionSummary {
@@ -325,6 +465,7 @@ export interface KnowledgeDocument {
   mime_type: string;
   current_version: number;
   status: string;
+  expires_at?: string | null;
   [key: string]: unknown;
 }
 
@@ -1142,6 +1283,9 @@ export class AgentServerClient {
   }
   deleteKnowledgeDocument(kbId: string, documentId: string) { return this.request<{ deleted: boolean }>("DELETE", `/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents/${encodeURIComponent(documentId)}`); }
   updateKnowledgeDocumentAcl(kbId: string, documentId: string, acl: Record<string, unknown>) { return this.request<{ document: KnowledgeDocument }>("PATCH", `/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents/${encodeURIComponent(documentId)}/acl`, { acl }); }
+  setKnowledgeDocumentRetention(kbId: string, documentId: string, expiresAt: string | null) { return this.request<{ document: KnowledgeDocument }>("PATCH", `/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents/${encodeURIComponent(documentId)}/retention`, { expiresAt }); }
+  getKnowledgeCitationAccess(documentId: string) { return this.request<{ accessible: boolean; reason?: string; documentId: string; grant?: string }>("GET", `/v1/knowledge/citations/access?documentId=${encodeURIComponent(documentId)}`); }
+  getKnowledgeUploadSession(kbId: string, sessionId: string) { return this.request<{ uploadSession: Record<string, unknown> }>("GET", `/v1/knowledge-bases/${encodeURIComponent(kbId)}/upload-sessions/${encodeURIComponent(sessionId)}`); }
   listKnowledgeRetrievalLogs(kbId: string, options: { limit?: number; cursor?: string } = {}) {
     const query = new URLSearchParams();
     if (options.limit !== undefined) query.set("limit", String(options.limit));
@@ -1259,6 +1403,147 @@ export class AgentServerClient {
   createAgent(name: string, config: Record<string, unknown>, scope: ScopeOptions = {}) {
     return this.request<Agent>("POST", "/v1/agents", { name, config }, { headers: this.scopeHeaders(scope) });
   }
+  listUsageCosts(options: ScopeOptions & { runId?: string; agentId?: string; limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.runId) query.set("runId", options.runId);
+    if (options.agentId) query.set("agentId", options.agentId);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ records: UsageCostRecord[] }>(
+      "GET",
+      `/v1/usage-costs${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  preflightAgentDefinition(definition: PortableAgentDefinition, scope: ScopeOptions = {}) {
+    return this.request<{ plan: PreflightPlan }>("POST", "/v1/agent-definitions/preflight", { definition }, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  parseAgentDefinition(input: { text: string; format?: "json" | "yaml" }) {
+    return this.request<{ definition: PortableAgentDefinition; digest: string }>(
+      "POST",
+      "/v1/agent-definitions/parse",
+      input,
+    );
+  }
+
+  serializeAgentDefinition(input: { definition: PortableAgentDefinition; format?: "json" | "yaml" }) {
+    return this.request<{ text: string; digest: string; definition: PortableAgentDefinition }>(
+      "POST",
+      "/v1/agent-definitions/serialize",
+      input,
+    );
+  }
+
+  createAgentDraft(
+    input: {
+      agentId: string;
+      name?: string;
+      config?: Record<string, unknown>;
+      template?: string;
+      cloneVersionId?: string;
+    },
+    options: RequestOptions & ScopeOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
+    return this.request<{ draft: AgentDraft }>("POST", "/v1/agent-drafts", input, {
+      ...requestOptions,
+      headers: {
+        ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+        ...(requestOptions.headers ?? {}),
+      },
+    });
+  }
+
+  listAgentDrafts(options: ScopeOptions & { agentId?: string; archived?: string; limit?: number; cursor?: string } = {}) {
+    const query = new URLSearchParams();
+    if (options.agentId) query.set("agentId", options.agentId);
+    if (options.archived) query.set("archived", options.archived);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.cursor) query.set("cursor", options.cursor);
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ drafts: AgentDraft[]; nextCursor?: string }>(
+      "GET",
+      `/v1/agent-drafts${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getAgentDraft(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ draft: AgentDraft }>(
+      "GET",
+      `/v1/agent-drafts/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  updateAgentDraft(
+    id: string,
+    input: { config: Record<string, unknown>; revision?: number },
+    options: RequestOptions & { ifMatch?: number | string } = {},
+  ) {
+    const { ifMatch, ...requestOptions } = options;
+    return this.request<{ draft: AgentDraft }>("PUT", `/v1/agent-drafts/${encodeURIComponent(id)}`, input, {
+      ...requestOptions,
+      ...(ifMatch !== undefined
+        ? { headers: { "if-match": String(ifMatch), ...(requestOptions.headers ?? {}) } }
+        : {}),
+    });
+  }
+
+  archiveAgentDraft(
+    id: string,
+    input: { revision?: number } = {},
+    options: RequestOptions & { ifMatch?: number | string } = {},
+  ) {
+    const { ifMatch, ...requestOptions } = options;
+    return this.request<{ draft: AgentDraft }>(
+      "POST",
+      `/v1/agent-drafts/${encodeURIComponent(id)}/archive`,
+      input,
+      {
+        ...requestOptions,
+        ...(ifMatch !== undefined
+          ? { headers: { "if-match": String(ifMatch), ...(requestOptions.headers ?? {}) } }
+          : {}),
+      },
+    );
+  }
+
+  testAgentDraft(
+    id: string,
+    input: { mode?: "fixture" | "live"; content?: string; live?: boolean } = {},
+  ) {
+    return this.request<{ testRun: AgentDraftTestRun }>(
+      "POST",
+      `/v1/agent-drafts/${encodeURIComponent(id)}/test-runs`,
+      input,
+    );
+  }
+
+  publishAgentDraft(
+    id: string,
+    input: { revision?: number; expectedConfigHash?: string } = {},
+    options: RequestOptions = {},
+  ) {
+    return this.request<{ versionId: string; agentId: string; version: number; draftId: string; deduplicated?: boolean }>(
+      "POST",
+      `/v1/agent-drafts/${encodeURIComponent(id)}/publish`,
+      input,
+      options,
+    );
+  }
+
   createVersion(id: string, config: Record<string, unknown>, scope: ScopeOptions = {}) {
     return this.request<{ id: string; version: number }>(
       "POST",
@@ -1267,6 +1552,148 @@ export class AgentServerClient {
       { headers: this.scopeHeaders(scope) },
     );
   }
+  submitReleaseEvidence(
+    input: {
+      agentId: string;
+      definitionDigest: string;
+      suiteId: string;
+      suiteHash?: string;
+      fixtureVersions?: string[];
+      testedAt: string;
+      verdict: "passed" | "failed" | "incomplete" | "cancelled" | "invalid";
+      coverage?: Record<string, unknown>;
+      eligibility?: Record<string, unknown>;
+      qualificationSummary?: Record<string, unknown>;
+      commitDigest?: string;
+    },
+    options: RequestOptions & ScopeOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
+    return this.request<{ evidence: ReleaseEvidence }>("POST", "/v1/release-evidence", input, {
+      ...requestOptions,
+      headers: {
+        ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+        ...(requestOptions.headers ?? {}),
+      },
+    });
+  }
+
+  listReleaseEvidence(options: ScopeOptions & { agentId?: string; definitionDigest?: string; limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.agentId) query.set("agentId", options.agentId);
+    if (options.definitionDigest) query.set("definitionDigest", options.definitionDigest);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ evidence: ReleaseEvidence[] }>(
+      "GET",
+      `/v1/release-evidence${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getReleaseEvidence(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ evidence: ReleaseEvidence }>(
+      "GET",
+      `/v1/release-evidence/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getReleasePolicy(scope: ScopeOptions = {}) {
+    return this.request<{ policy: ReleasePolicy }>("GET", "/v1/release-policies", undefined, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  updateReleasePolicy(
+    input: { requireEvidence: boolean; maxAgeSeconds?: number | null },
+    options: RequestOptions & ScopeOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
+    return this.request<{ policy: ReleasePolicy }>("PUT", "/v1/release-policies", input, {
+      ...requestOptions,
+      headers: {
+        ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+        ...(requestOptions.headers ?? {}),
+      },
+    });
+  }
+
+  activateAgent(
+    id: string,
+    input: {
+      versionId: string;
+      planDigest?: string;
+      expectedPointerRevision?: number;
+      sourcePackageRef?: string;
+      name?: string;
+    },
+    options: RequestOptions & ScopeOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
+    return this.request<{
+      pointer: EnvironmentPointer;
+      previousDeploymentId: string | null;
+      planDigest: string;
+      deduplicated?: boolean;
+    }>("POST", `/v1/agents/${encodeURIComponent(id)}/activate`, input, {
+      ...requestOptions,
+      headers: {
+        ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+        ...(requestOptions.headers ?? {}),
+      },
+    });
+  }
+
+  rollbackAgent(
+    id: string,
+    input: { toVersionId?: string; toDeploymentId?: string; expectedPointerRevision?: number } = {},
+    options: RequestOptions & ScopeOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
+    return this.request<{
+      pointer: EnvironmentPointer;
+      previousDeploymentId: string | null;
+      planDigest: string;
+      deduplicated?: boolean;
+    }>("POST", `/v1/agents/${encodeURIComponent(id)}/rollback`, input, {
+      ...requestOptions,
+      headers: {
+        ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+        ...(requestOptions.headers ?? {}),
+      },
+    });
+  }
+
+  getAgentActivation(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ pointer: EnvironmentPointer | null; paused: boolean; history: DeploymentHistoryEntry[] }>(
+      "GET",
+      `/v1/agents/${encodeURIComponent(id)}/activation`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  pauseDeployment(id: string, input: { reason?: string } = {}) {
+    return this.request<{ deploymentId: string; paused: boolean }>(
+      "POST",
+      `/v1/deployments/${encodeURIComponent(id)}/pause`,
+      input,
+    );
+  }
+
+  resumeDeployment(id: string) {
+    return this.request<{ deploymentId: string; paused: boolean }>(
+      "POST",
+      `/v1/deployments/${encodeURIComponent(id)}/resume`,
+      {},
+    );
+  }
+
   deploy(id: string, body: { versionId?: string; name?: string } = {}, scope: ScopeOptions = {}) {
     return this.request<Deployment>(
       "POST",
