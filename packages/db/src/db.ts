@@ -1,5 +1,6 @@
 import { Pool, type PoolClient } from "pg";
 import { runMigrations } from "./migrations.js";
+import { runScopeBackfill } from "./scopes.js";
 
 export interface Database {
   pool: Pool;
@@ -50,6 +51,7 @@ export function createDatabase(connectionString: string, max = 10): Database {
 
 export async function migrate(db: Database): Promise<void> {
   await runMigrations(db);
+  await runScopeBackfill(db);
 }
 
 export async function resetDatabase(db: Database): Promise<void> {
@@ -65,7 +67,9 @@ export async function resetDatabase(db: Database): Promise<void> {
       web_search_usage, web_fetch_cache, web_search_cache, web_search_credentials, web_search_settings,
       approval_dispatch, approval_decisions, approval_requests, approval_policies, engine_run_events, run_events, runs,
       agent_version_tools, tool_versions, tools, deployments,
-      agent_versions, agents, api_keys, principals, tenants
+      agent_versions, agents, api_keys, principals,
+      scope_backfill_mismatches, scope_backfill_checkpoints, operator_grants, ownership_links,
+      environments, projects, tenants
     restart identity cascade
   `);
 }
