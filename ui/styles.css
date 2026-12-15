@@ -3069,3 +3069,41 @@ body { font-size: 14px; }
   cursor: pointer;
 }
 .home-agent-item:hover, .home-agent-item:focus-visible { border-color: var(--dark); }
+
+/* Applications view and connection catalog */
+.applications-layout { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; align-items: start; }
+.application-list, .connections-list { display: grid; gap: 8px; }
+.application-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  width: 100%; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px;
+  background: #fff; color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.application-item:hover, .application-item:focus-visible { border-color: var(--dark); }
+.application-item.active { border-color: var(--dark); background: rgba(0,0,0,.04); }
+.application-tools { margin: 8px 0; padding-left: 18px; display: grid; gap: 4px; font-size: 13px; }
+.discovery-diff-row { display: flex; gap: 8px; align-items: center; padding: 5px 0; font-size: 13px; }
+.connection-row {
+  display: grid; gap: 8px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 8px; background: #fff;
+}
+.connection-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.connection-kind {
+  padding: 1px 7px; border-radius: 999px; background: rgba(0,0,0,.06);
+  font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
+}
+.connection-status { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+.connection-status.status-available { color: #1f6b3d; }
+.connection-status.status-needs_auth { color: #8a5a12; }
+.connection-status.status-error, .connection-status.status-disabled { color: #8a1f12; }
+.connection-status.status-unavailable { color: var(--muted); }
+.connection-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.connection-actions .btn { min-height: 28px; padding: 3px 9px; font-size: 12px; }
+.connection-detail-json {
+  margin: 0; padding: 8px; border-radius: 6px; background: rgba(0,0,0,.04);
+  font-size: 11px; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.connection-rotate { display: grid; gap: 8px; max-width: 420px; }
+.connection-rotate input, .connection-rotate select { width: 100%; }
+.settings-subtitle { margin: 18px 0 8px; font-size: 13px; }
+#httpConnectionForm { display: grid; gap: 8px; max-width: 520px; margin-bottom: 12px; }
+#applicationManifest { width: 100%; font-family: ui-monospace, monospace; font-size: 12px; }

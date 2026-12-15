@@ -16,8 +16,8 @@ This matrix records every route registered by `apps/api/src/app.ts` against the 
 
 | Measure | Count |
 |---|---:|
-| Unique registered method/path pairs (GET/POST/PUT/PATCH/DELETE) | 179 |
-| Documented OpenAPI operations | 160 |
+| Unique registered method/path pairs (GET/POST/PUT/PATCH/DELETE) | 200 |
+| Documented OpenAPI operations | 181 |
 | Reviewed non-public exceptions | 19 |
 | Registered public operations missing from OpenAPI | 0 |
 | Documented operations missing from the live router | 0 |
@@ -71,7 +71,7 @@ The contract test includes the review verification from AGT-01:
 
 The scoped shell adds and documents these public operations; the parity inventory keeps them in OpenAPI and the SDK:
 
-* `GET /v1/capabilities`, `GET /v1/readiness`
+* `GET /v1/capabilities`, `GET /v1/readiness`, `POST /v1/access/preview`, `GET|POST /v1/applications`, `POST /v1/applications/validate`, `GET /v1/applications/{id}`, `POST /v1/applications/{id}/disable`
 * `GET|POST /v1/projects`, `GET|PATCH /v1/projects/{id}`
 * `GET|POST /v1/environments`, `GET|PATCH /v1/environments/{id}`
 * `GET|POST /v1/operator-grants`, `POST /v1/operator-grants/{id}/revoke`

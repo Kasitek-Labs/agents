@@ -51,10 +51,18 @@ export async function bindInlineToolsWithClient(
     let toolId = existing.rows[0]?.id;
     if (!toolId) {
       toolId = randomUUID();
+      let httpConnectionId: string | null = null;
+      if (tool.kind === "http" && tool.connectionId) {
+        const connection = await client.query(
+          `select id from http_connections where id = $1 and tenant_id = $2`,
+          [tool.connectionId, tenantId],
+        );
+        httpConnectionId = connection.rows[0]?.id ?? null;
+      }
       await client.query(
-        `insert into tools(id, tenant_id, name, kind, schema, config)
-         values ($1, $2, $3, $4, $5::jsonb, $6::jsonb)`,
-        [toolId, tenantId, tool.name, tool.kind, JSON.stringify(tool.inputSchema), JSON.stringify(tool)],
+        `insert into tools(id, tenant_id, name, kind, schema, config, http_connection_id)
+         values ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7)`,
+        [toolId, tenantId, tool.name, tool.kind, JSON.stringify(tool.inputSchema), JSON.stringify(tool), httpConnectionId],
       );
     }
     const latest = await client.query<{ id: string }>(

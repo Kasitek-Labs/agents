@@ -141,6 +141,23 @@ export interface TemplateReference {
   readOnly: boolean;
 }
 
+export interface Application {
+  id: string;
+  tenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  name: string;
+  version: string;
+  digest: string;
+  manifest: Record<string, unknown>;
+  enabled: boolean;
+  disabledAt: string | null;
+  revision: number;
+  createdByPrincipalId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface CapabilityDiscovery {
   tenantId: string;
   principalId: string;
@@ -197,6 +214,73 @@ export interface McpTool {
   annotations?: Record<string, unknown>;
   security_schemes?: Record<string, unknown>[];
   [key: string]: unknown;
+}
+
+export interface ConnectionSummary {
+  id: string;
+  kind: "provider" | "web-search" | "secret-ref" | "mcp" | "http";
+  nativeId: string;
+  name: string;
+  status: "available" | "unavailable" | "needs_auth" | "error" | "disabled";
+  credentialVersion: number;
+  projectId: string | null;
+  environmentId: string | null;
+  health: { status: string; checkedAt: string | null; lastErrorCode: string | null };
+}
+
+export interface ConnectionDependencies {
+  agents: Array<{ id: string; name: string }>;
+  deployments: Array<{ id: string; name: string; agentId: string }>;
+  tools: Array<{ id: string; name: string }>;
+}
+
+export interface ConnectionDetail extends ConnectionSummary {
+  detail: Record<string, unknown>;
+  dependencies: ConnectionDependencies;
+}
+
+export interface HttpConnection {
+  id: string;
+  tenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  name: string;
+  baseUrl: string;
+  healthPath: string;
+  hasAuth: boolean;
+  status: string;
+  lastHealthAt: string | null;
+  lastErrorCode: string | null;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface McpDiscoverySnapshot {
+  id: string;
+  connectionId: string;
+  digest: string;
+  status: "staged" | "accepted" | "rejected" | "superseded";
+  tools: Array<Record<string, unknown>>;
+  diff: {
+    added: Array<{ name: string; digest: string; effect: string }>;
+    changed: Array<{ name: string; digest: string; previousDigest?: string; effect: string; incompatible?: boolean }>;
+    removed: Array<{ name: string; digest: string; effect: string }>;
+    unchanged: string[];
+    affectedDeployments: Array<{ deploymentId: string; deploymentName: string; agentId: string; agentName: string }>;
+  };
+  createdBy: string | null;
+  acceptedBy: string | null;
+  acceptedAt: string | null;
+  acceptedNames: string[] | null;
+  createdAt: string;
+}
+
+export interface McpDiscoveryState {
+  accepted: McpDiscoverySnapshot | null;
+  pending: McpDiscoverySnapshot | null;
+  diff: McpDiscoverySnapshot["diff"] | null;
+  affectedDeployments: McpDiscoverySnapshot["diff"]["affectedDeployments"];
 }
 
 export interface McpCatalogueEntry {
@@ -432,6 +516,239 @@ export class AgentServerClient {
     return this.request<CapabilityDiscovery>("GET", "/v1/capabilities");
   }
 
+  previewAccess(
+    input: {
+      toolName: string;
+      tool?: Record<string, unknown>;
+      arguments?: Record<string, unknown>;
+      agentId?: string;
+      sessionId?: string;
+      deploymentId?: string;
+      delegation?: {
+        mode?: "assistant" | "supervised" | "autonomous";
+        expiresAt?: string;
+        maxSpendUsd?: number;
+        maxActions?: number;
+        stopConditions?: string[];
+      };
+      activeStopConditions?: string[];
+    } & ScopeOptions,
+  ) {
+    return this.request<{
+      decision: "allow" | "ask" | "deny";
+      reasonCode: string;
+      reason: string;
+      risk: string;
+      hardDeny: boolean;
+      matchedRuleId?: string;
+      delegationMode?: string;
+    }>("POST", "/v1/access/preview", input, { headers: this.scopeHeaders(input) });
+  }
+
+  validateApplication(manifest: Record<string, unknown>, scope: ScopeOptions = {}) {
+    return this.request<{
+      valid: boolean;
+      digest?: string;
+      errors: Array<{ path: string; code: string; message: string }>;
+    }>("POST", "/v1/applications/validate", { manifest }, { headers: this.scopeHeaders(scope) });
+  }
+
+  registerApplication(
+    manifest: Record<string, unknown>,
+    options: RequestOptions & ScopeOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
+    return this.request<{ application: Application; deduplicated?: boolean }>(
+      "POST",
+      "/v1/applications",
+      { manifest },
+      {
+        ...requestOptions,
+        headers: {
+          ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+          ...(requestOptions.headers ?? {}),
+        },
+      },
+    );
+  }
+
+  listApplications(options: ScopeOptions & { limit?: number; cursor?: string } = {}) {
+    const query = new URLSearchParams();
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.cursor) query.set("cursor", options.cursor);
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ applications: Application[]; nextCursor?: string }>(
+      "GET",
+      `/v1/applications${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getApplication(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ application: Application }>(
+      "GET",
+      `/v1/applications/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  disableApplication(id: string, options: RequestOptions & { revision?: number } = {}) {
+    const { revision, ...requestOptions } = options;
+    return this.request<{ application: Application }>(
+      "POST",
+      `/v1/applications/${encodeURIComponent(id)}/disable`,
+      revision !== undefined ? { revision } : {},
+      requestOptions,
+    );
+  }
+
+  listConnections(options: ScopeOptions & { kind?: string; limit?: number; cursor?: string } = {}) {
+    const query = new URLSearchParams();
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.cursor) query.set("cursor", options.cursor);
+    if (options.kind) query.set("kind", options.kind);
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ connections: ConnectionSummary[]; nextCursor?: string }>(
+      "GET",
+      `/v1/connections${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getConnection(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ connection: ConnectionDetail }>(
+      "GET",
+      `/v1/connections/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getConnectionDependencies(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ dependencies: ConnectionDependencies }>(
+      "GET",
+      `/v1/connections/${encodeURIComponent(id)}/dependencies`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  rotateConnection(
+    id: string,
+    input: {
+      expectedVersion: number;
+      apiKey?: string;
+      token?: string;
+      secretRefId?: string;
+      reference?: string;
+      provider?: string;
+      baseUrl?: string;
+    },
+  ) {
+    return this.request<{ rotationId: string; credentialVersion: number }>(
+      "POST",
+      `/v1/connections/${encodeURIComponent(id)}/rotate`,
+      input,
+    );
+  }
+
+  revokeConnection(id: string, input: { reason?: string } = {}) {
+    return this.request<{ revoked: true }>("POST", `/v1/connections/${encodeURIComponent(id)}/revoke`, input);
+  }
+
+  listConnectionRotations(id: string) {
+    return this.request<{
+      rotations: Array<{
+        id: string;
+        kind: string;
+        nativeId: string;
+        status: "staged" | "succeeded" | "failed" | "superseded";
+        credentialVersion: number;
+        createdAt: string;
+        completedAt: string | null;
+      }>;
+    }>("GET", `/v1/connections/${encodeURIComponent(id)}/rotations`);
+  }
+
+  testConnection(id: string) {
+    return this.request<{ result: { ok: boolean; status: string; latencyMs: number; message: string } }>(
+      "POST",
+      `/v1/connections/${encodeURIComponent(id)}/test`,
+      {},
+    );
+  }
+
+  createHttpConnection(
+    input: { name: string; baseUrl: string; healthPath?: string; secretRefId?: string },
+    options: RequestOptions & ScopeOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
+    return this.request<{ connection: HttpConnection }>("POST", "/v1/http-connections", input, {
+      ...requestOptions,
+      headers: {
+        ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+        ...(requestOptions.headers ?? {}),
+      },
+    });
+  }
+
+  listHttpConnections(options: ScopeOptions & { limit?: number; cursor?: string } = {}) {
+    const query = new URLSearchParams();
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.cursor) query.set("cursor", options.cursor);
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ connections: HttpConnection[]; nextCursor?: string }>(
+      "GET",
+      `/v1/http-connections${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getHttpConnection(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ connection: HttpConnection }>(
+      "GET",
+      `/v1/http-connections/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  updateHttpConnection(
+    id: string,
+    input: { name?: string; baseUrl?: string; healthPath?: string; secretRefId?: string | null; revision?: number },
+    options: RequestOptions & { ifMatch?: number | string } = {},
+  ) {
+    const { ifMatch, ...requestOptions } = options;
+    return this.request<{ connection: HttpConnection }>(
+      "PATCH",
+      `/v1/http-connections/${encodeURIComponent(id)}`,
+      input,
+      {
+        ...requestOptions,
+        ...(ifMatch !== undefined
+          ? { headers: { "if-match": String(ifMatch), ...(requestOptions.headers ?? {}) } }
+          : {}),
+      },
+    );
+  }
+
+  deleteHttpConnection(id: string) {
+    return this.request<{ deleted: boolean; disabled: boolean; references: number }>(
+      "DELETE",
+      `/v1/http-connections/${encodeURIComponent(id)}`,
+    );
+  }
+
   getReadiness(scope: ScopeOptions = {}) {
     return this.request<{
       ready: boolean;
@@ -633,7 +950,45 @@ export class AgentServerClient {
     );
   }
 
-  createToolVersion(id: string, input: { schema: Record<string, unknown>; config?: Record<string, unknown> }) {
+  createTool(input: {
+    name: string;
+    kind: string;
+    inputSchema: Record<string, unknown>;
+    config?: Record<string, unknown>;
+    connectionId?: string;
+    outputSchema?: Record<string, unknown>;
+    risk?: string;
+    retry?: Record<string, unknown>;
+    url?: string;
+    allowedHosts?: string[];
+    idempotencyHeader?: string;
+  }) {
+    return this.request<{
+      id: string;
+      versionId: string;
+      name: string;
+      kind: string;
+      version: number;
+      httpConnectionId: string | null;
+      projectId?: string;
+      environmentId?: string;
+    }>("POST", "/v1/tools", input);
+  }
+
+  createToolVersion(
+    id: string,
+    input: {
+      schema: Record<string, unknown>;
+      config?: Record<string, unknown>;
+      connectionId?: string;
+      outputSchema?: Record<string, unknown>;
+      risk?: string;
+      retry?: Record<string, unknown>;
+      url?: string;
+      allowedHosts?: string[];
+      idempotencyHeader?: string;
+    },
+  ) {
     return this.request<{ id: string; toolId: string; version: number }>(
       "POST",
       `/v1/tools/${encodeURIComponent(id)}/versions`,
@@ -706,7 +1061,22 @@ export class AgentServerClient {
   getMcpConnection(id: string) { return this.request<{ connection: McpConnection }>("GET", `/v1/mcp/connections/${encodeURIComponent(id)}`); }
   updateMcpConnection(id: string, patch: Record<string, unknown>) { return this.request<{ connection: McpConnection }>("PATCH", `/v1/mcp/connections/${encodeURIComponent(id)}`, patch); }
   deleteMcpConnection(id: string) { return this.request<{ deleted: boolean; disabled: boolean; references: number }>("DELETE", `/v1/mcp/connections/${encodeURIComponent(id)}`); }
-  discoverMcpConnection(id: string) { return this.request<{ connection: McpConnection }>("POST", `/v1/mcp/connections/${encodeURIComponent(id)}/discover`, {}); }
+  discoverMcpConnection(id: string) { return this.request<{ connection: McpConnection; discovery?: McpDiscoveryState }>("POST", `/v1/mcp/connections/${encodeURIComponent(id)}/discover`, {}); }
+  getMcpDiscovery(id: string) { return this.request<{ discovery: McpDiscoveryState }>("GET", `/v1/mcp/connections/${encodeURIComponent(id)}/discovery`); }
+  acceptMcpDiscovery(id: string, input: { snapshotId?: string; names?: string[] } = {}) {
+    return this.request<{ discovery: McpDiscoverySnapshot; connection: McpConnection }>(
+      "POST",
+      `/v1/mcp/connections/${encodeURIComponent(id)}/discovery/accept`,
+      input,
+    );
+  }
+  rejectMcpDiscovery(id: string, input: { snapshotId?: string } = {}) {
+    return this.request<{ discovery: McpDiscoverySnapshot }>(
+      "POST",
+      `/v1/mcp/connections/${encodeURIComponent(id)}/discovery/reject`,
+      input,
+    );
+  }
   listMcpConnectionTools(id: string) { return this.request<{ tools: McpTool[] }>("GET", `/v1/mcp/connections/${encodeURIComponent(id)}/tools`); }
   startMcpOAuth(id: string) { return this.request<{ status: string; authorizationUrl?: string; connection: McpConnection }>("POST", `/v1/mcp/connections/${encodeURIComponent(id)}/oauth/start`, {}); }
   updateMcpOAuthClient(id: string, input: { clientId?: string; clientSecret?: string; scope?: string }) { return this.request<{ connection: McpConnection }>("PATCH", `/v1/mcp/connections/${encodeURIComponent(id)}/oauth/client`, input); }
