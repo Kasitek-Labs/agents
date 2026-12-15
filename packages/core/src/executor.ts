@@ -59,6 +59,16 @@ import {
   withApprovalPolicy,
   type ApprovalClassifier,
 } from "./approvals/index.js";
+import {
+  evaluateEffectiveAccess,
+  resolveAccessControls,
+  withAccessReviewer,
+  wrapToolDefinitionsWithAccessGate,
+  type AccessToolRef,
+  type EffectiveAccessDecision,
+  type ResolvedAccessControls,
+} from "./access.js";
+import type { ApprovalPolicy as RuntimeApprovalPolicy, ToolDefinition as RuntimeToolDefinition } from "@kasitek/runtime";
 import { PgSessionTranscriptStore } from "./session-transcript.js";
 import type { WebSearchServicePort } from "./web-search/contracts.js";
 
@@ -185,8 +195,42 @@ interface ToolRow {
   schema: ToolConfig["inputSchema"];
   config: Record<string, unknown>;
   tool_version_id?: string;
+  http_connection_id?: string | null;
   grants?: string[] | null;
   policy?: Record<string, unknown> | null;
+}
+
+/**
+ * Resolve a managed HTTP tool against its approved connection at load time
+ * (AGT-12): destination path joins the connection base URL and the current
+ * rotated secret is resolved per run, so credential rotation applies to the
+ * next call without republishing the agent or tool version.
+ */
+async function resolveManagedHttpTool(
+  db: Database,
+  tenantId: string,
+  tool: ToolConfig,
+): Promise<ToolConfig> {
+  if (tool.kind !== "http" || !tool.connectionId) return tool;
+  const connection = await db.one<{ id: string; base_url: string; auth_secret_ref_id: string | null; status: string }>(
+    `select id, base_url, auth_secret_ref_id, status from http_connections where id = $1 and tenant_id = $2`,
+    [tool.connectionId, tenantId],
+  );
+  if (!connection) throw new Error(`Unknown HTTP connection for tool ${tool.name}`);
+  if (connection.status === "disabled") {
+    throw new Error(`HTTP connection for tool ${tool.name} is disabled`);
+  }
+  const rawUrl = tool.url ?? "";
+  const absolute = /^https?:\/\//i.test(rawUrl);
+  const base = connection.base_url.endsWith("/") ? connection.base_url : `${connection.base_url}/`;
+  const url = !rawUrl ? connection.base_url : absolute ? rawUrl : new URL(rawUrl.replace(/^\//, ""), base).toString();
+  let authToken = tool.authToken;
+  if (!authToken && connection.auth_secret_ref_id) {
+    authToken = await resolveStoredSecret(db, tenantId, connection.auth_secret_ref_id).catch(() => undefined);
+  }
+  // The approved connection origin is the allowlist entry for this tool.
+  const allowedHosts = [...new Set([...(tool.allowedHosts ?? []), new URL(url).hostname])];
+  return { ...tool, url, allowedHosts, ...(authToken ? { authToken } : {}) };
 }
 
 async function toolFromRow(db: Database, tenantId: string, row: ToolRow): Promise<ToolConfig> {
@@ -205,6 +249,8 @@ async function toolFromRow(db: Database, tenantId: string, row: ToolRow): Promis
     source?: ToolConfig["source"];
     risk?: ToolConfig["risk"];
     connectionId?: string;
+    method?: ToolConfig["method"];
+    outputSchema?: ToolConfig["outputSchema"];
     target?: string;
     displayName?: string;
     annotations?: ToolConfig["annotations"];
@@ -222,6 +268,7 @@ async function toolFromRow(db: Database, tenantId: string, row: ToolRow): Promis
     ...(extra.displayName ? { displayName: extra.displayName } : {}),
     ...(extra.annotations ? { annotations: extra.annotations } : {}),
     ...(extra.url ? { url: extra.url } : {}),
+    ...(extra.method ? { method: extra.method } : {}),
     ...(extra.requiredGrants ?? row.grants ? { requiredGrants: extra.requiredGrants ?? row.grants ?? [] } : {}),
     ...(extra.requiresApproval !== undefined
       ? { requiresApproval: extra.requiresApproval as never }
@@ -232,6 +279,10 @@ async function toolFromRow(db: Database, tenantId: string, row: ToolRow): Promis
     ...(extra.secretRef ? { secretRef: extra.secretRef, authToken: await resolveSecret(db, tenantId, extra.secretRef) } : {}),
     ...(extra.signingSecretRef ? { signingSecretRef: extra.signingSecretRef, signingSecret: await resolveSecret(db, tenantId, extra.signingSecretRef) } : {}),
     ...(extra.retry ? { retry: extra.retry } : {}),
+    ...(extra.outputSchema ? { outputSchema: extra.outputSchema } : {}),
+    ...(extra.connectionId ?? row.http_connection_id
+      ? { connectionId: extra.connectionId ?? row.http_connection_id ?? undefined }
+      : {}),
     ...(extra.idempotencyHeader ? { idempotencyHeader: extra.idempotencyHeader } : {}),
     ...(extra.allowedHosts ? { allowedHosts: extra.allowedHosts } : {}),
     ...(row.kind === "mcp" ? { mcp: extra.mcp } : {}),
@@ -266,7 +317,8 @@ async function loadTools(
   const alwaysByName = new Map<string, ToolConfig>();
   const catalogByName = new Map<string, ToolConfig>();
   const closers: Array<() => Promise<void>> = [];
-  const add = async (tool: ToolConfig): Promise<void> => {
+  const add = async (rawTool: ToolConfig): Promise<void> => {
+    const tool = await resolveManagedHttpTool(db, tenantId, rawTool);
     const resolved = mcp ? await mcp.resolveToolConfig(tenantId, tool) : { close: async () => undefined };
     try {
       const loaded = await mcpTools(tool, undefined, resolved.transport);
@@ -314,7 +366,7 @@ async function loadTools(
   }
   if (agentVersionId) {
     const bound = await db.query<ToolRow>(
-      `select t.name, t.kind, tv.schema, tv.config, tv.id as tool_version_id,
+      `select t.name, t.kind, tv.schema, tv.config, tv.id as tool_version_id, t.http_connection_id,
          avt.grants, avt.policy
        from agent_version_tools avt
        join tools t on t.id = avt.tool_id
@@ -334,7 +386,7 @@ async function loadTools(
     return finish();
   }
   const rows = await db.query<ToolRow>(
-    `select t.name, t.kind, tv.schema, tv.config, tv.id as tool_version_id
+    `select t.name, t.kind, tv.schema, tv.config, tv.id as tool_version_id, t.http_connection_id
      from tools t
      join tool_versions tv on tv.tool_id = t.id
      where t.tenant_id = $1 and t.id = any($2::text[])
@@ -591,6 +643,94 @@ export class LocalRunExecutor implements RunExecutor {
 
   constructor(private readonly options: ExecutorOptions) {}
 
+  private accessDecisionFor(
+    run: RunRow,
+    controls: ResolvedAccessControls,
+    policy: RuntimeApprovalPolicy | undefined,
+    tool: AccessToolRef,
+    args: Record<string, unknown>,
+    identity?: { principalId?: string; grants?: readonly string[] },
+  ): EffectiveAccessDecision {
+    return evaluateEffectiveAccess({
+      tenantId: run.tenant_id,
+      principalId: identity?.principalId ?? run.principal_id,
+      grants: identity?.grants ?? [],
+      accessible: true,
+      tool,
+      args: args as never,
+      policy,
+      delegation: controls.delegation,
+      workspacePaused: controls.workspacePaused,
+      deploymentPaused: controls.deploymentPaused,
+      usage: controls.usage,
+    });
+  }
+
+  private wrapAgentWithAccessGate(
+    run: RunRow,
+    controls: ResolvedAccessControls,
+    policy: RuntimeApprovalPolicy | undefined,
+    agent: AgentDefinition,
+    claim?: RunClaim,
+    fallbackGrants?: readonly string[],
+  ): AgentDefinition {
+    const gate = async (
+      tool: RuntimeToolDefinition,
+      args: Record<string, unknown>,
+      ctx: { identity?: { principalId?: string; grants?: readonly string[] } },
+    ) =>
+      this.accessDecisionFor(run, controls, policy, tool, args, {
+        principalId: ctx.identity?.principalId ?? run.principal_id,
+        grants: ctx.identity?.grants ?? fallbackGrants ?? [],
+      });
+    const onDeny = async (tool: RuntimeToolDefinition, decision: EffectiveAccessDecision) => {
+      await this.appendEvent(
+        run,
+        "access.denied",
+        { reasonCode: decision.reasonCode, toolName: tool.name },
+        claim,
+      ).catch(() => undefined);
+    };
+    return {
+      ...agent,
+      tools: wrapToolDefinitionsWithAccessGate(agent.tools ?? [], gate as never, onDeny as never),
+      toolCatalog: wrapToolDefinitionsWithAccessGate(
+        agent.toolCatalog ?? [],
+        gate as never,
+        onDeny as never,
+      ),
+    };
+  }
+
+  private accessAwareReviewer(
+    run: RunRow,
+    controls: ResolvedAccessControls,
+    policy: RuntimeApprovalPolicy | undefined,
+    grants: readonly string[],
+  ) {
+    const base = createApprovalReviewer({
+      ...(policy ? { policy } : {}),
+      ...(this.options.approvalClassifier ? { classifier: this.options.approvalClassifier } : {}),
+    });
+    return withAccessReviewer(base, async (request) =>
+      this.accessDecisionFor(
+        run,
+        controls,
+        policy,
+        {
+          name: request.toolName,
+          source: request.source,
+          risk: request.risk,
+          connectionId: request.connectionId,
+          target: request.target,
+          displayName: request.displayName,
+        },
+        request.arguments,
+        { principalId: run.principal_id, grants },
+      ),
+    );
+  }
+
   async executeRun(
     runId: string,
     executionAdapter?: ExecutionAdapter,
@@ -717,6 +857,35 @@ export class LocalRunExecutor implements RunExecutor {
       [run.principal_id],
     );
     const grants = principal?.grants ?? [];
+    // AGT-09: a run without a verified caller identity never falls back to a
+    // service identity. Fail before loading tools or calling the model.
+    if (!run.principal_id?.trim()) {
+      await this.appendEvent(
+        run,
+        "access.denied",
+        { reasonCode: "MISSING_IDENTITY" },
+        claim,
+      ).catch(() => undefined);
+      await db.query(
+        `update runs set status = 'failed', error = $2::jsonb, updated_at = now() where id = $1`,
+        [
+          run.id,
+          JSON.stringify({ code: "ACCESS_DENIED", reasonCode: "MISSING_IDENTITY" }),
+        ],
+      );
+      await this.appendEvent(
+        run,
+        "run.failed",
+        { message: "MISSING_IDENTITY: A verified caller identity is required." },
+        claim,
+      ).catch(() => undefined);
+      return;
+    }
+    const accessControls = await resolveAccessControls(db, {
+      tenantId: run.tenant_id,
+      principalId: run.principal_id,
+      deploymentId: session.deployment_id ?? null,
+    });
     const spanContext = parseTraceparent(
       options.traceparent ??
         (typeof run.input?.traceparent === "string" ? run.input.traceparent : undefined),
@@ -845,7 +1014,11 @@ export class LocalRunExecutor implements RunExecutor {
           ...(run.session_id ? { sessionId: run.session_id } : {}),
         });
         const targetModel = await this.options.modelFactory(target.config, run.tenant_id);
-        targetDefinitions[agentId] = buildAgentDefinition(
+        targetDefinitions[agentId] = this.wrapAgentWithAccessGate(
+          run,
+          accessControls,
+          targetPolicy ?? target.config.approvalPolicy,
+          buildAgentDefinition(
           agentId,
           withApprovalPolicy(target.config, targetPolicy),
           targetTools.always,
@@ -863,6 +1036,7 @@ export class LocalRunExecutor implements RunExecutor {
           },
           targetTools.catalog,
           createRuntimeContextPolicy(targetModel, target.config, controller.signal),
+          ),
         );
       }
 
@@ -1003,7 +1177,11 @@ export class LocalRunExecutor implements RunExecutor {
         agentId: run.agent_id,
         ...(sessionId ? { sessionId } : {}),
       });
-      const agent = buildAgentDefinition(
+      const agent = this.wrapAgentWithAccessGate(
+        run,
+        accessControls,
+        runPolicy ?? version.config.approvalPolicy,
+        buildAgentDefinition(
         run.agent_id,
         withApprovalPolicy(version.config, runPolicy),
         tools,
@@ -1021,6 +1199,9 @@ export class LocalRunExecutor implements RunExecutor {
         },
         loadedTools.catalog,
         createRuntimeContextPolicy(model, version.config, controller.signal),
+        ),
+        claim,
+        grants,
       );
       for (const tool of agent.tools ?? []) {
         void tool;
@@ -1030,12 +1211,7 @@ export class LocalRunExecutor implements RunExecutor {
         model,
         executionAdapter: executionAdapter ?? createLocalExecutionAdapter(),
         approvalStore: new PgApprovalStore(db, run.tenant_id),
-        approvalReviewer: createApprovalReviewer({
-          ...(agent.approvalPolicy ? { policy: agent.approvalPolicy } : {}),
-          ...(this.options.approvalClassifier
-            ? { classifier: this.options.approvalClassifier }
-            : {}),
-        }),
+        approvalReviewer: this.accessAwareReviewer(run, accessControls, agent.approvalPolicy ?? runPolicy, grants),
         ...(this.options.runSource ? { source: this.options.runSource } : {}),
       });
       const sessionContext = session
@@ -1188,6 +1364,37 @@ export class LocalRunExecutor implements RunExecutor {
       this.options.mcp,
     );
     try {
+      // AGT-09: reauthorize at resume with live grants/policy/controls. A
+      // revocation while waiting prevents the next operation; the wrapped
+      // tool gate below enforces the same decision before any effect.
+      if (!run.principal_id?.trim()) {
+        await this.appendEvent(run, "access.denied", { reasonCode: "MISSING_IDENTITY" }).catch(
+          () => undefined,
+        );
+        await db.query(
+          `update runs set status = 'failed', error = $2::jsonb, updated_at = now() where id = $1`,
+          [run.id, JSON.stringify({ code: "ACCESS_DENIED", reasonCode: "MISSING_IDENTITY" })],
+        );
+        await this.appendEvent(run, "run.failed", {
+          message: "MISSING_IDENTITY: A verified caller identity is required.",
+        }).catch(() => undefined);
+        return;
+      }
+      const resumeGrants =
+        (await db.one<{ grants: string[] }>(`select grants from principals where id = $1`, [
+          run.principal_id,
+        ]))?.grants ?? [];
+      const resumeDeployment = run.session_id
+        ? await db.one<{ deployment_id: string | null }>(
+            `select deployment_id from sessions where session_id = $1 and tenant_id = $2`,
+            [run.session_id, run.tenant_id],
+          )
+        : undefined;
+      const resumeAccessControls = await resolveAccessControls(db, {
+        tenantId: run.tenant_id,
+        principalId: run.principal_id,
+        deploymentId: resumeDeployment?.deployment_id ?? null,
+      });
       const model = await this.options.modelFactory(version.config, run.tenant_id);
       const resumeKnowledge = await this.knowledgeFor(
         run.tenant_id,
@@ -1198,7 +1405,11 @@ export class LocalRunExecutor implements RunExecutor {
         agentId: run.agent_id,
         ...(run.session_id ? { sessionId: run.session_id } : {}),
       });
-      const agent = buildAgentDefinition(
+      const agent = this.wrapAgentWithAccessGate(
+        run,
+        resumeAccessControls,
+        resumePolicy ?? version.config.approvalPolicy,
+        buildAgentDefinition(
         run.agent_id,
         withApprovalPolicy(version.config, resumePolicy),
         loadedTools.always,
@@ -1215,17 +1426,15 @@ export class LocalRunExecutor implements RunExecutor {
         },
         loadedTools.catalog,
         createRuntimeContextPolicy(model, version.config),
+        ),
+        undefined,
+        resumeGrants,
       );
       const runtime = createAgentRuntime({
         model,
         executionAdapter: createLocalExecutionAdapter(),
         approvalStore: new PgApprovalStore(db, run.tenant_id),
-        approvalReviewer: createApprovalReviewer({
-          ...(agent.approvalPolicy ? { policy: agent.approvalPolicy } : {}),
-          ...(this.options.approvalClassifier
-            ? { classifier: this.options.approvalClassifier }
-            : {}),
-        }),
+        approvalReviewer: this.accessAwareReviewer(run, resumeAccessControls, agent.approvalPolicy ?? resumePolicy, resumeGrants),
         ...(this.options.runSource ? { source: this.options.runSource } : {}),
       });
       const resumeState = run.state as unknown as RunState;
@@ -1236,7 +1445,7 @@ export class LocalRunExecutor implements RunExecutor {
           threadId: resumeState.threadId ?? run.session_id,
         },
         {
-        identity: { tenantId: run.tenant_id, principalId: run.principal_id, grants: (await db.one<{ grants: string[] }>(`select grants from principals where id = $1`, [run.principal_id]))?.grants ?? [] },
+        identity: { tenantId: run.tenant_id, principalId: run.principal_id, grants: resumeGrants },
         approvalDecision: decision,
         ...(resumeKnowledge.port ? { knowledge: resumeKnowledge.port } : {}),
         onEvent: (event) => {

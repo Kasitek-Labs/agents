@@ -1,0 +1,98 @@
+{
+  "kind": "Application",
+  "name": "field",
+  "version": "1.0.0",
+  "title": "Field Manager",
+  "description": "Synthetic field-service scheduling integration used by the shared-connection proof.",
+  "identityModes": ["delegated-user", "service"],
+  "connection": "field-backend",
+  "tools": [
+    {
+      "name": "availability",
+      "transport": "mcp",
+      "input": "window-v1",
+      "output": "slots-v1",
+      "effect": "read"
+    },
+    {
+      "name": "create_job",
+      "transport": "http",
+      "input": "job-v1",
+      "output": "receipt-v1",
+      "effect": "write",
+      "retry": "deduplicated"
+    }
+  ],
+  "clientTools": [
+    {
+      "name": "open_job",
+      "input": "job-id-v1"
+    }
+  ],
+  "components": [
+    {
+      "name": "TechnicianPicker",
+      "props": "slots-v1",
+      "response": "choice-v1"
+    }
+  ],
+  "events": ["job.changed"],
+  "schemas": {
+    "window-v1": {
+      "type": "object",
+      "required": ["date", "timeZone", "region"],
+      "properties": {
+        "date": {"type": "string", "format": "date"},
+        "timeZone": {"type": "string"},
+        "region": {"type": "string"}
+      }
+    },
+    "slots-v1": {
+      "type": "object",
+      "required": ["slots"],
+      "properties": {
+        "slots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "technician", "expiresAt"],
+            "properties": {
+              "id": {"type": "string"},
+              "technician": {"type": "string"},
+              "expiresAt": {"type": "string", "format": "date-time"}
+            }
+          }
+        }
+      }
+    },
+    "job-v1": {
+      "type": "object",
+      "required": ["slotId", "customerId"],
+      "properties": {
+        "slotId": {"type": "string"},
+        "customerId": {"type": "string"}
+      }
+    },
+    "receipt-v1": {
+      "type": "object",
+      "required": ["jobId"],
+      "properties": {
+        "jobId": {"type": "string"}
+      }
+    },
+    "choice-v1": {
+      "type": "object",
+      "required": ["slotId"],
+      "properties": {
+        "slotId": {"type": "string"}
+      }
+    },
+    "job-id-v1": {
+      "type": "object",
+      "required": ["jobId"],
+      "properties": {
+        "jobId": {"type": "string"}
+      }
+    }
+  }
+}

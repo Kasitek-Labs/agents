@@ -99,6 +99,9 @@
           <button id="openHome" class="home-nav" type="button" aria-current="page">
             <span>Home</span>
           </button>
+          <button id="openApplications" class="home-nav" type="button">
+            <span>Applications</span>
+          </button>
           <div class="nav-label">Agents</div>
           <div id="agentsList" class="agent-list"></div>
         </section>
@@ -175,6 +178,67 @@
             <h3 id="homeAgentsTitle">Agents in this environment</h3>
             <p id="homeNoAgents" class="meta" hidden>No agents yet in this environment. Create one to complete setup.</p>
             <div id="homeAgentList" class="home-agent-list"></div>
+          </section>
+        </div>
+      </section>
+
+
+      <section id="applicationsView" class="home-view" aria-labelledby="applicationsTitle" hidden>
+        <div class="home-head">
+          <div>
+            <h2 id="applicationsTitle">Applications</h2>
+            <p id="applicationsScopeSummary" class="home-sub"></p>
+          </div>
+          <button id="applicationsRefresh" class="btn secondary" type="button">Refresh</button>
+        </div>
+        <div id="applicationsError" class="home-card home-error" role="alert" hidden></div>
+        <div class="applications-layout">
+          <section class="home-card" aria-labelledby="applicationsListTitle">
+            <h3 id="applicationsListTitle">Registered applications</h3>
+            <p id="applicationsEmpty" class="meta" hidden>No applications registered in this environment yet.</p>
+            <div id="applicationsList" class="application-list"></div>
+          </section>
+          <section id="applicationDetailCard" class="home-card" aria-labelledby="applicationName" hidden>
+            <h3 id="applicationName">Application</h3>
+            <p id="applicationMeta" class="meta"></p>
+            <div id="applicationTools"></div>
+            <p id="applicationAffected" class="meta"></p>
+            <div class="button-row">
+              <button id="applicationDisable" class="btn secondary" type="button" hidden>Disable application</button>
+            </div>
+          </section>
+          <section id="applicationRegisterCard" class="home-card" aria-labelledby="applicationRegisterTitle">
+            <h3 id="applicationRegisterTitle">Register application</h3>
+            <label class="field">
+              <span>Manifest JSON</span>
+              <textarea id="applicationManifest" rows="10" spellcheck="false" placeholder="{&quot;kind&quot;:&quot;Application&quot;,...}"></textarea>
+            </label>
+            <div id="applicationValidationErrors" class="form-error" role="alert" hidden></div>
+            <div class="button-row">
+              <button id="applicationValidate" class="btn secondary" type="button">Validate</button>
+              <button id="applicationRegister" class="btn primary" type="button">Register</button>
+            </div>
+          </section>
+          <section class="home-card" aria-labelledby="discoveryTitle">
+            <h3 id="discoveryTitle">MCP discovery review</h3>
+            <label class="field">
+              <span>MCP connection</span>
+              <select id="discoveryConnectionSelect"></select>
+            </label>
+            <div class="button-row">
+              <button id="discoveryRefresh" class="btn secondary" type="button">Discover changes</button>
+            </div>
+            <div id="discoveryError" class="form-error" role="alert" hidden></div>
+            <h4>Accepted tools</h4>
+            <div id="discoveryAcceptedTools" class="meta">No discovery snapshot loaded.</div>
+            <h4>Pending changes</h4>
+            <div id="discoveryDiff" class="meta">No pending changes.</div>
+            <p id="discoveryAffected" class="meta"></p>
+            <div class="button-row">
+              <button id="discoveryAcceptSelected" class="btn primary" type="button" hidden>Accept selected</button>
+              <button id="discoveryAcceptAll" class="btn secondary" type="button" hidden>Accept all</button>
+              <button id="discoveryReject" class="btn secondary" type="button" hidden>Reject pending</button>
+            </div>
           </section>
         </div>
       </section>
@@ -505,6 +569,7 @@
           <button class="settings-tab" id="tabKnowledge" type="button" data-settings-tab="knowledge">Knowledge</button>
           <button class="settings-tab" id="tabTeam" type="button" data-settings-tab="team" hidden>Team</button>
           <button class="settings-tab" id="tabSystem" type="button" data-settings-tab="system" hidden>System</button>
+          <button class="settings-tab" id="tabConnections" type="button" data-settings-tab="connections">Connections</button>
           <button class="settings-tab active" id="tabAdvanced" type="button" data-settings-tab="advanced">Advanced</button>
         </nav>
         <div class="settings-panels">
@@ -691,6 +756,37 @@
           <section id="systemSection" class="settings-panel" data-settings-panel="system" hidden>
             <h3 class="settings-title">System</h3>
             <div id="systemStatus" class="invite-status"></div>
+          </section>
+
+
+          <section id="connectionsSection" class="settings-panel" data-settings-panel="connections" hidden>
+            <h3 class="settings-title">Connection catalog</h3>
+            <p class="field-hint">Availability and dependencies for provider, search, secret, MCP and HTTP connections. Secret values are never shown.</p>
+            <p id="connectionsStatusMsg" class="invite-status" role="status"></p>
+            <div id="connectionsList" class="connections-list"></div>
+            <h4 class="settings-subtitle">Managed HTTP connections</h4>
+            <form id="httpConnectionForm">
+              <label class="field">
+                <span>Name</span>
+                <input id="httpConnectionName" autocomplete="off" placeholder="Field backend" />
+              </label>
+              <label class="field">
+                <span>Base URL</span>
+                <input id="httpBaseUrl" autocomplete="off" placeholder="https://api.example.com" />
+              </label>
+              <label class="field">
+                <span>Health path</span>
+                <input id="httpHealthPath" autocomplete="off" value="/health" />
+              </label>
+              <label class="field">
+                <span>Secret reference</span>
+                <select id="httpSecretRefSelect"></select>
+              </label>
+              <div class="button-row">
+                <button id="httpConnectionCreate" class="btn primary" type="submit">Create HTTP connection</button>
+              </div>
+            </form>
+            <div id="httpConnectionsList" class="connections-list"></div>
           </section>
 
           <section id="advancedSection" class="settings-panel" data-settings-panel="advanced">

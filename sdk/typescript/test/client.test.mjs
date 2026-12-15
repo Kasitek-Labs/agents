@@ -245,3 +245,27 @@ test("exposes scoped workspace operations with headers and pagination", async ()
   assert.equal(calls[16].headers["x-project-id"], "p1");
   assert.equal(calls[17].headers["x-environment-id"], "e1");
 });
+
+test("previews effective access with scope headers", async () => {
+  const calls = [];
+  const client = new AgentServerClient({
+    baseUrl: "https://agent.example",
+    apiKey: "key",
+    fetchImpl: async (url, init) => {
+      calls.push({ method: init.method, path: String(url).replace("https://agent.example", ""), headers: init.headers, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ decision: "ask", reasonCode: "SUPERVISED_APPROVAL_REQUIRED" }), { status: 200 });
+    },
+  });
+  const result = await client.previewAccess({
+    toolName: "create_item",
+    delegation: { mode: "supervised" },
+    projectId: "p1",
+    environmentId: "e1",
+  });
+  assert.equal(result.decision, "ask");
+  assert.equal(calls[0].method, "POST");
+  assert.equal(calls[0].path, "/v1/access/preview");
+  assert.equal(calls[0].headers["x-project-id"], "p1");
+  assert.equal(calls[0].headers["x-environment-id"], "e1");
+  assert.equal(calls[0].body.toolName, "create_item");
+});

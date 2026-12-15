@@ -7,6 +7,27 @@ import type { Database } from "../../../packages/db/src/db.js";
 import type { ServerConfig } from "../../../packages/core/src/config.js";
 import { authenticate, hashApiKey } from "../../../packages/core/src/auth.js";
 import {
+  evaluateEffectiveAccess,
+  intersectAccessGrants,
+  resolveAccessControls,
+  wrapToolDefinitionsWithAccessGate,
+  type AccessToolRef,
+  type DelegationConstraints,
+  type DelegationMode,
+} from "../../../packages/core/src/access.js";
+import { validateApplicationManifest } from "../../../packages/core/src/applications.js";
+import {
+  CredentialRotationError,
+  getUnifiedConnection,
+  listConnectionRotations,
+  listUnifiedConnections,
+  parseConnectionId,
+  revokeConnectionCredential,
+  rotateConnectionCredential,
+  serializeHttpConnection,
+  testUnifiedConnection,
+} from "../../../packages/core/src/connections.js";
+import {
   ApiHttpError,
   CursorCodec,
   apiErrorResponse,
@@ -88,7 +109,7 @@ import { createEngineClientForTenant } from "../../../packages/core/src/engine-e
 import { EngineSessionPort } from "../../../packages/core/src/engine-session.js";
 import { FixedWindowRateLimiter, PgRateLimiter, type RateLimiter } from "../../../packages/core/src/rate-limit.js";
 import { QuotaExceededError, checkQuota } from "../../../packages/core/src/quotas.js";
-import { redactSecrets } from "../../../packages/core/src/security.js";
+import { assertSafeToolUrl, redactSecrets } from "../../../packages/core/src/security.js";
 import {
   createSpanId,
   createTraceId,
@@ -728,6 +749,22 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     revokedByPrincipalId: row.revoked_by_principal_id ?? null,
     revision: Number(row.revision),
     readOnly: true,
+  });
+  const serializeApplication = (row: Record<string, unknown>) => ({
+    id: row.id,
+    tenantId: row.tenant_id,
+    projectId: row.project_id ?? null,
+    environmentId: row.environment_id ?? null,
+    name: row.name,
+    version: row.version,
+    digest: row.digest,
+    manifest: row.manifest,
+    enabled: !row.disabled_at,
+    disabledAt: row.disabled_at instanceof Date ? row.disabled_at.toISOString() : row.disabled_at ?? null,
+    revision: Number(row.revision),
+    createdByPrincipalId: row.created_by_principal_id ?? null,
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
   });
   const uiSecureCookies = deps.config.ui?.secureCookies ?? false;
   const sessionPayload = (
@@ -1510,6 +1547,169 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           "template_reference",
         ],
       },
+    };
+  });
+
+  app.post("/v1/access/preview", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    const auth = request.auth!;
+    const body = (request.body ?? {}) as {
+      toolName?: unknown;
+      tool?: unknown;
+      arguments?: Record<string, unknown>;
+      agentId?: unknown;
+      sessionId?: unknown;
+      deploymentId?: unknown;
+      delegation?: unknown;
+      activeStopConditions?: unknown;
+    };
+    const inlineTool =
+      body.tool && typeof body.tool === "object" && !Array.isArray(body.tool)
+        ? (body.tool as Record<string, unknown>)
+        : undefined;
+    const toolName =
+      typeof body.toolName === "string" && body.toolName.trim()
+        ? body.toolName.trim()
+        : inlineTool && typeof inlineTool.name === "string"
+          ? inlineTool.name.trim()
+          : "";
+    if (!toolName) {
+      throw new ApiHttpError(400, "INVALID_REQUEST", "toolName is required", {
+        fieldPath: "toolName",
+        retryable: false,
+      });
+    }
+    let delegationOverride: DelegationConstraints | undefined;
+    if (body.delegation !== undefined && body.delegation !== null) {
+      if (typeof body.delegation !== "object" || Array.isArray(body.delegation)) {
+        throw new ApiHttpError(400, "INVALID_REQUEST", "delegation must be an object", {
+          fieldPath: "delegation",
+          retryable: false,
+        });
+      }
+      const raw = body.delegation as Record<string, unknown>;
+      const modes: DelegationMode[] = ["assistant", "supervised", "autonomous"];
+      if (raw.mode !== undefined && !modes.includes(raw.mode as DelegationMode)) {
+        throw new ApiHttpError(400, "INVALID_REQUEST", "delegation.mode is invalid", {
+          fieldPath: "delegation.mode",
+          retryable: false,
+        });
+      }
+      delegationOverride = {
+        ...(raw.mode !== undefined ? { mode: raw.mode as DelegationMode } : {}),
+        ...(typeof raw.expiresAt === "string" ? { expiresAt: raw.expiresAt } : {}),
+        ...(typeof raw.maxSpendUsd === "number" ? { maxSpendUsd: raw.maxSpendUsd } : {}),
+        ...(typeof raw.maxActions === "number" ? { maxActions: raw.maxActions } : {}),
+        ...(Array.isArray(raw.stopConditions)
+          ? { stopConditions: raw.stopConditions.filter((entry): entry is string => typeof entry === "string") }
+          : {}),
+      };
+    }
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    let accessible = true;
+    let toolRef: AccessToolRef;
+    if (inlineTool && typeof inlineTool.name === "string") {
+      toolRef = {
+        name: inlineTool.name,
+        ...(typeof inlineTool.description === "string" ? { description: inlineTool.description } : {}),
+        ...(inlineTool.risk ? { risk: inlineTool.risk as AccessToolRef["risk"] } : {}),
+        ...(inlineTool.source ? { source: inlineTool.source as AccessToolRef["source"] } : {}),
+        ...(typeof inlineTool.connectionId === "string" ? { connectionId: inlineTool.connectionId } : {}),
+        ...(typeof inlineTool.target === "string" ? { target: inlineTool.target } : {}),
+        ...(Array.isArray(inlineTool.requiredGrants)
+          ? { requiredGrants: inlineTool.requiredGrants.filter((entry): entry is string => typeof entry === "string") }
+          : {}),
+      };
+    } else {
+      const row = await deps.db.one<{
+        name: string;
+        kind: string;
+        config: Record<string, unknown> | null;
+      }>(
+        `select name, kind, config from tools where tenant_id = $1 and name = $2`,
+        [scope.tenantId, toolName],
+      );
+      if (!row) {
+        accessible = false;
+        toolRef = { name: toolName, description: toolName };
+      } else {
+        const config = row.config ?? {};
+        toolRef = {
+          name: row.name,
+          description: typeof config.description === "string" ? config.description : row.name,
+          ...(config.risk ? { risk: config.risk as AccessToolRef["risk"] } : {}),
+          ...(config.source ? { source: config.source as AccessToolRef["source"] } : {}),
+          ...(typeof config.connectionId === "string" ? { connectionId: config.connectionId } : {}),
+          ...(typeof config.target === "string" ? { target: config.target } : {}),
+          ...(Array.isArray(config.requiredGrants)
+            ? { requiredGrants: config.requiredGrants.filter((entry): entry is string => typeof entry === "string") }
+            : {}),
+        };
+      }
+    }
+    const agentId = typeof body.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : undefined;
+    if (agentId) {
+      const agent = await deps.db.one(
+        `select id from agents where id = $1 and tenant_id = $2`,
+        [agentId, scope.tenantId],
+      );
+      if (!agent) accessible = false;
+    }
+    const deploymentId =
+      typeof body.deploymentId === "string" && body.deploymentId.trim() ? body.deploymentId.trim() : null;
+    if (deploymentId) {
+      const deployment = await deps.db.one(
+        `select id from deployments where id = $1 and tenant_id = $2`,
+        [deploymentId, scope.tenantId],
+      );
+      if (!deployment) accessible = false;
+    }
+    const dbPolicy = await resolveApprovalPolicy(deps.db, scope.tenantId, {
+      ...(agentId ? { agentId } : {}),
+      ...(typeof body.sessionId === "string" && body.sessionId.trim()
+        ? { sessionId: body.sessionId.trim() }
+        : {}),
+    });
+    // Mirror execution: DB-resolved policy merged over the agent config policy.
+    let policy = dbPolicy;
+    if (!policy && agentId) {
+      const version = await deps.db.one<{ config: AgentVersionConfig }>(
+        `select av.config from agent_versions av join agents a on a.id = av.agent_id
+         where a.tenant_id = $1 and av.agent_id = $2 and av.published = true
+         order by av.version desc limit 1`,
+        [scope.tenantId, agentId],
+      );
+      policy = version?.config.approvalPolicy;
+    }
+    const controls = await resolveAccessControls(deps.db, {
+      tenantId: scope.tenantId,
+      principalId: auth.principalId,
+      deploymentId,
+    });
+    const decision = evaluateEffectiveAccess({
+      tenantId: scope.tenantId,
+      principalId: auth.principalId,
+      grants: auth.grants,
+      accessible,
+      tool: toolRef,
+      args: (body.arguments ?? {}) as never,
+      policy,
+      delegation: delegationOverride ?? controls.delegation,
+      workspacePaused: controls.workspacePaused,
+      deploymentPaused: controls.deploymentPaused,
+      activeStopConditions: Array.isArray(body.activeStopConditions)
+        ? body.activeStopConditions.filter((entry): entry is string => typeof entry === "string")
+        : undefined,
+      usage: controls.usage,
+    });
+    return {
+      decision: decision.decision,
+      reasonCode: decision.reasonCode,
+      reason: decision.reason,
+      risk: decision.risk,
+      hardDeny: decision.hardDeny,
+      ...(decision.matchedRuleId ? { matchedRuleId: decision.matchedRuleId } : {}),
+      ...(decision.delegationMode ? { delegationMode: decision.delegationMode } : {}),
     };
   });
 
@@ -2501,6 +2701,224 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return result.body;
   });
 
+  // ---------------------------------------------------------------------------
+  // Versioned application manifests (AGT-10)
+  // ---------------------------------------------------------------------------
+
+  app.post("/v1/applications/validate", async (request) => {
+    const auth = request.auth!;
+    await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const manifestInput = (body.manifest ?? body) as unknown;
+    const result = validateApplicationManifest(manifestInput);
+    return {
+      valid: result.valid,
+      ...(result.digest ? { digest: result.digest } : {}),
+      errors: result.errors,
+    };
+  });
+
+  app.post("/v1/applications", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWorkspaceAdmin(auth, scope.tenantId);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const manifestInput = (body.manifest ?? body) as unknown;
+    const validated = validateApplicationManifest(manifestInput);
+    if (!validated.valid || !validated.manifest || !validated.digest) {
+      throw new ApiHttpError(400, "INVALID_APPLICATION", "Application manifest is invalid", {
+        fieldPath: validated.errors[0]?.path ?? "/manifest",
+        retryable: false,
+        details: { errors: validated.errors },
+      });
+    }
+    const manifest = validated.manifest;
+    const digest = validated.digest;
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: "POST /v1/applications",
+      payload: manifestInput,
+      run: async (client) => {
+        const existing = await client.query<Record<string, unknown>>(
+          `select * from applications
+           where tenant_id = $1 and name = $2 and version = $3`,
+          [scope.tenantId, manifest.name, manifest.version],
+        );
+        const found = existing.rows[0];
+        if (found) {
+          if (String(found.digest) !== digest) {
+            throw new ApiHttpError(
+              409,
+              "APPLICATION_VERSION_CONFLICT",
+              `Application ${manifest.name}@${manifest.version} already exists with different content`,
+              { retryable: false, details: { existingDigest: String(found.digest) } },
+            );
+          }
+          return {
+            status: 200,
+            resourceId: String(found.id),
+            body: { application: serializeApplication(found), deduplicated: true },
+          };
+        }
+        const id = randomUUID();
+        const inserted = await client.query<Record<string, unknown>>(
+          `insert into applications(
+             id, tenant_id, project_id, environment_id, name, version, digest, manifest, created_by_principal_id
+           ) values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
+           returning *`,
+          [
+            id,
+            scope.tenantId,
+            scope.projectId,
+            scope.environmentId,
+            manifest.name,
+            manifest.version,
+            digest,
+            JSON.stringify(manifest),
+            auth.principalId,
+          ],
+        );
+        await audit(client, auth, "application.create", "application", id, {
+          name: manifest.name,
+          version: manifest.version,
+          digest,
+        });
+        return {
+          status: 201,
+          resourceId: id,
+          body: { application: serializeApplication(inserted.rows[0]!), deduplicated: false },
+        };
+      },
+    });
+    reply.code(result.status);
+    reply.header("etag", etagForRevision(1));
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.get("/v1/applications", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const { limit, cursor } = parsePagination(query);
+    const binding = scopedCursorBinding(
+      auth,
+      scope.environmentId,
+      { projectId: scope.projectId, workspaceTenantId: scope.tenantId },
+      scope.grantIds,
+    );
+    const position = cursor ? cursorCodec.decode(cursor, binding) : undefined;
+    const rows = await deps.db.query<Record<string, unknown>>(
+      `select * from applications a
+       where ${scopeFilterSql(scope, "a", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}
+         and (
+           $5::timestamptz is null
+           or a.created_at < $5::timestamptz
+           or (a.created_at = $5::timestamptz and a.id < $6)
+         )
+       order by a.created_at desc, a.id desc
+       limit $7`,
+      [
+        scope.tenantId,
+        scope.projectId,
+        scope.environmentId,
+        legacyDefaultAllowed(scope),
+        position?.sort ?? null,
+        position?.id ?? null,
+        limit + 1,
+      ],
+    );
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page.at(-1);
+    return {
+      applications: page.map(serializeApplication),
+      ...(hasMore && last
+        ? {
+            nextCursor: cursorCodec.encode(binding, {
+              sort: new Date(last.created_at as string | Date).toISOString(),
+              id: String(last.id),
+            }),
+          }
+        : {}),
+    };
+  });
+
+  app.get("/v1/applications/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const row = await deps.db.one<Record<string, unknown>>(
+      `select * from applications a
+       where a.id = $1 and ${scopeFilterSql(scope, "a", {
+         tenant: 2,
+         project: 3,
+         environment: 4,
+         legacyDefault: 5,
+       })}`,
+      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
+    );
+    if (!row) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "application not found" } };
+    }
+    reply.header("etag", etagForRevision(Number(row.revision)));
+    return { application: serializeApplication(row) };
+  });
+
+  app.post("/v1/applications/:id/disable", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const expected = parseExpectedRevision(request, body);
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: `POST /v1/applications/${id}/disable`,
+      payload: { expected: expected ?? null },
+      run: async (client) => {
+        const current = await client.query<Record<string, unknown>>(
+          `select * from applications where id = $1 for update`,
+          [id],
+        );
+        const row = current.rows[0];
+        if (!row || row.tenant_id !== auth.tenantId) {
+          throw new ApiHttpError(404, "NOT_FOUND", "application not found", { retryable: false });
+        }
+        requireWorkspaceAdmin(auth, String(row.tenant_id));
+        if (expected === undefined) {
+          throw new ApiHttpError(400, "REVISION_REQUIRED", "If-Match or revision is required", {
+            fieldPath: "revision",
+            retryable: false,
+          });
+        }
+        if (Number(row.revision) !== expected) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "application was updated concurrently", {
+            retryable: false,
+            details: { currentRevision: Number(row.revision) },
+          });
+        }
+        if (row.disabled_at) {
+          return { status: 200, resourceId: id, body: { application: serializeApplication(row) } };
+        }
+        const updated = await client.query<Record<string, unknown>>(
+          `update applications
+           set disabled_at = now(), revision = revision + 1, updated_at = now()
+           where id = $1 and revision = $2
+           returning *`,
+          [id, expected],
+        );
+        const next = updated.rows[0]!;
+        await audit(client, auth, "application.disable", "application", id, {
+          name: String(next.name),
+          version: String(next.version),
+          revision: Number(next.revision),
+        });
+        return { status: 200, resourceId: id, body: { application: serializeApplication(next) } };
+      },
+    });
+    reply.code(result.status);
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
   app.post("/v1/agents", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
@@ -2802,6 +3220,20 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "agent version not found" } };
     }
+    // AGT-11 preflight: a removed or incompatibly changed MCP tool bound by
+    // this version blocks deployment until the discovery change is reviewed.
+    const mcpBlockers = await mcp.deploymentPreflightBlockers(scope.tenantId, version.id);
+    if (mcpBlockers.length > 0) {
+      reply.code(409);
+      return {
+        error: {
+          code: "MCP_TOOL_REMOVED",
+          message: "A bound MCP tool was removed or incompatibly changed",
+          requestId: request.id,
+          details: { blockers: mcpBlockers },
+        },
+      };
+    }
     const deploymentId = randomUUID();
     await deps.db.tx(async (client) => {
       await client.query(
@@ -2830,6 +3262,175 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     };
   });
 
+  /**
+   * Managed HTTP tool registration rules (AGT-12). A connection-bound tool
+   * resolves to one approved HTTP connection, its destination must stay on
+   * that connection's origin, and write effects must explicitly declare
+   * deduplicated retry (with an idempotency header) or manual reconciliation.
+   */
+  const validateManagedHttpTool = async (input: {
+    tenantId: string;
+    kind: string;
+    config: Record<string, unknown>;
+    connectionId?: unknown;
+    outputSchema?: unknown;
+    risk?: unknown;
+    retry?: unknown;
+    url?: unknown;
+    allowedHosts?: unknown;
+    idempotencyHeader?: unknown;
+  }): Promise<{ config: Record<string, unknown>; httpConnectionId: string | null }> => {
+    const config: Record<string, unknown> = { ...(input.config ?? {}) };
+    const connectionId =
+      typeof input.connectionId === "string" && input.connectionId.trim()
+        ? input.connectionId.trim()
+        : typeof config.connectionId === "string" && config.connectionId.trim()
+          ? config.connectionId.trim()
+          : undefined;
+    const outputSchema = input.outputSchema ?? config.outputSchema;
+    if (outputSchema !== undefined) {
+      if (
+        typeof outputSchema !== "object" ||
+        outputSchema === null ||
+        Array.isArray(outputSchema) ||
+        typeof (outputSchema as Record<string, unknown>).type !== "string"
+      ) {
+        throw new ApiHttpError(400, "INVALID_TOOL", "outputSchema must be a JSON Schema object with a type", {
+          fieldPath: "outputSchema",
+          retryable: false,
+        });
+      }
+      config.outputSchema = outputSchema;
+    }
+    if (input.kind !== "http") {
+      if (connectionId) config.connectionId = connectionId;
+      return { config, httpConnectionId: null };
+    }
+
+    let connection: { id: string; base_url: string; status: string } | undefined;
+    if (connectionId) {
+      connection = await deps.db.one<{ id: string; base_url: string; status: string }>(
+        `select id, base_url, status from http_connections where id = $1 and tenant_id = $2`,
+        [connectionId, input.tenantId],
+      );
+      if (!connection) {
+        throw new ApiHttpError(400, "INVALID_TOOL", "connectionId does not resolve to an approved HTTP connection in this workspace", {
+          fieldPath: "connectionId",
+          retryable: false,
+        });
+      }
+      if (connection.status === "disabled") {
+        throw new ApiHttpError(400, "INVALID_TOOL", "connectionId resolves to a disabled HTTP connection", {
+          fieldPath: "connectionId",
+          retryable: false,
+        });
+      }
+      config.connectionId = connection.id;
+    }
+
+    const urlValue =
+      typeof input.url === "string" && input.url.trim()
+        ? input.url.trim()
+        : typeof config.url === "string" && config.url.trim()
+          ? config.url.trim()
+          : undefined;
+    if (urlValue) config.url = urlValue;
+    const allowedHostsRaw = input.allowedHosts ?? config.allowedHosts;
+    const allowedHosts = Array.isArray(allowedHostsRaw)
+      ? allowedHostsRaw.filter((entry): entry is string => typeof entry === "string")
+      : undefined;
+    if (allowedHosts) config.allowedHosts = allowedHosts;
+
+    const effectiveUrl =
+      urlValue === undefined
+        ? connection?.base_url
+        : /^https?:\/\//i.test(urlValue)
+          ? urlValue
+          : connection
+            ? new URL(urlValue.replace(/^\//, ""), `${connection.base_url.replace(/\/$/, "")}/`).toString()
+            : urlValue;
+    if (effectiveUrl) {
+      try {
+        assertSafeToolUrl(
+          effectiveUrl,
+          allowedHosts ??
+            (connection ? [new URL(connection.base_url).hostname] : undefined),
+        );
+      } catch (error) {
+        throw new ApiHttpError(
+          400,
+          "INVALID_TOOL",
+          error instanceof Error ? error.message : "Tool destination is not approved",
+          { fieldPath: "config.url", retryable: false },
+        );
+      }
+      if (connection && urlValue && /^https?:\/\//i.test(urlValue)) {
+        const destinationOrigin = new URL(urlValue).origin;
+        const connectionOrigin = new URL(connection.base_url).origin;
+        if (destinationOrigin !== connectionOrigin) {
+          throw new ApiHttpError(
+            400,
+            "INVALID_TOOL",
+            "Tool destination must stay on the approved connection origin",
+            { fieldPath: "config.url", retryable: false },
+          );
+        }
+      }
+    }
+
+    const method =
+      typeof config.method === "string" && config.method.trim() ? config.method.trim().toUpperCase() : "POST";
+    const risk =
+      typeof input.risk === "string" && input.risk.trim()
+        ? input.risk.trim()
+        : typeof config.risk === "string" && config.risk.trim()
+          ? config.risk.trim()
+          : method === "GET"
+            ? "read"
+            : "write";
+    config.risk = risk;
+
+    const retryRaw = input.retry ?? config.retry;
+    const retry = retryRaw && typeof retryRaw === "object" && !Array.isArray(retryRaw)
+      ? (retryRaw as Record<string, unknown>)
+      : undefined;
+    const idempotencyHeader =
+      typeof input.idempotencyHeader === "string" && input.idempotencyHeader.trim()
+        ? input.idempotencyHeader.trim()
+        : typeof config.idempotencyHeader === "string" && config.idempotencyHeader.trim()
+          ? config.idempotencyHeader.trim()
+          : undefined;
+    if (idempotencyHeader) config.idempotencyHeader = idempotencyHeader;
+
+    if (risk !== "read") {
+      const mode = typeof retry?.mode === "string" ? retry.mode : undefined;
+      if (mode === "manual") {
+        config.retry = retry;
+        config.requiresApproval = config.requiresApproval ?? true;
+      } else if (mode === "deduplicated" || (mode === undefined && typeof retry?.maxAttempts === "number")) {
+        if (!idempotencyHeader) {
+          throw new ApiHttpError(
+            400,
+            "INVALID_TOOL",
+            "Deduplicated write tools must declare an idempotencyHeader",
+            { fieldPath: "retry", retryable: false },
+          );
+        }
+        config.retry = { mode: "deduplicated", ...(retry ?? {}) };
+      } else {
+        throw new ApiHttpError(
+          400,
+          "INVALID_TOOL",
+          "Write tools must declare retry as deduplicated (with idempotencyHeader) or manual reconciliation",
+          { fieldPath: "retry", retryable: false },
+        );
+      }
+    } else if (retry) {
+      config.retry = retry;
+    }
+    return { config, httpConnectionId: connection?.id ?? null };
+  };
+
   app.post("/v1/tools", async (request) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "tools:write", requestedScope(request));
@@ -2839,12 +3440,25 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     const id = randomUUID();
     const versionId = randomUUID();
-    const config = body.config ?? {};
+    const rawBody = body as unknown as Record<string, any>;
+    const validated = await validateManagedHttpTool({
+      tenantId: scope.tenantId,
+      kind: body.kind,
+      config: body.config ?? {},
+      connectionId: rawBody.connectionId,
+      outputSchema: rawBody.outputSchema,
+      risk: rawBody.risk,
+      retry: rawBody.retry,
+      url: rawBody.url,
+      allowedHosts: rawBody.allowedHosts,
+      idempotencyHeader: rawBody.idempotencyHeader,
+    });
+    const config = validated.config;
     await deps.db.tx(async (client) => {
       await client.query(
-        `insert into tools(id, tenant_id, name, kind, schema, config, project_id, environment_id)
-         values ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8)`,
-        [id, scope.tenantId, body.name, body.kind, JSON.stringify(body.inputSchema), JSON.stringify(config), scope.projectId, scope.environmentId],
+        `insert into tools(id, tenant_id, name, kind, schema, config, project_id, environment_id, http_connection_id)
+         values ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9)`,
+        [id, scope.tenantId, body.name, body.kind, JSON.stringify(body.inputSchema), JSON.stringify(config), scope.projectId, scope.environmentId, validated.httpConnectionId],
       );
       await client.query(
         `insert into ownership_links(
@@ -2860,14 +3474,24 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       );
       await auditScoped(client, auth, scope, "tool.create", "tool", id, { versionId });
     });
-    return { id, versionId, name: body.name, kind: body.kind, version: 1, projectId: scope.projectId, environmentId: scope.environmentId };
+    return { id, versionId, name: body.name, kind: body.kind, version: 1, projectId: scope.projectId, environmentId: scope.environmentId, httpConnectionId: validated.httpConnectionId };
   });
 
   app.post("/v1/tools/:id/versions", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "tools:write", requestedScope(request));
     const { id } = request.params as { id: string };
-    const body = request.body as { schema?: ToolConfig["inputSchema"]; config?: Record<string, unknown> };
+    const body = request.body as {
+      schema?: ToolConfig["inputSchema"];
+      config?: Record<string, unknown>;
+      connectionId?: unknown;
+      outputSchema?: unknown;
+      risk?: unknown;
+      retry?: unknown;
+      url?: unknown;
+      allowedHosts?: unknown;
+      idempotencyHeader?: unknown;
+    };
     const tool = await deps.db.one<{
       id: string;
       kind: ToolConfig["kind"];
@@ -2886,17 +3510,36 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(400);
       return { error: { code: "INVALID_TOOL", message: "schema is required" } };
     }
-    const latest = await deps.db.one<{ version: number }>(
-      `select coalesce(max(version), 0) as version from tool_versions where tool_id = $1`,
+    const latest = await deps.db.one<{ version: number; config: Record<string, unknown> }>(
+      `select version, config from tool_versions where tool_id = $1 order by version desc limit 1`,
       [id],
     );
+    // Draft edits inherit retry/idempotency declarations from the previous
+    // published version when the new version omits them.
+    const validated = await validateManagedHttpTool({
+      tenantId: scope.tenantId,
+      kind: tool.kind,
+      config: body.config ?? {},
+      connectionId: body.connectionId,
+      outputSchema: body.outputSchema,
+      risk: body.risk,
+      retry: body.retry ?? latest?.config?.retry,
+      url: body.url,
+      allowedHosts: body.allowedHosts,
+      idempotencyHeader: body.idempotencyHeader ?? latest?.config?.idempotencyHeader,
+    });
     const version = (latest?.version ?? 0) + 1;
     const versionId = randomUUID();
-    await deps.db.query(
-      `insert into tool_versions(id, tool_id, version, schema, config, config_hash)
-       values ($1, $2, $3, $4::jsonb, $5::jsonb, $6)`,
-      [versionId, id, version, JSON.stringify(body.schema), JSON.stringify(body.config ?? {}), hashConfig({ schema: body.schema, config: body.config ?? {} })],
-    );
+    await deps.db.tx(async (client) => {
+      await client.query(
+        `insert into tool_versions(id, tool_id, version, schema, config, config_hash)
+         values ($1, $2, $3, $4::jsonb, $5::jsonb, $6)`,
+        [versionId, id, version, JSON.stringify(body.schema), JSON.stringify(validated.config), hashConfig({ schema: body.schema, config: validated.config })],
+      );
+      if (validated.httpConnectionId) {
+        await client.query(`update tools set http_connection_id = $2 where id = $1`, [id, validated.httpConnectionId]);
+      }
+    });
     return { id: versionId, toolId: id, version };
   });
 
@@ -2924,7 +3567,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const scope = await resolveScope(deps.db, auth, "tools:read", requestedScope(request));
     const { id } = request.params as { id: string };
     const tool = await deps.db.one<Record<string, unknown>>(
-      `select id, name, kind, schema, config, tenant_id, project_id, environment_id
+      `select id, name, kind, schema, config, tenant_id, project_id, environment_id, http_connection_id
        from tools where id = $1 and tenant_id = $2`,
       [id, scope.tenantId],
     );
@@ -2947,6 +3590,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         kind: tool.kind,
         schema: tool.schema,
         config: JSON.parse(redactSecrets(JSON.stringify(tool.config))),
+        httpConnectionId: tool.http_connection_id ?? null,
       },
       versions: versions.map((version) => ({
         ...version,
@@ -3041,11 +3685,83 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     const { id } = request.params as { id: string };
     try {
-      const connection = await mcp.discover(auth.tenantId, id);
+      const connection = await mcp.discover(auth.tenantId, id, auth.principalId);
+      const discovery = await mcp.getDiscoveryState(auth.tenantId, id);
       await audit(deps.db, auth, "mcp.tools.discover", "mcp_connection", id, {
         toolCount: connection.tool_count,
+        pendingSnapshotId: discovery?.pending?.id ?? null,
+        added: discovery?.diff?.added.map((entry) => entry.name) ?? [],
+        changed: discovery?.diff?.changed.map((entry) => entry.name) ?? [],
+        removed: discovery?.diff?.removed.map((entry) => entry.name) ?? [],
       });
-      return { connection };
+      return { connection, discovery };
+    } catch (error) {
+      return mcpError(reply, error);
+    }
+  });
+
+  app.get("/v1/mcp/connections/:id/discovery", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const discovery = await mcp.getDiscoveryState(auth.tenantId, id);
+    if (!discovery) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "MCP connection not found" } };
+    }
+    return { discovery };
+  });
+
+  app.post("/v1/mcp/connections/:id/discovery/accept", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin") {
+      reply.code(403);
+      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+    }
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { snapshotId?: unknown; names?: unknown };
+    const snapshotId = typeof body.snapshotId === "string" && body.snapshotId ? body.snapshotId : undefined;
+    const names =
+      Array.isArray(body.names) && body.names.every((entry): entry is string => typeof entry === "string")
+        ? body.names
+        : undefined;
+    if (body.names !== undefined && !names) {
+      reply.code(400);
+      return { error: { code: "INVALID_REQUEST", message: "names must be an array of strings" } };
+    }
+    try {
+      const result = await mcp.acceptDiscovery(auth.tenantId, id, {
+        snapshotId,
+        names,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "mcp.discovery.accept", "mcp_connection", id, {
+        snapshotId: result.snapshot.id,
+        acceptedNames: result.snapshot.acceptedNames ?? [],
+        affectedDeployments: result.snapshot.diff.affectedDeployments.map(
+          (entry) => entry.deploymentId,
+        ),
+      });
+      return { discovery: result.snapshot, connection: result.connection };
+    } catch (error) {
+      return mcpError(reply, error);
+    }
+  });
+
+  app.post("/v1/mcp/connections/:id/discovery/reject", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin") {
+      reply.code(403);
+      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+    }
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { snapshotId?: unknown };
+    const snapshotId = typeof body.snapshotId === "string" && body.snapshotId ? body.snapshotId : undefined;
+    try {
+      const snapshot = await mcp.rejectDiscovery(auth.tenantId, id, { snapshotId });
+      await audit(deps.db, auth, "mcp.discovery.reject", "mcp_connection", id, {
+        snapshotId: snapshot.id,
+      });
+      return { discovery: snapshot };
     } catch (error) {
       return mcpError(reply, error);
     }
@@ -3060,6 +3776,520 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { error: { code: "NOT_FOUND", message: "MCP connection not found" } };
     }
     return { tools: connection.tools ?? [] };
+  });
+
+  // ---------------------------------------------------------------------------
+  // Unified connection lifecycle (AGT-14)
+  // ---------------------------------------------------------------------------
+
+  const validateHttpConnectionUrl = (raw: unknown): string => {
+    const value = typeof raw === "string" ? raw.trim() : "";
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "baseUrl must be a valid URL", {
+        fieldPath: "baseUrl",
+        retryable: false,
+      });
+    }
+    if (url.username || url.password) {
+      throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "baseUrl must not embed credentials", {
+        fieldPath: "baseUrl",
+        retryable: false,
+      });
+    }
+    const host = url.hostname.toLowerCase();
+    const loopback = host === "localhost" || host.endsWith(".localhost") || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+    const privateIpv4 = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host);
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) {
+      throw new ApiHttpError(
+        400,
+        "INVALID_HTTP_CONNECTION",
+        loopback || privateIpv4
+          ? "baseUrl must use https, or http only for loopback development endpoints"
+          : "baseUrl must use https",
+        { fieldPath: "baseUrl", retryable: false },
+      );
+    }
+    return value.replace(/\/$/, "");
+  };
+
+  app.get("/v1/connections", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const { limit, cursor } = parsePagination(query);
+    const kindFilter = typeof query.kind === "string" && query.kind ? query.kind : null;
+    const binding = scopedCursorBinding(auth, scope.environmentId, { kind: kindFilter }, scope.grantIds);
+    const position = cursor ? cursorCodec.decode(cursor, binding) : undefined;
+    const all = await listUnifiedConnections(deps.db, deps.config, scope.tenantId, {
+      projectId: scope.projectId,
+      environmentId: scope.environmentId,
+      legacyDefault: legacyDefaultAllowed(scope),
+    });
+    const filtered = (kindFilter ? all.filter((item) => item.kind === kindFilter) : all).filter((item) => {
+      if (!position) return true;
+      const cursorKind = position.sort.split("\u0000")[0] ?? "";
+      const cursorName = position.sort.split("\u0000").slice(1).join("\u0000");
+      if (item.kind !== cursorKind) return item.kind > cursorKind;
+      if (item.name !== cursorName) return item.name > cursorName;
+      return item.id > position.id;
+    });
+    const page = filtered.slice(0, limit + 1);
+    const hasMore = page.length > limit;
+    const items = hasMore ? page.slice(0, limit) : page;
+    const last = items.at(-1);
+    return {
+      connections: items,
+      ...(hasMore && last
+        ? {
+            nextCursor: cursorCodec.encode(binding, {
+              sort: `${last.kind}\u0000${last.name}`,
+              id: last.id,
+            }),
+          }
+        : {}),
+    };
+  });
+
+  app.get("/v1/connections/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const connection = await getUnifiedConnection(deps.db, deps.config, scope.tenantId, id, {
+      projectId: scope.projectId,
+      environmentId: scope.environmentId,
+      legacyDefault: legacyDefaultAllowed(scope),
+    });
+    if (!connection) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "connection not found" } };
+    }
+    return { connection };
+  });
+
+  app.get("/v1/connections/:id/dependencies", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const connection = await getUnifiedConnection(deps.db, deps.config, scope.tenantId, id, {
+      projectId: scope.projectId,
+      environmentId: scope.environmentId,
+      legacyDefault: legacyDefaultAllowed(scope),
+    });
+    if (!connection) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "connection not found" } };
+    }
+    return { dependencies: connection.dependencies };
+  });
+
+  app.post("/v1/connections/:id/test", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin") {
+      reply.code(403);
+      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+    }
+    const { id } = request.params as { id: string };
+    const result = await testUnifiedConnection(deps.db, deps.config, webSearch, auth.tenantId, id);
+    if (!result) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "connection not found" } };
+    }
+    const parsed = parseConnectionId(id);
+    await audit(deps.db, auth, "connection.test", "connection", id, {
+      kind: parsed?.kind ?? null,
+      ok: result.ok,
+      status: result.status,
+    });
+    return { result };
+  });
+
+  const credentialRotationError = (reply: FastifyReply, error: unknown) => {
+    if (error instanceof CredentialRotationError) {
+      reply.code(error.statusCode);
+      return {
+        error: { code: error.code, message: error.message, requestId: reply.request.id },
+      };
+    }
+    throw error;
+  };
+
+  app.get("/v1/connections/:id/rotations", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin") {
+      reply.code(403);
+      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+    }
+    const { id } = request.params as { id: string };
+    const rotations = await listConnectionRotations(deps.db, auth.tenantId, id);
+    if (!rotations) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "connection not found" } };
+    }
+    return { rotations };
+  });
+
+  app.post("/v1/connections/:id/rotate", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin") {
+      reply.code(403);
+      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+    }
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.expectedVersion !== "number" || !Number.isInteger(body.expectedVersion) || body.expectedVersion < 0) {
+      reply.code(400);
+      return {
+        error: {
+          code: "INVALID_ROTATION",
+          message: "expectedVersion (current credential version) is required",
+          requestId: request.id,
+        },
+      };
+    }
+    try {
+      const result = await rotateConnectionCredential(deps.db, deps.config, webSearch, auth.tenantId, id, {
+        ...(typeof body.apiKey === "string" ? { apiKey: body.apiKey } : {}),
+        ...(typeof body.token === "string" ? { token: body.token } : {}),
+        ...(typeof body.secretRefId === "string" ? { secretRefId: body.secretRefId } : {}),
+        ...(typeof body.reference === "string" ? { reference: body.reference } : {}),
+        ...(typeof body.provider === "string" ? { provider: body.provider } : {}),
+        ...(typeof body.baseUrl === "string" ? { baseUrl: body.baseUrl } : {}),
+        expectedVersion: body.expectedVersion,
+      }, auth.principalId);
+      await audit(deps.db, auth, "connection.rotate", "connection", id, {
+        rotationId: result.rotationId,
+        credentialVersion: result.credentialVersion,
+      });
+      return { rotationId: result.rotationId, credentialVersion: result.credentialVersion };
+    } catch (error) {
+      if (error instanceof CredentialRotationError) {
+        await audit(deps.db, auth, "connection.rotate_failed", "connection", id, {
+          reasonCode: error.code,
+        }).catch(() => undefined);
+      }
+      return credentialRotationError(reply, error);
+    }
+  });
+
+  app.post("/v1/connections/:id/revoke", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin") {
+      reply.code(403);
+      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+    }
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { reason?: unknown };
+    try {
+      const result = await revokeConnectionCredential(deps.db, deps.config, auth.tenantId, id, {
+        ...(typeof body.reason === "string" ? { reason: body.reason } : {}),
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "connection.revoke", "connection", id, {});
+      return result;
+    } catch (error) {
+      return credentialRotationError(reply, error);
+    }
+  });
+
+  app.post("/v1/http-connections", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWorkspaceAdmin(auth, scope.tenantId);
+    const body = (request.body ?? {}) as {
+      name?: unknown;
+      baseUrl?: unknown;
+      healthPath?: unknown;
+      secretRefId?: unknown;
+    };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name || name.length > 200) {
+      throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "name is required", {
+        fieldPath: "name",
+        retryable: false,
+      });
+    }
+    const baseUrl = validateHttpConnectionUrl(body.baseUrl);
+    const healthPath =
+      body.healthPath === undefined || body.healthPath === null
+        ? "/health"
+        : typeof body.healthPath === "string" && body.healthPath.startsWith("/")
+          ? body.healthPath
+          : (() => {
+              throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "healthPath must start with /", {
+                fieldPath: "healthPath",
+                retryable: false,
+              });
+            })();
+    const secretRefId =
+      typeof body.secretRefId === "string" && body.secretRefId.trim() ? body.secretRefId.trim() : null;
+    if (secretRefId) {
+      const ref = await deps.db.one(
+        `select id from secret_refs where id = $1 and tenant_id = $2`,
+        [secretRefId, scope.tenantId],
+      );
+      if (!ref) {
+        throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "secretRefId does not exist in this workspace", {
+          fieldPath: "secretRefId",
+          retryable: false,
+        });
+      }
+    }
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: "POST /v1/http-connections",
+      payload: { name, baseUrl, healthPath, secretRefId },
+      run: async (client) => {
+        const duplicate = await client.query(
+          `select id from http_connections where tenant_id = $1 and lower(name) = lower($2)`,
+          [scope.tenantId, name],
+        );
+        if (duplicate.rows.length > 0) {
+          throw new ApiHttpError(409, "HTTP_CONNECTION_EXISTS", "An HTTP connection with that name already exists", {
+            fieldPath: "name",
+            retryable: false,
+          });
+        }
+        const id = randomUUID();
+        const inserted = await client.query<Record<string, unknown>>(
+          `insert into http_connections(
+             id, tenant_id, project_id, environment_id, name, base_url, health_path,
+             auth_secret_ref_id, created_by_principal_id
+           ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           returning *`,
+          [id, scope.tenantId, scope.projectId, scope.environmentId, name, baseUrl, healthPath, secretRefId, auth.principalId],
+        );
+        await audit(client, auth, "http_connection.create", "http_connection", id, { name, baseUrl });
+        return {
+          status: 201,
+          resourceId: id,
+          body: { connection: serializeHttpConnection(inserted.rows[0]!) },
+        };
+      },
+    });
+    reply.code(result.status);
+    reply.header("etag", etagForRevision(1));
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.get("/v1/http-connections", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const { limit, cursor } = parsePagination(query);
+    const binding = scopedCursorBinding(
+      auth,
+      scope.environmentId,
+      { projectId: scope.projectId, workspaceTenantId: scope.tenantId },
+      scope.grantIds,
+    );
+    const position = cursor ? cursorCodec.decode(cursor, binding) : undefined;
+    const rows = await deps.db.query<Record<string, unknown>>(
+      `select * from http_connections h
+       where ${scopeFilterSql(scope, "h", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}
+         and (
+           $5::timestamptz is null
+           or h.created_at < $5::timestamptz
+           or (h.created_at = $5::timestamptz and h.id < $6)
+         )
+       order by h.created_at desc, h.id desc
+       limit $7`,
+      [
+        scope.tenantId,
+        scope.projectId,
+        scope.environmentId,
+        legacyDefaultAllowed(scope),
+        position?.sort ?? null,
+        position?.id ?? null,
+        limit + 1,
+      ],
+    );
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page.at(-1);
+    return {
+      connections: page.map(serializeHttpConnection),
+      ...(hasMore && last
+        ? {
+            nextCursor: cursorCodec.encode(binding, {
+              sort: new Date(last.created_at as string | Date).toISOString(),
+              id: String(last.id),
+            }),
+          }
+        : {}),
+    };
+  });
+
+  app.get("/v1/http-connections/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const row = await deps.db.one<Record<string, unknown>>(
+      `select * from http_connections h
+       where h.id = $1 and ${scopeFilterSql(scope, "h", {
+         tenant: 2,
+         project: 3,
+         environment: 4,
+         legacyDefault: 5,
+       })}`,
+      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
+    );
+    if (!row) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "HTTP connection not found" } };
+    }
+    reply.header("etag", etagForRevision(Number(row.revision)));
+    return { connection: serializeHttpConnection(row) };
+  });
+
+  app.patch("/v1/http-connections/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const expected = parseExpectedRevision(request, body);
+    if (expected === undefined) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "If-Match or revision is required", {
+        fieldPath: "revision",
+        retryable: false,
+      });
+    }
+    const name =
+      body.name === undefined
+        ? undefined
+        : typeof body.name === "string" && body.name.trim()
+          ? body.name.trim()
+          : (() => {
+              throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "name must be non-empty", {
+                fieldPath: "name",
+                retryable: false,
+              });
+            })();
+    const baseUrl = body.baseUrl === undefined ? undefined : validateHttpConnectionUrl(body.baseUrl);
+    const healthPath =
+      body.healthPath === undefined
+        ? undefined
+        : typeof body.healthPath === "string" && body.healthPath.startsWith("/")
+          ? body.healthPath
+          : (() => {
+              throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "healthPath must start with /", {
+                fieldPath: "healthPath",
+                retryable: false,
+              });
+            })();
+    const secretRefProvided = "secretRefId" in body;
+    const secretRefId =
+      body.secretRefId === null || body.secretRefId === undefined
+        ? null
+        : typeof body.secretRefId === "string" && body.secretRefId.trim()
+          ? body.secretRefId.trim()
+          : (() => {
+              throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "secretRefId must be a string or null", {
+                fieldPath: "secretRefId",
+                retryable: false,
+              });
+            })();
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: `PATCH /v1/http-connections/${id}`,
+      payload: { name, baseUrl, healthPath, secretRefProvided, secretRefId, expected },
+      run: async (client) => {
+        const current = await client.query<Record<string, unknown>>(
+          `select * from http_connections where id = $1 for update`,
+          [id],
+        );
+        const row = current.rows[0];
+        if (!row || row.tenant_id !== auth.tenantId) {
+          throw new ApiHttpError(404, "NOT_FOUND", "HTTP connection not found", { retryable: false });
+        }
+        requireWorkspaceAdmin(auth, String(row.tenant_id));
+        if (Number(row.revision) !== expected) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "HTTP connection was updated concurrently", {
+            retryable: false,
+            details: { currentRevision: Number(row.revision) },
+          });
+        }
+        if (secretRefId) {
+          const ref = await client.query(`select id from secret_refs where id = $1 and tenant_id = $2`, [
+            secretRefId,
+            auth.tenantId,
+          ]);
+          if (ref.rows.length === 0) {
+            throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "secretRefId does not exist in this workspace", {
+              fieldPath: "secretRefId",
+              retryable: false,
+            });
+          }
+        }
+        if (name !== undefined) {
+          const duplicate = await client.query(
+            `select id from http_connections where tenant_id = $1 and lower(name) = lower($2) and id <> $3`,
+            [auth.tenantId, name, id],
+          );
+          if (duplicate.rows.length > 0) {
+            throw new ApiHttpError(409, "HTTP_CONNECTION_EXISTS", "An HTTP connection with that name already exists", {
+              fieldPath: "name",
+              retryable: false,
+            });
+          }
+        }
+        const updated = await client.query<Record<string, unknown>>(
+          `update http_connections
+           set name = coalesce($2, name),
+               base_url = coalesce($3, base_url),
+               health_path = coalesce($4, health_path),
+               auth_secret_ref_id = case when $5::boolean then $6::text else auth_secret_ref_id end,
+               status = case when $2 is not null or $3 is not null then 'unavailable' else status end,
+               revision = revision + 1,
+               updated_at = now()
+           where id = $1 and revision = $7
+           returning *`,
+          [id, name ?? null, baseUrl ?? null, healthPath ?? null, secretRefProvided, secretRefId, expected],
+        );
+        if (updated.rows.length === 0) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "HTTP connection was updated concurrently", { retryable: false });
+        }
+        const next = updated.rows[0]!;
+        await audit(client, auth, "http_connection.update", "http_connection", id, {
+          revision: Number(next.revision),
+        });
+        return { status: 200, resourceId: id, body: { connection: serializeHttpConnection(next) } };
+      },
+    });
+    reply.code(result.status);
+    reply.header("etag", etagForRevision(Number((result.body as { connection: Record<string, unknown> }).connection.revision)));
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.delete("/v1/http-connections/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const row = await deps.db.one<Record<string, unknown>>(
+      `select * from http_connections where id = $1`,
+      [id],
+    );
+    if (!row || row.tenant_id !== auth.tenantId) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "HTTP connection not found" } };
+    }
+    requireWorkspaceAdmin(auth, String(row.tenant_id));
+    const refs = await deps.db.one<{ count: number }>(
+      `select count(*)::int as count from tools where http_connection_id = $1 and tenant_id = $2`,
+      [id, auth.tenantId],
+    );
+    const references = refs?.count ?? 0;
+    if (references > 0) {
+      await deps.db.query(
+        `update http_connections set status = 'disabled', revision = revision + 1, updated_at = now() where id = $1`,
+        [id],
+      );
+      await audit(deps.db, auth, "http_connection.disable", "http_connection", id, { references });
+      return { deleted: false, disabled: true, references };
+    }
+    await deps.db.query(`delete from http_connections where id = $1 and tenant_id = $2`, [id, auth.tenantId]);
+    await audit(deps.db, auth, "http_connection.delete", "http_connection", id, { references });
+    return { deleted: true, disabled: false, references };
   });
 
   app.post("/v1/mcp/connections/:id/oauth/start", async (request, reply) => {
@@ -3345,6 +4575,24 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "agent version not found" } };
     }
+    // AGT-09: delegated child work inherits only the intersection of the
+    // caller's grants and the grants the child's own tools require.
+    const boundGrants = await deps.db.query<{ grants: string[] }>(
+      `select avt.grants from agent_version_tools avt
+       join tools t on t.id = avt.tool_id
+       where avt.version_id = $1 and t.tenant_id = $2`,
+      [version.id, auth.tenantId],
+    );
+    const childRequiredGrants = new Set<string>([
+      ...(version.config.tools ?? []).flatMap((tool) => tool.requiredGrants ?? []),
+      ...boundGrants.flatMap((row) => row.grants ?? []),
+    ]);
+    const childGrants = intersectAccessGrants(auth.grants, childRequiredGrants);
+    const childAccessControls = await resolveAccessControls(deps.db, {
+      tenantId: auth.tenantId,
+      principalId: auth.principalId,
+      deploymentId: parent.deployment_id,
+    });
     const store = new PgAgentSessionStore(deps.db, auth.tenantId);
     const rootSessionId = parent.root_session_id ?? id;
     const engineMode = deps.config.executionMode === "engine";
@@ -3367,7 +4615,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           identity: {
             tenantId: auth.tenantId,
             principalId: auth.principalId,
-            grants: auth.grants,
+            grants: childGrants,
           },
         })
       : await (async () => {
@@ -3399,19 +4647,37 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             [],
             version.config.contextPolicy,
           );
+          const gatedAgent = {
+            ...agent,
+            tools: wrapToolDefinitionsWithAccessGate(agent.tools ?? [], async (tool, args, ctx) =>
+              evaluateEffectiveAccess({
+                tenantId: auth.tenantId,
+                principalId: ctx.identity.principalId ?? auth.principalId,
+                grants: ctx.identity.grants ?? childGrants,
+                accessible: true,
+                tool,
+                args: args as never,
+                policy: sessionPolicy,
+                delegation: childAccessControls.delegation,
+                workspacePaused: childAccessControls.workspacePaused,
+                deploymentPaused: childAccessControls.deploymentPaused,
+                usage: childAccessControls.usage,
+              }),
+            ),
+          };
           const port = createSessionPort({
             model,
-            agents: { [agentId]: agent },
+            agents: { [agentId]: gatedAgent },
             store,
             tenantId: auth.tenantId,
             principalId: auth.principalId,
-            grants: auth.grants,
+            grants: childGrants,
             ...(version.config.sessionPolicy ? { policy: version.config.sessionPolicy } : {}),
             ...(agentKnowledge.port ? { knowledge: agentKnowledge.port } : {}),
           });
           return port.spawn({
             agentId,
-            agent,
+            agent: gatedAgent,
             mode: "session",
             task: sessionMessage(id, agentId, "Specialist session started.", "task"),
             context: version.config.handoffContext ?? version.config.context ?? { mode: "summary" },
