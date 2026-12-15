@@ -46,6 +46,7 @@ describe("OpenAPI contract", () => {
     const expected: Array<[string, string]> = [
       ["/v1/auth/me", "get"],
       ["/v1/capabilities", "get"],
+      ["/v1/access/preview", "post"],
       ["/v1/projects", "get"],
       ["/v1/projects", "post"],
       ["/v1/projects/{id}", "get"],

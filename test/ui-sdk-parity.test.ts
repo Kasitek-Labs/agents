@@ -556,6 +556,7 @@ describe("AGT-04 UI and SDK parity release check", () => {
         "/v1/template-references/{id}",
         "/v1/template-references/{id}/revoke",
         "/v1/capabilities",
+        "/v1/access/preview",
         "/v1/readiness",
         "/v1/agents",
         "/v1/sessions",

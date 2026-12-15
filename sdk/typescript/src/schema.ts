@@ -8162,6 +8162,97 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/access/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview effective access decision (read-only) */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        toolName: string;
+                        tool?: {
+                            [key: string]: unknown;
+                        };
+                        arguments?: {
+                            [key: string]: unknown;
+                        };
+                        agentId?: string;
+                        sessionId?: string;
+                        deploymentId?: string;
+                        projectId?: string;
+                        environmentId?: string;
+                        workspaceTenantId?: string;
+                        delegation?: {
+                            /** @enum {string} */
+                            mode?: "assistant" | "supervised" | "autonomous";
+                            /** Format: date-time */
+                            expiresAt?: string;
+                            maxSpendUsd?: number;
+                            maxActions?: number;
+                            stopConditions?: string[];
+                        };
+                        activeStopConditions?: string[];
+                    };
+                };
+            };
+            responses: {
+                /** @description Effective access decision */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @enum {string} */
+                            decision: "allow" | "ask" | "deny";
+                            reasonCode: string;
+                            reason: string;
+                            risk: string;
+                            hardDeny: boolean;
+                            matchedRuleId?: string;
+                            delegationMode?: string;
+                        };
+                    };
+                };
+                /** @description invalid request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {

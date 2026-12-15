@@ -800,6 +800,11 @@ export const openapiOperations = [
     "method": "GET",
     "path": "/v1/readiness",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/access/preview",
+    "description": null
   }
 ] as const;
 

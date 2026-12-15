@@ -7,6 +7,15 @@ import type { Database } from "../../../packages/db/src/db.js";
 import type { ServerConfig } from "../../../packages/core/src/config.js";
 import { authenticate, hashApiKey } from "../../../packages/core/src/auth.js";
 import {
+  evaluateEffectiveAccess,
+  intersectAccessGrants,
+  resolveAccessControls,
+  wrapToolDefinitionsWithAccessGate,
+  type AccessToolRef,
+  type DelegationConstraints,
+  type DelegationMode,
+} from "../../../packages/core/src/access.js";
+import {
   ApiHttpError,
   CursorCodec,
   apiErrorResponse,
@@ -1510,6 +1519,169 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           "template_reference",
         ],
       },
+    };
+  });
+
+  app.post("/v1/access/preview", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    const auth = request.auth!;
+    const body = (request.body ?? {}) as {
+      toolName?: unknown;
+      tool?: unknown;
+      arguments?: Record<string, unknown>;
+      agentId?: unknown;
+      sessionId?: unknown;
+      deploymentId?: unknown;
+      delegation?: unknown;
+      activeStopConditions?: unknown;
+    };
+    const inlineTool =
+      body.tool && typeof body.tool === "object" && !Array.isArray(body.tool)
+        ? (body.tool as Record<string, unknown>)
+        : undefined;
+    const toolName =
+      typeof body.toolName === "string" && body.toolName.trim()
+        ? body.toolName.trim()
+        : inlineTool && typeof inlineTool.name === "string"
+          ? inlineTool.name.trim()
+          : "";
+    if (!toolName) {
+      throw new ApiHttpError(400, "INVALID_REQUEST", "toolName is required", {
+        fieldPath: "toolName",
+        retryable: false,
+      });
+    }
+    let delegationOverride: DelegationConstraints | undefined;
+    if (body.delegation !== undefined && body.delegation !== null) {
+      if (typeof body.delegation !== "object" || Array.isArray(body.delegation)) {
+        throw new ApiHttpError(400, "INVALID_REQUEST", "delegation must be an object", {
+          fieldPath: "delegation",
+          retryable: false,
+        });
+      }
+      const raw = body.delegation as Record<string, unknown>;
+      const modes: DelegationMode[] = ["assistant", "supervised", "autonomous"];
+      if (raw.mode !== undefined && !modes.includes(raw.mode as DelegationMode)) {
+        throw new ApiHttpError(400, "INVALID_REQUEST", "delegation.mode is invalid", {
+          fieldPath: "delegation.mode",
+          retryable: false,
+        });
+      }
+      delegationOverride = {
+        ...(raw.mode !== undefined ? { mode: raw.mode as DelegationMode } : {}),
+        ...(typeof raw.expiresAt === "string" ? { expiresAt: raw.expiresAt } : {}),
+        ...(typeof raw.maxSpendUsd === "number" ? { maxSpendUsd: raw.maxSpendUsd } : {}),
+        ...(typeof raw.maxActions === "number" ? { maxActions: raw.maxActions } : {}),
+        ...(Array.isArray(raw.stopConditions)
+          ? { stopConditions: raw.stopConditions.filter((entry): entry is string => typeof entry === "string") }
+          : {}),
+      };
+    }
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    let accessible = true;
+    let toolRef: AccessToolRef;
+    if (inlineTool && typeof inlineTool.name === "string") {
+      toolRef = {
+        name: inlineTool.name,
+        ...(typeof inlineTool.description === "string" ? { description: inlineTool.description } : {}),
+        ...(inlineTool.risk ? { risk: inlineTool.risk as AccessToolRef["risk"] } : {}),
+        ...(inlineTool.source ? { source: inlineTool.source as AccessToolRef["source"] } : {}),
+        ...(typeof inlineTool.connectionId === "string" ? { connectionId: inlineTool.connectionId } : {}),
+        ...(typeof inlineTool.target === "string" ? { target: inlineTool.target } : {}),
+        ...(Array.isArray(inlineTool.requiredGrants)
+          ? { requiredGrants: inlineTool.requiredGrants.filter((entry): entry is string => typeof entry === "string") }
+          : {}),
+      };
+    } else {
+      const row = await deps.db.one<{
+        name: string;
+        kind: string;
+        config: Record<string, unknown> | null;
+      }>(
+        `select name, kind, config from tools where tenant_id = $1 and name = $2`,
+        [scope.tenantId, toolName],
+      );
+      if (!row) {
+        accessible = false;
+        toolRef = { name: toolName, description: toolName };
+      } else {
+        const config = row.config ?? {};
+        toolRef = {
+          name: row.name,
+          description: typeof config.description === "string" ? config.description : row.name,
+          ...(config.risk ? { risk: config.risk as AccessToolRef["risk"] } : {}),
+          ...(config.source ? { source: config.source as AccessToolRef["source"] } : {}),
+          ...(typeof config.connectionId === "string" ? { connectionId: config.connectionId } : {}),
+          ...(typeof config.target === "string" ? { target: config.target } : {}),
+          ...(Array.isArray(config.requiredGrants)
+            ? { requiredGrants: config.requiredGrants.filter((entry): entry is string => typeof entry === "string") }
+            : {}),
+        };
+      }
+    }
+    const agentId = typeof body.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : undefined;
+    if (agentId) {
+      const agent = await deps.db.one(
+        `select id from agents where id = $1 and tenant_id = $2`,
+        [agentId, scope.tenantId],
+      );
+      if (!agent) accessible = false;
+    }
+    const deploymentId =
+      typeof body.deploymentId === "string" && body.deploymentId.trim() ? body.deploymentId.trim() : null;
+    if (deploymentId) {
+      const deployment = await deps.db.one(
+        `select id from deployments where id = $1 and tenant_id = $2`,
+        [deploymentId, scope.tenantId],
+      );
+      if (!deployment) accessible = false;
+    }
+    const dbPolicy = await resolveApprovalPolicy(deps.db, scope.tenantId, {
+      ...(agentId ? { agentId } : {}),
+      ...(typeof body.sessionId === "string" && body.sessionId.trim()
+        ? { sessionId: body.sessionId.trim() }
+        : {}),
+    });
+    // Mirror execution: DB-resolved policy merged over the agent config policy.
+    let policy = dbPolicy;
+    if (!policy && agentId) {
+      const version = await deps.db.one<{ config: AgentVersionConfig }>(
+        `select av.config from agent_versions av join agents a on a.id = av.agent_id
+         where a.tenant_id = $1 and av.agent_id = $2 and av.published = true
+         order by av.version desc limit 1`,
+        [scope.tenantId, agentId],
+      );
+      policy = version?.config.approvalPolicy;
+    }
+    const controls = await resolveAccessControls(deps.db, {
+      tenantId: scope.tenantId,
+      principalId: auth.principalId,
+      deploymentId,
+    });
+    const decision = evaluateEffectiveAccess({
+      tenantId: scope.tenantId,
+      principalId: auth.principalId,
+      grants: auth.grants,
+      accessible,
+      tool: toolRef,
+      args: (body.arguments ?? {}) as never,
+      policy,
+      delegation: delegationOverride ?? controls.delegation,
+      workspacePaused: controls.workspacePaused,
+      deploymentPaused: controls.deploymentPaused,
+      activeStopConditions: Array.isArray(body.activeStopConditions)
+        ? body.activeStopConditions.filter((entry): entry is string => typeof entry === "string")
+        : undefined,
+      usage: controls.usage,
+    });
+    return {
+      decision: decision.decision,
+      reasonCode: decision.reasonCode,
+      reason: decision.reason,
+      risk: decision.risk,
+      hardDeny: decision.hardDeny,
+      ...(decision.matchedRuleId ? { matchedRuleId: decision.matchedRuleId } : {}),
+      ...(decision.delegationMode ? { delegationMode: decision.delegationMode } : {}),
     };
   });
 
@@ -3345,6 +3517,24 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "agent version not found" } };
     }
+    // AGT-09: delegated child work inherits only the intersection of the
+    // caller's grants and the grants the child's own tools require.
+    const boundGrants = await deps.db.query<{ grants: string[] }>(
+      `select avt.grants from agent_version_tools avt
+       join tools t on t.id = avt.tool_id
+       where avt.version_id = $1 and t.tenant_id = $2`,
+      [version.id, auth.tenantId],
+    );
+    const childRequiredGrants = new Set<string>([
+      ...(version.config.tools ?? []).flatMap((tool) => tool.requiredGrants ?? []),
+      ...boundGrants.flatMap((row) => row.grants ?? []),
+    ]);
+    const childGrants = intersectAccessGrants(auth.grants, childRequiredGrants);
+    const childAccessControls = await resolveAccessControls(deps.db, {
+      tenantId: auth.tenantId,
+      principalId: auth.principalId,
+      deploymentId: parent.deployment_id,
+    });
     const store = new PgAgentSessionStore(deps.db, auth.tenantId);
     const rootSessionId = parent.root_session_id ?? id;
     const engineMode = deps.config.executionMode === "engine";
@@ -3367,7 +3557,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           identity: {
             tenantId: auth.tenantId,
             principalId: auth.principalId,
-            grants: auth.grants,
+            grants: childGrants,
           },
         })
       : await (async () => {
@@ -3399,19 +3589,37 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             [],
             version.config.contextPolicy,
           );
+          const gatedAgent = {
+            ...agent,
+            tools: wrapToolDefinitionsWithAccessGate(agent.tools ?? [], async (tool, args, ctx) =>
+              evaluateEffectiveAccess({
+                tenantId: auth.tenantId,
+                principalId: ctx.identity.principalId ?? auth.principalId,
+                grants: ctx.identity.grants ?? childGrants,
+                accessible: true,
+                tool,
+                args: args as never,
+                policy: sessionPolicy,
+                delegation: childAccessControls.delegation,
+                workspacePaused: childAccessControls.workspacePaused,
+                deploymentPaused: childAccessControls.deploymentPaused,
+                usage: childAccessControls.usage,
+              }),
+            ),
+          };
           const port = createSessionPort({
             model,
-            agents: { [agentId]: agent },
+            agents: { [agentId]: gatedAgent },
             store,
             tenantId: auth.tenantId,
             principalId: auth.principalId,
-            grants: auth.grants,
+            grants: childGrants,
             ...(version.config.sessionPolicy ? { policy: version.config.sessionPolicy } : {}),
             ...(agentKnowledge.port ? { knowledge: agentKnowledge.port } : {}),
           });
           return port.spawn({
             agentId,
-            agent,
+            agent: gatedAgent,
             mode: "session",
             task: sessionMessage(id, agentId, "Specialist session started.", "task"),
             context: version.config.handoffContext ?? version.config.context ?? { mode: "summary" },

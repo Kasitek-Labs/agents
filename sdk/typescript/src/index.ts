@@ -432,6 +432,35 @@ export class AgentServerClient {
     return this.request<CapabilityDiscovery>("GET", "/v1/capabilities");
   }
 
+  previewAccess(
+    input: {
+      toolName: string;
+      tool?: Record<string, unknown>;
+      arguments?: Record<string, unknown>;
+      agentId?: string;
+      sessionId?: string;
+      deploymentId?: string;
+      delegation?: {
+        mode?: "assistant" | "supervised" | "autonomous";
+        expiresAt?: string;
+        maxSpendUsd?: number;
+        maxActions?: number;
+        stopConditions?: string[];
+      };
+      activeStopConditions?: string[];
+    } & ScopeOptions,
+  ) {
+    return this.request<{
+      decision: "allow" | "ask" | "deny";
+      reasonCode: string;
+      reason: string;
+      risk: string;
+      hardDeny: boolean;
+      matchedRuleId?: string;
+      delegationMode?: string;
+    }>("POST", "/v1/access/preview", input, { headers: this.scopeHeaders(input) });
+  }
+
   getReadiness(scope: ScopeOptions = {}) {
     return this.request<{
       ready: boolean;
