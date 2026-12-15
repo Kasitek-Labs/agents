@@ -8,6 +8,7 @@ import type { ServerConfig } from "../../../packages/core/src/config.js";
 import { authenticate, hashApiKey } from "../../../packages/core/src/auth.js";
 import {
   evaluateEffectiveAccess,
+  grantsSatisfy,
   intersectAccessGrants,
   resolveAccessControls,
   wrapToolDefinitionsWithAccessGate,
@@ -789,6 +790,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     baseVersion: row.base_version ?? null,
     revision: Number(row.revision),
     archivedAt: row.archived_at instanceof Date ? row.archived_at.toISOString() : row.archived_at ?? null,
+    publishedVersionId: row.published_version_id ?? null,
+    publishedAt: row.published_at instanceof Date ? row.published_at.toISOString() : row.published_at ?? null,
     createdByPrincipalId: row.created_by_principal_id ?? null,
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
     updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
@@ -3093,7 +3096,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     const versions = await deps.db.query(
       `select id, version, config, config_hash, published, created_at from agent_versions
-       where agent_id = $1 order by version desc`,
+       where agent_id = $1 and published = true order by version desc`,
       [id],
     );
     const deployments = await deps.db.query(
@@ -3514,7 +3517,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { error: { code: "NOT_FOUND", message: "agent draft not found" } };
     }
     reply.header("etag", etagForRevision(Number(row.revision)));
-    return { draft: serializeAgentDraft(row) };
+    const lastTest = await deps.db.one<Record<string, unknown>>(
+      `select * from agent_draft_test_runs where draft_id = $1 and tenant_id = $2 order by created_at desc limit 1`,
+      [id, scope.tenantId],
+    );
+    const draft = serializeAgentDraft(row);
+    return {
+      draft: {
+        ...draft,
+        lastTestRun: lastTest ? serializeDraftTestRun(lastTest) : null,
+        testStale: lastTest ? lastTest.config_hash !== row.config_hash : false,
+      },
+    };
   });
 
   app.put("/v1/agent-drafts/:id", async (request, reply) => {
@@ -3620,6 +3634,358 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           revision: Number(next.revision),
         });
         return { status: 200, resourceId: id, body: { draft: serializeAgentDraft(next) } };
+      },
+    });
+    reply.code(result.status);
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  const serializeDraftTestRun = (row: Record<string, unknown>) => ({
+    id: row.id,
+    draftId: row.draft_id,
+    agentId: row.agent_id,
+    configHash: row.config_hash,
+    mode: row.mode,
+    status: row.status,
+    runId: row.run_id ?? null,
+    output: row.output ?? null,
+    resultDigest: row.result_digest ?? null,
+    sideEffects: row.side_effects ?? [],
+    createdByPrincipalId: row.created_by_principal_id ?? null,
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+    completedAt: row.completed_at instanceof Date ? row.completed_at.toISOString() : row.completed_at ?? null,
+  });
+
+  app.post("/v1/agent-drafts/:id/test-runs", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { mode?: unknown; content?: unknown; live?: unknown };
+    const mode = body.mode === "live" ? "live" : body.mode === undefined || body.mode === "fixture" ? "fixture" : null;
+    if (!mode) {
+      throw new ApiHttpError(400, "INVALID_DRAFT_TEST", 'mode must be "fixture" or "live"', { fieldPath: "mode", retryable: false });
+    }
+    const content = typeof body.content === "string" && body.content.trim() ? body.content.trim() : "Hello";
+    if (mode === "live" && body.live !== true) {
+      throw new ApiHttpError(403, "LIVE_TEST_CONFIRMATION_REQUIRED", "live draft tests require explicit confirmation (live: true)", {
+        fieldPath: "live",
+        retryable: false,
+      });
+    }
+    if (mode === "live" && !grantsSatisfy(auth.grants, ["agents:live-test"])) {
+      throw new ApiHttpError(403, "LIVE_TEST_NOT_AUTHORIZED", "caller does not hold the agents:live-test grant required for live draft tests", {
+        retryable: false,
+      });
+    }
+    const draft = await deps.db.one<Record<string, unknown>>(
+      `select * from agent_drafts where id = $1 and tenant_id = $2`,
+      [id, scope.tenantId],
+    );
+    if (!draft) {
+      throw new ApiHttpError(404, "NOT_FOUND", "agent draft not found", { retryable: false });
+    }
+    if (draft.archived_at) {
+      throw new ApiHttpError(409, "DRAFT_ARCHIVED", "archived drafts cannot be tested", { retryable: false });
+    }
+    const agentId = String(draft.agent_id);
+    const draftConfig = draft.config as AgentVersionConfig;
+    const testRunId = randomUUID();
+
+    // Sandbox execution against an ephemeral unpublished version. Fixture
+    // mode rewrites every tool to an echo stub (and drops delegations), so
+    // no real backend effect can occur; live mode binds the real tools and
+    // is grant-gated above.
+    let executionConfig: AgentVersionConfig = structuredClone(draftConfig);
+    const sideEffects: Array<{ tool: string; mode: string }> = [];
+    if (mode === "fixture") {
+      const stubFor = (tool: Record<string, unknown>) => ({
+        name: String(tool.name),
+        description: typeof tool.description === "string" ? tool.description : String(tool.name),
+        kind: "echo" as const,
+        inputSchema: (tool.inputSchema as never) ?? {
+          type: "object",
+          properties: {},
+        },
+      });
+      const stubs: Array<Record<string, unknown>> = (draftConfig.tools ?? []).map((tool) =>
+        stubFor(tool as unknown as Record<string, unknown>),
+      );
+      for (const tool of stubs) sideEffects.push({ tool: String(tool.name), mode: "fixture" });
+      for (const toolId of draftConfig.toolIds ?? []) {
+        const row = await deps.db.one<{ name: string }>(`select name from tools where id = $1 and tenant_id = $2`, [
+          toolId,
+          scope.tenantId,
+        ]);
+        if (!row) {
+          throw new ApiHttpError(400, "INVALID_DRAFT_TEST", `bound tool ${toolId} was not found for fixture testing`, {
+            fieldPath: "config.toolIds",
+            retryable: false,
+          });
+        }
+        stubs.push({ name: row.name, description: row.name, kind: "echo", inputSchema: { type: "object", properties: {} } });
+        sideEffects.push({ tool: row.name, mode: "fixture" });
+      }
+      executionConfig = {
+        ...executionConfig,
+        tools: stubs as unknown as AgentVersionConfig["tools"],
+        toolIds: [],
+        delegates: [],
+        handoffs: [],
+      };
+    } else {
+      for (const tool of draftConfig.tools ?? []) sideEffects.push({ tool: tool.name, mode: "live" });
+      for (const toolId of draftConfig.toolIds ?? []) {
+        const row = await deps.db.one<{ name: string }>(`select name from tools where id = $1 and tenant_id = $2`, [
+          toolId,
+          scope.tenantId,
+        ]);
+        sideEffects.push({ tool: row?.name ?? toolId, mode: "live" });
+      }
+    }
+
+    const ephemeralVersionId = randomUUID();
+    const ephemeralDeploymentId = randomUUID();
+    const sessionId = randomUUID();
+    const runId = randomUUID();
+    let sessionCreated = false;
+    let finalStatus: string;
+    let outputText: string | null;
+    let resultDigest: string | null;
+    let insertedTestRun: Record<string, unknown> | undefined;
+    try {
+      await deps.db.tx(async (client) => {
+        await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [`agent-draft-test:${agentId}`]);
+        const minRow = await client.query<{ min_version: number }>(
+          `select coalesce(min(version), 0) as min_version from agent_versions where agent_id = $1`,
+          [agentId],
+        );
+        const minVersion = Number(minRow.rows[0]?.min_version ?? 0);
+        const ephemeralVersion = minVersion < 0 ? minVersion - 1 : -1;
+        await client.query(
+          `insert into agent_versions(id, agent_id, version, config, config_hash, published)
+           values ($1, $2, $3, $4::jsonb, $5, false)`,
+          [ephemeralVersionId, agentId, ephemeralVersion, JSON.stringify(executionConfig), hashConfig(executionConfig)],
+        );
+        const { bindInlineToolsWithClient, bindToolsWithClient } = await import("../../../packages/core/src/app-bind.js");
+        if (mode === "live") {
+          await bindToolsWithClient(client, scope.tenantId, ephemeralVersionId, executionConfig);
+        }
+        await bindInlineToolsWithClient(client, scope.tenantId, ephemeralVersionId, executionConfig);
+        await client.query(
+          `insert into deployments(id, tenant_id, agent_id, version_id, name, project_id, environment_id)
+           values ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            ephemeralDeploymentId,
+            scope.tenantId,
+            agentId,
+            ephemeralVersionId,
+            `draft-test-${testRunId.slice(0, 8)}`,
+            scope.projectId,
+            scope.environmentId,
+          ],
+        );
+        await client.query(
+          `insert into ownership_links(
+             resource_type, resource_id, owning_tenant_id, project_id, environment_id,
+             created_by_tenant_id, created_by_principal_id
+           ) values ('deployment', $1, $2, $3, $4, $5, $6)
+           on conflict (resource_type, resource_id) do nothing`,
+          [ephemeralDeploymentId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
+        );
+      });
+
+      const transcriptStore = new PgSessionTranscriptStore(deps.db, scope.tenantId);
+      await transcriptStore.createRootSession({
+        sessionId,
+        deploymentId: ephemeralDeploymentId,
+        activeAgentId: agentId,
+        model: null,
+        title: `Draft test ${mode}`,
+        projectId: scope.projectId,
+        environmentId: scope.environmentId,
+      });
+      sessionCreated = true;
+      await deps.db.tx(async (client) => {
+        await client.query(
+          `insert into runs(
+             id, tenant_id, principal_id, session_id,
+             agent_id, agent_version_id, status, input,
+             project_id, environment_id
+           )
+           values ($1, $2, $3, $4, $5, $6, 'accepted', $7::jsonb, $8, $9)`,
+          [
+            runId,
+            scope.tenantId,
+            auth.principalId,
+            sessionId,
+            agentId,
+            ephemeralVersionId,
+            JSON.stringify({ prompt: content, draftTestRunId: testRunId, draftId: id }),
+            scope.projectId,
+            scope.environmentId,
+          ],
+        );
+        const prompt = await transcriptStore.appendUserPrompt(client, {
+          sessionId,
+          runId,
+          messageId: `message:${runId}:user`,
+          content,
+          agentId,
+        });
+        await client.query(`update runs set base_sequence = $2 where id = $1`, [runId, prompt.sequence]);
+        await client.query(`insert into outbox_jobs(tenant_id, run_id) values ($1, $2)`, [scope.tenantId, runId]);
+        if (deps.config.executionMode !== "inline") {
+          await client.query(`update runs set status = 'queued', updated_at = now() where id = $1`, [runId]);
+        }
+      });
+      if (deps.config.executionMode === "inline") {
+        await executor.executeRun(runId);
+      }
+      const runRow = await deps.db.one<{ status: string; output: Record<string, unknown> | null }>(
+        `select status, output from runs where id = $1`,
+        [runId],
+      );
+      finalStatus = runRow?.status ?? "recorded";
+      const rawOutput = runRow?.output ?? {};
+      const candidateText =
+        typeof rawOutput.output === "string"
+          ? rawOutput.output
+          : typeof rawOutput.content === "string"
+            ? rawOutput.content
+            : typeof rawOutput.text === "string"
+              ? rawOutput.text
+              : "";
+      outputText = redactSecrets(candidateText).slice(0, 2000);
+      resultDigest = outputText ? createHash("sha256").update(outputText).digest("hex") : null;
+      // Record evidence before sandbox teardown cascades the session/run.
+      insertedTestRun = await deps.db.one<Record<string, unknown>>(
+        `insert into agent_draft_test_runs(
+           id, tenant_id, draft_id, agent_id, config_hash, mode, status, run_id, session_id,
+           ephemeral_version_id, output, result_digest, side_effects, created_by_principal_id, completed_at
+         ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, now())
+         returning *`,
+        [
+          testRunId,
+          scope.tenantId,
+          id,
+          agentId,
+          String(draft.config_hash),
+          mode,
+          finalStatus,
+          runId,
+          sessionId,
+          ephemeralVersionId,
+          outputText,
+          resultDigest,
+          JSON.stringify(sideEffects),
+          auth.principalId,
+        ],
+      );
+    } finally {
+      if (sessionCreated && deps.config.executionMode === "inline") {
+        // Sandbox resources are torn down after inline execution so the
+        // ephemeral deployment can never hijack later production sessions.
+        await deps.db.query(`delete from sessions where session_id = $1 and tenant_id = $2`, [sessionId, scope.tenantId]).catch(() => undefined);
+        await deps.db.query(`delete from deployments where id = $1 and tenant_id = $2`, [ephemeralDeploymentId, scope.tenantId]).catch(() => undefined);
+      }
+    }
+
+    await auditScoped(deps.db, auth, scope, "agent_draft.test", "agent_draft", id, {
+      testRunId,
+      mode,
+      status: finalStatus,
+      configHash: String(draft.config_hash),
+    });
+    reply.code(201);
+    return { testRun: serializeDraftTestRun(insertedTestRun!) };
+  });
+
+  app.post("/v1/agent-drafts/:id/publish", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { revision?: unknown; expectedConfigHash?: unknown };
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: `POST /v1/agent-drafts/${id}/publish`,
+      payload: {
+        revision: typeof body.revision === "number" ? body.revision : null,
+        expectedConfigHash: typeof body.expectedConfigHash === "string" ? body.expectedConfigHash : null,
+      },
+      run: async (client) => {
+        const current = await client.query<Record<string, unknown>>(
+          `select * from agent_drafts where id = $1 for update`,
+          [id],
+        );
+        const draft = current.rows[0];
+        if (!draft || draft.tenant_id !== scope.tenantId) {
+          throw new ApiHttpError(404, "NOT_FOUND", "agent draft not found", { retryable: false });
+        }
+        if (draft.archived_at) {
+          throw new ApiHttpError(409, "DRAFT_ARCHIVED", "archived drafts cannot be published", { retryable: false });
+        }
+        if (typeof body.revision === "number" && Number(draft.revision) !== body.revision) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "draft was updated concurrently; reload before publishing", {
+            retryable: false,
+            details: { currentRevision: Number(draft.revision) },
+          });
+        }
+        if (typeof body.expectedConfigHash === "string" && body.expectedConfigHash !== String(draft.config_hash)) {
+          throw new ApiHttpError(409, "PUBLISH_CONFLICT", "draft changed since review; the reviewed digest no longer matches", {
+            retryable: false,
+          });
+        }
+        const agentId = String(draft.agent_id);
+        if (draft.published_version_id) {
+          const existing = await client.query<{ id: string; version: number; config_hash: string }>(
+            `select id, version, config_hash from agent_versions where id = $1`,
+            [draft.published_version_id],
+          );
+          if (existing.rows[0] && existing.rows[0].config_hash === String(draft.config_hash)) {
+            return {
+              status: 200,
+              resourceId: existing.rows[0].id,
+              body: {
+                versionId: existing.rows[0].id,
+                agentId,
+                version: existing.rows[0].version,
+                draftId: id,
+                deduplicated: true,
+              },
+            };
+          }
+        }
+        await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [agentId]);
+        const latest = await client.query<{ version: number }>(
+          `select coalesce(max(version), 0) as version from agent_versions where agent_id = $1 and version > 0`,
+          [agentId],
+        );
+        const version = Number(latest.rows[0]?.version ?? 0) + 1;
+        const versionId = randomUUID();
+        const config = draft.config as AgentVersionConfig;
+        await client.query(
+          `insert into agent_versions(id, agent_id, version, config, config_hash, published)
+           values ($1, $2, $3, $4::jsonb, $5, true)`,
+          [versionId, agentId, version, JSON.stringify(config), String(draft.config_hash)],
+        );
+        const { bindInlineToolsWithClient, bindToolsWithClient } = await import("../../../packages/core/src/app-bind.js");
+        await bindToolsWithClient(client, scope.tenantId, versionId, config);
+        await bindInlineToolsWithClient(client, scope.tenantId, versionId, config);
+        await client.query(
+          `update agent_drafts set published_version_id = $2, published_at = now(), updated_at = now() where id = $1`,
+          [id, versionId],
+        );
+        await auditScoped(client, auth, scope, "agent_draft.publish", "agent_draft", id, {
+          agentId,
+          versionId,
+          version,
+          configHash: String(draft.config_hash),
+        });
+        return {
+          status: 201,
+          resourceId: versionId,
+          body: { versionId, agentId, version, draftId: id, deduplicated: false },
+        };
       },
     });
     reply.code(result.status);

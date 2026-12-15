@@ -60,6 +60,8 @@ describe("OpenAPI contract", () => {
       ["/v1/agent-drafts/{id}", "get"],
       ["/v1/agent-drafts/{id}", "put"],
       ["/v1/agent-drafts/{id}/archive", "post"],
+      ["/v1/agent-drafts/{id}/test-runs", "post"],
+      ["/v1/agent-drafts/{id}/publish", "post"],
       ["/v1/projects", "get"],
       ["/v1/projects", "post"],
       ["/v1/projects/{id}", "get"],

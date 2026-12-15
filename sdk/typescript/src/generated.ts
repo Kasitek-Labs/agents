@@ -945,6 +945,16 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/agent-definitions/preflight",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agent-drafts/{id}/test-runs",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agent-drafts/{id}/publish",
+    "description": null
   }
 ] as const;
 

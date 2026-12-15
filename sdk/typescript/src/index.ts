@@ -249,6 +249,22 @@ export interface PreflightPlan {
   scope: { tenantId: string; projectId: string | null; environmentId: string | null };
 }
 
+export interface AgentDraftTestRun {
+  id: string;
+  draftId: string;
+  agentId: string;
+  configHash: string;
+  mode: "fixture" | "live";
+  status: string;
+  runId: string | null;
+  output: string | null;
+  resultDigest: string | null;
+  sideEffects: Array<{ tool: string; mode: string }>;
+  createdByPrincipalId: string | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
 export interface AgentDraft {
   id: string;
   tenantId: string;
@@ -262,6 +278,10 @@ export interface AgentDraft {
   baseVersion: number | null;
   revision: number;
   archivedAt: string | null;
+  publishedVersionId?: string | null;
+  publishedAt?: string | null;
+  lastTestRun?: AgentDraftTestRun | null;
+  testStale?: boolean;
   createdByPrincipalId: string | null;
   createdAt: string;
   updatedAt: string;
@@ -1408,6 +1428,30 @@ export class AgentServerClient {
           ? { headers: { "if-match": String(ifMatch), ...(requestOptions.headers ?? {}) } }
           : {}),
       },
+    );
+  }
+
+  testAgentDraft(
+    id: string,
+    input: { mode?: "fixture" | "live"; content?: string; live?: boolean } = {},
+  ) {
+    return this.request<{ testRun: AgentDraftTestRun }>(
+      "POST",
+      `/v1/agent-drafts/${encodeURIComponent(id)}/test-runs`,
+      input,
+    );
+  }
+
+  publishAgentDraft(
+    id: string,
+    input: { revision?: number; expectedConfigHash?: string } = {},
+    options: RequestOptions = {},
+  ) {
+    return this.request<{ versionId: string; agentId: string; version: number; draftId: string; deduplicated?: boolean }>(
+      "POST",
+      `/v1/agent-drafts/${encodeURIComponent(id)}/publish`,
+      input,
+      options,
     );
   }
 
