@@ -330,6 +330,20 @@ describe("live activity UI", () => {
       await page.fill("#agentCompactAt", "70");
       await page.fill("#agentSummaryMaxTokens", "800");
       await page.click("#createAgent");
+      // AGT-43: editing saves a draft; publish to create the new version.
+      await page.waitForFunction(
+        () => document.querySelector("#agentDraftStatus")?.textContent?.includes("Draft saved"),
+        null,
+        { timeout: 15_000 },
+      );
+      page.on("dialog", (dialog) => void dialog.accept());
+      await page.click("#publishAgentDraft");
+      await page.waitForFunction(
+        () => document.querySelector("#agentDraftStatus")?.textContent?.includes("Published version"),
+        null,
+        { timeout: 15_000 },
+      );
+      await page.click("#agentDialogCancel");
       await page.waitForFunction(
         () => !document.querySelector("#agentDialog")?.hasAttribute("open"),
         null,
