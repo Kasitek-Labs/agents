@@ -17,7 +17,7 @@ if (!databaseUrl) throw new Error("DATABASE_URL is required for UI/SDK parity te
 const repoRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 
 let db: Database;
-let browsers: Browser[] = [];
+const browsers: Browser[] = [];
 
 function parityConfig(): ServerConfig {
   return {

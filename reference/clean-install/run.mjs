@@ -124,7 +124,7 @@ try {
   throw new Error("insufficient key unexpectedly authenticated");
 } catch (error) {
   if (error?.status !== 401 || error?.code !== "UNAUTHORIZED" || !error?.requestId) {
-    throw new Error(`insufficient key did not fail explicitly: ${JSON.stringify({ status: error?.status, code: error?.code })}`);
+    throw new Error(`insufficient key did not fail explicitly: ${JSON.stringify({ status: error?.status, code: error?.code })}`, { cause: error });
   }
   denied = { status: error.status, code: error.code, requestId: error.requestId };
 }

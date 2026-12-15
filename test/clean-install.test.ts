@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, symlink, writeFile, cp } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, symlink, cp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -56,7 +56,7 @@ describe("AGT-03 clean-install reference client", () => {
       dependencies?: Record<string, string>;
     };
     expect(Object.keys(pkg.dependencies ?? {})).toEqual(["@kasitek/agents-client"]);
-    const specifiers = [...source.matchAll(/(?:from\s+|import\s*\(\s*)[\"']([^\"']+)[\"']/g)].map(
+    const specifiers = [...source.matchAll(/(?:from\s+|import\s*\(\s*)["']([^"']+)["']/g)].map(
       (match) => match[1]!,
     );
     expect(specifiers.length).toBeGreaterThan(0);
