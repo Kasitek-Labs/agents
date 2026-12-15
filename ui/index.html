@@ -416,6 +416,7 @@
           <button class="agent-tab" id="agentKnowledgeTab" type="button" role="tab" aria-selected="false" data-agent-tab="knowledge">Knowledge</button>
           <button class="agent-tab" type="button" role="tab" aria-selected="false" data-agent-tab="context">Context</button>
           <button class="agent-tab" type="button" role="tab" aria-selected="false" data-agent-tab="advanced">Advanced</button>
+          <button class="agent-tab" id="agentDraftTab" type="button" role="tab" aria-selected="false" data-agent-tab="draft" hidden>Draft &amp; publish</button>
         </div>
         <div class="agent-panels">
           <section class="agent-panel" data-agent-panel="basics">
@@ -447,6 +448,11 @@
               </div>
               <input id="model" autocomplete="off" placeholder="Custom model ID" hidden />
               <span class="field-hint">Choose a model from the provider, or enter a custom ID.</span>
+            </label>
+            <label class="field">
+              <span>Fallback models</span>
+              <input id="agentFallbackModels" autocomplete="off" placeholder="model-a, model-b" />
+              <span class="field-hint">Comma-separated models tried in order when the primary fails (max 3).</span>
             </label>
           </section>
           <section class="agent-panel" data-agent-panel="tools" hidden>
@@ -542,12 +548,71 @@
               <label class="field"><span>Max loaded tools</span><input id="maxLoadedTools" type="number" min="1" max="100" placeholder="20" /></label>
             </div>
           </section>
+          <section class="agent-panel" data-agent-panel="draft" hidden>
+            <p class="field-hint">Drafts edit, test and publish independently of production. Saving a draft never changes the running agent; publishing creates a new version that takes effect only when activated.</p>
+            <div id="agentDraftMeta" class="meta">No draft loaded.</div>
+            <div id="agentDraftStatus" class="invite-status" role="status" aria-live="polite"></div>
+            <div class="button-row">
+              <button id="saveAgentDraft" class="btn secondary" type="button">Save draft</button>
+              <button id="reloadAgentDraft" class="btn secondary" type="button">Reload draft</button>
+              <button id="publishAgentDraftBtn" class="btn primary" type="button">Publish draft</button>
+            </div>
+            <div id="agentDraftConflict" hidden>
+              <p class="field-hint">This draft changed in another tab. Your edits are preserved below for comparison; reload the server version or save yours as a new draft.</p>
+              <div class="advanced-grid">
+                <div><h3 class="settings-title">Your edits</h3><pre id="agentDraftConflictLocal" class="draft-compare"></pre></div>
+                <div><h3 class="settings-title">Server draft</h3><pre id="agentDraftConflictServer" class="draft-compare"></pre></div>
+              </div>
+              <div class="button-row">
+                <button id="reloadServerDraft" class="btn secondary" type="button">Reload server version</button>
+                <button id="saveAsNewDraft" class="btn secondary" type="button">Save as new draft</button>
+              </div>
+            </div>
+            <h3 class="settings-title">Playground</h3>
+            <p class="field-hint">Fixture mode stubs every tool and drops delegations, so tests have no real backend effects. Live mode binds real tools and needs the <code>agents:live-test</code> grant.</p>
+            <label class="field">
+              <span>Test prompt</span>
+              <textarea id="draftTestPrompt" rows="2">Hello</textarea>
+            </label>
+            <label class="field">
+              <span>Test mode</span>
+              <select id="draftTestMode">
+                <option value="fixture">Fixture (sandbox, no effects)</option>
+                <option value="live">Live (real tools)</option>
+              </select>
+            </label>
+            <label class="check-row" id="draftTestLiveConfirmRow" hidden>
+              <input id="draftTestLiveConfirm" type="checkbox" />
+              <span>Confirm live test<small class="check-sub">Real tools will run against connected backends.</small></span>
+            </label>
+            <div class="button-row">
+              <button id="runDraftTest" class="btn secondary" type="button">Run sandbox test</button>
+            </div>
+            <div id="draftTestStatus" class="invite-status" role="status" aria-live="polite"></div>
+            <pre id="draftTestResult" class="draft-compare" hidden></pre>
+            <h3 class="settings-title">YAML definition</h3>
+            <p class="field-hint">Edits the raw agent config as JSON (valid YAML), including advanced settings the form does not expose. Loading repopulates the form; saving the draft validates it.</p>
+            <textarea id="agentYaml" class="draft-yaml" rows="10" spellcheck="false" placeholder="AgentDefinition YAML appears here after choosing “Show YAML”."></textarea>
+            <div id="agentYamlStatus" class="invite-status" role="status" aria-live="polite"></div>
+            <div class="button-row">
+              <button id="showAgentYaml" class="btn secondary" type="button">Show YAML</button>
+              <button id="loadAgentYaml" class="btn secondary" type="button">Load YAML into form</button>
+            </div>
+            <h3 class="settings-title">Destination readiness</h3>
+            <p class="field-hint">Preflight resolves tools, connections, knowledge bases and delegates in this workspace and reports blockers before you publish.</p>
+            <div class="button-row">
+              <button id="runDraftPreflight" class="btn secondary" type="button">Check readiness</button>
+            </div>
+            <div id="draftPreflightStatus" class="invite-status" role="status" aria-live="polite"></div>
+            <pre id="draftPreflightResult" class="draft-compare" hidden></pre>
+          </section>
         </div>
       </div>
       <div class="dialog-foot">
         <p id="agentDialogNote" class="dialog-note">Saved changes apply to new chats.</p>
         <div class="dialog-actions">
           <button id="agentDialogCancel" class="btn secondary" type="button">Cancel</button>
+          <button id="publishAgentDraft" class="btn secondary" type="button" hidden>Publish draft</button>
           <button id="createAgent" class="btn primary" type="submit">Create agent</button>
         </div>
       </div>

@@ -4074,15 +4074,11 @@ function bindModelMenus() {
   });
 }
 
-function openAgentDialog(mode) {
-  state.dialogMode = mode;
-  const editing = mode === "edit" && state.agent && state.agentDetail;
-  const config = editing ? structuredClone(state.agentDetail.versions?.[0]?.config || {}) : {};
-  state.dialogConfig = config;
-  $("agentDialogTitle").textContent = editing ? `Configure ${state.agent.name}` : "New agent";
-  $("agentName").value = editing ? state.agent.name : "";
-  populateAgentRole(config, !editing);
-  const currentModel = config.model?.model || state.provider?.model || state.modelsCurrent || "";
+function populateAgentForm(config, isNew) {
+  state.dialogConfig = structuredClone(config || {});
+  const cfg = state.dialogConfig;
+  populateAgentRole(cfg, isNew);
+  const currentModel = cfg.model?.model || state.provider?.model || state.modelsCurrent || "";
   $("model").value = currentModel;
   $("model").hidden = true;
   $("modelPickerLabel").textContent = currentModel || "Choose model";
@@ -4098,14 +4094,19 @@ function openAgentDialog(mode) {
       agentModelMenu?.setSelected(value);
     } else {
       $("model").hidden = false;
+      $("model").value = value;
       $("modelPickerLabel").textContent = value;
     }
   });
-  $("maxTurns").value = config.limits?.maxTurns ?? "";
-  $("maxTotalTokens").value = config.limits?.maxTotalTokens ?? "";
-  $("toolMode").value = config.toolMode || "auto";
-  $("maxLoadedTools").value = config.maxLoadedTools ?? "";
-  const contextPolicy = config.contextPolicy || {};
+  $("agentFallbackModels").value = (cfg.model?.fallbacks || [])
+    .map((entry) => (typeof entry === "string" ? entry : entry?.model))
+    .filter(Boolean)
+    .join(", ");
+  $("maxTurns").value = cfg.limits?.maxTurns ?? "";
+  $("maxTotalTokens").value = cfg.limits?.maxTotalTokens ?? "";
+  $("toolMode").value = cfg.toolMode || "auto";
+  $("maxLoadedTools").value = cfg.maxLoadedTools ?? "";
+  const contextPolicy = cfg.contextPolicy || {};
   $("agentContextWindow").value = contextPolicy.contextWindow ?? "";
   $("agentCostWindowRatio").value =
     contextPolicy.costWindowRatio !== undefined
@@ -4119,18 +4120,13 @@ function openAgentDialog(mode) {
   $("agentSummaryMaxTokens").value = contextPolicy.summaryMaxTokens ?? "";
   $("agentMaxToolResultTokens").value = contextPolicy.maxToolResultTokens ?? "";
   $("agentWebAccess").checked = Boolean(
-    Array.isArray(config.builtinTools) &&
-      config.builtinTools.includes("web_search"),
+    Array.isArray(cfg.builtinTools) && cfg.builtinTools.includes("web_search"),
   );
   loadWebSearch()
     .then(() => renderAgentWebSearchCards())
     .catch((error) => {
       if ($("agentWebSearchStatus")) $("agentWebSearchStatus").textContent = error.message;
     });
-  $("createAgent").textContent = editing ? "Save changes" : "Create agent";
-  $("agentDialogNote").textContent = editing
-    ? "Saved changes apply to new chats."
-    : "The agent is deployed and ready to chat.";
   // renderToolChoices preserves the checked DOM state across re-renders
   // (so background MCP refreshes cannot discard in-dialog selections).
   // Clear the container first so a newly opened dialog starts from this
@@ -4138,13 +4134,35 @@ function openAgentDialog(mode) {
   $("agentToolsList").replaceChildren();
   renderToolChoices();
   renderDelegationChoices();
+  if (state.dialogMode === "edit") renderAgentKnowledgeChoices();
+}
+
+function openAgentDialog(mode) {
+  state.dialogMode = mode;
+  const editing = mode === "edit" && state.agent && state.agentDetail;
+  const config = editing ? structuredClone(state.agentDetail.versions?.[0]?.config || {}) : {};
+  state.agentDraft = null;
+  state.agentDraftLocalConfig = null;
+  $("agentDialogTitle").textContent = editing ? `Configure ${state.agent.name}` : "New agent";
+  $("agentName").value = editing ? state.agent.name : "";
+  populateAgentForm(config, !editing);
+  $("createAgent").textContent = editing ? "Save draft" : "Create agent";
+  $("publishAgentDraft").hidden = !editing;
+  $("agentDraftTab").hidden = !editing;
+  $("agentDialogNote").textContent = editing
+    ? "Edits save to a draft. Production is unchanged until you publish and activate."
+    : "The agent is deployed and ready to chat.";
   $("agentKnowledgeTab").hidden = !editing;
+  $("agentDraftConflict").hidden = true;
+  setAgentDraftStatus("");
+  renderAgentDraftMeta();
   showAgentTab("basics");
   if (editing) {
     renderAgentKnowledgeChoices();
     loadAgentKnowledgeBases()
       .then(() => renderAgentKnowledgeChoices())
       .catch((error) => setAgentKnowledgeStatus(error.message));
+    void loadAgentDraftForDialog();
   } else {
     updateAgentKnowledgeSummary();
   }
@@ -5561,157 +5579,497 @@ async function createCollectionFromDialog(event) {
   }
 }
 
+// Collect the full agent config from the form, overlaying field values on
+// the supplied base so advanced settings that have no form field survive a
+// round-trip unchanged (AGT-43).
+function collectAgentConfig(base) {
+  const instructions = $("instructions").value.trim();
+  const tuning = $("agentTuning").value.trim();
+  const model = $("model").value.trim();
+  const isEditing = state.dialogMode === "edit" && state.agent;
+  const selectedModel = state.models.find((entry) => entry.id === model);
+  const modelChanged = Boolean(model && base.model?.model && model !== base.model.model);
+  const config = {
+    ...structuredClone(base || {}),
+    instructions,
+    model: {
+      ...(base.model || {}),
+      ...(model ? { model } : {}),
+      ...(selectedModel?.contextLength
+        ? { contextWindow: selectedModel.contextLength }
+        : {}),
+      ...(selectedModel?.maxOutputTokens
+        ? { maxOutputTokens: selectedModel.maxOutputTokens }
+        : {}),
+    },
+  };
+  if (modelChanged && !selectedModel?.contextLength) {
+    delete config.model.contextWindow;
+    delete config.model.maxOutputTokens;
+  }
+  delete config.role;
+  if (tuning) config.tuning = tuning;
+  else delete config.tuning;
+  if (!config.model?.model) {
+    const fallback = state.provider?.model;
+    if (!fallback) {
+      toast("Choose a model for this agent.");
+      return null;
+    }
+    config.model = { model: fallback };
+  }
+  const fallbackModels = $("agentFallbackModels").value
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .slice(0, 3);
+  if (fallbackModels.length > 0) {
+    config.model.fallbacks = fallbackModels.map((entry) => ({ model: entry }));
+  } else {
+    delete config.model.fallbacks;
+  }
+  const toolIds = [...$("agentToolsList").querySelectorAll("input:checked")].map((input) => input.value);
+  if (toolIds.length > 0) config.toolIds = toolIds;
+  else delete config.toolIds;
+  const delegates = [...$("delegationList").querySelectorAll("input:checked")].map((input) => {
+    const delegateAgent = state.agents.find((item) => item.id === input.value);
+    return {
+      agentId: input.value,
+      ...(delegateAgent?.name ? { name: delegateAgent.name } : {}),
+      ...(delegateAgent?.description ? { description: delegateAgent.description } : {}),
+    };
+  });
+  // Preserve delegate entries that have no checkbox (e.g. loaded from YAML
+  // referencing an agent outside the current list) instead of silently
+  // dropping them on save; preflight will surface them as blockers.
+  const representedAgentIds = new Set((state.agents || []).map((agent) => agent.id));
+  for (const entry of state.dialogConfig.delegates || []) {
+    if (entry?.agentId && !representedAgentIds.has(entry.agentId)) {
+      delegates.push({ ...entry });
+    }
+  }
+  if (delegates.length > 0) config.delegates = delegates;
+  else delete config.delegates;
+  const knowledgeBaseIds = isEditing ? selectedAgentKnowledgeIds() : [];
+  if (knowledgeBaseIds.length > 0) config.knowledgeBaseIds = knowledgeBaseIds;
+  else delete config.knowledgeBaseIds;
+  const maxTurns = Number($("maxTurns").value);
+  const maxTotalTokens = Number($("maxTotalTokens").value);
+  if (maxTurns > 0 || maxTotalTokens > 0) {
+    config.limits = {
+      ...(base.limits || {}),
+      ...(maxTurns > 0 ? { maxTurns } : {}),
+      ...(maxTotalTokens > 0 ? { maxTotalTokens } : {}),
+    };
+  }
+  const toolMode = $("toolMode").value;
+  if (toolMode && toolMode !== "auto") config.toolMode = toolMode;
+  else delete config.toolMode;
+  const maxLoadedTools = Number($("maxLoadedTools").value);
+  if (maxLoadedTools > 0) config.maxLoadedTools = maxLoadedTools;
+  else delete config.maxLoadedTools;
+  const policy = { ...(base.contextPolicy || {}) };
+  const contextWindowOverride = Number($("agentContextWindow").value);
+  if (contextWindowOverride > 0) policy.contextWindow = Math.floor(contextWindowOverride);
+  else delete policy.contextWindow;
+  const costWindowPercent = Number($("agentCostWindowRatio").value);
+  if (costWindowPercent > 0 && costWindowPercent < 100) {
+    policy.costWindowRatio = costWindowPercent / 100;
+  } else {
+    delete policy.costWindowRatio;
+  }
+  const compactAtPercent = Number($("agentCompactAt").value);
+  if (compactAtPercent > 0) policy.compactAtRatio = compactAtPercent / 100;
+  else delete policy.compactAtRatio;
+  const keepRecentTokens = Number($("agentKeepRecentTokens").value);
+  if (keepRecentTokens > 0) policy.keepRecentTokens = Math.floor(keepRecentTokens);
+  else delete policy.keepRecentTokens;
+  const summaryMaxTokens = Number($("agentSummaryMaxTokens").value);
+  if (summaryMaxTokens > 0) policy.summaryMaxTokens = Math.floor(summaryMaxTokens);
+  else delete policy.summaryMaxTokens;
+  const maxToolResultTokens = Number($("agentMaxToolResultTokens").value);
+  if (maxToolResultTokens > 0) {
+    policy.maxToolResultTokens = Math.floor(maxToolResultTokens);
+  } else {
+    delete policy.maxToolResultTokens;
+  }
+  if (Object.keys(policy).length > 0) config.contextPolicy = policy;
+  else delete config.contextPolicy;
+  const builtinTools = new Set(
+    Array.isArray(base.builtinTools) ? base.builtinTools : [],
+  );
+  if ($("agentWebAccess").checked) {
+    builtinTools.add("web_search");
+    builtinTools.add("web_fetch");
+    const provider =
+      state.dialogConfig.webSearchProvider || state.webSearchView?.provider;
+    if (provider) config.webSearchProvider = provider;
+  } else {
+    builtinTools.delete("web_search");
+    builtinTools.delete("web_fetch");
+    delete config.webSearchProvider;
+  }
+  if (builtinTools.size > 0) config.builtinTools = [...builtinTools];
+  else delete config.builtinTools;
+  return config;
+}
+
+function setAgentDraftStatus(text) {
+  const node = $("agentDraftStatus");
+  if (node) node.textContent = text || "";
+}
+
+function renderAgentDraftMeta() {
+  const node = $("agentDraftMeta");
+  if (!node) return;
+  const draft = state.agentDraft;
+  if (!draft) {
+    node.textContent = "No draft yet. Saving creates a draft from the current form; production stays unchanged.";
+    return;
+  }
+  const parts = [
+    `Draft “${draft.name}”`,
+    `revision ${draft.revision}`,
+    draft.baseVersion ? `based on version ${draft.baseVersion}` : "no published base",
+    `config ${(draft.configHash || "").slice(0, 12)}…`,
+  ];
+  if (draft.publishedVersionId) parts.push("last publish recorded");
+  if (draft.lastTestRun) {
+    const run = draft.lastTestRun;
+    parts.push(
+      `last test: ${run.mode} · ${run.status}${draft.testStale ? " (stale — draft changed since)" : ""}`,
+    );
+  } else {
+    parts.push("not tested yet");
+  }
+  node.textContent = parts.join(" · ");
+}
+
+async function loadAgentDraftForDialog() {
+  if (!state.agent?.id) return;
+  try {
+    const payload = await api("GET", `/v1/agent-drafts?agentId=${encodeURIComponent(state.agent.id)}`);
+    const draft = (payload.drafts || []).find((entry) => !entry.archivedAt);
+    if (!draft || !$("agentDialog").open) return;
+    state.agentDraft = draft;
+    renderAgentDraftMeta();
+    // Only auto-populate from the stored draft when the user has not started
+    // editing since the dialog opened; their keystrokes always win.
+    if (!state.agentDialogDirty) {
+      populateAgentForm(draft.config || {}, false);
+      state.agentDialogDirty = false;
+    }
+  } catch (error) {
+    setAgentDraftStatus(`Could not load drafts: ${error.message}`);
+  }
+}
+
+async function refreshAgentDraft() {
+  if (!state.agentDraft?.id) return null;
+  const payload = await api("GET", `/v1/agent-drafts/${state.agentDraft.id}`);
+  state.agentDraft = payload.draft;
+  renderAgentDraftMeta();
+  return payload.draft;
+}
+
+function showDraftConflict(localConfig, serverDraft) {
+  state.agentDraftLocalConfig = localConfig;
+  $("agentDraftConflictLocal").textContent = JSON.stringify(localConfig, null, 2);
+  $("agentDraftConflictServer").textContent = JSON.stringify(serverDraft?.config || {}, null, 2);
+  $("agentDraftConflict").hidden = false;
+  setAgentDraftStatus("This draft changed in another tab. Your edits are preserved below for comparison.");
+}
+
+async function saveAgentDraft() {
+  const agent = state.agent;
+  if (!agent) return;
+  const base = state.agentDraft?.config || state.agentDetail?.versions?.[0]?.config || {};
+  const config = collectAgentConfig(base);
+  if (!config) return;
+  const name = $("agentName").value.trim();
+  setAgentDraftStatus("Saving draft…");
+  try {
+    if (name && name !== agent.name) {
+      await api("PATCH", `/v1/agents/${agent.id}`, {
+        name,
+        expectedUpdatedAt: agent.updated_at,
+      });
+      agent.name = name;
+    }
+    let draft;
+    if (state.agentDraft) {
+      draft = (
+        await api("PUT", `/v1/agent-drafts/${state.agentDraft.id}`, {
+          config,
+          revision: state.agentDraft.revision,
+        })
+      ).draft;
+    } else {
+      draft = (await api("POST", "/v1/agent-drafts", { agentId: agent.id, config })).draft;
+    }
+    state.agentDraft = draft;
+    state.agentDraftLocalConfig = null;
+    $("agentDraftConflict").hidden = true;
+    state.agentDialogDirty = false;
+    renderAgentDraftMeta();
+    setAgentDraftStatus(`Draft saved (revision ${draft.revision}). Production is unchanged.`);
+    toast("Draft saved. Production is unchanged.");
+  } catch (error) {
+    if (error.code === "REVISION_CONFLICT" && state.agentDraft) {
+      try {
+        const fresh = await refreshAgentDraft();
+        showDraftConflict(config, fresh);
+      } catch {
+        setAgentDraftStatus(error.message);
+      }
+      return;
+    }
+    setAgentDraftStatus(error.message);
+    toast(error.message);
+  }
+}
+
+async function publishDraft() {
+  const draft = state.agentDraft;
+  if (!draft) {
+    setAgentDraftStatus("Save the draft before publishing.");
+    return;
+  }
+  if (state.agentDialogDirty && !window.confirm("You have unsaved form changes that are not in this draft. Publish the last saved draft anyway?")) {
+    return;
+  }
+  if ((!draft.lastTestRun || draft.testStale) && !window.confirm("This draft has no fresh sandbox test. Publish anyway?")) {
+    return;
+  }
+  setAgentDraftStatus("Publishing…");
+  try {
+    const published = await api("POST", `/v1/agent-drafts/${draft.id}/publish`, {
+      revision: draft.revision,
+      expectedConfigHash: draft.configHash,
+    });
+    await refreshAgentDraft().catch(() => undefined);
+    if (state.agent) await loadAgentDetail(state.agent.id).catch(() => undefined);
+    const note = `Published version ${published.version}. Activate it from Release review when ready.`;
+    setAgentDraftStatus(note);
+    toast(note);
+  } catch (error) {
+    setAgentDraftStatus(error.message);
+    toast(error.message);
+  }
+}
+
+async function runDraftTest() {
+  const status = $("draftTestStatus");
+  const result = $("draftTestResult");
+  if (!state.agentDraft) {
+    status.textContent = "Save the draft before running a sandbox test.";
+    return;
+  }
+  const mode = $("draftTestMode").value === "live" ? "live" : "fixture";
+  const content = $("draftTestPrompt").value.trim() || "Hello";
+  status.textContent = mode === "live" ? "Running live test…" : "Running fixture test…";
+  result.hidden = true;
+  try {
+    const payload = await api("POST", `/v1/agent-drafts/${state.agentDraft.id}/test-runs`, {
+      mode,
+      content,
+      ...(mode === "live" ? { live: $("draftTestLiveConfirm").checked } : {}),
+    });
+    const run = payload.testRun;
+    const lines = [
+      `status: ${run.status}`,
+      `mode: ${run.mode}`,
+      ...(run.output ? [``, `output:`, run.output] : []),
+      ...(run.sideEffects?.length
+        ? [``, `side effects:`, ...run.sideEffects.map((entry) => `- ${entry.tool} (${entry.mode})`)]
+        : []),
+    ];
+    result.textContent = lines.join("\n");
+    result.hidden = false;
+    status.textContent = `Test run ${run.status} (${run.mode}).`;
+    await refreshAgentDraft().catch(() => undefined);
+  } catch (error) {
+    status.textContent = error.message;
+    toast(error.message);
+  }
+}
+
+function slugForDefinition(value) {
+  return (
+    String(value || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "agent"
+  );
+}
+
+// Mirror of the server-side derivedPermissions() for portable definitions.
+function derivedPermissionsForConfig(config) {
+  const required = new Set();
+  for (const tool of config.tools || []) {
+    for (const grant of tool.requiredGrants || []) required.add(grant);
+  }
+  if (
+    (config.builtinTools || []).includes("web_search") ||
+    (config.builtinTools || []).includes("web_fetch")
+  ) {
+    required.add("web:search");
+  }
+  if (config.delegates?.length) required.add("agents:delegate");
+  if (config.knowledgeBaseIds?.length) required.add("knowledge:read");
+  return [...required].sort();
+}
+
+// Build the portable definition used for digest + preflight calls. Local
+// toolIds become logical toolRefs and delegate ids become logical agent
+// names; the YAML view itself edits the raw config (see showAgentYaml).
+function definitionFromFormConfig() {
+  const base = state.agentDraft?.config || state.agentDetail?.versions?.[0]?.config || {};
+  const collected = collectAgentConfig(base);
+  if (!collected) return null;
+  const config = { ...collected };
+  if (Array.isArray(config.toolIds) && config.toolIds.length > 0) {
+    const refs = new Set(Array.isArray(config.toolRefs) ? config.toolRefs : []);
+    for (const toolId of config.toolIds) {
+      const tool = (state.tools || []).find((entry) => entry.id === toolId);
+      if (tool?.name) refs.add(tool.name);
+    }
+    if (refs.size > 0) config.toolRefs = [...refs].sort();
+  }
+  delete config.toolIds;
+  if (Array.isArray(config.delegates)) {
+    config.delegates = config.delegates.map((entry) => {
+      const known = (state.agents || []).find((agent) => agent.id === entry.agentId);
+      return { ...entry, agentId: slugForDefinition(known?.name || entry.name || entry.agentId) };
+    });
+  }
+  if (Array.isArray(config.handoffs)) {
+    config.handoffs = config.handoffs.map((entry) => {
+      const known = (state.agents || []).find((agent) => agent.id === entry.agentId);
+      return { ...entry, agentId: slugForDefinition(known?.name || entry.name || entry.agentId) };
+    });
+  }
+  return {
+    schemaVersion: "1.0",
+    kind: "AgentDefinition",
+    name: slugForDefinition(state.agent?.name || "agent"),
+    declaredPermissions: derivedPermissionsForConfig(config),
+    config,
+  };
+}
+
+async function showAgentYaml() {
+  const base = state.agentDraft?.config || state.agentDetail?.versions?.[0]?.config || {};
+  const config = collectAgentConfig(base);
+  if (!config) return;
+  const status = $("agentYamlStatus");
+  // The view edits the raw agent config as JSON (valid YAML), so every
+  // field — including local tool/delegate bindings — round-trips exactly.
+  $("agentYaml").value = JSON.stringify(config, null, 2);
+  status.textContent = "Config JSON loaded — edit and choose “Load into form”.";
+  const definition = definitionFromFormConfig();
+  if (definition) {
+    try {
+      const payload = await api("POST", "/v1/agent-definitions/serialize", {
+        definition,
+        format: "json",
+      });
+      status.textContent = `Config JSON · portable digest ${String(payload.digest || "").slice(0, 12)}…`;
+    } catch {
+      // Digest is best-effort from the form; the raw config view stays usable.
+    }
+  }
+}
+
+async function loadAgentYaml() {
+  const status = $("agentYamlStatus");
+  const text = $("agentYaml").value;
+  if (!text.trim()) {
+    status.textContent = "Paste a definition first (or choose “Show YAML”).";
+    return;
+  }
+  let config;
+  try {
+    config = JSON.parse(text);
+  } catch (error) {
+    status.textContent = `Could not parse config JSON/YAML: ${error.message}`;
+    return;
+  }
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
+    status.textContent = "Config must be a JSON object.";
+    return;
+  }
+  populateAgentForm(config, false);
+  state.agentDialogDirty = true;
+  status.textContent = "Loaded into form.";
+}
+
+function issueText(error) {
+  const issues = error.details?.issues;
+  if (Array.isArray(issues) && issues.length > 0) {
+    return issues.map((issue) => `${issue.path || "definition"}: ${issue.message}`).join("; ");
+  }
+  return error.message;
+}
+
+async function runDraftPreflight() {
+  const status = $("draftPreflightStatus");
+  const result = $("draftPreflightResult");
+  const definition = definitionFromFormConfig();
+  if (!definition) return;
+  status.textContent = "Resolving destination…";
+  result.hidden = true;
+  try {
+    const payload = await api("POST", "/v1/agent-definitions/preflight", { definition });
+    const plan = payload.plan;
+    const lines = [
+      `ready: ${plan.ready ? "yes" : "no"}`,
+      `plan digest: ${String(plan.digest || "").slice(0, 12)}…`,
+      ...(plan.blockers?.length
+        ? ["", "blockers:", ...plan.blockers.map((b) => `- ${b.path} [${b.code}] ${b.message} — ${b.remedy}`)]
+        : []),
+      ...(plan.warnings?.length
+        ? ["", "warnings:", ...plan.warnings.map((w) => `- ${w.path} [${w.code}] ${w.message}`)]
+        : []),
+      ...(plan.bindings?.knowledgeBases?.length
+        ? ["", "knowledge bases:", ...plan.bindings.knowledgeBases.map((kb) => `- ${kb.name}: ${kb.accessibleDocuments} accessible document(s)`)]
+        : []),
+    ];
+    result.textContent = lines.join("\\n");
+    result.hidden = false;
+    status.textContent = plan.ready ? "Destination ready." : "Destination has blockers (see below).";
+  } catch (error) {
+    status.textContent = issueText(error);
+  }
+}
+
 async function saveAgent(event) {
   event?.preventDefault();
   if (state.saving) return;
   const name = $("agentName").value.trim();
   const instructions = $("instructions").value.trim();
-  const tuning = $("agentTuning").value.trim();
-  const model = $("model").value.trim();
   if (!name || !instructions) {
     toast("Name and instructions are required.");
     return;
   }
   state.saving = true;
-  const editing = state.dialogMode === "edit" && state.agent;
   try {
-    const base = editing ? structuredClone(state.agentDetail.versions?.[0]?.config || {}) : {};
-    const selectedModel = state.models.find((entry) => entry.id === model);
-    const modelChanged = Boolean(model && base.model?.model && model !== base.model.model);
-    const config = {
-      ...base,
-      instructions,
-      model: {
-        ...(base.model || {}),
-        ...(model ? { model } : {}),
-        ...(selectedModel?.contextLength
-          ? { contextWindow: selectedModel.contextLength }
-          : {}),
-        ...(selectedModel?.maxOutputTokens
-          ? { maxOutputTokens: selectedModel.maxOutputTokens }
-          : {}),
-      },
-    };
-    if (modelChanged && !selectedModel?.contextLength) {
-      delete config.model.contextWindow;
-      delete config.model.maxOutputTokens;
-    }
-    delete config.role;
-    if (tuning) config.tuning = tuning;
-    else delete config.tuning;
-    if (!config.model?.model) {
-      const fallback = state.provider?.model;
-      if (!fallback) {
-        toast("Choose a model for this agent.");
-        return;
-      }
-      config.model = { model: fallback };
-    }
-    const toolIds = [...$("agentToolsList").querySelectorAll("input:checked")].map((input) => input.value);
-    if (toolIds.length > 0) config.toolIds = toolIds;
-    else delete config.toolIds;
-    const delegates = [...$("delegationList").querySelectorAll("input:checked")].map((input) => {
-      const delegateAgent = state.agents.find((item) => item.id === input.value);
-      return {
-        agentId: input.value,
-        ...(delegateAgent?.name ? { name: delegateAgent.name } : {}),
-        ...(delegateAgent?.description ? { description: delegateAgent.description } : {}),
-      };
-    });
-    if (delegates.length > 0) config.delegates = delegates;
-    else delete config.delegates;
-    const knowledgeBaseIds = editing ? selectedAgentKnowledgeIds() : [];
-    if (knowledgeBaseIds.length > 0) config.knowledgeBaseIds = knowledgeBaseIds;
-    else delete config.knowledgeBaseIds;
-    const maxTurns = Number($("maxTurns").value);
-    const maxTotalTokens = Number($("maxTotalTokens").value);
-    if (maxTurns > 0 || maxTotalTokens > 0) {
-      config.limits = {
-        ...(base.limits || {}),
-        ...(maxTurns > 0 ? { maxTurns } : {}),
-        ...(maxTotalTokens > 0 ? { maxTotalTokens } : {}),
-      };
-    }
-    const toolMode = $("toolMode").value;
-    if (toolMode && toolMode !== "auto") config.toolMode = toolMode;
-    else delete config.toolMode;
-    const maxLoadedTools = Number($("maxLoadedTools").value);
-    if (maxLoadedTools > 0) config.maxLoadedTools = maxLoadedTools;
-    else delete config.maxLoadedTools;
-    const policy = { ...(base.contextPolicy || {}) };
-    const contextWindowOverride = Number($("agentContextWindow").value);
-    if (contextWindowOverride > 0) policy.contextWindow = Math.floor(contextWindowOverride);
-    else delete policy.contextWindow;
-    const costWindowPercent = Number($("agentCostWindowRatio").value);
-    if (costWindowPercent > 0 && costWindowPercent < 100) {
-      policy.costWindowRatio = costWindowPercent / 100;
-    } else {
-      delete policy.costWindowRatio;
-    }
-    const compactAtPercent = Number($("agentCompactAt").value);
-    if (compactAtPercent > 0) policy.compactAtRatio = compactAtPercent / 100;
-    else delete policy.compactAtRatio;
-    const keepRecentTokens = Number($("agentKeepRecentTokens").value);
-    if (keepRecentTokens > 0) policy.keepRecentTokens = Math.floor(keepRecentTokens);
-    else delete policy.keepRecentTokens;
-    const summaryMaxTokens = Number($("agentSummaryMaxTokens").value);
-    if (summaryMaxTokens > 0) policy.summaryMaxTokens = Math.floor(summaryMaxTokens);
-    else delete policy.summaryMaxTokens;
-    const maxToolResultTokens = Number($("agentMaxToolResultTokens").value);
-    if (maxToolResultTokens > 0) {
-      policy.maxToolResultTokens = Math.floor(maxToolResultTokens);
-    } else {
-      delete policy.maxToolResultTokens;
-    }
-    if (Object.keys(policy).length > 0) config.contextPolicy = policy;
-    else delete config.contextPolicy;
-    const builtinTools = new Set(
-      Array.isArray(base.builtinTools) ? base.builtinTools : [],
-    );
-    if ($("agentWebAccess").checked) {
-      builtinTools.add("web_search");
-      builtinTools.add("web_fetch");
-      const provider =
-        state.dialogConfig.webSearchProvider || state.webSearchView?.provider;
-      if (provider) config.webSearchProvider = provider;
-    } else {
-      builtinTools.delete("web_search");
-      builtinTools.delete("web_fetch");
-      delete config.webSearchProvider;
-    }
-    if (builtinTools.size > 0) config.builtinTools = [...builtinTools];
-    else delete config.builtinTools;
-
-    if (!editing) {
-      const created = await api("POST", "/v1/agents", { name, config });
-      const deployed = await api("POST", `/v1/agents/${created.id}/deploy`, {});
-      const conversation = await api("POST", "/v1/sessions", { deploymentId: deployed.id });
-      closeAgentDialog();
-      await Promise.all([loadAgents(), loadConversations()]);
-      void loadReadiness();
-      await selectConversation(conversation.id);
-      setStatus(`agent ${name} deployed · conversation ready`);
-      $("message").focus();
+    const editing = state.dialogMode === "edit" && state.agent;
+    if (editing) {
+      await saveAgentDraft();
       return;
     }
-
-    if (name !== state.agent.name) {
-      await api("PATCH", `/v1/agents/${state.agent.id}`, {
-        name,
-        expectedUpdatedAt: state.agent.updated_at,
-      });
-    }
-    const latestVersion = state.agentDetail.versions?.[0]?.version ?? 0;
-    const version = await api("POST", `/v1/agents/${state.agent.id}/versions`, {
-      config,
-      expectedVersion: latestVersion,
-    });
-    await api("POST", `/v1/agents/${state.agent.id}/deploy`, { versionId: version.id });
+    const config = collectAgentConfig({});
+    if (!config) return;
+    const created = await api("POST", "/v1/agents", { name, config });
+    const deployed = await api("POST", `/v1/agents/${created.id}/deploy`, {});
+    const conversation = await api("POST", "/v1/sessions", { deploymentId: deployed.id });
     closeAgentDialog();
-    await loadAgents();
-    await loadAgentDetail(state.agent.id);
-    setStatus(`configuration saved · version ${version.version} deployed`);
-    toast("Configuration saved. New chats use the new version.");
+    await Promise.all([loadAgents(), loadConversations()]);
+    void loadReadiness();
+    await selectConversation(conversation.id);
+    setStatus(`agent ${name} deployed · conversation ready`);
+    $("message").focus();
   } catch (error) {
     toast(error.message);
     setStatus(`error: ${error.message}`);
@@ -7401,6 +7759,51 @@ function bindEvents() {
   $("reclaim").addEventListener("click", reclaimJobs);
   $("replayJob").addEventListener("click", replayJob);
   $("agentForm").addEventListener("submit", saveAgent);
+  $("saveAgentDraft").addEventListener("click", () => void saveAgent());
+  $("reloadAgentDraft").addEventListener("click", async () => {
+    const draft = await refreshAgentDraft().catch((error) => {
+      setAgentDraftStatus(error.message);
+      return null;
+    });
+    if (draft && window.confirm("Reload the saved draft into the form? Unsaved edits will be lost.")) {
+      populateAgentForm(draft.config || {}, false);
+      state.agentDialogDirty = false;
+      $("agentDraftConflict").hidden = true;
+      setAgentDraftStatus("Draft reloaded.");
+    }
+  });
+  $("publishAgentDraft").addEventListener("click", () => void publishDraft());
+  $("publishAgentDraftBtn").addEventListener("click", () => void publishDraft());
+  $("reloadServerDraft").addEventListener("click", async () => {
+    const draft = await refreshAgentDraft().catch(() => null);
+    if (!draft) return;
+    populateAgentForm(draft.config || {}, false);
+    state.agentDialogDirty = false;
+    $("agentDraftConflict").hidden = true;
+    setAgentDraftStatus("Server draft reloaded. Your previous edits remain in the comparison above until you navigate away.");
+  });
+  $("saveAsNewDraft").addEventListener("click", async () => {
+    const local = state.agentDraftLocalConfig;
+    if (!local || !state.agent) return;
+    try {
+      const created = (await api("POST", "/v1/agent-drafts", { agentId: state.agent.id, config: local })).draft;
+      state.agentDraft = created;
+      state.agentDraftLocalConfig = null;
+      $("agentDraftConflict").hidden = true;
+      state.agentDialogDirty = false;
+      renderAgentDraftMeta();
+      setAgentDraftStatus(`Saved as new draft (revision ${created.revision}).`);
+    } catch (error) {
+      setAgentDraftStatus(error.message);
+    }
+  });
+  $("runDraftTest").addEventListener("click", () => void runDraftTest());
+  $("draftTestMode").addEventListener("change", (event) => {
+    $("draftTestLiveConfirmRow").hidden = event.target.value !== "live";
+  });
+  $("showAgentYaml").addEventListener("click", () => void showAgentYaml());
+  $("loadAgentYaml").addEventListener("click", () => void loadAgentYaml());
+  $("runDraftPreflight").addEventListener("click", () => void runDraftPreflight());
   $("agentDialogClose").addEventListener("click", closeAgentDialog);
   $("agentDialogCancel").addEventListener("click", closeAgentDialog);
   $("agentDialog").addEventListener("close", () => {

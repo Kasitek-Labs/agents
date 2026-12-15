@@ -3107,3 +3107,9 @@ body { font-size: 14px; }
 .settings-subtitle { margin: 18px 0 8px; font-size: 13px; }
 #httpConnectionForm { display: grid; gap: 8px; max-width: 520px; margin-bottom: 12px; }
 #applicationManifest { width: 100%; font-family: ui-monospace, monospace; font-size: 12px; }
+.draft-compare {
+  margin: 8px 0; padding: 8px; border-radius: 6px; background: rgba(0,0,0,.04);
+  font-size: 11px; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  max-height: 260px; overflow-y: auto;
+}
+.draft-yaml { width: 100%; font-family: ui-monospace, monospace; font-size: 12px; }

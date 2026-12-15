@@ -2301,11 +2301,20 @@ describe("agent server", () => {
       await page.click("#knowledgePreviewCloseButton");
       await page.click("#attachKnowledgeCancel");
       await page.click("#createAgent");
+      // AGT-43: editing saves a draft; production changes only on publish.
       await page.waitForFunction(
-        () => document.querySelector("#status")?.textContent?.includes("configuration saved"),
+        () => document.querySelector("#agentDraftStatus")?.textContent?.includes("Draft saved"),
         null,
         { timeout: 15000 },
       );
+      page.on("dialog", (dialog) => void dialog.accept());
+      await page.click("#publishAgentDraft");
+      await page.waitForFunction(
+        () => document.querySelector("#agentDraftStatus")?.textContent?.includes("Published version"),
+        null,
+        { timeout: 15000 },
+      );
+      await page.click("#agentDialogCancel");
       let uiAgent: { id: string } | undefined;
       for (let attempt = 0; attempt < 100; attempt += 1) {
         const agents = await request("GET", "/v1/agents");
@@ -2321,6 +2330,17 @@ describe("agent server", () => {
       expect(
         documents.body.documents.some((doc: { filename: string }) => doc.filename === "Pasted policy.txt"),
       ).toBe(true);
+      const redeployed = await request("POST", `/v1/agents/${uiAgent!.id}/deploy`, {
+        versionId: agentDetail.body.versions[0].id,
+      });
+      expect(redeployed.status).toBe(200);
+      await page.reload();
+      await page.waitForFunction(() => document.body.dataset.workspaceReady === "true", null, {
+        timeout: 15000,
+      });
+      await page.waitForSelector(".agent-item", { timeout: 15000 });
+      await page.click(".agent-item");
+      await page.waitForSelector("#configureAgent:not([disabled])", { timeout: 15000 });
       await page.click("#newConversation");
       await page.waitForFunction(() => document.querySelector("#status")?.textContent?.includes("chat"), null, { timeout: 15000 });
       await page.fill("#message", "hello ui");
@@ -2603,7 +2623,7 @@ describe("agent server", () => {
       {},
       (database) => new WebSearchService(database, "test-secret", { fetchImpl: fakeFetch }),
     );
-    const { deploymentId } = await createAgent("web-ui-agent", {
+    const { agentId, deploymentId } = await createAgent("web-ui-agent", {
       instructions: "Use web search.",
       model: { model: "scripted" },
       builtinTools: ["web_search", "web_fetch"],
@@ -2651,11 +2671,31 @@ describe("agent server", () => {
         { timeout: 15000 },
       );
       await page.click("#createAgent");
+      // AGT-43: editing saves a draft; production changes only on publish.
       await page.waitForFunction(
-        () => document.querySelector("#status")?.textContent?.includes("configuration saved"),
+        () => document.querySelector("#agentDraftStatus")?.textContent?.includes("Draft saved"),
         null,
         { timeout: 20000 },
       );
+      page.on("dialog", (dialog) => void dialog.accept());
+      await page.click("#publishAgentDraft");
+      await page.waitForFunction(
+        () => document.querySelector("#agentDraftStatus")?.textContent?.includes("Published version"),
+        null,
+        { timeout: 20000 },
+      );
+      await page.click("#agentDialogCancel");
+      const webDetail = await request("GET", `/v1/agents/${agentId}`);
+      const webRedeployed = await request("POST", `/v1/agents/${agentId}/deploy`, {
+        versionId: webDetail.body.versions[0].id,
+      });
+      expect(webRedeployed.status).toBe(200);
+      await page.reload();
+      await page.waitForFunction(() => document.body.dataset.workspaceReady === "true", null, {
+        timeout: 15000,
+      });
+      await page.waitForSelector(".agent-item", { timeout: 15000 });
+      await page.click(".agent-item");
       await page.waitForSelector(".agent-chat-row", { timeout: 15000 });
       await page.click(".agent-chat-row");
       await page.waitForSelector("#message", { state: "visible", timeout: 15000 });

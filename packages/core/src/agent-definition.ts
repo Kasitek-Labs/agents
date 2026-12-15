@@ -36,6 +36,10 @@ export interface PortableAgentConfig {
   handoffs?: Array<{ agentId: string; description: string }>;
   delegates?: Array<{ agentId: string; [key: string]: unknown }>;
   sessionPolicy?: Record<string, unknown>;
+  contextPolicy?: Record<string, unknown>;
+  toolMode?: string;
+  maxLoadedTools?: number;
+  alwaysLoadTools?: string[];
   [key: string]: unknown;
 }
 
@@ -77,6 +81,10 @@ const KNOWN_CONFIG_KEYS = new Set([
   "delegates",
   "sessionPolicy",
   "approvalPolicy",
+  "contextPolicy",
+  "toolMode",
+  "maxLoadedTools",
+  "alwaysLoadTools",
 ]);
 const BUILTIN_TOOLS = new Set(["system_health", "web_search", "web_fetch"]);
 const TOOL_KINDS = new Set(["echo", "http", "mcp", "custom"]);
@@ -219,10 +227,25 @@ export function validatePortableDefinition(
       }
     });
   }
-  for (const field of ["limits", "context", "retrieval", "metadata"] as const) {
+  for (const field of ["limits", "context", "retrieval", "metadata", "contextPolicy"] as const) {
     if (config[field] !== undefined && !isRecord(config[field])) {
       fail(`/config/${field}`, "INVALID_TYPE", `${field} must be an object`);
     }
+  }
+  if (config.toolMode !== undefined && !["auto", "direct", "search"].includes(String(config.toolMode))) {
+    fail("/config/toolMode", "INVALID_TOOL_MODE", "toolMode must be auto, direct, or search");
+  }
+  if (
+    config.maxLoadedTools !== undefined &&
+    (typeof config.maxLoadedTools !== "number" || !Number.isInteger(config.maxLoadedTools) || config.maxLoadedTools < 1)
+  ) {
+    fail("/config/maxLoadedTools", "INVALID_TYPE", "maxLoadedTools must be a positive integer");
+  }
+  if (
+    config.alwaysLoadTools !== undefined &&
+    (!Array.isArray(config.alwaysLoadTools) || config.alwaysLoadTools.some((entry) => typeof entry !== "string"))
+  ) {
+    fail("/config/alwaysLoadTools", "INVALID_TYPE", "alwaysLoadTools must be an array of tool name patterns");
   }
 
   // Declared permissions must cover everything the definition requires.
