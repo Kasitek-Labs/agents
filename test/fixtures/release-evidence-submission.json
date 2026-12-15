@@ -1,0 +1,69 @@
+{
+  "agentId": "agent-1",
+  "definitionDigest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "suiteId": "smoke",
+  "suiteHash": "hash-1",
+  "fixtureVersions": [
+    "bundle:1.0",
+    "suite:1.0",
+    "mode:mock"
+  ],
+  "testedAt": "2026-01-01T00:01:00.000Z",
+  "verdict": "passed",
+  "coverage": {
+    "expected": 6,
+    "attempted": 6,
+    "gradable": 5,
+    "skipped": 0,
+    "errored": 1,
+    "missing": 0,
+    "coverageRate": 0.8333333333333334,
+    "gradableSuccessRate": 0.8,
+    "gradableMeanScore": 0.8
+  },
+  "eligibility": {
+    "schemaVersion": "1.0",
+    "reducerVersion": "1.0",
+    "verdict": "incomplete",
+    "reasons": [
+      {
+        "code": "INSUFFICIENT_COVERAGE",
+        "message": "coverage 5/6 gradable trials is below the required 1"
+      }
+    ],
+    "coverage": {
+      "expected": 6,
+      "attempted": 6,
+      "gradable": 5,
+      "skipped": 0,
+      "errored": 1,
+      "missing": 0,
+      "coverageRate": 0.8333333333333334,
+      "gradableSuccessRate": 0.8,
+      "gradableMeanScore": 0.8
+    },
+    "criticalViolations": 0
+  },
+  "qualificationSummary": {
+    "schemaVersion": "1.0",
+    "runId": "run-1",
+    "suiteId": "smoke",
+    "suiteHash": "hash-1",
+    "testedAt": "2026-01-01T00:01:00.000Z",
+    "evaluatorVersion": "0.2.0",
+    "fixtureVersions": [
+      "bundle:1.0",
+      "suite:1.0",
+      "mode:mock"
+    ],
+    "exercisedPermissions": [
+      "tool:echo"
+    ],
+    "status": "completed",
+    "passAt1": 0.6667,
+    "meanScore": 0.6667,
+    "hardGateViolations": 0,
+    "totalTrials": 6
+  },
+  "commitDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+}

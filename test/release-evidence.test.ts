@@ -241,3 +241,66 @@ describe("AGT-25 release evidence gate", () => {
     expect(listed.body.evidence).toEqual([]);
   });
 });
+
+describe("AGT-24 signed-fixture evidence import", () => {
+  it("imports an evals-shaped submission, distinguishes verdicts, and invalidates on schema change", async () => {
+    const { agentId, v2 } = await createAgentWithV2();
+    await request("PUT", "/v1/release-policies", { requireEvidence: true });
+    const fixture = JSON.parse(
+      await (await import("node:fs/promises")).readFile(new URL("./fixtures/release-evidence-submission.json", import.meta.url), "utf8"),
+    ) as Record<string, unknown>;
+    const submissionFor = (config: AgentVersionConfig) => ({
+      ...fixture,
+      agentId,
+      definitionDigest: definitionDigestFor("support-agent", config),
+      testedAt: new Date().toISOString(),
+    });
+
+    // Passing fixture evidence admits activation.
+    const passed = await request("POST", "/v1/release-evidence", submissionFor(v2Config));
+    expect(passed.status).toBe(201);
+    const activated = await request("POST", `/v1/agents/${agentId}/activate`, { versionId: v2 });
+    expect(activated.status).toBe(201);
+
+    // Altering the tool contract changes the definition digest: the prior
+    // passing evidence no longer satisfies the gate for the new version.
+    const v3res = await request("POST", `/v1/agents/${agentId}/versions`, {
+      config: {
+        ...v2Config,
+        tools: [
+          {
+            name: "echo",
+            description: "Echo with wider schema",
+            kind: "echo",
+            inputSchema: { type: "object", properties: { text: { type: "string" }, locale: { type: "string" } } },
+          },
+        ],
+      },
+    });
+    expect(v3res.status).toBe(200);
+    const blocked = await request("POST", `/v1/agents/${agentId}/activate`, { versionId: v3res.body.id });
+    expect(blocked.status).toBe(409);
+    expect(blocked.body.error.details.reason).toBe("missing");
+
+    // A failing replay for the new digest is distinguishable and still blocks.
+    const v3Config = (await request("GET", `/v1/agents/${agentId}`)).body.versions.find(
+      (v: any) => v.version === 3,
+    ).config as AgentVersionConfig;
+    const failed = await request("POST", "/v1/release-evidence", {
+      ...submissionFor(v3Config),
+      verdict: "failed",
+    });
+    expect(failed.status).toBe(201);
+    const stillBlocked = await request("POST", `/v1/agents/${agentId}/activate`, { versionId: v3res.body.id });
+    expect(stillBlocked.body.error.details.reason).toBe("failed");
+
+    // Reviewer read-back works from Agents alone (no Evals service involved).
+    const listed = await request(
+      "GET",
+      `/v1/release-evidence?agentId=${agentId}&definitionDigest=${definitionDigestFor("support-agent", v3Config)}`,
+    );
+    expect(listed.body.evidence).toHaveLength(1);
+    expect(listed.body.evidence[0].verdict).toBe("failed");
+    expect(listed.body.evidence[0].qualificationSummary.suiteId).toBe("smoke");
+  });
+});
