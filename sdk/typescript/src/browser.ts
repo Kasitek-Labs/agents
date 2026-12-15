@@ -82,6 +82,24 @@ export interface SessionStreamHandle {
   readonly lastEventId: string;
 }
 
+export interface FrontendToolDefinitionInput {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+}
+
+export interface FrontendStateKeyInput {
+  key: string;
+  versions?: number[];
+}
+
+export interface FrontendInvocationHandle {
+  close(): void;
+  done: Promise<void>;
+  /** Invocation IDs this client has executed or answered (dedupe evidence). */
+  processedInvocations(): string[];
+}
+
 export interface EmbeddedBrowserClient {
   /** Create a session on the token's bound deployment (no ids needed). */
   createSession(options?: { model?: string; title?: string }): Promise<BrowserSession>;
@@ -96,6 +114,25 @@ export interface EmbeddedBrowserClient {
    * or authorization is lost.
    */
   streamSessionEvents(sessionId: string, handlers: SessionStreamHandlers): SessionStreamHandle;
+  /** Declare tool schemas + allowlisted state keys for this audience. Schemas only — never code. */
+  registerFrontendTools(input: {
+    audience: string;
+    tools: FrontendToolDefinitionInput[];
+    stateKeys?: FrontendStateKeyInput[];
+  }): Promise<Record<string, unknown>>;
+  /** Publish one allowlisted state value at a newer allowlisted version. */
+  publishState(input: { audience: string; key: string; value: unknown; version: number }): Promise<Record<string, unknown>>;
+  getState(audience: string): Promise<Array<{ key: string; value: unknown; version: number }>>;
+  /**
+   * Execute frontend tool invocations delivered over the session stream.
+   * Each invocation is acknowledged by ID exactly once; duplicate delivery
+   * re-acknowledges without re-executing the handler.
+   */
+  handleFrontendInvocations(
+    sessionId: string,
+    handlers: Record<string, (args: any) => unknown | Promise<unknown>>,
+    options?: { signal?: AbortSignal },
+  ): Promise<FrontendInvocationHandle>;
 }
 
 export function createBrowserClient(options: BrowserClientOptions): EmbeddedBrowserClient {
@@ -141,6 +178,61 @@ export function createBrowserClient(options: BrowserClientOptions): EmbeddedBrow
     },
     async getMe() {
       return request("GET", "/v1/auth/me");
+    },
+    async registerFrontendTools(input) {
+      return request("POST", "/v1/frontend-tools/registrations", input);
+    },
+    async publishState(input) {
+      return request("PUT", "/v1/frontend-tools/state", input);
+    },
+    async getState(audience) {
+      const payload = await request("GET", `/v1/frontend-tools/state?audience=${encodeURIComponent(audience)}`);
+      return payload.state ?? [];
+    },
+    async handleFrontendInvocations(sessionId, handlers, invocationOptions = {}) {
+      const processed = new Set<string>();
+      const client = this as unknown as EmbeddedBrowserClient;
+      const stream = client.streamSessionEvents(sessionId, {
+        signal: invocationOptions.signal,
+        onEvent: (event) => {
+          if (event.type !== "frontend.tool.invocation") return;
+          // Stream rows wrap the payload: data = { id, type, data: { invocationId, ... } }.
+          const payload = (event.data as any)?.data ?? event.data ?? {};
+          const invocationId = String(payload.invocationId ?? "");
+          const toolName = String(payload.toolName ?? "");
+          const args = payload.arguments ?? {};
+          if (!invocationId) return;
+          void (async () => {
+            await request("POST", `/v1/frontend-tools/invocations/${encodeURIComponent(invocationId)}/ack`, {});
+            if (processed.has(invocationId)) return;
+            processed.add(invocationId);
+            const handler = handlers[toolName];
+            if (!handler) {
+              await request("POST", `/v1/frontend-tools/invocations/${encodeURIComponent(invocationId)}/result`, {
+                status: "unsupported",
+              });
+              return;
+            }
+            try {
+              const output = await handler(args);
+              await request("POST", `/v1/frontend-tools/invocations/${encodeURIComponent(invocationId)}/result`, {
+                status: "completed",
+                output: output ?? null,
+              });
+            } catch (error) {
+              await request("POST", `/v1/frontend-tools/invocations/${encodeURIComponent(invocationId)}/result`, {
+                status: "error",
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
+          })();
+        },
+      });
+      return {
+        close: () => stream.close(),
+        done: stream.done,
+        processedInvocations: () => [...processed],
+      };
     },
     streamSessionEvents(sessionId, handlers = {}) {
       let lastEventId = String(handlers.lastEventId ?? "0");

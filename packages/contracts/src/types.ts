@@ -39,6 +39,8 @@ export interface ToolConfig {
   timeoutMs?: number;
   /** Declared external cost per execution, recorded as usage (AGT-58). */
   costPerCallUsd?: number;
+  /** Host-browser execution: invoked in the embedding client, not on the server (AGT-28). */
+  frontend?: boolean;
   secretRef?: string;
   authToken?: string;
   signingSecretRef?: string;

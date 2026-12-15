@@ -1040,6 +1040,41 @@ export const openapiOperations = [
     "method": "DELETE",
     "path": "/v1/embedded-sessions/{id}",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/frontend-tools/registrations",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/frontend-tools/registrations",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/frontend-tools/invocations",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/frontend-tools/invocations/{id}/ack",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/frontend-tools/invocations/{id}/result",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/frontend-tools/state",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/frontend-tools/state",
+    "description": null
   }
 ] as const;
 

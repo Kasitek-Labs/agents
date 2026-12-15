@@ -31,6 +31,18 @@ import {
 import { preflightAgentDefinition } from "../../../packages/core/src/preflight.js";
 import { listUsageCosts } from "../../../packages/core/src/usage.js";
 import {
+  ackFrontendInvocation,
+  completeFrontendInvocation,
+  createFrontendInvocation,
+  findFrontendRegistration,
+  FrontendToolError,
+  invocationReceipt,
+  publishAppState,
+  readAppState,
+  upsertFrontendRegistration,
+  validateFrontendRegistration,
+} from "../../../packages/core/src/frontend-tools.js";
+import {
   CredentialRotationError,
   getUnifiedConnection,
   listConnectionRotations,
@@ -411,6 +423,12 @@ const EMBEDDED_ROUTE_ALLOWLIST: Array<{ method: string; pattern: RegExp }> = [
   { method: "GET", pattern: /^\/v1\/sessions\/[^/]+\/activity$/ },
   { method: "GET", pattern: /^\/v1\/sessions\/[^/]+\/events\/stream$/ },
   { method: "GET", pattern: /^\/v1\/auth\/me$/ },
+  { method: "POST", pattern: /^\/v1\/frontend-tools\/registrations$/ },
+  { method: "GET", pattern: /^\/v1\/frontend-tools\/registrations$/ },
+  { method: "POST", pattern: /^\/v1\/frontend-tools\/invocations\/[^/]+\/ack$/ },
+  { method: "POST", pattern: /^\/v1\/frontend-tools\/invocations\/[^/]+\/result$/ },
+  { method: "GET", pattern: /^\/v1\/frontend-tools\/state$/ },
+  { method: "PUT", pattern: /^\/v1\/frontend-tools\/state$/ },
 ];
 
 /**
@@ -4442,6 +4460,291 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       [scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope), principalId, agentId, limit],
     );
     return { sessions: rows.map((row) => serializeBrowserSession(row)) };
+  });
+
+  // ---------------------------------------------------------------------------
+  // Frontend tools and application state (AGT-28). Registration carries
+  // schemas only (never code); invocations are acknowledged by ID and
+  // complete with a non-authoritative receipt; state is versioned and
+  // allowlisted per audience.
+  // ---------------------------------------------------------------------------
+
+  const frontendApiError = (error: unknown): never => {
+    if (error instanceof FrontendToolError) {
+      throw new ApiHttpError(error.status, error.code, error.message, {
+        fieldPath: (error as { fieldPath?: string }).fieldPath,
+        retryable: false,
+      });
+    }
+    throw error;
+  };
+
+  const frontendPrincipal = (
+    auth: AuthContext,
+    input: { audience?: unknown; principalId?: unknown; deploymentId?: unknown },
+  ): { principalId: string; audience: string; deploymentId: string | null } => {
+    if (auth.embedded) {
+      if (typeof input.audience === "string" && input.audience && input.audience !== auth.embedded.audience) {
+        throw new ApiHttpError(403, "FORBIDDEN", "browser session audience mismatch", { retryable: false });
+      }
+      if (
+        typeof input.deploymentId === "string" &&
+        input.deploymentId &&
+        input.deploymentId !== auth.embedded.deploymentId
+      ) {
+        throw new ApiHttpError(403, "FORBIDDEN", "browser session deployment mismatch", { retryable: false });
+      }
+      return {
+        principalId: auth.principalId,
+        audience: auth.embedded.audience,
+        deploymentId: auth.embedded.deploymentId,
+      };
+    }
+    const audience = typeof input.audience === "string" ? input.audience.trim() : "";
+    if (!audience) {
+      throw new ApiHttpError(400, "INVALID_FRONTEND_TOOL", "audience is required", { fieldPath: "audience", retryable: false });
+    }
+    const requestedPrincipal =
+      typeof input.principalId === "string" && input.principalId ? input.principalId : auth.principalId;
+    if (
+      requestedPrincipal !== auth.principalId &&
+      auth.role !== "admin" &&
+      !grantsSatisfy(auth.grants, ["agents:write"])
+    ) {
+      throw new ApiHttpError(403, "FORBIDDEN", "cannot act for another principal without agents:write", {
+        retryable: false,
+      });
+    }
+    return {
+      principalId: requestedPrincipal,
+      audience,
+      deploymentId: typeof input.deploymentId === "string" && input.deploymentId ? input.deploymentId : null,
+    };
+  };
+
+  const serializeFrontendRegistration = (row: Record<string, unknown>) => ({
+    id: row.id,
+    tenantId: row.tenant_id,
+    principalId: row.principal_id,
+    audience: row.audience,
+    deploymentId: row.deployment_id ?? null,
+    tools: row.tools ?? [],
+    stateKeys: row.state_keys ?? [],
+    createdAt: isoOrNull(row.created_at),
+    updatedAt: isoOrNull(row.updated_at),
+  });
+
+  app.post("/v1/frontend-tools/registrations", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    let validated: ReturnType<typeof validateFrontendRegistration>;
+    try {
+      validated = validateFrontendRegistration(body);
+    } catch (error) {
+      frontendApiError(error);
+    }
+    const identity = frontendPrincipal(auth, {
+      audience: validated!.audience,
+      principalId: body.principalId,
+      deploymentId: validated!.deploymentId ?? undefined,
+    });
+    try {
+      const row = await upsertFrontendRegistration(deps.db, {
+        tenantId: scope.tenantId,
+        principalId: identity.principalId,
+        audience: identity.audience,
+        deploymentId: identity.deploymentId,
+        tools: validated!.tools,
+        stateKeys: validated!.stateKeys,
+      });
+      await audit(deps.db, auth, "frontend_tools.register", "frontend_registration", String(row.id), {
+        audience: identity.audience,
+        tools: validated!.tools.map((tool) => tool.name),
+      });
+      reply.code(201);
+      return { registration: serializeFrontendRegistration(row) };
+    } catch (error) {
+      return frontendApiError(error);
+    }
+  });
+
+  app.get("/v1/frontend-tools/registrations", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const requestedPrincipal = typeof query.principalId === "string" && query.principalId ? query.principalId : null;
+    if (auth.embedded && requestedPrincipal && requestedPrincipal !== auth.principalId) {
+      throw new ApiHttpError(403, "FORBIDDEN", "browser sessions can only read their own registrations", {
+        retryable: false,
+      });
+    }
+    if (!auth.embedded && requestedPrincipal && requestedPrincipal !== auth.principalId && auth.role !== "admin") {
+      throw new ApiHttpError(403, "FORBIDDEN", "cannot read another principal's registrations", { retryable: false });
+    }
+    const principalId = auth.embedded ? auth.principalId : (requestedPrincipal ?? auth.principalId);
+    const rows = await deps.db.query<Record<string, unknown>>(
+      `select * from frontend_tool_registrations
+       where tenant_id = $1 and principal_id = $2 order by updated_at desc`,
+      [scope.tenantId, principalId],
+    );
+    return { registrations: rows.map(serializeFrontendRegistration) };
+  });
+
+  app.post("/v1/frontend-tools/invocations", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    const body = (request.body ?? {}) as { sessionId?: unknown; toolName?: unknown; arguments?: unknown };
+    const sessionId = typeof body.sessionId === "string" ? body.sessionId : "";
+    const toolName = typeof body.toolName === "string" ? body.toolName : "";
+    if (!sessionId || !toolName) {
+      throw new ApiHttpError(400, "INVALID_FRONTEND_TOOL", "sessionId and toolName are required", { retryable: false });
+    }
+    const session = await deps.db.one<{ session_id: string; deployment_id: string | null; tenant_id: string }>(
+      `select session_id, deployment_id, tenant_id from sessions where session_id = $1 and tenant_id = $2`,
+      [sessionId, scope.tenantId],
+    );
+    if (!session) {
+      throw new ApiHttpError(404, "NOT_FOUND", "session not found", { retryable: false });
+    }
+    const registration = await findFrontendRegistration(deps.db, {
+      tenantId: scope.tenantId,
+      principalId: auth.principalId,
+      deploymentId: session.deployment_id,
+    });
+    const tools = (registration?.tools as Array<{ name: string }> | undefined) ?? [];
+    if (!tools.some((tool) => tool.name === toolName)) {
+      throw new ApiHttpError(400, "FRONTEND_TOOL_NOT_REGISTERED", `frontend tool "${toolName}" is not registered by this client`, {
+        fieldPath: "toolName",
+        retryable: false,
+      });
+    }
+    const latestRun = await deps.db.one<{ id: string }>(
+      `select id from runs where session_id = $1 and tenant_id = $2 order by created_at desc limit 1`,
+      [sessionId, scope.tenantId],
+    );
+    const row = await createFrontendInvocation(deps.db, {
+      tenantId: scope.tenantId,
+      principalId: auth.principalId,
+      audience: registration ? String(registration.audience) : null,
+      sessionId,
+      runId: latestRun?.id ?? null,
+      deploymentId: session.deployment_id,
+      toolName,
+      arguments: body.arguments ?? {},
+    });
+    reply.code(201);
+    return { invocation: invocationReceipt(row) };
+  });
+
+  const loadInvocationForClient = async (auth: AuthContext, id: string) => {
+    const row = await deps.db.one<Record<string, unknown>>(
+      `select * from frontend_tool_invocations where id = $1 and tenant_id = $2`,
+      [id, auth.tenantId],
+    );
+    if (!row) {
+      throw new ApiHttpError(404, "NOT_FOUND", "frontend tool invocation not found", { retryable: false });
+    }
+    if (auth.embedded && row.principal_id !== auth.principalId) {
+      throw new ApiHttpError(403, "FORBIDDEN", "invocation belongs to a different browser user", { retryable: false });
+    }
+    return row;
+  };
+
+  app.post("/v1/frontend-tools/invocations/:id/ack", async (request) => {
+    const auth = request.auth!;
+    await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    await loadInvocationForClient(auth, id);
+    try {
+      const row = await ackFrontendInvocation(deps.db, { tenantId: auth.tenantId, invocationId: id });
+      return { receipt: invocationReceipt(row) };
+    } catch (error) {
+      return frontendApiError(error);
+    }
+  });
+
+  app.post("/v1/frontend-tools/invocations/:id/result", async (request) => {
+    const auth = request.auth!;
+    await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { status?: unknown; output?: unknown; error?: unknown };
+    const status = body.status === "completed" || body.status === "unsupported" || body.status === "error"
+      ? body.status
+      : null;
+    if (!status) {
+      throw new ApiHttpError(400, "INVALID_FRONTEND_TOOL", "status must be completed, unsupported, or error", {
+        fieldPath: "status",
+        retryable: false,
+      });
+    }
+    await loadInvocationForClient(auth, id);
+    try {
+      const row = await completeFrontendInvocation(deps.db, {
+        tenantId: auth.tenantId,
+        invocationId: id,
+        status,
+        output: body.output,
+        error: typeof body.error === "string" ? body.error : undefined,
+      });
+      return { receipt: invocationReceipt(row) };
+    } catch (error) {
+      return frontendApiError(error);
+    }
+  });
+
+  app.put("/v1/frontend-tools/state", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const identity = frontendPrincipal(auth, {
+      audience: body.audience,
+      principalId: body.principalId,
+      deploymentId: body.deploymentId,
+    });
+    const key = typeof body.key === "string" ? body.key : "";
+    const version = typeof body.version === "number" ? body.version : Number.NaN;
+    if (!key || !Number.isInteger(version) || version < 1) {
+      throw new ApiHttpError(400, "INVALID_FRONTEND_TOOL", "key and a positive integer version are required", {
+        retryable: false,
+      });
+    }
+    try {
+      const saved = await publishAppState(deps.db, {
+        tenantId: scope.tenantId,
+        principalId: identity.principalId,
+        audience: identity.audience,
+        key,
+        value: body.value ?? null,
+        version,
+      });
+      return {
+        state: {
+          key: saved.state_key,
+          value: saved.value,
+          version: Number(saved.version),
+          updatedAt: isoOrNull(saved.updated_at),
+        },
+      };
+    } catch (error) {
+      return frontendApiError(error);
+    }
+  });
+
+  app.get("/v1/frontend-tools/state", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const identity = frontendPrincipal(auth, {
+      audience: typeof query.audience === "string" ? query.audience : undefined,
+      principalId: typeof query.principalId === "string" ? query.principalId : undefined,
+    });
+    const values = await readAppState(deps.db, {
+      tenantId: scope.tenantId,
+      principalId: identity.principalId,
+      audience: identity.audience,
+    });
+    return { state: values };
   });
 
   app.post("/v1/agents/:id/activate", async (request, reply) => {
