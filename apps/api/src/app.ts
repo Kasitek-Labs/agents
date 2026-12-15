@@ -491,6 +491,16 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       observe({ method: route.method, url: route.url });
     });
   }
+  if (deps.config.ui?.enabled === false) {
+    app.addHook("onRequest", async (request, reply) => {
+      if (request.url === "/ui" || request.url.startsWith("/ui/") || request.url.startsWith("/ui?")) {
+        reply.code(404).send({
+          error: { code: "NOT_FOUND", message: "Console assets are disabled", requestId: request.id },
+        });
+        return reply;
+      }
+    });
+  }
   const knowledge =
     deps.knowledge ??
     createKnowledgeService(deps.db, deps.config, { workerId: deps.config.workerId });

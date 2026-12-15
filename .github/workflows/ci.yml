@@ -109,6 +109,54 @@ jobs:
         working-directory: agents/sdk/typescript
         run: pnpm install --frozen-lockfile --ignore-workspace && pnpm build && pnpm test
 
+
+  clean-install:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: kasitek_agent_server_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: agents
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install and build server
+        working-directory: agents
+        run: pnpm install --frozen-lockfile && pnpm build
+      - name: Install, build and test public SDK
+        working-directory: agents/sdk/typescript
+        run: pnpm install --frozen-lockfile --ignore-workspace && pnpm build && pnpm test
+      - name: Install clean-install reference client
+        working-directory: agents
+        run: pnpm --dir reference/clean-install install --frozen-lockfile
+      - name: Clean-install smoke twice from clean schemas
+        working-directory: agents
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/kasitek_agent_server_test
+          CLEAN_INSTALL_OUTPUT_DIR: ${{ github.workspace }}/clean-install-artifacts
+        run: ./scripts/clean-install-smoke.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: clean-install-evidence
+          path: clean-install-artifacts/
+          if-no-files-found: ignore
+
   engine-mode:
     runs-on: ubuntu-latest
     services:

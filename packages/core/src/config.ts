@@ -10,6 +10,7 @@ export interface EngineConnectionConfig {
 }
 
 export interface UiConfig {
+  enabled?: boolean;
   sessionSecret: string;
   sessionTtlSeconds: number;
   secureCookies: boolean;
@@ -84,6 +85,7 @@ export interface ServerConfig {
   role?: "admin" | "user";
   executionMode: "inline" | "queue" | "engine";
   model: {
+    mode?: "provider" | "deterministic";
     apiKey: string;
     baseUrl?: string;
     model: string;
@@ -130,6 +132,7 @@ const envSchema = z.object({
   SERVER_PRINCIPAL_NAME: z.string().min(1).default("Development principal"),
   SERVER_PRINCIPAL_ROLE: z.enum(["admin", "user"]).default("user"),
   EXECUTION_MODE: z.enum(["inline", "queue", "engine"]).default("inline"),
+  MODEL_MODE: z.enum(["provider", "deterministic"]).default("provider"),
   OPENAI_API_KEY: z.string().optional(),
   OPENROUTER_API_KEY: z.string().optional(),
   OPENAI_BASE_URL: z.preprocess(
@@ -159,6 +162,7 @@ const envSchema = z.object({
   ENGINE_TENANT_ID: z.string().min(1).optional(),
   ENGINE_WORKER_SECRET: z.string().optional(),
   ENGINE_TENANTS_JSON: z.string().optional(),
+  UI_ENABLED: z.enum(["true", "false"]).default("true"),
   UI_SESSION_SECRET: z.string().min(32).optional(),
   UI_SESSION_TTL_SECONDS: z.coerce.number().int().positive().default(28_800),
   UI_SECURE_COOKIES: z.enum(["true", "false"]).optional(),
@@ -317,6 +321,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
     role: parsed.SERVER_PRINCIPAL_ROLE,
     executionMode: parsed.EXECUTION_MODE,
     model: {
+      mode: parsed.MODEL_MODE,
       apiKey: parsed.OPENAI_API_KEY ?? parsed.OPENROUTER_API_KEY ?? "",
       ...(baseUrl ? { baseUrl } : {}),
       model: parsed.OPENAI_MODEL ?? parsed.KASIAI_MODEL ?? "gpt-4.1-mini",
@@ -351,6 +356,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
       : {}),
     ...(engines ? { engines } : {}),
     ui: {
+      enabled: parsed.UI_ENABLED === "true",
       sessionSecret: parsed.UI_SESSION_SECRET ?? "dev-ui-session-secret-change-me",
       sessionTtlSeconds: parsed.UI_SESSION_TTL_SECONDS,
       secureCookies: parsed.UI_SECURE_COOKIES

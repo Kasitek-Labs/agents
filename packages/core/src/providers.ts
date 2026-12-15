@@ -8,7 +8,7 @@ import {
 import type { Database } from "../../db/src/db.js";
 import type { ServerConfig } from "./config.js";
 import { createResilientModelProvider } from "./resilience.js";
-import { createDefaultModelFactory, type ModelFactory } from "./runtime.js";
+import { createDefaultModelFactory, createDeterministicModelFactory, type ModelFactory } from "./runtime.js";
 import { decryptUiSecret, encryptUiSecret } from "./ui-auth.js";
 
 export interface ProviderCredential {
@@ -442,6 +442,7 @@ export function createProviderAwareModelFactory(
   db: Database,
   config: ServerConfig,
 ): ModelFactory {
+  if (config.model.mode === "deterministic") return createDeterministicModelFactory();
   const secret = secretsKeyFor(config);
   const fallback = createDefaultModelFactory(config);
   return async (agentConfig, tenantId) => {
