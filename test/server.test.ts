@@ -2178,6 +2178,8 @@ describe("agent server", () => {
       const sessionCookie = cookies.find((cookie) => cookie.name === "kasitek_ui_session");
       expect(sessionCookie?.httpOnly).toBe(true);
       expect(sessionCookie?.sameSite).toBe("Strict");
+      await page.click("#newAgent");
+      await page.waitForSelector("#agentDialog[open]");
       await page.fill("#agentName", "ui-agent");
       await page.fill("#instructions", "You are a UI test assistant. Help with UI tests.");
       await page.fill("#model", "scripted");
