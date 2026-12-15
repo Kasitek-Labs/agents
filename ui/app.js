@@ -1042,7 +1042,9 @@ function renderHeaderTitle() {
 }
 
 async function loadAgentDetail(agentId) {
+  const epoch = state.scopeEpoch;
   const detail = await api("GET", `/v1/agents/${agentId}`);
+  if (epoch !== state.scopeEpoch) return detail;
   state.agent = detail.agent;
   state.agentDetail = detail;
   state.deploymentId = detail.deployments?.[0]?.id ?? null;
@@ -1108,7 +1110,9 @@ async function selectAgent(agentId) {
 }
 
 async function selectConversation(conversationId, { updateLocation = true } = {}) {
+  const epoch = state.scopeEpoch;
   const payload = await api("GET", `/v1/sessions/${conversationId}?limit=100`);
+  if (epoch !== state.scopeEpoch) return;
   const activeAgentId = payload.session.active_agent_id;
   const agentChanged = !state.agent || state.agent.id !== activeAgentId;
   if (agentChanged) {
@@ -2351,7 +2355,9 @@ function updateUrl(conversationId, options = {}) {
 
 async function refreshConversation({ scroll = false } = {}) {
   if (!state.conversation) return;
+  const epoch = state.scopeEpoch;
   const payload = await api("GET", `/v1/sessions/${state.conversation.id}?limit=100`);
+  if (epoch !== state.scopeEpoch) return;
   state.conversation = payload.session;
   state.chatModel = payload.session.model || agentDefaultModel();
   renderChatModel();
@@ -2406,7 +2412,10 @@ function settleActivityFromRun(run) {
 
 async function pollRunOnce() {
   if (!state.runId) return;
-  const payload = await api("GET", `/v1/runs/${state.runId}`);
+  const epoch = state.scopeEpoch;
+  const runId = state.runId;
+  const payload = await api("GET", `/v1/runs/${runId}`);
+  if (epoch !== state.scopeEpoch) return;
   state.run = payload.run;
   if (
     payload.run.status === "failed" &&
@@ -2481,10 +2490,13 @@ async function sendMessage() {
   $("message").value = "";
   autosize();
   try {
-    const result = await api("POST", `/v1/sessions/${state.conversation.id}/messages`, {
+    const epoch = state.scopeEpoch;
+    const conversationId = state.conversation.id;
+    const result = await api("POST", `/v1/sessions/${conversationId}/messages`, {
       content,
       ...(state.chatModel ? { model: state.chatModel } : {}),
     });
+    if (epoch !== state.scopeEpoch) return;
     state.runId = result.runId;
     state.run = { id: result.runId, status: result.runStatus || "accepted", pending_approvals: [] };
     state.assistantDraft = null;
