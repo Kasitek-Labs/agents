@@ -255,6 +255,45 @@
         </div>
         <input id="agentChatSearch" class="agent-home-search" placeholder="Search chats" autocomplete="off" />
         <div id="agentHomeList" class="agent-home-list"></div>
+        <section id="releasePanel" class="release-panel">
+          <div class="agent-home-head">
+            <div>
+              <h2>Release</h2>
+              <p id="releaseSub" class="agent-home-sub">Deployment pointer, review, activation and rollback for this environment.</p>
+            </div>
+            <button id="refreshRelease" class="btn secondary" type="button">Refresh</button>
+          </div>
+          <div id="releasePointer" class="meta">Loading release state…</div>
+          <div id="releaseStatus" class="invite-status" role="status" aria-live="polite"></div>
+          <label class="field">
+            <span>Version to review</span>
+            <select id="releaseVersionSelect"></select>
+          </label>
+          <div class="button-row">
+            <button id="reviewRelease" class="btn secondary" type="button">Review version</button>
+            <button id="activateRelease" class="btn primary" type="button" disabled>Activate reviewed version</button>
+            <button id="pauseRelease" class="btn secondary" type="button" hidden>Pause deployment</button>
+            <button id="resumeRelease" class="btn secondary" type="button" hidden>Resume deployment</button>
+          </div>
+          <div id="releaseReview" hidden>
+            <p id="releaseReviewMeta" class="meta"></p>
+            <h3 class="settings-title">Resolved bindings and changes</h3>
+            <pre id="releaseBindings" class="draft-compare"></pre>
+            <h3 class="settings-title">Evaluation evidence</h3>
+            <p id="releaseEvidence" class="meta"></p>
+            <h3 class="settings-title">Warnings and blockers</h3>
+            <pre id="releaseIssues" class="draft-compare"></pre>
+          </div>
+          <div id="releaseInvocation" hidden>
+            <h3 class="settings-title">Invocation</h3>
+            <pre id="releaseInvocationCode" class="draft-compare"></pre>
+            <div class="button-row">
+              <button id="releaseOpenChat" class="btn secondary" type="button">Start chat with activated deployment</button>
+            </div>
+          </div>
+          <h3 class="settings-title">Deployment history</h3>
+          <div id="releaseHistory"></div>
+        </section>
       </section>
 
       <div id="chatScroll" class="chat-scroll">

@@ -1713,6 +1713,7 @@ function showAgentHome({ updateLocation = true } = {}) {
   renderRun();
   renderConversations();
   if (updateLocation) updateUrl(null);
+  if (state.agent?.id) void loadReleaseState();
 }
 
 async function selectAgent(agentId) {
@@ -5741,6 +5742,327 @@ async function createCollectionFromDialog(event) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Release review, activation and rollback (AGT-45). The pointer moves only
+// on explicit activate/rollback after a fresh preflight review; the server
+// revalidates everything at commit time.
+// ---------------------------------------------------------------------------
+
+function setReleaseStatus(text) {
+  const node = $("releaseStatus");
+  if (node) node.textContent = text || "";
+}
+
+async function loadReleaseState() {
+  if (!state.agent?.id) return;
+  const epoch = state.scopeEpoch;
+  try {
+    const payload = await api("GET", `/v1/agents/${state.agent.id}/activation`);
+    if (epoch !== state.scopeEpoch) return;
+    state.release = payload;
+    renderReleasePanel();
+  } catch (error) {
+    setReleaseStatus(error.message);
+  }
+}
+
+function releaseVersionById(versionId) {
+  return (state.agentDetail?.versions || []).find((version) => version.id === versionId);
+}
+
+function boundNamesForConfig(config) {
+  const names = { tools: new Set(), knowledgeBases: new Set(), delegates: new Set() };
+  for (const tool of config.tools || []) if (tool?.name) names.tools.add(tool.name);
+  for (const ref of config.toolRefs || []) names.tools.add(ref);
+  for (const toolId of config.toolIds || []) {
+    const tool = (state.tools || []).find((entry) => entry.id === toolId);
+    names.tools.add(tool?.name || toolId);
+  }
+  for (const kbId of config.knowledgeBaseIds || []) {
+    const kb = (state.knowledgeBases || []).find((entry) => entry.id === kbId);
+    names.knowledgeBases.add(kb?.name || kbId);
+  }
+  for (const entry of [...(config.delegates || []), ...(config.handoffs || [])]) {
+    const agent = (state.agents || []).find((item) => item.id === entry.agentId);
+    names.delegates.add(agent?.name || entry.agentId);
+  }
+  return names;
+}
+
+function diffBindingLines(current, next) {
+  const lines = [];
+  for (const kind of ["tools", "knowledgeBases", "delegates"]) {
+    const added = [...next[kind]].filter((name) => !current[kind].has(name)).sort();
+    const removed = [...current[kind]].filter((name) => !next[kind].has(name)).sort();
+    if (added.length === 0 && removed.length === 0) {
+      lines.push(`${kind}: no changes`);
+    } else {
+      lines.push(
+        `${kind}: ${[
+          ...added.map((name) => `+${name}`),
+          ...removed.map((name) => `-${name}`),
+        ].join(" ")}`,
+      );
+    }
+  }
+  return lines;
+}
+
+function renderReleaseInvocation(pointer) {
+  const block = $("releaseInvocation");
+  if (!block) return;
+  if (!pointer) {
+    block.hidden = true;
+    return;
+  }
+  block.hidden = false;
+  state.releaseDeploymentId = pointer.deploymentId;
+  $("releaseInvocationCode").textContent = [
+    "# Start a session on the activated deployment:",
+    "POST /v1/sessions",
+    JSON.stringify({ deploymentId: pointer.deploymentId }, null, 2),
+    "",
+    "# Or let the environment pointer choose:",
+    "POST /v1/sessions",
+    JSON.stringify({ agentId: pointer.agentId }, null, 2),
+  ].join("\n");
+}
+
+function renderReleaseHistory() {
+  const host = $("releaseHistory");
+  host.replaceChildren();
+  const history = state.release?.history || [];
+  const activeDeploymentId = state.release?.pointer?.deploymentId;
+  if (history.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "meta";
+    empty.textContent = "No activation history yet.";
+    host.append(empty);
+    return;
+  }
+  for (const entry of history) {
+    const row = document.createElement("div");
+    row.className = "knowledge-document";
+    const text = document.createElement("div");
+    const title = document.createElement("div");
+    title.className = "knowledge-name";
+    title.textContent = `${entry.action} · deployment ${shortId(entry.deploymentId)}`;
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent = [
+      entry.createdAt ? new Date(entry.createdAt).toLocaleString() : "",
+      entry.pointerRevision !== null && entry.pointerRevision !== undefined
+        ? `pointer revision ${entry.pointerRevision}`
+        : "",
+      entry.previousDeploymentId ? `from ${shortId(entry.previousDeploymentId)}` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    text.append(title, meta);
+    row.append(text);
+    if (entry.deploymentId !== activeDeploymentId) {
+      const actions = document.createElement("div");
+      actions.className = "knowledge-actions";
+      const rollback = document.createElement("button");
+      rollback.type = "button";
+      rollback.className = "text-button";
+      rollback.textContent = "Roll back";
+      rollback.addEventListener("click", () => void rollbackRelease(entry.deploymentId));
+      actions.append(rollback);
+      row.append(actions);
+    }
+    host.append(row);
+  }
+}
+
+function renderReleasePanel() {
+  const release = state.release;
+  const pointer = release?.pointer;
+  $("releasePointer").textContent = pointer
+    ? `Active deployment ${shortId(pointer.deploymentId)} · pointer revision ${pointer.revision}${release.paused ? " · paused" : " · running"}`
+    : "No active deployment in this environment yet. Review a version and activate it.";
+  $("pauseRelease").hidden = !pointer || Boolean(release?.paused);
+  $("resumeRelease").hidden = !pointer || !release?.paused;
+  const select = $("releaseVersionSelect");
+  const previous = select.value;
+  select.replaceChildren();
+  for (const version of state.agentDetail?.versions || []) {
+    const option = document.createElement("option");
+    option.value = version.id;
+    option.textContent = `Version ${version.version}`;
+    select.append(option);
+  }
+  if (previous && releaseVersionById(previous)) select.value = previous;
+  renderReleaseHistory();
+  renderReleaseInvocation(pointer);
+}
+
+async function renderReleaseEvidence(definitionDigest) {
+  const node = $("releaseEvidence");
+  try {
+    const policy = (await api("GET", "/v1/release-policies")).policy;
+    const evidence = (
+      await api(
+        "GET",
+        `/v1/release-evidence?agentId=${encodeURIComponent(state.agent.id)}&definitionDigest=${encodeURIComponent(definitionDigest)}&limit=5`,
+      )
+    ).evidence;
+    const latest = evidence?.[0];
+    const parts = [
+      policy?.requireEvidence
+        ? `this environment requires passing evidence${policy.maxAgeSeconds ? ` younger than ${policy.maxAgeSeconds}s` : ""}`
+        : "evidence is not required in this environment",
+    ];
+    if (!latest) {
+      parts.push("no evidence submitted for this definition digest");
+    } else {
+      parts.push(
+        `latest: ${latest.verdict} · tested ${new Date(latest.testedAt).toLocaleString()} · suite ${latest.suiteId}${latest.commitDigest ? " · committed" : " · uncommitted"}`,
+      );
+    }
+    node.textContent = parts.join(" · ");
+  } catch (error) {
+    node.textContent = `Evidence unavailable: ${error.message}`;
+  }
+}
+
+async function reviewReleaseVersion() {
+  const versionId = $("releaseVersionSelect").value;
+  const version = releaseVersionById(versionId);
+  if (!version || !state.agent) {
+    setReleaseStatus("Choose a version to review.");
+    return;
+  }
+  const epoch = state.scopeEpoch;
+  setReleaseStatus("Reviewing…");
+  $("activateRelease").disabled = true;
+  try {
+    const definition = portableDefinitionForConfig(version.config, state.agent.name);
+    const plan = (await api("POST", "/v1/agent-definitions/preflight", { definition })).plan;
+    if (epoch !== state.scopeEpoch) return;
+    state.releaseReview = {
+      versionId,
+      version: version.version,
+      planDigest: plan.digest,
+      definitionDigest: plan.definitionDigest,
+      epoch,
+      pointerRevision: state.release?.pointer ? Number(state.release.pointer.revision) : 0,
+    };
+    $("releaseReview").hidden = false;
+    $("releaseReviewMeta").textContent =
+      `Version ${version.version} · definition ${String(plan.definitionDigest).slice(0, 12)}… · ` +
+      `plan ${String(plan.digest).slice(0, 12)}… · destination ${plan.scope.tenantId}` +
+      `${plan.scope.projectId ? ` / ${plan.scope.projectId}` : ""}` +
+      `${plan.scope.environmentId ? ` / ${plan.scope.environmentId}` : ""}`;
+    const next = boundNamesForConfig(version.config);
+    let current = { tools: new Set(), knowledgeBases: new Set(), delegates: new Set() };
+    const activeDeployment = (state.agentDetail?.deployments || []).find(
+      (deployment) => deployment.id === state.release?.pointer?.deploymentId,
+    );
+    const currentVersionId = activeDeployment?.version_id || activeDeployment?.versionId;
+    const currentVersion = currentVersionId ? releaseVersionById(currentVersionId) : undefined;
+    if (currentVersion) current = boundNamesForConfig(currentVersion.config);
+    $("releaseBindings").textContent = [
+      `tools: ${plan.bindings.tools.map((tool) => tool.name).join(", ") || "none"}`,
+      `connections: ${plan.bindings.connections.map((entry) => `${entry.ref} (${entry.status})`).join(", ") || "none"}`,
+      `knowledge: ${plan.bindings.knowledgeBases.map((kb) => `${kb.name} (${kb.accessibleDocuments} accessible)`).join(", ") || "none"}`,
+      `delegates: ${plan.bindings.delegates.map((entry) => entry.name).join(", ") || "none"}`,
+      "",
+      "changes vs active deployment:",
+      ...diffBindingLines(current, next),
+    ].join("\n");
+    const issueLines = [
+      ...(plan.blockers || []).map(
+        (blocker) => `BLOCKER ${blocker.path} [${blocker.code}] ${blocker.message} — ${blocker.remedy}`,
+      ),
+      ...(plan.warnings || []).map(
+        (warning) => `warning ${warning.path} [${warning.code}] ${warning.message}`,
+      ),
+    ];
+    $("releaseIssues").textContent = issueLines.length ? issueLines.join("\n") : "No warnings or blockers.";
+    await renderReleaseEvidence(plan.definitionDigest);
+    $("activateRelease").disabled = (plan.blockers || []).length > 0;
+    setReleaseStatus(
+      (plan.blockers || []).length > 0
+        ? "Review complete: resolve the blockers before activation."
+        : "Review complete: ready to activate.",
+    );
+  } catch (error) {
+    setReleaseStatus(issueText(error));
+  }
+}
+
+function releaseErrorText(error) {
+  const blockers = error.details?.blockers;
+  if (Array.isArray(blockers) && blockers.length > 0) {
+    return `Activation blocked: ${blockers.map((blocker) => `${blocker.path} [${blocker.code}] ${blocker.message}`).join("; ")}`;
+  }
+  return `${error.code ? `${error.code}: ` : ""}${error.message}`;
+}
+
+async function activateReleaseVersion() {
+  const review = state.releaseReview;
+  if (!review || !state.agent) return;
+  if (review.epoch !== state.scopeEpoch) {
+    setReleaseStatus("This review is stale because the scope changed. Review the version again.");
+    $("activateRelease").disabled = true;
+    return;
+  }
+  setReleaseStatus("Activating…");
+  try {
+    const result = await api("POST", `/v1/agents/${state.agent.id}/activate`, {
+      versionId: review.versionId,
+      planDigest: review.planDigest,
+      expectedPointerRevision: review.pointerRevision,
+    });
+    setReleaseStatus(`Activated version ${review.version} (pointer revision ${result.pointer.revision}).`);
+    toast(`Version ${review.version} activated.`);
+    await loadAgentDetail(state.agent.id).catch(() => undefined);
+    await loadReleaseState();
+  } catch (error) {
+    setReleaseStatus(releaseErrorText(error));
+    toast(error.message);
+  }
+}
+
+async function rollbackRelease(deploymentId) {
+  if (!state.agent) return;
+  if (!window.confirm("Roll the active pointer back to this deployment? Grants are never restored by rollback.")) {
+    return;
+  }
+  const revision = state.release?.pointer ? Number(state.release.pointer.revision) : undefined;
+  setReleaseStatus("Rolling back…");
+  try {
+    const result = await api("POST", `/v1/agents/${state.agent.id}/rollback`, {
+      toDeploymentId: deploymentId,
+      ...(revision !== undefined ? { expectedPointerRevision: revision } : {}),
+    });
+    setReleaseStatus(`Rolled back (pointer revision ${result.pointer.revision}).`);
+    toast("Rolled back.");
+    await loadAgentDetail(state.agent.id).catch(() => undefined);
+    await loadReleaseState();
+  } catch (error) {
+    setReleaseStatus(releaseErrorText(error));
+  }
+}
+
+async function setReleasePaused(paused) {
+  const deploymentId = state.release?.pointer?.deploymentId;
+  if (!deploymentId) return;
+  setReleaseStatus(paused ? "Pausing…" : "Resuming…");
+  try {
+    await api(
+      "POST",
+      `/v1/deployments/${encodeURIComponent(deploymentId)}/${paused ? "pause" : "resume"}`,
+      paused ? { reason: "paused from release panel" } : {},
+    );
+    setReleaseStatus(paused ? "Deployment paused." : "Deployment resumed.");
+    await loadReleaseState();
+  } catch (error) {
+    setReleaseStatus(error.message);
+  }
+}
+
 // Collect the full agent config from the form, overlaying field values on
 // the supplied base so advanced settings that have no form field survive a
 // round-trip unchanged (AGT-43).
@@ -6085,10 +6407,7 @@ function derivedPermissionsForConfig(config) {
 // Build the portable definition used for digest + preflight calls. Local
 // toolIds become logical toolRefs and delegate ids become logical agent
 // names; the YAML view itself edits the raw config (see showAgentYaml).
-function definitionFromFormConfig() {
-  const base = state.agentDraft?.config || state.agentDetail?.versions?.[0]?.config || {};
-  const collected = collectAgentConfig(base);
-  if (!collected) return null;
+function portableDefinitionForConfig(collected, agentName) {
   const config = { ...collected };
   if (Array.isArray(config.toolIds) && config.toolIds.length > 0) {
     const refs = new Set(Array.isArray(config.toolRefs) ? config.toolRefs : []);
@@ -6114,10 +6433,17 @@ function definitionFromFormConfig() {
   return {
     schemaVersion: "1.0",
     kind: "AgentDefinition",
-    name: slugForDefinition(state.agent?.name || "agent"),
+    name: slugForDefinition(agentName || "agent"),
     declaredPermissions: derivedPermissionsForConfig(config),
     config,
   };
+}
+
+function definitionFromFormConfig() {
+  const base = state.agentDraft?.config || state.agentDetail?.versions?.[0]?.config || {};
+  const collected = collectAgentConfig(base);
+  if (!collected) return null;
+  return portableDefinitionForConfig(collected, state.agent?.name);
 }
 
 async function showAgentYaml() {
@@ -7966,6 +8292,20 @@ function bindEvents() {
   $("showAgentYaml").addEventListener("click", () => void showAgentYaml());
   $("loadAgentYaml").addEventListener("click", () => void loadAgentYaml());
   $("runDraftPreflight").addEventListener("click", () => void runDraftPreflight());
+  $("refreshRelease").addEventListener("click", () => void loadReleaseState());
+  $("reviewRelease").addEventListener("click", () => void reviewReleaseVersion());
+  $("activateRelease").addEventListener("click", () => void activateReleaseVersion());
+  $("pauseRelease").addEventListener("click", () => void setReleasePaused(true));
+  $("resumeRelease").addEventListener("click", () => void setReleasePaused(false));
+  $("releaseOpenChat").addEventListener("click", async () => {
+    if (!state.releaseDeploymentId) return;
+    try {
+      const created = await api("POST", "/v1/sessions", { deploymentId: state.releaseDeploymentId });
+      await selectConversation(created.id);
+    } catch (error) {
+      setReleaseStatus(error.message);
+    }
+  });
   $("agentDialogClose").addEventListener("click", closeAgentDialog);
   $("agentDialogCancel").addEventListener("click", closeAgentDialog);
   $("agentDialog").addEventListener("close", () => {

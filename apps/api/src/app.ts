@@ -4078,9 +4078,27 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { blockers, planDigest: plan.digest, definitionDigest: plan.definitionDigest };
   }
 
+
+  // Deploy authority (AGT-45): same-tenant membership alone is not enough to
+  // move the pointer or pause a deployment; the caller must hold
+  // agents:write (admins included via their grants) unless acting through a
+  // delegated operator grant, which resolveScope already permission-checked.
+  const requireDeployAuthority = (
+    auth: { grants: readonly string[]; role: string },
+    scope: Awaited<ReturnType<typeof resolveScope>>,
+  ) => {
+    if (scope.via !== "member") return;
+    if (!grantsSatisfy(auth.grants, ["agents:write"])) {
+      throw new ApiHttpError(403, "FORBIDDEN", "agents:write grant is required to change deployments", {
+        retryable: false,
+      });
+    }
+  };
+
   app.post("/v1/agents/:id/activate", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireDeployAuthority(auth, scope);
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as {
       versionId?: unknown;
@@ -4254,6 +4272,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/agents/:id/rollback", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireDeployAuthority(auth, scope);
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as { toVersionId?: unknown; toDeploymentId?: unknown; expectedPointerRevision?: unknown };
     const agent = await deps.db.one<{ id: string; name: string; tenant_id: string; project_id: string | null; environment_id: string | null }>(
@@ -4405,6 +4424,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/deployments/:id/pause", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireDeployAuthority(auth, scope);
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as { reason?: unknown };
     const deployment = await deps.db.one<{ id: string; agent_id: string; paused: boolean }>(
@@ -4440,6 +4460,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/deployments/:id/resume", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireDeployAuthority(auth, scope);
     const { id } = request.params as { id: string };
     const deployment = await deps.db.one<{ id: string; agent_id: string; paused: boolean }>(
       `select d.id, d.agent_id, d.paused from deployments d
