@@ -13,7 +13,8 @@
 //
 //   AGENT_BASE_URL=http://127.0.0.1:3100 AGENT_API_KEY=... \
 //   AGENT_USER_ID=<end-user-principal> node examples/field-manager/embed.mjs
-import { AgentServerClient, createBrowserClient } from "@kasitek/agents-client";
+import { AgentServerClient } from "@kasitek/agents-client";
+import { createBrowserClient } from "@kasitek/agents-client/browser";
 import { startFieldManagerBackend } from "./backend.mjs";
 
 const baseUrl = process.env.AGENT_BASE_URL ?? "http://127.0.0.1:3100";

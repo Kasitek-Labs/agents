@@ -1,7 +1,8 @@
 import type { paths } from "./schema.js";
 
 export type OpenAPIPaths = paths;
-export * from "./browser.js";
+// Browser-safe client lives at the "./browser" subpath so packed consumers
+// of this entry point never need browser.js (AGT-26).
 
 export interface Agent {
   id: string;

@@ -5,7 +5,8 @@ import { buildApp } from "../apps/api/src/app.js";
 import { createDatabase, migrate, resetDatabase, type Database } from "../packages/db/src/db.js";
 import { seedIdentity } from "../packages/core/src/auth.js";
 import type { ServerConfig } from "../packages/core/src/config.js";
-import { AgentServerClient, createBrowserClient } from "../sdk/typescript/src/index.js";
+import { AgentServerClient } from "../sdk/typescript/src/index.js";
+import { createBrowserClient } from "../sdk/typescript/src/browser.js";
 // @ts-expect-error - plain ESM example backend
 import { startFieldManagerBackend } from "../examples/field-manager/backend.mjs";
 
