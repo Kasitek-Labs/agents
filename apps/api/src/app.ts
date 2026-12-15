@@ -19,7 +19,9 @@ import {
 import { validateApplicationManifest } from "../../../packages/core/src/applications.js";
 import {
   PortableDefinitionError,
+  derivedPermissions,
   parsePortableDefinition,
+  type PortableAgentDefinition,
   portableDefinitionDigest,
   serializePortableDefinition,
 } from "../../../packages/core/src/agent-definition.js";
@@ -3993,6 +3995,464 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return result.body;
   });
 
+  // ---------------------------------------------------------------------------
+  // Atomic activation, rollback and pause (AGT-23). The environment pointer
+  // moves only after commit-time revalidation; conflicts leave traffic put.
+  // ---------------------------------------------------------------------------
+
+  const serializePointer = (row: Record<string, unknown> | undefined) =>
+    row
+      ? {
+          agentId: row.agent_id,
+          deploymentId: row.deployment_id,
+          projectId: row.project_id ?? null,
+          environmentId: row.environment_id ?? null,
+          revision: Number(row.revision),
+          updatedByPrincipalId: row.updated_by_principal_id ?? null,
+          updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
+        }
+      : null;
+
+  const serializeHistory = (row: Record<string, unknown>) => ({
+    id: row.id,
+    agentId: row.agent_id,
+    deploymentId: row.deployment_id,
+    previousDeploymentId: row.previous_deployment_id ?? null,
+    action: row.action,
+    pointerRevision: row.pointer_revision ?? null,
+    sourcePackageRef: row.source_package_ref ?? null,
+    planDigest: row.plan_digest ?? null,
+    createdByPrincipalId: row.created_by_principal_id ?? null,
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+  });
+
+  async function activationPreflight(
+    scope: Awaited<ReturnType<typeof resolveScope>>,
+    auth: { grants: readonly string[] },
+    agent: { id: string; name: string },
+    versionId: string,
+    versionConfig: AgentVersionConfig,
+  ) {
+    const slug =
+      agent.name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "agent";
+    const definition = {
+      schemaVersion: "1.0",
+      kind: "AgentDefinition",
+      name: slug,
+      declaredPermissions: derivedPermissions(versionConfig as never),
+      config: versionConfig,
+    } as PortableAgentDefinition;
+    const plan = await preflightAgentDefinition(deps.db, deps.config, {
+      definition,
+      scope: {
+        tenantId: scope.tenantId,
+        projectId: scope.projectId,
+        environmentId: scope.environmentId,
+        legacyDefault: legacyDefaultAllowed(scope),
+      },
+      principalGrants: auth.grants,
+    });
+    const blockers = [...plan.blockers];
+    const mcpBlockers = await mcp.deploymentPreflightBlockers(scope.tenantId, versionId);
+    for (const blocker of mcpBlockers) {
+      blockers.push({
+        path: `/config/tools/${blocker.toolName}`,
+        code: "MCP_TOOL_REMOVED",
+        message: `bound MCP tool ${blocker.toolName} was ${blocker.reason}`,
+        remedy: blocker.reason === "removed"
+          ? "Accept the staged MCP discovery change or update the agent version."
+          : "Review the changed MCP tool schema before activating.",
+      });
+    }
+    return { blockers, planDigest: plan.digest };
+  }
+
+  app.post("/v1/agents/:id/activate", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as {
+      versionId?: unknown;
+      planDigest?: unknown;
+      expectedPointerRevision?: unknown;
+      sourcePackageRef?: unknown;
+      name?: unknown;
+    };
+    const versionId = typeof body.versionId === "string" && body.versionId ? body.versionId : null;
+    if (!versionId) {
+      throw new ApiHttpError(400, "INVALID_ACTIVATION", "versionId is required", { fieldPath: "versionId", retryable: false });
+    }
+    const agent = await deps.db.one<{ id: string; name: string; tenant_id: string; project_id: string | null; environment_id: string | null }>(
+      `select id, name, tenant_id, project_id, environment_id from agents where id = $1 and tenant_id = $2`,
+      [id, scope.tenantId],
+    );
+    if (!agent || !resourceInScope(agent, scope)) {
+      throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
+    }
+    const version = await deps.db.one<{ id: string; agent_id: string; config: AgentVersionConfig }>(
+      `select id, agent_id, config from agent_versions where id = $1`,
+      [versionId],
+    );
+    if (!version || version.agent_id !== id) {
+      throw new ApiHttpError(400, "AGENT_VERSION_MISMATCH", "versionId does not belong to this agent; traffic is unchanged", {
+        fieldPath: "versionId",
+        retryable: false,
+      });
+    }
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: `POST /v1/agents/${id}/activate`,
+      payload: {
+        versionId,
+        planDigest: typeof body.planDigest === "string" ? body.planDigest : null,
+        expectedPointerRevision: typeof body.expectedPointerRevision === "number" ? body.expectedPointerRevision : null,
+        sourcePackageRef: typeof body.sourcePackageRef === "string" ? body.sourcePackageRef : null,
+      },
+      run: async (client) => {
+        await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [
+          `activation:${scope.tenantId}:${id}:${scope.projectId ?? ""}:${scope.environmentId ?? ""}`,
+        ]);
+        const current = await client.query<Record<string, unknown>>(
+          `select * from environment_pointers
+           where tenant_id = $1 and agent_id = $2 and coalesce(project_id, '') = $3 and coalesce(environment_id, '') = $4
+           for update`,
+          [scope.tenantId, id, scope.projectId ?? "", scope.environmentId ?? ""],
+        );
+        const pointer = current.rows[0];
+        const currentRevision = pointer ? Number(pointer.revision) : 0;
+        if (typeof body.expectedPointerRevision === "number" && body.expectedPointerRevision !== currentRevision) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "environment pointer changed concurrently; reload and retry", {
+            retryable: true,
+            details: { currentRevision },
+          });
+        }
+        const { blockers, planDigest } = await activationPreflight(scope, auth, agent, versionId, version.config);
+        if (blockers.length > 0) {
+          throw new ApiHttpError(409, "ACTIVATION_BLOCKED", "activation prerequisites are not ready; traffic is unchanged", {
+            retryable: false,
+            details: { blockers },
+          });
+        }
+        if (typeof body.planDigest === "string" && body.planDigest !== planDigest) {
+          throw new ApiHttpError(409, "STALE_PLAN", "the reviewed plan no longer matches this destination; traffic is unchanged", {
+            retryable: true,
+            details: { expectedPlanDigest: body.planDigest, actualPlanDigest: planDigest },
+          });
+        }
+        const sourcePackageRef = typeof body.sourcePackageRef === "string" ? body.sourcePackageRef : null;
+        const existingDeployment = await client.query<{ id: string }>(
+          `select id from deployments
+           where agent_id = $1 and version_id = $2 and tenant_id = $3
+             and coalesce(project_id, '') = $4 and coalesce(environment_id, '') = $5
+           order by created_at desc limit 1`,
+          [id, versionId, scope.tenantId, scope.projectId ?? "", scope.environmentId ?? ""],
+        );
+        let deploymentId = existingDeployment.rows[0]?.id;
+        if (!deploymentId) {
+          deploymentId = randomUUID();
+          await client.query(
+            `insert into deployments(id, tenant_id, agent_id, version_id, name, project_id, environment_id, source_package_ref, plan_digest)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+            [
+              deploymentId,
+              scope.tenantId,
+              id,
+              versionId,
+              typeof body.name === "string" && body.name.trim() ? body.name.trim() : "default",
+              scope.projectId,
+              scope.environmentId,
+              sourcePackageRef,
+              planDigest,
+            ],
+          );
+          await client.query(
+            `insert into ownership_links(
+               resource_type, resource_id, owning_tenant_id, project_id, environment_id,
+               created_by_tenant_id, created_by_principal_id
+             ) values ('deployment', $1, $2, $3, $4, $5, $6)
+             on conflict (resource_type, resource_id) do nothing`,
+            [deploymentId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
+          );
+        }
+        if (pointer && String(pointer.deployment_id) === deploymentId) {
+          return {
+            status: 200,
+            resourceId: deploymentId,
+            body: { pointer: serializePointer(pointer), previousDeploymentId: null, planDigest, deduplicated: true },
+          };
+        }
+        const previousDeploymentId = pointer ? String(pointer.deployment_id) : null;
+        const nextRevision = currentRevision + 1;
+        let nextPointer: Record<string, unknown>;
+        if (pointer) {
+          const updated = await client.query<Record<string, unknown>>(
+            `update environment_pointers set deployment_id = $2, revision = $3, updated_by_principal_id = $4, updated_at = now()
+             where id = $1 and revision = $5 returning *`,
+            [pointer.id, deploymentId, nextRevision, auth.principalId, currentRevision],
+          );
+          if (!updated.rows.length) {
+            throw new ApiHttpError(409, "REVISION_CONFLICT", "environment pointer changed concurrently; reload and retry", { retryable: true });
+          }
+          nextPointer = updated.rows[0]!;
+        } else {
+          const inserted = await client.query<Record<string, unknown>>(
+            `insert into environment_pointers(
+               id, tenant_id, project_id, environment_id, agent_id, deployment_id, revision, updated_by_principal_id
+             ) values ($1, $2, $3, $4, $5, $6, $7, $8) returning *`,
+            [randomUUID(), scope.tenantId, scope.projectId, scope.environmentId, id, deploymentId, nextRevision, auth.principalId],
+          );
+          nextPointer = inserted.rows[0]!;
+        }
+        await client.query(
+          `insert into deployment_history(
+             id, tenant_id, agent_id, deployment_id, previous_deployment_id, action,
+             pointer_revision, source_package_ref, plan_digest, created_by_principal_id
+           ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            randomUUID(),
+            scope.tenantId,
+            id,
+            deploymentId,
+            previousDeploymentId,
+            previousDeploymentId ? "promoted" : "activated",
+            nextRevision,
+            sourcePackageRef,
+            planDigest,
+            auth.principalId,
+          ],
+        );
+        await auditScoped(client, auth, scope, "agent.activate", "agent", id, {
+          deploymentId,
+          versionId,
+          pointerRevision: nextRevision,
+          previousDeploymentId,
+        });
+        return {
+          status: 201,
+          resourceId: deploymentId,
+          body: { pointer: serializePointer(nextPointer), previousDeploymentId, planDigest, deduplicated: false },
+        };
+      },
+    });
+    reply.code(result.status);
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.post("/v1/agents/:id/rollback", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { toVersionId?: unknown; toDeploymentId?: unknown; expectedPointerRevision?: unknown };
+    const agent = await deps.db.one<{ id: string; name: string; tenant_id: string; project_id: string | null; environment_id: string | null }>(
+      `select id, name, tenant_id, project_id, environment_id from agents where id = $1 and tenant_id = $2`,
+      [id, scope.tenantId],
+    );
+    if (!agent || !resourceInScope(agent, scope)) {
+      throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
+    }
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: `POST /v1/agents/${id}/rollback`,
+      payload: {
+        toVersionId: typeof body.toVersionId === "string" ? body.toVersionId : null,
+        toDeploymentId: typeof body.toDeploymentId === "string" ? body.toDeploymentId : null,
+        expectedPointerRevision: typeof body.expectedPointerRevision === "number" ? body.expectedPointerRevision : null,
+      },
+      run: async (client) => {
+        await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [
+          `activation:${scope.tenantId}:${id}:${scope.projectId ?? ""}:${scope.environmentId ?? ""}`,
+        ]);
+        const current = await client.query<Record<string, unknown>>(
+          `select * from environment_pointers
+           where tenant_id = $1 and agent_id = $2 and coalesce(project_id, '') = $3 and coalesce(environment_id, '') = $4
+           for update`,
+          [scope.tenantId, id, scope.projectId ?? "", scope.environmentId ?? ""],
+        );
+        const pointer = current.rows[0];
+        if (!pointer) {
+          throw new ApiHttpError(409, "NO_ACTIVE_DEPLOYMENT", "no active deployment to roll back from", { retryable: false });
+        }
+        const currentRevision = Number(pointer.revision);
+        if (typeof body.expectedPointerRevision === "number" && body.expectedPointerRevision !== currentRevision) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "environment pointer changed concurrently; reload and retry", {
+            retryable: true,
+            details: { currentRevision },
+          });
+        }
+        let target: { id: string; version_id: string } | undefined;
+        if (typeof body.toDeploymentId === "string" && body.toDeploymentId) {
+          target = (await client.query<{ id: string; version_id: string }>(
+            `select id, version_id from deployments where id = $1 and agent_id = $2 and tenant_id = $3`,
+            [body.toDeploymentId, id, scope.tenantId],
+          )).rows[0];
+        } else if (typeof body.toVersionId === "string" && body.toVersionId) {
+          target = (await client.query<{ id: string; version_id: string }>(
+            `select id, version_id from deployments where version_id = $1 and agent_id = $2 and tenant_id = $3
+             order by created_at desc limit 1`,
+            [body.toVersionId, id, scope.tenantId],
+          )).rows[0];
+        } else {
+          const history = await client.query<{ deployment_id: string }>(
+            `select deployment_id from deployment_history
+             where agent_id = $1 and tenant_id = $2 and deployment_id <> $3
+             order by created_at desc limit 1`,
+            [id, scope.tenantId, String(pointer.deployment_id)],
+          );
+          const previousId = history.rows[0]?.deployment_id;
+          target = previousId
+            ? (await client.query<{ id: string; version_id: string }>(
+                `select id, version_id from deployments where id = $1 and agent_id = $2 and tenant_id = $3`,
+                [previousId, id, scope.tenantId],
+              )).rows[0]
+            : undefined;
+        }
+        if (!target) {
+          throw new ApiHttpError(400, "INVALID_ROLLBACK_TARGET", "no valid rollback target deployment for this agent", { retryable: false });
+        }
+        const version = await deps.db.one<{ config: AgentVersionConfig }>(
+          `select config from agent_versions where id = $1`,
+          [target.version_id],
+        );
+        if (!version) {
+          throw new ApiHttpError(409, "ACTIVATION_BLOCKED", "rollback target version no longer exists; traffic is unchanged", { retryable: false });
+        }
+        const { blockers, planDigest } = await activationPreflight(scope, auth, agent, target.version_id, version.config);
+        if (blockers.length > 0) {
+          throw new ApiHttpError(409, "ACTIVATION_BLOCKED", "rollback target prerequisites are not ready; traffic is unchanged", {
+            retryable: false,
+            details: { blockers },
+          });
+        }
+        const previousDeploymentId = String(pointer.deployment_id);
+        const nextRevision = currentRevision + 1;
+        const updated = await client.query<Record<string, unknown>>(
+          `update environment_pointers set deployment_id = $2, revision = $3, updated_by_principal_id = $4, updated_at = now()
+           where id = $1 and revision = $5 returning *`,
+          [pointer.id, target.id, nextRevision, auth.principalId, currentRevision],
+        );
+        if (!updated.rows.length) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "environment pointer changed concurrently; reload and retry", { retryable: true });
+        }
+        await client.query(
+          `insert into deployment_history(
+             id, tenant_id, agent_id, deployment_id, previous_deployment_id, action,
+             pointer_revision, source_package_ref, plan_digest, created_by_principal_id
+           ) values ($1, $2, $3, $4, $5, 'rolled_back', $6, null, $7, $8)`,
+          [randomUUID(), scope.tenantId, id, target.id, previousDeploymentId, nextRevision, planDigest, auth.principalId],
+        );
+        await auditScoped(client, auth, scope, "agent.rollback", "agent", id, {
+          deploymentId: target.id,
+          previousDeploymentId,
+          pointerRevision: nextRevision,
+        });
+        return {
+          status: 200,
+          resourceId: target.id,
+          body: { pointer: serializePointer(updated.rows[0]!), previousDeploymentId, planDigest, deduplicated: false },
+        };
+      },
+    });
+    reply.code(result.status);
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.get("/v1/agents/:id/activation", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const agent = await deps.db.one<{ id: string; tenant_id: string; project_id: string | null; environment_id: string | null }>(
+      `select id, tenant_id, project_id, environment_id from agents where id = $1 and tenant_id = $2`,
+      [id, scope.tenantId],
+    );
+    if (!agent || !resourceInScope(agent, scope)) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "agent not found" } };
+    }
+    const pointer = await deps.db.one<Record<string, unknown>>(
+      `select * from environment_pointers
+       where tenant_id = $1 and agent_id = $2 and coalesce(project_id, '') = $3 and coalesce(environment_id, '') = $4`,
+      [scope.tenantId, id, scope.projectId ?? "", scope.environmentId ?? ""],
+    );
+    const history = await deps.db.query<Record<string, unknown>>(
+      `select * from deployment_history where agent_id = $1 and tenant_id = $2 order by created_at desc limit 50`,
+      [id, scope.tenantId],
+    );
+    let paused = false;
+    if (pointer) {
+      const deployment = await deps.db.one<{ paused: boolean }>(`select paused from deployments where id = $1`, [
+        pointer.deployment_id,
+      ]);
+      paused = deployment?.paused === true;
+    }
+    return { pointer: serializePointer(pointer), paused, history: history.map(serializeHistory) };
+  });
+
+  app.post("/v1/deployments/:id/pause", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { reason?: unknown };
+    const deployment = await deps.db.one<{ id: string; agent_id: string; paused: boolean }>(
+      `select d.id, d.agent_id, d.paused from deployments d
+       where d.id = $1 and ${scopeFilterSql(scope, "d", { tenant: 2, project: 3, environment: 4, legacyDefault: 5 })}`,
+      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
+    );
+    if (!deployment) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "deployment not found" } };
+    }
+    if (!deployment.paused) {
+      await deps.db.query(
+        `update deployments set paused = true, paused_at = now(), pause_reason = $2 where id = $1`,
+        [id, typeof body.reason === "string" ? body.reason.slice(0, 500) : null],
+      );
+      const pointer = await deps.db.one<{ revision: number }>(
+        `select revision from environment_pointers where deployment_id = $1 and tenant_id = $2 limit 1`,
+        [id, scope.tenantId],
+      );
+      await deps.db.query(
+        `insert into deployment_history(
+           id, tenant_id, agent_id, deployment_id, previous_deployment_id, action,
+           pointer_revision, created_by_principal_id
+         ) values ($1, $2, $3, $4, null, 'paused', $5, $6)`,
+        [randomUUID(), scope.tenantId, deployment.agent_id, id, pointer?.revision ?? null, auth.principalId],
+      );
+      await auditScoped(deps.db, auth, scope, "deployment.pause", "deployment", id, { agentId: deployment.agent_id });
+    }
+    return { deploymentId: id, paused: true };
+  });
+
+  app.post("/v1/deployments/:id/resume", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const deployment = await deps.db.one<{ id: string; agent_id: string; paused: boolean }>(
+      `select d.id, d.agent_id, d.paused from deployments d
+       where d.id = $1 and ${scopeFilterSql(scope, "d", { tenant: 2, project: 3, environment: 4, legacyDefault: 5 })}`,
+      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
+    );
+    if (!deployment) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "deployment not found" } };
+    }
+    if (deployment.paused) {
+      await deps.db.query(`update deployments set paused = false, paused_at = null, pause_reason = null where id = $1`, [id]);
+      const pointer = await deps.db.one<{ revision: number }>(
+        `select revision from environment_pointers where deployment_id = $1 and tenant_id = $2 limit 1`,
+        [id, scope.tenantId],
+      );
+      await deps.db.query(
+        `insert into deployment_history(
+           id, tenant_id, agent_id, deployment_id, previous_deployment_id, action,
+           pointer_revision, created_by_principal_id
+         ) values ($1, $2, $3, $4, null, 'resumed', $5, $6)`,
+        [randomUUID(), scope.tenantId, deployment.agent_id, id, pointer?.revision ?? null, auth.principalId],
+      );
+      await auditScoped(deps.db, auth, scope, "deployment.resume", "deployment", id, { agentId: deployment.agent_id });
+    }
+    return { deploymentId: id, paused: false };
+  });
+
   app.post("/v1/agents/:id/deploy", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
@@ -5546,6 +6006,15 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
            order by d.created_at desc limit 1`,
           [body.agentId, ...deploymentScopeParams],
         );
+    // AGT-23: the environment pointer wins for newly created sessions.
+    if (!body.deploymentId && body.agentId) {
+      const pointer = await deps.db.one<{ deployment_id: string }>(
+        `select deployment_id from environment_pointers
+         where tenant_id = $1 and agent_id = $2 and coalesce(project_id, '') = $3 and coalesce(environment_id, '') = $4`,
+        [scope.tenantId, body.agentId, scope.projectId ?? "", scope.environmentId ?? ""],
+      );
+      if (pointer) deployment = { id: pointer.deployment_id, agent_id: body.agentId };
+    }
     if (!deployment && body.agentId) {
       const version = await deps.db.one<{ id: string; agent_id: string }>(
         `select av.id, av.agent_id from agent_versions av
@@ -5861,17 +6330,31 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       throw error;
     }
 
-    const deployment = await deps.db.one<{ id: string; version_id: string }>(
-      `select d.id, d.version_id from deployments d
-       where d.agent_id = $1 and ${scopeFilterSql(scope, "d", {
-         tenant: 2,
-         project: 3,
-         environment: 4,
-         legacyDefault: 5,
-       })}
-       order by d.created_at desc limit 1`,
-      [session.active_agent_id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
-    );
+    // AGT-23: sessions stay pinned to their starting deployment; promotion
+    // only affects sessions created afterwards.
+    const pinnedDeployment = session.deployment_id
+      ? await deps.db.one<{ id: string; version_id: string }>(
+          `select d.id, d.version_id from deployments d
+           where d.id = $1 and d.agent_id = $2 and ${scopeFilterSql(scope, "d", {
+             tenant: 3,
+             project: 4,
+             environment: 5,
+             legacyDefault: 6,
+           })}`,
+          [session.deployment_id, session.active_agent_id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
+        )
+      : undefined;
+    const deployment = pinnedDeployment ?? await deps.db.one<{ id: string; version_id: string }>(
+          `select d.id, d.version_id from deployments d
+           where d.agent_id = $1 and ${scopeFilterSql(scope, "d", {
+             tenant: 2,
+             project: 3,
+             environment: 4,
+             legacyDefault: 5,
+           })}
+           order by d.created_at desc limit 1`,
+          [session.active_agent_id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
+        );
     if (!deployment) {
       reply.code(409);
       return { error: { code: "NO_DEPLOYMENT", message: `No deployment for active agent ${session.active_agent_id}` } };

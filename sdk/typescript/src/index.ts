@@ -287,6 +287,29 @@ export interface AgentDraft {
   updatedAt: string;
 }
 
+export interface EnvironmentPointer {
+  agentId: string;
+  deploymentId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  revision: number;
+  updatedByPrincipalId: string | null;
+  updatedAt: string;
+}
+
+export interface DeploymentHistoryEntry {
+  id: string;
+  agentId: string;
+  deploymentId: string;
+  previousDeploymentId: string | null;
+  action: "activated" | "promoted" | "rolled_back" | "paused" | "resumed";
+  pointerRevision: number | null;
+  sourcePackageRef: string | null;
+  planDigest: string | null;
+  createdByPrincipalId: string | null;
+  createdAt: string;
+}
+
 export interface ConnectionSummary {
   id: string;
   kind: "provider" | "web-search" | "secret-ref" | "mcp" | "http";
@@ -1463,6 +1486,77 @@ export class AgentServerClient {
       { headers: this.scopeHeaders(scope) },
     );
   }
+  activateAgent(
+    id: string,
+    input: {
+      versionId: string;
+      planDigest?: string;
+      expectedPointerRevision?: number;
+      sourcePackageRef?: string;
+      name?: string;
+    },
+    options: RequestOptions & ScopeOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
+    return this.request<{
+      pointer: EnvironmentPointer;
+      previousDeploymentId: string | null;
+      planDigest: string;
+      deduplicated?: boolean;
+    }>("POST", `/v1/agents/${encodeURIComponent(id)}/activate`, input, {
+      ...requestOptions,
+      headers: {
+        ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+        ...(requestOptions.headers ?? {}),
+      },
+    });
+  }
+
+  rollbackAgent(
+    id: string,
+    input: { toVersionId?: string; toDeploymentId?: string; expectedPointerRevision?: number } = {},
+    options: RequestOptions & ScopeOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
+    return this.request<{
+      pointer: EnvironmentPointer;
+      previousDeploymentId: string | null;
+      planDigest: string;
+      deduplicated?: boolean;
+    }>("POST", `/v1/agents/${encodeURIComponent(id)}/rollback`, input, {
+      ...requestOptions,
+      headers: {
+        ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+        ...(requestOptions.headers ?? {}),
+      },
+    });
+  }
+
+  getAgentActivation(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ pointer: EnvironmentPointer | null; paused: boolean; history: DeploymentHistoryEntry[] }>(
+      "GET",
+      `/v1/agents/${encodeURIComponent(id)}/activation`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  pauseDeployment(id: string, input: { reason?: string } = {}) {
+    return this.request<{ deploymentId: string; paused: boolean }>(
+      "POST",
+      `/v1/deployments/${encodeURIComponent(id)}/pause`,
+      input,
+    );
+  }
+
+  resumeDeployment(id: string) {
+    return this.request<{ deploymentId: string; paused: boolean }>(
+      "POST",
+      `/v1/deployments/${encodeURIComponent(id)}/resume`,
+      {},
+    );
+  }
+
   deploy(id: string, body: { versionId?: string; name?: string } = {}, scope: ScopeOptions = {}) {
     return this.request<Deployment>(
       "POST",
