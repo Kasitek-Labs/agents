@@ -1,7 +1,13 @@
+import { randomUUID } from "node:crypto";
 import type { Database } from "../../db/src/db.js";
 import type { ServerConfig } from "./config.js";
 import { getMaskedProvider, getProviderCredential, secretsKeyFor, testProviderConnection } from "./providers.js";
-import { resolveStoredSecret } from "./secrets.js";
+import { resolveStoredSecret, resolveSecretReference } from "./secrets.js";
+import { decryptUiSecret, encryptUiSecret } from "./ui-auth.js";
+import { decryptMcpCredentials, encryptMcpCredentials } from "./mcp/crypto.js";
+import { McpSdkTransport } from "./mcp/transport.js";
+import { resolveMcpConfig } from "./config.js";
+import { createGuardedFetch } from "./mcp/url.js";
 import type { WebSearchService } from "./web-search/service.js";
 
 export type ConnectionKind = "provider" | "web-search" | "secret-ref" | "mcp" | "http";
@@ -13,6 +19,7 @@ export interface ConnectionSummary {
   nativeId: string;
   name: string;
   status: ConnectionStatus;
+  credentialVersion: number;
   projectId: string | null;
   environmentId: string | null;
   health: { status: ConnectionStatus; checkedAt: string | null; lastErrorCode: string | null };
@@ -96,6 +103,7 @@ function httpSummary(row: HttpConnectionRow): ConnectionSummary {
     id: connectionCompositeId("http", row.id),
     kind: "http",
     nativeId: row.id,
+    credentialVersion: 0,
     name: row.name,
     status: row.status,
     projectId: row.project_id,
@@ -116,6 +124,7 @@ async function providerSummary(db: Database, tenantId: string, secret: string): 
     id: connectionCompositeId("provider", "default"),
     kind: "provider",
     nativeId: "default",
+    credentialVersion: 0,
     name: masked.name || masked.provider,
     status: credential ? "available" : "unavailable",
     projectId: null,
@@ -140,6 +149,7 @@ async function webSearchSummaries(db: Database, tenantId: string): Promise<Conne
       id: connectionCompositeId("web-search", row.provider),
       kind: "web-search" as const,
       nativeId: row.provider,
+      credentialVersion: 0,
       name: `Web search (${row.provider})`,
       status,
       projectId: null,
@@ -158,6 +168,7 @@ async function secretRefSummaries(db: Database, tenantId: string): Promise<Conne
     id: connectionCompositeId("secret-ref", row.id),
     kind: "secret-ref" as const,
     nativeId: row.id,
+    credentialVersion: 0,
     name: row.name,
     status: "available" as const,
     projectId: null,
@@ -183,6 +194,7 @@ async function mcpSummaries(db: Database, tenantId: string): Promise<ConnectionS
     id: connectionCompositeId("mcp", row.id),
     kind: "mcp" as const,
     nativeId: row.id,
+    credentialVersion: 0,
     name: row.name,
     status: mcpStatus(row.status),
     projectId: null,
@@ -223,6 +235,10 @@ export async function listUnifiedConnections(
   items.sort((a, b) =>
     a.kind === b.kind ? a.name.localeCompare(b.name) || a.id.localeCompare(b.id) : a.kind.localeCompare(b.kind),
   );
+  const versions = await credentialVersions(db, tenantId);
+  for (const item of items) {
+    item.credentialVersion = versions.get(item.id) ?? 0;
+  }
   return items;
 }
 
@@ -422,6 +438,7 @@ export async function getUnifiedConnection(
     detail = serializeHttpConnection(row as unknown as Record<string, unknown>);
   }
 
+  summary.credentialVersion = await credentialVersion(db, tenantId, parsed.kind, parsed.nativeId);
   return {
     ...summary,
     detail,
@@ -541,4 +558,467 @@ export async function testUnifiedConnection(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export class CredentialRotationError extends Error {
+  readonly statusCode: number;
+  readonly code: string;
+
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.name = "CredentialRotationError";
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+export interface CredentialRotationView {
+  id: string;
+  kind: ConnectionKind;
+  nativeId: string;
+  status: "staged" | "succeeded" | "failed" | "superseded";
+  credentialVersion: number;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export async function credentialVersion(
+  db: Database,
+  tenantId: string,
+  kind: ConnectionKind,
+  nativeId: string,
+): Promise<number> {
+  const row = await db.one<{ count: number }>(
+    `select count(*)::int as count from credential_rotations
+     where tenant_id = $1 and connection_kind = $2 and native_id = $3 and status = 'succeeded'`,
+    [tenantId, kind, nativeId],
+  );
+  return row?.count ?? 0;
+}
+
+async function credentialVersions(db: Database, tenantId: string): Promise<Map<string, number>> {
+  const rows = await db.query<{ connection_kind: string; native_id: string; count: number }>(
+    `select connection_kind, native_id, count(*)::int as count from credential_rotations
+     where tenant_id = $1 and status = 'succeeded'
+     group by connection_kind, native_id`,
+    [tenantId],
+  );
+  return new Map(rows.map((row) => [`${row.connection_kind}:${row.native_id}`, row.count]));
+}
+
+export async function listConnectionRotations(
+  db: Database,
+  tenantId: string,
+  compositeId: string,
+): Promise<CredentialRotationView[] | undefined> {
+  const parsed = parseConnectionId(compositeId);
+  if (!parsed) return undefined;
+  const exists = await getUnifiedConnectionExists(db, tenantId, parsed.kind, parsed.nativeId);
+  if (!exists) return undefined;
+  const rows = await db.query<Record<string, unknown>>(
+    `select * from credential_rotations
+     where tenant_id = $1 and connection_kind = $2 and native_id = $3
+     order by created_at desc limit 50`,
+    [tenantId, parsed.kind, parsed.nativeId],
+  );
+  let version = await credentialVersion(db, tenantId, parsed.kind, parsed.nativeId);
+  return rows.map((row) => {
+    const status = String(row.status) as CredentialRotationView["status"];
+    const viewVersion = status === "succeeded" ? version-- : version;
+    return {
+      id: String(row.id),
+      kind: parsed.kind,
+      nativeId: parsed.nativeId,
+      status,
+      credentialVersion: Math.max(0, viewVersion),
+      createdAt: iso(row.created_at) ?? "",
+      completedAt: iso(row.completed_at),
+    };
+  });
+}
+
+async function getUnifiedConnectionExists(
+  db: Database,
+  tenantId: string,
+  kind: ConnectionKind,
+  nativeId: string,
+): Promise<boolean> {
+  if (kind === "provider") {
+    return (await db.one(`select 1 from provider_credentials where tenant_id = $1`, [tenantId])) !== undefined
+      || (await db.one(`select 1 from credential_rotations where tenant_id = $1 and connection_kind = 'provider'`, [tenantId])) !== undefined;
+  }
+  if (kind === "web-search") {
+    return (await db.one(
+      `select 1 from web_search_credentials where tenant_id = $1 and provider = $2`,
+      [tenantId, nativeId],
+    )) !== undefined;
+  }
+  if (kind === "secret-ref") {
+    return (await db.one(`select 1 from secret_refs where id = $1 and tenant_id = $2`, [nativeId, tenantId])) !== undefined;
+  }
+  if (kind === "http") {
+    return (await db.one(`select 1 from http_connections where id = $1 and tenant_id = $2`, [nativeId, tenantId])) !== undefined;
+  }
+  return (await db.one(`select 1 from mcp_connections where id = $1 and tenant_id = $2`, [nativeId, tenantId])) !== undefined;
+}
+
+export interface RotateConnectionInput {
+  apiKey?: string;
+  token?: string;
+  secretRefId?: string;
+  reference?: string;
+  provider?: string;
+  baseUrl?: string;
+  expectedVersion: number;
+}
+
+/**
+ * Stage, test, then atomically switch a credential (AGT-15). The switch is
+ * serialized per connection and CAS-checked against the credential version
+ * observed at staging time, so two refreshes cannot overwrite a newer token.
+ * A failed staged test leaves the current credential usable and untouched.
+ */
+export async function rotateConnectionCredential(
+  db: Database,
+  config: ServerConfig,
+  webSearch: WebSearchService,
+  tenantId: string,
+  compositeId: string,
+  input: RotateConnectionInput,
+  principalId: string,
+): Promise<{ rotationId: string; credentialVersion: number }> {
+  const parsed = parseConnectionId(compositeId);
+  if (!parsed) {
+    throw new CredentialRotationError(404, "NOT_FOUND", "connection not found");
+  }
+  const secret = secretsKeyFor(config);
+  const { kind, nativeId } = parsed;
+
+  const exists = await getUnifiedConnectionExists(db, tenantId, kind, nativeId);
+  const isInitialProvider = kind === "provider" && !exists;
+  if (!exists && !isInitialProvider) {
+    throw new CredentialRotationError(404, "NOT_FOUND", "connection not found");
+  }
+
+  let stagedEncrypted: string | null = null;
+  let stagedReference: string | null = null;
+  let stagedSecretRefId: string | null = null;
+
+  const finishFailed = async (rotationId: string | undefined) => {
+    if (rotationId) {
+      await db.query(
+        `update credential_rotations
+         set status = 'failed', staged_encrypted = null, staged_reference = null,
+             staged_secret_ref_id = null, completed_at = now()
+         where id = $1`,
+        [rotationId],
+      );
+    }
+  };
+
+  if (kind === "provider") {
+    const apiKey = input.apiKey?.trim();
+    if (!apiKey) throw new CredentialRotationError(400, "INVALID_ROTATION", "apiKey is required");
+    stagedEncrypted = encryptUiSecret(secret, apiKey);
+  } else if (kind === "web-search") {
+    const apiKey = input.apiKey?.trim();
+    if (!apiKey) throw new CredentialRotationError(400, "INVALID_ROTATION", "apiKey is required");
+    stagedEncrypted = encryptUiSecret(secret, apiKey);
+  } else if (kind === "mcp") {
+    const connection = await db.one<{ auth_type: string }>(
+      `select auth_type from mcp_connections where id = $1 and tenant_id = $2`,
+      [nativeId, tenantId],
+    );
+    if (!connection) throw new CredentialRotationError(404, "NOT_FOUND", "connection not found");
+    if (connection.auth_type === "oauth") {
+      throw new CredentialRotationError(
+        400,
+        "OAUTH_REAUTHORIZATION_REQUIRED",
+        "OAuth credentials rotate through reauthorization, not token replacement.",
+      );
+    }
+    const token = input.token?.trim() || input.apiKey?.trim();
+    if (!token) throw new CredentialRotationError(400, "INVALID_ROTATION", "token is required");
+    stagedEncrypted = encryptUiSecret(secret, token);
+  } else if (kind === "http") {
+    const refId = input.secretRefId?.trim();
+    if (!refId) throw new CredentialRotationError(400, "INVALID_ROTATION", "secretRefId is required");
+    const ref = await db.one(`select id from secret_refs where id = $1 and tenant_id = $2`, [refId, tenantId]);
+    if (!ref) throw new CredentialRotationError(400, "INVALID_ROTATION", "secretRefId does not exist in this workspace");
+    stagedSecretRefId = refId;
+  } else {
+    const reference = input.reference?.trim();
+    if (!reference) throw new CredentialRotationError(400, "INVALID_ROTATION", "reference is required");
+    stagedReference = reference;
+  }
+
+  const rotationId = randomUUID();
+  await db.query(
+    `insert into credential_rotations(
+       id, tenant_id, connection_kind, native_id, status, staged_encrypted,
+       staged_reference, staged_secret_ref_id, expected_version, created_by
+     ) values ($1, $2, $3, $4, 'staged', $5, $6, $7, $8, $9)`,
+    [rotationId, tenantId, kind, nativeId, stagedEncrypted, stagedReference, stagedSecretRefId, input.expectedVersion, principalId],
+  );
+
+  const failStaged = async (message: string): Promise<never> => {
+    await finishFailed(rotationId);
+    throw new CredentialRotationError(400, "ROTATION_TEST_FAILED", message);
+  };
+
+  try {
+    if (kind === "provider") {
+      const existing = await getProviderCredential(db, tenantId, secret).catch(() => undefined);
+      const stagedKey = decryptUiSecret(secret, stagedEncrypted!);
+      await testProviderConnection({
+        provider: input.provider ?? existing?.provider ?? "openai",
+        baseUrl: input.baseUrl ?? existing?.baseUrl ?? "https://api.openai.com",
+        apiKey: stagedKey,
+      });
+    } else if (kind === "web-search") {
+      await webSearch.test(tenantId, {
+        provider: nativeId as never,
+        apiKey: decryptUiSecret(secret, stagedEncrypted!),
+      });
+    } else if (kind === "mcp") {
+      const connection = await db.one<{
+        id: string;
+        server_url: string;
+        transport: "streamable_http" | "sse";
+        auth_type: string;
+      }>(`select id, server_url, transport, auth_type from mcp_connections where id = $1 and tenant_id = $2`, [
+        nativeId,
+        tenantId,
+      ]);
+      if (!connection) throw new Error("connection missing");
+      const transport = new McpSdkTransport({
+        connectionId: connection.id,
+        serverUrl: connection.server_url,
+        transport: connection.transport,
+        headers: { authorization: `Bearer ${decryptUiSecret(secret, stagedEncrypted!)}` },
+        fetch: createGuardedFetch(
+          { allowPrivateUrls: resolveMcpConfig(config).allowPrivateUrls },
+          fetch,
+        ),
+        timeoutMs: resolveMcpConfig(config).requestTimeoutMs,
+        cacheTtlMs: 0,
+      });
+      try {
+        await transport.listTools();
+      } finally {
+        await transport.close().catch(() => undefined);
+      }
+    } else if (kind === "http") {
+      const row = await db.one<{ base_url: string; health_path: string }>(
+        `select base_url, health_path from http_connections where id = $1 and tenant_id = $2`,
+        [nativeId, tenantId],
+      );
+      if (!row) throw new Error("connection missing");
+      const value = await resolveStoredSecret(db, tenantId, stagedSecretRefId!);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5_000);
+      try {
+        const response = await fetch(new URL(row.health_path || "/health", row.base_url).toString(), {
+          headers: value ? { authorization: `Bearer ${value}` } : {},
+          signal: controller.signal,
+        });
+        await response.body?.cancel().catch(() => undefined);
+        if (!response.ok) throw new Error("health check failed");
+      } finally {
+        clearTimeout(timer);
+      }
+    } else {
+      const ref = await db.one<{ provider: string; reference: string }>(
+        `select provider, reference from secret_refs where id = $1 and tenant_id = $2`,
+        [nativeId, tenantId],
+      );
+      if (!ref) throw new Error("connection missing");
+      const value = await resolveSecretReference({ provider: ref.provider, reference: stagedReference! });
+      if (!value) throw new Error("empty secret value");
+    }
+  } catch (error) {
+    if (error instanceof CredentialRotationError) throw error;
+    return failStaged("Staged credential failed validation; the current credential is unchanged.");
+  }
+
+  try {
+    return await db.tx(async (client) => {
+      await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [
+        `credential-rotation:${tenantId}:${kind}:${nativeId}`,
+      ]);
+      const currentVersion = (
+        await client.query<{ count: number }>(
+          `select count(*)::int as count from credential_rotations
+           where tenant_id = $1 and connection_kind = $2 and native_id = $3 and status = 'succeeded'`,
+          [tenantId, kind, nativeId],
+        )
+      ).rows[0]?.count ?? 0;
+      if (currentVersion !== input.expectedVersion) {
+        throw new CredentialRotationError(
+          409,
+          "ROTATION_SUPERSEDED",
+          "The credential changed since this rotation was staged; restage against the current version.",
+        );
+      }
+      if (kind === "provider") {
+        const existing = await client.query<{ provider: string; base_url: string; model: string | null }>(
+          `select provider, base_url, model from provider_credentials where tenant_id = $1 for update`,
+          [tenantId],
+        );
+        const providerId = input.provider ?? existing.rows[0]?.provider ?? "openai";
+        const baseUrl = input.baseUrl ?? existing.rows[0]?.base_url ?? "https://api.openai.com";
+        const model = existing.rows[0]?.model ?? null;
+        await client.query(
+          `insert into provider_credentials(tenant_id, provider, base_url, model, encrypted_api_key)
+           values ($1, $2, $3, $4, $5)
+           on conflict (tenant_id) do update
+             set provider = excluded.provider, base_url = excluded.base_url, model = excluded.model,
+                 encrypted_api_key = excluded.encrypted_api_key, updated_at = now()`,
+          [tenantId, providerId, baseUrl, model, stagedEncrypted],
+        );
+      } else if (kind === "web-search") {
+        await client.query(
+          `update web_search_credentials set encrypted_api_key = $3, updated_at = now()
+           where tenant_id = $1 and provider = $2`,
+          [tenantId, nativeId, stagedEncrypted],
+        );
+      } else if (kind === "mcp") {
+        const row = (
+          await client.query<{ encrypted_credentials: string | null; auth_config: Record<string, unknown> }>(
+            `select encrypted_credentials, auth_config from mcp_connections where id = $1 and tenant_id = $2 for update`,
+            [nativeId, tenantId],
+          )
+        ).rows[0];
+        if (!row) throw new CredentialRotationError(404, "NOT_FOUND", "connection not found");
+        const credentials = decryptMcpCredentials(secret, row.encrypted_credentials);
+        const headers: Record<string, string> = { ...(credentials.headers ?? {}) };
+        for (const key of Object.keys(headers)) {
+          if (key.toLowerCase() === "authorization") delete headers[key];
+        }
+        headers.Authorization = `Bearer ${decryptUiSecret(secret, stagedEncrypted!)}`;
+        credentials.headers = headers;
+        await client.query(
+          `update mcp_connections set encrypted_credentials = $3, status = 'connected', last_error = null, updated_at = now()
+           where id = $1 and tenant_id = $2`,
+          [nativeId, tenantId, encryptMcpCredentials(secret, credentials)],
+        );
+      } else if (kind === "http") {
+        const updated = await client.query(
+          `update http_connections
+           set auth_secret_ref_id = $3, status = 'unavailable', last_error_code = null, revision = revision + 1, updated_at = now()
+           where id = $1 and tenant_id = $2`,
+          [nativeId, tenantId, stagedSecretRefId],
+        );
+        if ((updated.rowCount ?? 0) === 0) throw new CredentialRotationError(404, "NOT_FOUND", "connection not found");
+      } else {
+        const updated = await client.query(
+          `update secret_refs set reference = $3 where id = $1 and tenant_id = $2`,
+          [nativeId, tenantId, stagedReference],
+        );
+        if ((updated.rowCount ?? 0) === 0) throw new CredentialRotationError(404, "NOT_FOUND", "connection not found");
+      }
+      await client.query(
+        `update credential_rotations
+         set status = 'succeeded', staged_encrypted = null, staged_reference = null,
+             staged_secret_ref_id = null, completed_at = now()
+         where id = $1`,
+        [rotationId],
+      );
+      return { rotationId, credentialVersion: currentVersion + 1 };
+    });
+  } catch (error) {
+    if (error instanceof CredentialRotationError && error.code === "ROTATION_SUPERSEDED") {
+      await db.query(
+        `update credential_rotations
+         set status = 'superseded', staged_encrypted = null, staged_reference = null,
+             staged_secret_ref_id = null, completed_at = now()
+         where id = $1`,
+        [rotationId],
+      );
+    } else {
+      await finishFailed(rotationId);
+    }
+    throw error;
+  }
+}
+
+export async function revokeConnectionCredential(
+  db: Database,
+  config: ServerConfig,
+  tenantId: string,
+  compositeId: string,
+  input: { reason?: string; principalId: string },
+): Promise<{ revoked: true }> {
+  const parsed = parseConnectionId(compositeId);
+  if (!parsed) throw new CredentialRotationError(404, "NOT_FOUND", "connection not found");
+  const { kind, nativeId } = parsed;
+  const exists = await getUnifiedConnectionExists(db, tenantId, kind, nativeId);
+  if (!exists) throw new CredentialRotationError(404, "NOT_FOUND", "connection not found");
+  const secret = secretsKeyFor(config);
+
+  await db.tx(async (client) => {
+    await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [
+      `credential-rotation:${tenantId}:${kind}:${nativeId}`,
+    ]);
+    if (kind === "provider") {
+      await client.query(`delete from provider_credentials where tenant_id = $1`, [tenantId]);
+    } else if (kind === "web-search") {
+      await client.query(`delete from web_search_credentials where tenant_id = $1 and provider = $2`, [
+        tenantId,
+        nativeId,
+      ]);
+    } else if (kind === "mcp") {
+      const row = (
+        await client.query<{ encrypted_credentials: string | null; auth_type: string; auth_config: Record<string, unknown> }>(
+          `select encrypted_credentials, auth_type, auth_config from mcp_connections where id = $1 and tenant_id = $2 for update`,
+          [nativeId, tenantId],
+        )
+      ).rows[0];
+      if (!row) throw new CredentialRotationError(404, "NOT_FOUND", "connection not found");
+      const credentials = decryptMcpCredentials(secret, row.encrypted_credentials);
+      const authConfig = { ...(row.auth_config ?? {}) } as Record<string, unknown>;
+      if (row.auth_type === "oauth") {
+        delete credentials.tokens;
+        delete credentials.client;
+        delete authConfig.discovery;
+      } else if (row.auth_type === "bearer") {
+        delete credentials.headers;
+      }
+      const encrypted =
+        Object.keys(credentials).length > 0 ? encryptMcpCredentials(secret, credentials) : null;
+      await client.query(
+        `update mcp_connections set encrypted_credentials = $3, auth_config = $4::jsonb, status = 'needs_auth', updated_at = now()
+         where id = $1 and tenant_id = $2`,
+        [nativeId, tenantId, encrypted, JSON.stringify(authConfig)],
+      );
+      await client.query(`delete from mcp_oauth_states where connection_id = $1 and tenant_id = $2`, [
+        nativeId,
+        tenantId,
+      ]);
+    } else if (kind === "http") {
+      await client.query(
+        `update http_connections
+         set status = 'disabled', auth_secret_ref_id = null, last_error_code = 'REVOKED',
+             revision = revision + 1, updated_at = now()
+         where id = $1 and tenant_id = $2`,
+        [nativeId, tenantId],
+      );
+    } else {
+      await client.query(`delete from secret_refs where id = $1 and tenant_id = $2`, [nativeId, tenantId]);
+    }
+    await client.query(
+      `insert into connection_revocations(id, tenant_id, connection_kind, native_id, reason, revoked_by)
+       values ($1, $2, $3, $4, $5, $6)`,
+      [randomUUID(), tenantId, kind, nativeId, input.reason?.trim().slice(0, 500) ?? null, input.principalId],
+    );
+    // Any still-staged rotations for the revoked identity are dead.
+    await client.query(
+      `update credential_rotations
+       set status = 'superseded', staged_encrypted = null, staged_reference = null,
+           staged_secret_ref_id = null, completed_at = now()
+       where tenant_id = $1 and connection_kind = $2 and native_id = $3 and status = 'staged'`,
+      [tenantId, kind, nativeId],
+    );
+  });
+  return { revoked: true };
 }

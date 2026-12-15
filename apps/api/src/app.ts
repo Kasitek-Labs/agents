@@ -17,9 +17,13 @@ import {
 } from "../../../packages/core/src/access.js";
 import { validateApplicationManifest } from "../../../packages/core/src/applications.js";
 import {
+  CredentialRotationError,
   getUnifiedConnection,
+  listConnectionRotations,
   listUnifiedConnections,
   parseConnectionId,
+  revokeConnectionCredential,
+  rotateConnectionCredential,
   serializeHttpConnection,
   testUnifiedConnection,
 } from "../../../packages/core/src/connections.js";
@@ -3688,6 +3692,94 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       status: result.status,
     });
     return { result };
+  });
+
+  const credentialRotationError = (reply: FastifyReply, error: unknown) => {
+    if (error instanceof CredentialRotationError) {
+      reply.code(error.statusCode);
+      return {
+        error: { code: error.code, message: error.message, requestId: reply.request.id },
+      };
+    }
+    throw error;
+  };
+
+  app.get("/v1/connections/:id/rotations", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin") {
+      reply.code(403);
+      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+    }
+    const { id } = request.params as { id: string };
+    const rotations = await listConnectionRotations(deps.db, auth.tenantId, id);
+    if (!rotations) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "connection not found" } };
+    }
+    return { rotations };
+  });
+
+  app.post("/v1/connections/:id/rotate", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin") {
+      reply.code(403);
+      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+    }
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.expectedVersion !== "number" || !Number.isInteger(body.expectedVersion) || body.expectedVersion < 0) {
+      reply.code(400);
+      return {
+        error: {
+          code: "INVALID_ROTATION",
+          message: "expectedVersion (current credential version) is required",
+          requestId: request.id,
+        },
+      };
+    }
+    try {
+      const result = await rotateConnectionCredential(deps.db, deps.config, webSearch, auth.tenantId, id, {
+        ...(typeof body.apiKey === "string" ? { apiKey: body.apiKey } : {}),
+        ...(typeof body.token === "string" ? { token: body.token } : {}),
+        ...(typeof body.secretRefId === "string" ? { secretRefId: body.secretRefId } : {}),
+        ...(typeof body.reference === "string" ? { reference: body.reference } : {}),
+        ...(typeof body.provider === "string" ? { provider: body.provider } : {}),
+        ...(typeof body.baseUrl === "string" ? { baseUrl: body.baseUrl } : {}),
+        expectedVersion: body.expectedVersion,
+      }, auth.principalId);
+      await audit(deps.db, auth, "connection.rotate", "connection", id, {
+        rotationId: result.rotationId,
+        credentialVersion: result.credentialVersion,
+      });
+      return { rotationId: result.rotationId, credentialVersion: result.credentialVersion };
+    } catch (error) {
+      if (error instanceof CredentialRotationError) {
+        await audit(deps.db, auth, "connection.rotate_failed", "connection", id, {
+          reasonCode: error.code,
+        }).catch(() => undefined);
+      }
+      return credentialRotationError(reply, error);
+    }
+  });
+
+  app.post("/v1/connections/:id/revoke", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin") {
+      reply.code(403);
+      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+    }
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { reason?: unknown };
+    try {
+      const result = await revokeConnectionCredential(deps.db, deps.config, auth.tenantId, id, {
+        ...(typeof body.reason === "string" ? { reason: body.reason } : {}),
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "connection.revoke", "connection", id, {});
+      return result;
+    } catch (error) {
+      return credentialRotationError(reply, error);
+    }
   });
 
   app.post("/v1/http-connections", async (request, reply) => {

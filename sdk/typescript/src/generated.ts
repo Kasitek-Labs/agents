@@ -890,6 +890,21 @@ export const openapiOperations = [
     "method": "DELETE",
     "path": "/v1/http-connections/{id}",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/connections/{id}/rotations",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/connections/{id}/rotate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/connections/{id}/revoke",
+    "description": null
   }
 ] as const;
 

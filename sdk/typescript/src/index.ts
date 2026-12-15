@@ -222,6 +222,7 @@ export interface ConnectionSummary {
   nativeId: string;
   name: string;
   status: "available" | "unavailable" | "needs_auth" | "error" | "disabled";
+  credentialVersion: number;
   projectId: string | null;
   environmentId: string | null;
   health: { status: string; checkedAt: string | null; lastErrorCode: string | null };
@@ -637,6 +638,43 @@ export class AgentServerClient {
       undefined,
       { headers: this.scopeHeaders(scope) },
     );
+  }
+
+  rotateConnection(
+    id: string,
+    input: {
+      expectedVersion: number;
+      apiKey?: string;
+      token?: string;
+      secretRefId?: string;
+      reference?: string;
+      provider?: string;
+      baseUrl?: string;
+    },
+  ) {
+    return this.request<{ rotationId: string; credentialVersion: number }>(
+      "POST",
+      `/v1/connections/${encodeURIComponent(id)}/rotate`,
+      input,
+    );
+  }
+
+  revokeConnection(id: string, input: { reason?: string } = {}) {
+    return this.request<{ revoked: true }>("POST", `/v1/connections/${encodeURIComponent(id)}/revoke`, input);
+  }
+
+  listConnectionRotations(id: string) {
+    return this.request<{
+      rotations: Array<{
+        id: string;
+        kind: string;
+        nativeId: string;
+        status: "staged" | "succeeded" | "failed" | "superseded";
+        credentialVersion: number;
+        createdAt: string;
+        completedAt: string | null;
+      }>;
+    }>("GET", `/v1/connections/${encodeURIComponent(id)}/rotations`);
   }
 
   testConnection(id: string) {
