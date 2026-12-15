@@ -28,6 +28,10 @@ Start with system context and component architecture, then the execution flow an
 ## Verification
 
 - [Verification](verification/test-strategy.md)
+- [API contract helpers and legacy exceptions](../docs/api-contracts.md)
+- [Headless management parity matrix](verification/headless-parity.md)
+- [UI and SDK parity matrix](verification/ui-parity.md)
+- [Clean-install reference scenario](verification/clean-install.md)
 
 ## Decisions
 

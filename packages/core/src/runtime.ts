@@ -40,10 +40,44 @@ export interface ModelProviderOverride {
   baseUrl?: string;
 }
 
+/**
+ * Deterministic model used by clean-install/CI and test configurations
+ * (`MODEL_MODE=deterministic`). It never performs network calls and derives
+ * its reply solely from the last user message.
+ */
+export function createDeterministicModelFactory(): ModelFactory {
+  return async () => ({
+    id: "deterministic-model",
+    async generate(request, options) {
+      if (options?.signal?.aborted) {
+        throw new Error("Model call aborted before execution");
+      }
+      const lastUser = [...request.messages].reverse().find((message) => message.role === "user");
+      const content = `deterministic:${String(lastUser?.content ?? "ready").trim()}`;
+      if (options?.onDelta) {
+        options.onDelta({ type: "text.delta", delta: content });
+      }
+      const inputTokens = 20;
+      const outputTokens = Math.max(1, Math.ceil(content.length / 4));
+      return {
+        content,
+        toolCalls: [],
+        finishReason: "stop",
+        usage: {
+          inputTokens,
+          outputTokens,
+          totalTokens: inputTokens + outputTokens,
+        },
+      };
+    },
+  });
+}
+
 export function createDefaultModelFactory(
   config: ServerConfig,
   resolveProvider?: (tenantId: string) => Promise<ModelProviderOverride | undefined>,
 ): ModelFactory {
+  if (config.model.mode === "deterministic") return createDeterministicModelFactory();
   return async (_agentConfig, tenantId) => {
     const provider = resolveProvider ? await resolveProvider(tenantId) : undefined;
     const apiKey = provider?.apiKey ?? config.model.apiKey;

@@ -660,6 +660,146 @@ export const openapiOperations = [
     "method": "DELETE",
     "path": "/v1/web-search/credentials/{provider}",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/auth/me",
+    "description": "Returns the tenant, principal, role and effective grants for the presented API key or OAuth token."
+  },
+  {
+    "method": "GET",
+    "path": "/v1/tools/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/tools/{id}/versions",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/api-keys",
+    "description": "Lists key metadata for the tenant. The raw key value is never returned; only the hash, label and timestamps."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/api-keys",
+    "description": "Creates an API key. The raw key is returned once in this response and never again."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/api-keys/{hash}/rotate",
+    "description": null
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/api-keys/{hash}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/secret-refs",
+    "description": "Returns non-secret reference metadata. Referenced secret values are never returned."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/secret-refs",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/audit",
+    "description": "Returns the most recent 200 audit entries for the tenant. Metadata is redacted by the server."
+  },
+  {
+    "method": "GET",
+    "path": "/v1/sessions/{id}/events/stream",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/capabilities",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/projects",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/projects",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/projects/{id}",
+    "description": null
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/projects/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/environments",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/environments",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/environments/{id}",
+    "description": null
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/environments/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/operator-grants",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/operator-grants",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/operator-grants/{id}/revoke",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/template-references",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/template-references",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/template-references/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/template-references/{id}/revoke",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/readiness",
+    "description": null
   }
 ] as const;
 

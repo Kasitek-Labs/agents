@@ -1,0 +1,13 @@
+{
+  "name": "@kasitek/agents-reference-clean-install",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Clean-install reference client for the KasiTek Agents public API/SDK.",
+  "scripts": {
+    "run": "node run.mjs"
+  },
+  "dependencies": {
+    "@kasitek/agents-client": "file:../../sdk/typescript"
+  }
+}

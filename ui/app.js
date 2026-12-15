@@ -63,6 +63,22 @@ const state = {
   webSearchView: null,
   webSearchConnectProvider: null,
   webSearchConnectContext: "tools",
+  scope: {
+    projectId: null,
+    environmentId: null,
+    project: null,
+    environment: null,
+    projects: [],
+    environments: [],
+    error: null,
+    unavailable: false,
+  },
+  scopeEpoch: 0,
+  readiness: null,
+  readinessError: null,
+  homeLoading: false,
+  view: "home",
+  agentDialogDirty: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -154,6 +170,8 @@ async function api(method, path, body) {
   if (!["GET", "HEAD", "OPTIONS"].includes(method) && state.csrfToken) {
     headers["x-csrf-token"] = state.csrfToken;
   }
+  if (state.scope?.projectId) headers["x-project-id"] = state.scope.projectId;
+  if (state.scope?.environmentId) headers["x-environment-id"] = state.scope.environmentId;
   const response = await fetch(`/ui/api${path}`, {
     method,
     headers,
@@ -166,8 +184,10 @@ async function api(method, path, body) {
   }
   if (!response.ok) {
     const error = new Error(payload?.error?.message || `HTTP ${response.status}`);
+    error.status = response.status;
     error.code = payload?.error?.code;
     error.details = payload?.error?.details;
+    error.requestId = payload?.error?.requestId;
     throw error;
   }
   return payload;
@@ -194,9 +214,33 @@ async function signedIn(session) {
   $("status").textContent = `signed in as ${identity} (${session.role}) in ${session.tenantId}`;
   $("sessionInfo").textContent = `${identity} · ${session.role} · ${session.tenantId}`;
   document.body.dataset.workspaceReady = "false";
-  await bootWorkspace();
-  await handleMcpCallback();
-  document.body.dataset.workspaceReady = "true";
+  state.scope = {
+    projectId: null,
+    environmentId: null,
+    project: null,
+    environment: null,
+    projects: [],
+    environments: [],
+    error: null,
+    unavailable: false,
+  };
+  state.scopeEpoch += 1;
+  state.readiness = null;
+  state.readinessError = null;
+  state.agents = [];
+  state.tools = [];
+  state.agent = null;
+  state.conversation = null;
+  state.messages = [];
+  state.activity = null;
+  state.agentDialogDirty = false;
+  showHomeView({ updateLocation: false });
+  try {
+    await bootWorkspace();
+    await handleMcpCallback();
+  } finally {
+    document.body.dataset.workspaceReady = "true";
+  }
 }
 
 async function restoreSession() {
@@ -344,11 +388,24 @@ async function logout() {
 }
 
 async function bootWorkspace() {
-  await Promise.all([loadAgents(), loadTools()]);
-  await loadMcp().catch(() => undefined);
-  await loadProvider().catch(() => undefined);
-  await loadModels().catch(() => undefined);
+  showHomeView({ updateLocation: false });
+  try {
+    await loadScope();
+  } catch (error) {
+    state.homeLoading = false;
+    state.readiness = null;
+    state.readinessError = {
+      message: error.message || "Backend unavailable",
+      requestId: error.requestId,
+      status: error.status,
+    };
+    renderHome();
+    renderScopeControls();
+    return;
+  }
+  await loadWorkspaceData();
   const params = new URLSearchParams(location.search);
+  const view = params.get("view");
   const requestedConversation = params.get("session") ?? params.get("conversation");
   if (requestedConversation) {
     try {
@@ -363,21 +420,396 @@ async function bootWorkspace() {
     await selectAgent(requestedAgent);
     return;
   }
-  if (state.agents.length > 0) {
-    await selectAgent(state.agents[0].id);
-  } else {
-    openAgentDialog("create");
+  if (view === "settings") {
+    openSystem(params.get("tab") || undefined);
+    return;
+  }
+  showHomeView({ updateLocation: false });
+}
+
+async function loadWorkspaceData() {
+  const epoch = state.scopeEpoch;
+  const results = await Promise.allSettled([
+    loadAgents(),
+    loadTools(),
+    loadMcp(),
+    loadProvider(),
+    loadModels(),
+    loadReadiness(),
+  ]);
+  if (epoch !== state.scopeEpoch) return;
+  const agentsResult = results[0];
+  if (agentsResult.status === "rejected" && !state.readinessError) {
+    state.readinessError = {
+      message: agentsResult.reason?.message || "Backend unavailable",
+      requestId: agentsResult.reason?.requestId,
+      status: agentsResult.reason?.status,
+    };
+    state.homeLoading = false;
+    renderHome();
   }
 }
 
+async function loadReadiness() {
+  const epoch = state.scopeEpoch;
+  state.homeLoading = true;
+  state.readinessError = null;
+  renderHome();
+  try {
+    const readiness = await api("GET", "/v1/readiness");
+    if (epoch !== state.scopeEpoch) return;
+    state.readiness = readiness;
+    state.homeLoading = false;
+  } catch (error) {
+    if (epoch !== state.scopeEpoch) return;
+    state.readiness = null;
+    state.homeLoading = false;
+    state.readinessError = {
+      message: error.message || "Backend unavailable",
+      requestId: error.requestId,
+      status: error.status,
+      code: error.code,
+    };
+  }
+  renderHome();
+}
+
+async function retryHome() {
+  state.readinessError = null;
+  if (!state.scope.projectId) {
+    try {
+      await loadScope();
+      await loadWorkspaceData();
+    } catch (error) {
+      state.homeLoading = false;
+      state.readinessError = {
+        message: error.message || "Backend unavailable",
+        requestId: error.requestId,
+        status: error.status,
+      };
+      renderHome();
+    }
+    return;
+  }
+  await loadWorkspaceData();
+}
+
+function renderScopeControls() {
+  const projectSelect = $("projectSelect");
+  const environmentSelect = $("environmentSelect");
+  if (!projectSelect || !environmentSelect) return;
+  const projects = state.scope.projects || [];
+  const environments = state.scope.environments || [];
+  projectSelect.replaceChildren();
+  if (projects.length === 0) {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = "No accessible projects";
+    projectSelect.appendChild(option);
+  }
+  for (const project of projects) {
+    const option = document.createElement("option");
+    option.value = project.id;
+    option.textContent = `${project.name}${project.access === "delegated" ? " · delegated" : ""}`;
+    projectSelect.appendChild(option);
+  }
+  if (state.scope.projectId) projectSelect.value = state.scope.projectId;
+
+  const visibleEnvironments = state.scope.projectId
+    ? environments.filter((env) => env.projectId === state.scope.projectId)
+    : environments;
+  environmentSelect.replaceChildren();
+  if (visibleEnvironments.length === 0) {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = "No accessible environments";
+    environmentSelect.appendChild(option);
+  }
+  for (const environment of visibleEnvironments) {
+    const option = document.createElement("option");
+    option.value = environment.id;
+    option.textContent = `${environment.name}${environment.isProduction ? " · Production" : ""}`;
+    environmentSelect.appendChild(option);
+  }
+  if (state.scope.environmentId) environmentSelect.value = state.scope.environmentId;
+
+  const environment = state.scope.environment;
+  const project = state.scope.project;
+  const production = Boolean(environment?.isProduction);
+  for (const id of ["productionLabel", "headerProductionLabel"]) {
+    const badge = $(id);
+    if (!badge) continue;
+    badge.hidden = !production;
+    badge.textContent = production ? "Production" : "";
+  }
+  $("scopeOrgLabel").textContent = state.session?.tenantId
+    ? `${environment?.tenantId || state.session.tenantId}${environment?.access === "delegated" ? " · delegated" : ""}`
+    : "";
+  const headerScope = $("headerScope");
+  if (headerScope) {
+    headerScope.hidden = !project || !environment;
+    headerScope.textContent = project && environment ? `${project.name} / ${environment.name}` : "";
+  }
+  const scopeError = $("scopeError");
+  if (scopeError) {
+    scopeError.hidden = !state.scope.error;
+    scopeError.textContent = state.scope.error || "";
+  }
+  document.body.dataset.environmentProduction = production ? "true" : "false";
+  document.body.dataset.scopeReady =
+    state.scope.projectId && state.scope.environmentId ? "true" : "false";
+}
+
+async function loadScope(preferred = {}) {
+  state.scopeEpoch += 1;
+  const epoch = state.scopeEpoch;
+  const params = new URLSearchParams(location.search);
+  const useUrl = preferred.projectId === undefined && preferred.environmentId === undefined;
+  const requestedProject = useUrl ? params.get("project") : preferred.projectId;
+  const requestedEnvironment = useUrl ? params.get("env") : preferred.environmentId;
+  const [me, projectsPayload, environmentsPayload] = await Promise.all([
+    api("GET", "/v1/auth/me"),
+    api("GET", "/v1/projects?limit=200"),
+    api("GET", "/v1/environments?limit=200"),
+  ]);
+  if (epoch !== state.scopeEpoch) return null;
+  const projects = projectsPayload.projects || [];
+  const environments = environmentsPayload.environments || [];
+  let unavailable = false;
+  let project = null;
+  let environment = null;
+  if (requestedEnvironment) {
+    environment = environments.find((entry) => entry.id === requestedEnvironment) || null;
+    if (!environment) {
+      unavailable = true;
+    } else {
+      project = projects.find((entry) => entry.id === environment.projectId) || null;
+    }
+  }
+  if (!unavailable && requestedProject) {
+    project = projects.find((entry) => entry.id === requestedProject) || null;
+    if (!project) unavailable = true;
+  }
+  if (unavailable) {
+    const url = new URL(location.href);
+    url.searchParams.delete("env");
+    url.searchParams.delete("project");
+    history.replaceState({}, "", url);
+    project = null;
+    environment = null;
+  }
+  if (!project) {
+    const defaultProjectId = me.defaultScope?.projectId;
+    project =
+      projects.find((entry) => entry.id === defaultProjectId) ||
+      projects.find((entry) => entry.isDefault) ||
+      projects[0] ||
+      null;
+  }
+  if (project && !environment) {
+    const defaultEnvironmentId =
+      me.defaultScope?.projectId === project.id ? me.defaultScope.environmentId : null;
+    environment =
+      environments.find((entry) => entry.id === defaultEnvironmentId) ||
+      environments.find((entry) => entry.projectId === project.id && entry.isDefault) ||
+      environments.find((entry) => entry.projectId === project.id) ||
+      null;
+  }
+  state.scope = {
+    projectId: project?.id ?? null,
+    environmentId: environment?.id ?? null,
+    project,
+    environment,
+    projects,
+    environments,
+    error: unavailable ? "The requested environment is not available." : null,
+    unavailable,
+  };
+  renderScopeControls();
+  return state.scope;
+}
+
+function clearScopeState() {
+  state.scopeEpoch += 1;
+  stopPolling();
+  stopRunStream();
+  stopActivityStream();
+  state.activity = null;
+  state.activityOpen = false;
+  if ($("activity")) $("activity").hidden = true;
+  document.querySelector(".app")?.classList.remove("activity-open");
+  state.agents = [];
+  state.tools = [];
+  state.conversations = [];
+  state.agent = null;
+  state.agentDetail = null;
+  state.deploymentId = null;
+  state.conversation = null;
+  state.messages = [];
+  state.run = null;
+  state.runId = null;
+  state.contextUsage = null;
+  state.lastCompaction = null;
+  state.assistantDraft = null;
+  state.oldestSequence = null;
+  state.readiness = null;
+  state.readinessError = null;
+  state.homeLoading = false;
+  renderAgents();
+  renderHome();
+  renderConversations();
+  renderHeaderTitle();
+  $("transcript")?.replaceChildren();
+  $("inlineApprovals")?.replaceChildren();
+  if ($("liveActivity")) $("liveActivity").hidden = true;
+  if ($("liveActivityLanes")) $("liveActivityLanes").replaceChildren();
+  if ($("runSummary")) $("runSummary").textContent = "";
+  if ($("runEvents")) $("runEvents").textContent = "";
+  if ($("tree")) $("tree").textContent = "";
+}
+
+function confirmDiscardUnsaved() {
+  if (!state.agentDialogDirty || !$("agentDialog")?.open) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const dialog = $("unsavedDialog");
+    const keep = $("unsavedKeep");
+    const discard = $("unsavedDiscard");
+    const finish = (choice) => {
+      keep.onclick = null;
+      discard.onclick = null;
+      dialog.removeEventListener("cancel", onCancel);
+      if (dialog.open) dialog.close();
+      if (choice) {
+        state.agentDialogDirty = false;
+        if ($("agentDialog").open) $("agentDialog").close();
+      }
+      resolve(choice);
+    };
+    const onCancel = (event) => {
+      event.preventDefault();
+      finish(false);
+    };
+    keep.onclick = () => finish(false);
+    discard.onclick = () => finish(true);
+    dialog.addEventListener("cancel", onCancel);
+    if (!dialog.open) dialog.showModal();
+    keep.focus();
+  });
+}
+
+async function switchScope(projectId, environmentId) {
+  if (
+    state.scope.projectId === projectId &&
+    (!environmentId || state.scope.environmentId === environmentId)
+  ) {
+    return;
+  }
+  const discard = await confirmDiscardUnsaved();
+  if (!discard) {
+    renderScopeControls();
+    return;
+  }
+  clearScopeState();
+  try {
+    await loadScope({ projectId, environmentId });
+    await loadWorkspaceData();
+  } catch (error) {
+    state.homeLoading = false;
+    state.readinessError = {
+      message: error.message || "Backend unavailable",
+      requestId: error.requestId,
+      status: error.status,
+    };
+    renderHome();
+  }
+  showHomeView();
+  renderScopeControls();
+}
+
+function renderHome() {
+  const home = $("homeView");
+  if (!home) return;
+  const scope = state.scope;
+  const production = Boolean(scope.environment?.isProduction);
+  const project = scope.project;
+  const environment = scope.environment;
+  $("homeScopeSummary").textContent =
+    project && environment
+      ? `${project.name} / ${environment.name}${production ? " · Production" : ""}${environment.access === "delegated" ? " · delegated" : ""}`
+      : "No environment selected";
+  const loading = Boolean(state.homeLoading);
+  const error = state.readinessError;
+  const hasScope = Boolean(scope.projectId && scope.environmentId);
+  $("homeLoading").hidden = !loading;
+  $("homeUnavailable").hidden = !error;
+  $("homeNoScope").hidden = loading || Boolean(error) || hasScope;
+  $("homeContent").hidden = loading || Boolean(error) || !hasScope || !state.readiness;
+  $("homeRetry").hidden = !error;
+  if (error) {
+    const suffix = error.requestId ? ` Request ID: ${error.requestId}` : "";
+    $("homeUnavailableDetail").textContent = `${error.message}.${suffix}`;
+  }
+  const readiness = state.readiness;
+  const checklist = $("setupChecklist");
+  checklist.replaceChildren();
+  const agentList = $("homeAgentList");
+  agentList.replaceChildren();
+  if (!readiness) return;
+  for (const item of readiness.setup?.items || []) {
+    const row = document.createElement("li");
+    row.className = `setup-item${item.done ? " done" : ""}`;
+    const mark = document.createElement("span");
+    mark.className = "setup-mark";
+    mark.setAttribute("aria-hidden", "true");
+    mark.textContent = item.done ? "✓" : "○";
+    const text = document.createElement("span");
+    text.textContent = item.label;
+    const stateText = document.createElement("span");
+    stateText.className = "setup-state";
+    stateText.textContent = item.done ? "Done" : "To do";
+    row.append(mark, text, stateText);
+    checklist.appendChild(row);
+  }
+  $("homeCreateAgent").hidden = readiness.identity?.canManage === false;
+  const agents = state.agents || [];
+  $("homeNoAgents").hidden = agents.length > 0;
+  for (const agent of agents) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "home-agent-item";
+    button.textContent = `${agent.name}${agent.model ? ` · ${agent.model}` : ""}`;
+    button.addEventListener("click", () => {
+      selectAgent(agent.id).catch((error) => toast(error.message));
+    });
+    agentList.appendChild(button);
+  }
+}
+
+function showHomeView({ updateLocation = true } = {}) {
+  state.view = "home";
+  $("homeView").hidden = false;
+  $("agentHome").hidden = true;
+  $("chatScroll").hidden = true;
+  $("composerWrap").hidden = true;
+  $("inlineApprovals").hidden = true;
+  renderHome();
+  renderHeaderTitle();
+  if (updateLocation) updateUrl(null, { view: "home" });
+}
+
 async function loadAgents() {
+  const epoch = state.scopeEpoch;
   const payload = await api("GET", "/v1/agents");
+  if (epoch !== state.scopeEpoch) return;
   state.agents = payload.agents || [];
   renderAgents();
+  renderHome();
 }
 
 async function loadTools() {
+  const epoch = state.scopeEpoch;
   const payload = await api("GET", "/v1/tools");
+  if (epoch !== state.scopeEpoch) return;
   state.tools = payload.tools || [];
 }
 
@@ -387,10 +819,12 @@ async function loadConversations(agentId = state.agent?.id) {
     renderConversations();
     return;
   }
+  const epoch = state.scopeEpoch;
   const payload = await api(
     "GET",
     `/v1/sessions?limit=100&agentId=${encodeURIComponent(agentId)}`,
   );
+  if (epoch !== state.scopeEpoch) return;
   state.conversations = payload.sessions || [];
   if (state.conversation) {
     const current = state.conversations.find((item) => item.id === state.conversation.id);
@@ -608,7 +1042,9 @@ function renderHeaderTitle() {
 }
 
 async function loadAgentDetail(agentId) {
+  const epoch = state.scopeEpoch;
   const detail = await api("GET", `/v1/agents/${agentId}`);
+  if (epoch !== state.scopeEpoch) return detail;
   state.agent = detail.agent;
   state.agentDetail = detail;
   state.deploymentId = detail.deployments?.[0]?.id ?? null;
@@ -638,6 +1074,8 @@ function showAgentHome({ updateLocation = true } = {}) {
   stopRunStream();
   resetActivity();
   renderChatModel();
+  state.view = "agent";
+  $("homeView").hidden = true;
   $("agentHome").hidden = false;
   $("chatScroll").hidden = true;
   $("composerWrap").hidden = true;
@@ -672,7 +1110,9 @@ async function selectAgent(agentId) {
 }
 
 async function selectConversation(conversationId, { updateLocation = true } = {}) {
+  const epoch = state.scopeEpoch;
   const payload = await api("GET", `/v1/sessions/${conversationId}?limit=100`);
+  if (epoch !== state.scopeEpoch) return;
   const activeAgentId = payload.session.active_agent_id;
   const agentChanged = !state.agent || state.agent.id !== activeAgentId;
   if (agentChanged) {
@@ -684,6 +1124,8 @@ async function selectConversation(conversationId, { updateLocation = true } = {}
   } else if (state.conversations.length === 0) {
     await loadConversations(activeAgentId);
   }
+  state.view = "chat";
+  $("homeView").hidden = true;
   $("agentHome").hidden = true;
   $("chatScroll").hidden = false;
   $("composerWrap").hidden = false;
@@ -1894,19 +2336,28 @@ function scrollToBottom() {
   container.scrollTop = container.scrollHeight;
 }
 
-function updateUrl(conversationId) {
+function updateUrl(conversationId, options = {}) {
   const url = new URL(location.href);
+  const view = options.view ?? state.view;
+  if (state.scope.projectId) url.searchParams.set("project", state.scope.projectId);
+  else url.searchParams.delete("project");
+  if (state.scope.environmentId) url.searchParams.set("env", state.scope.environmentId);
+  else url.searchParams.delete("env");
   const agentId = state.agent?.id;
   if (agentId) url.searchParams.set("agent", agentId);
   else url.searchParams.delete("agent");
   if (conversationId) url.searchParams.set("session", conversationId);
   else url.searchParams.delete("session");
+  if (view === "home") url.searchParams.set("view", "home");
+  else url.searchParams.delete("view");
   history.replaceState({}, "", url);
 }
 
 async function refreshConversation({ scroll = false } = {}) {
   if (!state.conversation) return;
+  const epoch = state.scopeEpoch;
   const payload = await api("GET", `/v1/sessions/${state.conversation.id}?limit=100`);
+  if (epoch !== state.scopeEpoch) return;
   state.conversation = payload.session;
   state.chatModel = payload.session.model || agentDefaultModel();
   renderChatModel();
@@ -1961,7 +2412,10 @@ function settleActivityFromRun(run) {
 
 async function pollRunOnce() {
   if (!state.runId) return;
-  const payload = await api("GET", `/v1/runs/${state.runId}`);
+  const epoch = state.scopeEpoch;
+  const runId = state.runId;
+  const payload = await api("GET", `/v1/runs/${runId}`);
+  if (epoch !== state.scopeEpoch) return;
   state.run = payload.run;
   if (
     payload.run.status === "failed" &&
@@ -2036,10 +2490,13 @@ async function sendMessage() {
   $("message").value = "";
   autosize();
   try {
-    const result = await api("POST", `/v1/sessions/${state.conversation.id}/messages`, {
+    const epoch = state.scopeEpoch;
+    const conversationId = state.conversation.id;
+    const result = await api("POST", `/v1/sessions/${conversationId}/messages`, {
       content,
       ...(state.chatModel ? { model: state.chatModel } : {}),
     });
+    if (epoch !== state.scopeEpoch) return;
     state.runId = result.runId;
     state.run = { id: result.runId, status: result.runStatus || "accepted", pending_approvals: [] };
     state.assistantDraft = null;
@@ -3060,11 +3517,13 @@ function openAgentDialog(mode) {
   } else {
     updateAgentKnowledgeSummary();
   }
+  state.agentDialogDirty = false;
   if (!$("agentDialog").open) $("agentDialog").showModal();
   setTimeout(() => $("agentName").focus(), 10);
 }
 
 function closeAgentDialog() {
+  state.agentDialogDirty = false;
   if ($("agentDialog").open) $("agentDialog").close();
 }
 
@@ -4598,6 +5057,7 @@ async function saveAgent(event) {
       const conversation = await api("POST", "/v1/sessions", { deploymentId: deployed.id });
       closeAgentDialog();
       await Promise.all([loadAgents(), loadConversations()]);
+      void loadReadiness();
       await selectConversation(conversation.id);
       setStatus(`agent ${name} deployed · conversation ready`);
       $("message").focus();
@@ -6233,6 +6693,23 @@ function bindEvents() {
   });
   $("openSystem").addEventListener("click", () => openSystem());
   $("systemClose").addEventListener("click", closeSystem);
+  $("openHome").addEventListener("click", () => showHomeView());
+  $("homeRetry").addEventListener("click", () => void retryHome());
+  $("homeRetryInline").addEventListener("click", () => void retryHome());
+  $("homeCreateAgent").addEventListener("click", () => openAgentDialog("create"));
+  $("homeOpenSettings").addEventListener("click", () => openSystem());
+  $("projectSelect").addEventListener("change", (event) => {
+    void switchScope(event.target.value, null);
+  });
+  $("environmentSelect").addEventListener("change", (event) => {
+    void switchScope(state.scope.projectId, event.target.value);
+  });
+  $("agentForm").addEventListener("input", () => {
+    if ($("agentDialog").open) state.agentDialogDirty = true;
+  });
+  $("agentForm").addEventListener("change", () => {
+    if ($("agentDialog").open) state.agentDialogDirty = true;
+  });
   $("loadIds").addEventListener("click", loadIds);
   $("listDead").addEventListener("click", listDeadJobs);
   $("reclaim").addEventListener("click", reclaimJobs);
@@ -6240,7 +6717,9 @@ function bindEvents() {
   $("agentForm").addEventListener("submit", saveAgent);
   $("agentDialogClose").addEventListener("click", closeAgentDialog);
   $("agentDialogCancel").addEventListener("click", closeAgentDialog);
-  $("agentDialog").addEventListener("close", () => {});
+  $("agentDialog").addEventListener("close", () => {
+    state.agentDialogDirty = false;
+  });
   $("addCustomMcpButton").addEventListener("click", () => openMcpConnectionDialog());
   $("agentBrowseTools").addEventListener("click", () => void openToolsSettings());
   $("agentAddCustomMcp").addEventListener("click", () => openMcpConnectionDialog());

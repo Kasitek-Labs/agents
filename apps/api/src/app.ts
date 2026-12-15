@@ -7,6 +7,34 @@ import type { Database } from "../../../packages/db/src/db.js";
 import type { ServerConfig } from "../../../packages/core/src/config.js";
 import { authenticate, hashApiKey } from "../../../packages/core/src/auth.js";
 import {
+  ApiHttpError,
+  CursorCodec,
+  apiErrorResponse,
+  etagForRevision,
+  executeIdempotentMutation,
+  parseExpectedRevision,
+  parsePagination,
+  sha256Json,
+} from "./contracts.js";
+import {
+  activeOperatorGrants,
+  grantCoversScope,
+  legacyDefaultAllowed,
+  requireAdmin,
+  requireWorkspaceAdmin,
+  requestedScope,
+  resolveScope,
+  resourceInScope,
+  sanitizeTemplateDefinition,
+  scopeFilterSql,
+  serializeEnvironment,
+  serializeOperatorGrant,
+  serializeProject,
+  type OperatorGrantAccessRow,
+  type ResolvedScope,
+} from "./scope-access.js";
+import { ensureDefaultScope } from "../../../packages/db/src/scopes.js";
+import {
   AccountError,
   acceptInvitation,
   countAccounts,
@@ -109,6 +137,8 @@ export interface AppDependencies {
   approvalClassifier?: ApprovalClassifier;
   generateSessionTitles?: boolean;
   webSearch?: WebSearchService;
+  /** Optional observer used by contract tests to inventory registered routes. */
+  onRoute?: (route: { method: string | string[]; url: string }) => void;
 }
 
 interface AgentBody {
@@ -320,7 +350,7 @@ function mcpError(
 }
 
 async function audit(
-  db: Database,
+  db: { query: (text: string, values?: unknown[]) => Promise<unknown> },
   auth: { tenantId: string; principalId: string },
   action: string,
   resourceType: string,
@@ -453,6 +483,22 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     throw new Error("UI_SESSION_SECRET (32+ characters) is required in production");
   }
   const app = Fastify({ logger: deps.logger ?? false, bodyLimit: 1024 * 1024 });
+  if (deps.onRoute) {
+    const observe = deps.onRoute;
+    app.addHook("onRoute", (route) => {
+      observe({ method: route.method, url: route.url });
+    });
+  }
+  if (deps.config.ui?.enabled === false) {
+    app.addHook("onRequest", async (request, reply) => {
+      if (request.url === "/ui" || request.url.startsWith("/ui/") || request.url.startsWith("/ui?")) {
+        reply.code(404).send({
+          error: { code: "NOT_FOUND", message: "Console assets are disabled", requestId: request.id },
+        });
+        return reply;
+      }
+    });
+  }
   const knowledge =
     deps.knowledge ??
     createKnowledgeService(deps.db, deps.config, { workerId: deps.config.workerId });
@@ -477,6 +523,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.server.timeout = deps.config.requestTimeoutMs ?? 30_000;
   app.server.maxRequestsPerSocket = deps.config.maxRequestsPerSocket ?? 1_000;
   app.setErrorHandler((error, request, reply) => {
+    if (error instanceof ApiHttpError) {
+      reply.code(error.statusCode).send(apiErrorResponse(reply, error));
+      return;
+    }
     request.log.error({ error: redactSecrets(error instanceof Error ? error.message : String(error)) }, "request failed");
     const statusCode = (error as { statusCode?: number }).statusCode;
     if (statusCode === 413) {
@@ -629,6 +679,56 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     secret: configuredUiSecret ?? "dev-ui-session-secret-change-me",
     ttlSeconds: deps.config.ui?.sessionTtlSeconds ?? 28_800,
   });
+  const cursorCodec = new CursorCodec(secretsKeyFor(deps.config));
+  const auditScoped = async (
+    executor: { query: (text: string, values?: unknown[]) => Promise<unknown> },
+    auth: { tenantId: string; principalId: string },
+    scope: ResolvedScope,
+    action: string,
+    resourceType: string,
+    resourceId?: string,
+    metadata: Record<string, unknown> = {},
+  ): Promise<void> => {
+    await audit(
+      executor,
+      scope.via === "operator-grant"
+        ? { tenantId: scope.tenantId, principalId: auth.principalId }
+        : auth,
+      action,
+      resourceType,
+      resourceId,
+      {
+        ...metadata,
+        ...(scope.via === "operator-grant"
+          ? { actorTenantId: auth.tenantId, actorPrincipalId: auth.principalId, operatorGrantIds: scope.grantIds }
+          : {}),
+      },
+    );
+  };
+  const scopedCursorBinding = (
+    auth: { tenantId: string; principalId: string },
+    environmentId: string | null,
+    filters: unknown,
+    accessIds: readonly string[] = [],
+  ) => ({
+    tenantId: auth.tenantId,
+    principalId: auth.principalId,
+    environmentId,
+    filterHash: sha256Json({ filters, accessIds: [...accessIds].sort() }),
+  });
+  const serializeTemplateReference = (row: Record<string, unknown>) => ({
+    id: row.id,
+    sourceTenantId: row.source_tenant_id,
+    sourceAgentId: row.source_agent_id,
+    targetTenantId: row.target_tenant_id,
+    targetProjectId: row.target_project_id ?? null,
+    createdByPrincipalId: row.created_by_principal_id ?? null,
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+    revokedAt: row.revoked_at instanceof Date ? row.revoked_at.toISOString() : row.revoked_at ?? null,
+    revokedByPrincipalId: row.revoked_by_principal_id ?? null,
+    revision: Number(row.revision),
+    readOnly: true,
+  });
   const uiSecureCookies = deps.config.ui?.secureCookies ?? false;
   const sessionPayload = (
     session: { csrfToken: string; expiresAt: Date },
@@ -675,6 +775,15 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (path.startsWith("/v1/mcp")) return method === "GET" ? "tools:read" : "tools:write";
     if (path.startsWith("/v1/sessions") || path.startsWith("/v1/runs")) return method === "GET" ? "runs:read" : "sessions:write";
     if (path.startsWith("/v1/approvals")) return "approvals:write";
+    if (
+      path.startsWith("/v1/projects") ||
+      path.startsWith("/v1/environments") ||
+      path.startsWith("/v1/operator-grants") ||
+      path.startsWith("/v1/template-references") ||
+      path.startsWith("/v1/capabilities")
+    ) {
+      return method === "GET" ? "agents:read" : "agents:write";
+    }
     return undefined;
   };
   const oauthCodes = new Map<string, {
@@ -1073,6 +1182,16 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (typeof contentType === "string") headers["content-type"] = contentType;
     const accept = request.headers.accept;
     if (typeof accept === "string") headers.accept = accept;
+    for (const name of [
+      "x-project-id",
+      "x-environment-id",
+      "x-workspace-tenant-id",
+      "if-match",
+      "idempotency-key",
+    ]) {
+      const value = request.headers[name];
+      if (typeof value === "string" && value) headers[name] = value;
+    }
     const injected = await app.inject({
       method: request.method as "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS",
       url: target,
@@ -1232,19 +1351,1161 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/auth/me", async (request) => {
     const auth = request.auth!;
+    const defaultScope = await resolveScope(deps.db, auth, "projects:read");
     return {
       tenantId: auth.tenantId,
       principalId: auth.principalId,
       role: auth.role,
       grants: auth.grants,
       serverVersion: process.env.npm_package_version ?? "0.0.0",
+      defaultScope: {
+        projectId: defaultScope.projectId,
+        environmentId: defaultScope.environmentId,
+        projectName: defaultScope.projectName,
+        environmentName: defaultScope.environmentName,
+        isProduction: defaultScope.isProduction,
+      },
     };
+  });
+
+  // ---------------------------------------------------------------------------
+  // Projects, environments, delegated operator grants and discovery (AGT-07)
+  // ---------------------------------------------------------------------------
+
+  app.get("/v1/capabilities", async (request) => {
+    const auth = request.auth!;
+    const defaultScope = await resolveScope(deps.db, auth, "projects:read");
+    const enabledModes = [deps.config.executionMode];
+    return {
+      tenantId: auth.tenantId,
+      principalId: auth.principalId,
+      role: auth.role,
+      execution: {
+        mode: deps.config.executionMode,
+        enabledModes,
+        engineConfigured: Boolean(deps.config.engine || deps.config.engines),
+        queueConfigured: deps.config.executionMode === "queue",
+      },
+      resourceKinds: [
+        "project",
+        "environment",
+        "agent",
+        "deployment",
+        "tool",
+        "knowledge_base",
+        "mcp_connection",
+        "session",
+        "run",
+        "operator_grant",
+        "template_reference",
+      ],
+      operations: {
+        projects: { read: true, write: auth.role === "admin" },
+        environments: { read: true, write: auth.role === "admin" },
+        operatorGrants: { read: true, write: auth.role === "admin" },
+        templateReferences: { read: true, write: auth.role === "admin" },
+      },
+      defaultScope: {
+        projectId: defaultScope.projectId,
+        environmentId: defaultScope.environmentId,
+      },
+    };
+  });
+
+  app.get("/v1/readiness", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "projects:read", requestedScope(request));
+    const legacyDefault = legacyDefaultAllowed(scope);
+    const scopeParams = [scope.tenantId, scope.projectId, scope.environmentId, legacyDefault];
+    const agentCounts = await deps.db.one<{ agents: number; deployed: number }>(
+      `select count(*)::int as agents,
+              count(distinct d.agent_id)::int as deployed
+       from agents a
+       left join deployments d on d.agent_id = a.id and d.tenant_id = a.tenant_id
+         and d.project_id = a.project_id and d.environment_id = a.environment_id
+       where ${scopeFilterSql(scope, "a", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}`,
+      scopeParams,
+    );
+    const toolCount = await deps.db.one<{ count: number }>(
+      `select count(*)::int as count from tools t
+       where ${scopeFilterSql(scope, "t", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}`,
+      scopeParams,
+    );
+    const sessionCount = await deps.db.one<{ count: number }>(
+      `select count(*)::int as count from sessions s
+       where ${scopeFilterSql(scope, "s", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}`,
+      scopeParams,
+    );
+    const deterministicModel = deps.config.model.mode === "deterministic";
+    let providerConfigured = deterministicModel;
+    if (!providerConfigured) {
+      try {
+        const credential = await getProviderCredential(deps.db, scope.tenantId, secretsKeyFor(deps.config));
+        providerConfigured = Boolean(credential);
+      } catch {
+        providerConfigured = false;
+      }
+    }
+    const agents = agentCounts?.agents ?? 0;
+    const deployed = agentCounts?.deployed ?? 0;
+    const setupItems = [
+      { id: "workspace", label: "Workspace bootstrap identity", done: true },
+      { id: "scope", label: "Project and environment selected", done: true },
+      {
+        id: "model",
+        label: deterministicModel ? "Deterministic model enabled" : "Model provider configured",
+        done: providerConfigured,
+      },
+      { id: "agent", label: "Create a first agent", done: agents > 0 },
+      { id: "deployment", label: "Deploy an agent", done: deployed > 0 },
+    ];
+    const canManage = auth.role === "admin";
+    return {
+      ready: true,
+      scope: {
+        tenantId: scope.tenantId,
+        projectId: scope.projectId,
+        projectName: scope.projectName,
+        environmentId: scope.environmentId,
+        environmentName: scope.environmentName,
+        isDefaultProject: scope.isDefaultProject,
+        isDefaultEnvironment: scope.isDefaultEnvironment,
+        isProduction: scope.isProduction,
+        access: scope.via,
+      },
+      identity: {
+        tenantId: auth.tenantId,
+        principalId: auth.principalId,
+        role: auth.role,
+        canManage,
+      },
+      execution: {
+        mode: deps.config.executionMode,
+        enabledModes: [deps.config.executionMode],
+        engineConfigured: Boolean(deps.config.engine || deps.config.engines),
+        queueConfigured: deps.config.executionMode === "queue",
+      },
+      counts: {
+        agents,
+        deployedAgents: deployed,
+        tools: toolCount?.count ?? 0,
+        sessions: sessionCount?.count ?? 0,
+      },
+      setup: {
+        complete: setupItems.every((item) => item.done),
+        items: setupItems,
+      },
+      capabilities: {
+        resourceKinds: [
+          "project",
+          "environment",
+          "agent",
+          "deployment",
+          "tool",
+          "knowledge_base",
+          "mcp_connection",
+          "session",
+          "run",
+          "operator_grant",
+          "template_reference",
+        ],
+      },
+    };
+  });
+
+  app.get("/v1/projects", async (request) => {
+    const auth = request.auth!;
+    const query = request.query as Record<string, unknown>;
+    const { limit, cursor } = parsePagination(query);
+    const workspaceFilter = typeof query.workspaceTenantId === "string" && query.workspaceTenantId ? query.workspaceTenantId : null;
+    const grants = await activeOperatorGrants(deps.db, auth, "projects:read");
+    if (
+      workspaceFilter &&
+      workspaceFilter !== auth.tenantId &&
+      !grants.some((grant) => grant.workspace_tenant_id === workspaceFilter)
+    ) {
+      throw new ApiHttpError(404, "NOT_FOUND", "workspace not found", { retryable: false });
+    }
+    const grantIds = grants.map((grant) => grant.id);
+    const binding = scopedCursorBinding(auth, null, { workspaceFilter }, grantIds);
+    const position = cursor ? cursorCodec.decode(cursor, binding) : undefined;
+    const rows = await deps.db.query<Record<string, unknown>>(
+      `select p.*, case when p.tenant_id = $1 then 'owner' else 'delegated' end as access
+       from projects p
+       where (
+         p.tenant_id = $1
+         or exists (
+           select 1 from operator_grants g
+           where g.id = any($2::text[])
+             and g.workspace_tenant_id = p.tenant_id
+             and (g.project_id is null or g.project_id = p.id)
+         )
+       )
+       and ($3::text is null or p.tenant_id = $3)
+       and (
+         $4::timestamptz is null
+         or p.created_at < $4::timestamptz
+         or (p.created_at = $4::timestamptz and p.id < $5)
+       )
+       order by p.created_at desc, p.id desc
+       limit $6`,
+      [auth.tenantId, grantIds, workspaceFilter, position?.sort ?? null, position?.id ?? null, limit + 1],
+    );
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page.at(-1);
+    return {
+      projects: page.map(serializeProject),
+      ...(hasMore && last
+        ? {
+            nextCursor: cursorCodec.encode(binding, {
+              sort: new Date(last.created_at as string | Date).toISOString(),
+              id: String(last.id),
+            }),
+          }
+        : {}),
+    };
+  });
+
+  app.post("/v1/projects", async (request, reply) => {
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const body = (request.body ?? {}) as { name?: unknown; description?: unknown };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name || name.length > 200) {
+      throw new ApiHttpError(400, "INVALID_PROJECT", "name is required and must be at most 200 characters", {
+        fieldPath: "name",
+        retryable: false,
+      });
+    }
+    const description =
+      body.description === undefined || body.description === null
+        ? null
+        : typeof body.description === "string"
+          ? body.description.trim().slice(0, 2000)
+          : (() => {
+              throw new ApiHttpError(400, "INVALID_PROJECT", "description must be a string", {
+                fieldPath: "description",
+                retryable: false,
+              });
+            })();
+    const result = await executeIdempotentMutation(
+      deps.db,
+      request,
+      auth,
+      {
+        scope: "POST /v1/projects",
+        payload: { name, description },
+        run: async (client) => {
+          const duplicate = await client.query(
+            `select id from projects where tenant_id = $1 and lower(name) = lower($2)`,
+            [auth.tenantId, name],
+          );
+          if (duplicate.rows.length > 0) {
+            throw new ApiHttpError(409, "PROJECT_EXISTS", "A project with that name already exists", {
+              fieldPath: "name",
+              retryable: false,
+            });
+          }
+          const id = randomUUID();
+          const inserted = await client.query<Record<string, unknown>>(
+            `insert into projects(id, tenant_id, name, description)
+             values ($1, $2, $3, $4)
+             returning *`,
+            [id, auth.tenantId, name, description],
+          );
+          const row = inserted.rows[0]!;
+          await audit(client, auth, "project.create", "project", id, { name });
+          return { status: 201, resourceId: id, body: { project: serializeProject(row) } };
+        },
+      },
+    );
+    reply.code(result.status);
+    reply.header("etag", etagForRevision(1));
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.get("/v1/projects/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const grants = await activeOperatorGrants(deps.db, auth, "projects:read");
+    const grantIds = grants.map((grant) => grant.id);
+    const row = await deps.db.one<Record<string, unknown>>(
+      `select p.*, case when p.tenant_id = $1 then 'owner' else 'delegated' end as access
+       from projects p
+       where p.id = $2
+         and (
+           p.tenant_id = $1
+           or exists (
+             select 1 from operator_grants g
+             where g.id = any($3::text[])
+               and g.workspace_tenant_id = p.tenant_id
+               and (g.project_id is null or g.project_id = p.id)
+           )
+         )`,
+      [auth.tenantId, id, grantIds],
+    );
+    if (!row) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "project not found" } };
+    }
+    reply.header("etag", etagForRevision(Number(row.revision)));
+    return { project: serializeProject(row) };
+  });
+
+  app.patch("/v1/projects/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const expected = parseExpectedRevision(request, body);
+    if (expected === undefined) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "If-Match or revision is required", {
+        fieldPath: "revision",
+        retryable: false,
+      });
+    }
+    const name = body.name === undefined ? undefined : typeof body.name === "string" ? body.name.trim() : "";
+    if (name !== undefined && (!name || name.length > 200)) {
+      throw new ApiHttpError(400, "INVALID_PROJECT", "name must be 1-200 characters", {
+        fieldPath: "name",
+        retryable: false,
+      });
+    }
+    const description = body.description === undefined ? undefined : body.description === null ? null : typeof body.description === "string" ? body.description.trim().slice(0, 2000) : undefined;
+    if (body.description !== undefined && description === undefined) {
+      throw new ApiHttpError(400, "INVALID_PROJECT", "description must be a string or null", {
+        fieldPath: "description",
+        retryable: false,
+      });
+    }
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: `PATCH /v1/projects/${id}`,
+      payload: { name, description, expected },
+      run: async (client) => {
+        const current = await client.query<Record<string, unknown>>(
+          `select * from projects where id = $1 and tenant_id = $2 for update`,
+          [id, auth.tenantId],
+        );
+        if (current.rows.length === 0) {
+          throw new ApiHttpError(404, "NOT_FOUND", "project not found", { retryable: false });
+        }
+        const row = current.rows[0]!;
+        requireWorkspaceAdmin(auth, String(row.tenant_id));
+        if (Number(row.revision) !== expected) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "project was updated concurrently", {
+            retryable: false,
+            details: { currentRevision: Number(row.revision) },
+          });
+        }
+        if (name !== undefined) {
+          const duplicate = await client.query(
+            `select id from projects where tenant_id = $1 and lower(name) = lower($2) and id <> $3`,
+            [auth.tenantId, name, id],
+          );
+          if (duplicate.rows.length > 0) {
+            throw new ApiHttpError(409, "PROJECT_EXISTS", "A project with that name already exists", {
+              fieldPath: "name",
+              retryable: false,
+            });
+          }
+        }
+        const updated = await client.query<Record<string, unknown>>(
+          `update projects
+           set name = coalesce($3, name),
+               description = case when $4::boolean then $5::text else description end,
+               revision = revision + 1,
+               updated_at = now()
+           where id = $1 and tenant_id = $2 and revision = $6
+           returning *`,
+          [id, auth.tenantId, name ?? null, description !== undefined, description ?? null, expected],
+        );
+        if (updated.rows.length === 0) throw new ApiHttpError(409, "REVISION_CONFLICT", "project was updated concurrently", { retryable: false });
+        const next = updated.rows[0]!;
+        await audit(client, auth, "project.update", "project", id, { revision: Number(next.revision) });
+        return { status: 200, resourceId: id, body: { project: serializeProject(next) } };
+      },
+    });
+    reply.code(result.status);
+    reply.header("etag", etagForRevision(Number((result.body as { project: Record<string, unknown> }).project.revision)));
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.get("/v1/environments", async (request) => {
+    const auth = request.auth!;
+    const query = request.query as Record<string, unknown>;
+    const { limit, cursor } = parsePagination(query);
+    const projectFilter = typeof query.projectId === "string" && query.projectId ? query.projectId : null;
+    const workspaceFilter = typeof query.workspaceTenantId === "string" && query.workspaceTenantId ? query.workspaceTenantId : null;
+    const grants = await activeOperatorGrants(deps.db, auth, "projects:read");
+    if (
+      workspaceFilter &&
+      workspaceFilter !== auth.tenantId &&
+      !grants.some((grant) => grant.workspace_tenant_id === workspaceFilter)
+    ) {
+      throw new ApiHttpError(404, "NOT_FOUND", "workspace not found", { retryable: false });
+    }
+    if (projectFilter) {
+      const project = await deps.db.one<{ id: string; tenant_id: string }>(
+        `select id, tenant_id from projects where id = $1`,
+        [projectFilter],
+      );
+      const visible =
+        project &&
+        (project.tenant_id === auth.tenantId ||
+          grants.some(
+            (grant) =>
+              grant.workspace_tenant_id === project.tenant_id &&
+              (grant.project_id === null || grant.project_id === project.id),
+          ));
+      if (!visible) {
+        throw new ApiHttpError(404, "NOT_FOUND", "project not found", { retryable: false });
+      }
+    }
+    const grantIds = grants.map((grant) => grant.id);
+    const binding = scopedCursorBinding(auth, null, { projectFilter, workspaceFilter }, grantIds);
+    const position = cursor ? cursorCodec.decode(cursor, binding) : undefined;
+    const rows = await deps.db.query<Record<string, unknown>>(
+      `select e.*, case when e.tenant_id = $1 then 'owner' else 'delegated' end as access
+       from environments e
+       where (
+         e.tenant_id = $1
+         or exists (
+           select 1 from operator_grants g
+           where g.id = any($2::text[])
+             and g.workspace_tenant_id = e.tenant_id
+             and (g.project_id is null or g.project_id = e.project_id)
+             and (g.environment_id is null or g.environment_id = e.id)
+         )
+       )
+       and ($3::text is null or e.project_id = $3)
+       and ($4::text is null or e.tenant_id = $4)
+       and (
+         $5::timestamptz is null
+         or e.created_at < $5::timestamptz
+         or (e.created_at = $5::timestamptz and e.id < $6)
+       )
+       order by e.created_at desc, e.id desc
+       limit $7`,
+      [auth.tenantId, grantIds, projectFilter, workspaceFilter, position?.sort ?? null, position?.id ?? null, limit + 1],
+    );
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page.at(-1);
+    return {
+      environments: page.map(serializeEnvironment),
+      ...(hasMore && last
+        ? {
+            nextCursor: cursorCodec.encode(binding, {
+              sort: new Date(last.created_at as string | Date).toISOString(),
+              id: String(last.id),
+            }),
+          }
+        : {}),
+    };
+  });
+
+  app.post("/v1/environments", async (request, reply) => {
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const body = (request.body ?? {}) as {
+      projectId?: unknown;
+      name?: unknown;
+      description?: unknown;
+      isProduction?: unknown;
+    };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name || name.length > 200) {
+      throw new ApiHttpError(400, "INVALID_ENVIRONMENT", "name is required and must be at most 200 characters", {
+        fieldPath: "name",
+        retryable: false,
+      });
+    }
+    if (body.isProduction !== undefined && typeof body.isProduction !== "boolean") {
+      throw new ApiHttpError(400, "INVALID_ENVIRONMENT", "isProduction must be a boolean", {
+        fieldPath: "isProduction",
+        retryable: false,
+      });
+    }
+    const description =
+      body.description === undefined || body.description === null
+        ? null
+        : typeof body.description === "string"
+          ? body.description.trim().slice(0, 2000)
+          : (() => {
+              throw new ApiHttpError(400, "INVALID_ENVIRONMENT", "description must be a string", {
+                fieldPath: "description",
+                retryable: false,
+              });
+            })();
+    let projectId: string;
+    if (typeof body.projectId === "string" && body.projectId.trim()) {
+      const project = await deps.db.one<{ id: string; tenant_id: string }>(
+        `select id, tenant_id from projects where id = $1`,
+        [body.projectId.trim()],
+      );
+      if (!project || project.tenant_id !== auth.tenantId) {
+        throw new ApiHttpError(404, "NOT_FOUND", "project not found", { retryable: false });
+      }
+      projectId = project.id;
+    } else {
+      const scope = await deps.db.tx((client) => ensureDefaultScope(client, auth.tenantId));
+      projectId = scope.projectId;
+    }
+    const isProduction = body.isProduction === true;
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: "POST /v1/environments",
+      payload: { projectId, name, description, isProduction },
+      run: async (client) => {
+        const duplicate = await client.query(
+          `select id from environments where project_id = $1 and lower(name) = lower($2)`,
+          [projectId, name],
+        );
+        if (duplicate.rows.length > 0) {
+          throw new ApiHttpError(409, "ENVIRONMENT_EXISTS", "An environment with that name already exists", {
+            fieldPath: "name",
+            retryable: false,
+          });
+        }
+        const id = randomUUID();
+        const inserted = await client.query<Record<string, unknown>>(
+          `insert into environments(id, tenant_id, project_id, name, description, is_production)
+           values ($1, $2, $3, $4, $5, $6)
+           returning *`,
+          [id, auth.tenantId, projectId, name, description, isProduction],
+        );
+        await audit(client, auth, "environment.create", "environment", id, {
+          projectId,
+          name,
+          isProduction,
+        });
+        return { status: 201, resourceId: id, body: { environment: serializeEnvironment(inserted.rows[0]!) } };
+      },
+    });
+    reply.code(result.status);
+    reply.header("etag", etagForRevision(1));
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.get("/v1/environments/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const row = await deps.db.one<Record<string, unknown>>(
+      `select e.*, p.name as project_name from environments e
+       join projects p on p.id = e.project_id and p.tenant_id = e.tenant_id
+       where e.id = $1`,
+      [id],
+    );
+    if (!row) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "environment not found" } };
+    }
+    const target = {
+      tenantId: String(row.tenant_id),
+      projectId: String(row.project_id),
+      environmentId: String(row.id),
+    };
+    if (target.tenantId !== auth.tenantId) {
+      const grants = await activeOperatorGrants(deps.db, auth, "projects:read");
+      if (!grants.some((grant) => grantCoversScope(grant, target))) {
+        reply.code(404);
+        return { error: { code: "NOT_FOUND", message: "environment not found" } };
+      }
+    }
+    reply.header("etag", etagForRevision(Number(row.revision)));
+    return {
+      environment: serializeEnvironment(row),
+      project: { id: row.project_id, tenantId: row.tenant_id, name: row.project_name },
+    };
+  });
+
+  app.patch("/v1/environments/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const expected = parseExpectedRevision(request, body);
+    if (expected === undefined) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "If-Match or revision is required", {
+        fieldPath: "revision",
+        retryable: false,
+      });
+    }
+    const name = body.name === undefined ? undefined : typeof body.name === "string" ? body.name.trim() : "";
+    if (name !== undefined && (!name || name.length > 200)) {
+      throw new ApiHttpError(400, "INVALID_ENVIRONMENT", "name must be 1-200 characters", {
+        fieldPath: "name",
+        retryable: false,
+      });
+    }
+    const description = body.description === undefined ? undefined : body.description === null ? null : typeof body.description === "string" ? body.description.trim().slice(0, 2000) : undefined;
+    if (body.description !== undefined && description === undefined) {
+      throw new ApiHttpError(400, "INVALID_ENVIRONMENT", "description must be a string or null", {
+        fieldPath: "description",
+        retryable: false,
+      });
+    }
+    if (body.isProduction !== undefined && typeof body.isProduction !== "boolean") {
+      throw new ApiHttpError(400, "INVALID_ENVIRONMENT", "isProduction must be a boolean", {
+        fieldPath: "isProduction",
+        retryable: false,
+      });
+    }
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: `PATCH /v1/environments/${id}`,
+      payload: { name, description, isProduction: body.isProduction, expected },
+      run: async (client) => {
+        const current = await client.query<Record<string, unknown>>(
+          `select * from environments where id = $1 for update`,
+          [id],
+        );
+        if (current.rows.length === 0) {
+          throw new ApiHttpError(404, "NOT_FOUND", "environment not found", { retryable: false });
+        }
+        const row = current.rows[0]!;
+        if (String(row.tenant_id) !== auth.tenantId) {
+          throw new ApiHttpError(404, "NOT_FOUND", "environment not found", { retryable: false });
+        }
+        requireWorkspaceAdmin(auth, String(row.tenant_id));
+        if (Number(row.revision) !== expected) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "environment was updated concurrently", {
+            retryable: false,
+            details: { currentRevision: Number(row.revision) },
+          });
+        }
+        if (name !== undefined) {
+          const duplicate = await client.query(
+            `select id from environments
+             where project_id = $1 and lower(name) = lower($2) and id <> $3`,
+            [row.project_id, name, id],
+          );
+          if (duplicate.rows.length > 0) {
+            throw new ApiHttpError(409, "ENVIRONMENT_EXISTS", "An environment with that name already exists", {
+              fieldPath: "name",
+              retryable: false,
+            });
+          }
+        }
+        const updated = await client.query<Record<string, unknown>>(
+          `update environments
+           set name = coalesce($2, name),
+               description = case when $3::boolean then $4::text else description end,
+               is_production = case when $5::boolean then $6::boolean else is_production end,
+               revision = revision + 1,
+               updated_at = now()
+           where id = $1 and revision = $7
+           returning *`,
+          [
+            id,
+            name ?? null,
+            description !== undefined,
+            description ?? null,
+            body.isProduction !== undefined,
+            body.isProduction === true,
+            expected,
+          ],
+        );
+        if (updated.rows.length === 0) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "environment was updated concurrently", { retryable: false });
+        }
+        const next = updated.rows[0]!;
+        await audit(client, auth, "environment.update", "environment", id, {
+          revision: Number(next.revision),
+          ...(body.isProduction !== undefined ? { isProduction: Boolean(next.is_production) } : {}),
+        });
+        return { status: 200, resourceId: id, body: { environment: serializeEnvironment(next) } };
+      },
+    });
+    reply.code(result.status);
+    reply.header("etag", etagForRevision(Number((result.body as { environment: Record<string, unknown> }).environment.revision)));
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.get("/v1/operator-grants", async (request) => {
+    const auth = request.auth!;
+    const query = request.query as Record<string, unknown>;
+    const { limit, cursor } = parsePagination(query);
+    const workspaceFilter = typeof query.workspaceTenantId === "string" && query.workspaceTenantId ? query.workspaceTenantId : null;
+    const operatorFilter = typeof query.operatorTenantId === "string" && query.operatorTenantId ? query.operatorTenantId : null;
+    const includeRevoked = query.includeRevoked === "true" && auth.role === "admin";
+    const grants = await activeOperatorGrants(deps.db, auth);
+    const binding = scopedCursorBinding(
+      auth,
+      null,
+      { workspaceFilter, operatorFilter, includeRevoked },
+      grants.map((grant) => grant.id),
+    );
+    const position = cursor ? cursorCodec.decode(cursor, binding) : undefined;
+    const rows = await deps.db.query<OperatorGrantAccessRow>(
+      `select * from operator_grants
+       where (
+         ($1::boolean and (workspace_tenant_id = $2 or operator_tenant_id = $2))
+         or (not $1::boolean and operator_tenant_id = $2)
+       )
+       and ($3::boolean or revoked_at is null)
+       and ($4::text is null or workspace_tenant_id = $4)
+       and ($5::text is null or operator_tenant_id = $5)
+       and (
+         $6::timestamptz is null
+         or created_at < $6::timestamptz
+         or (created_at = $6::timestamptz and id < $7)
+       )
+       order by created_at desc, id desc
+       limit $8`,
+      [
+        auth.role === "admin",
+        auth.tenantId,
+        includeRevoked,
+        workspaceFilter,
+        operatorFilter,
+        position?.sort ?? null,
+        position?.id ?? null,
+        limit + 1,
+      ],
+    );
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page.at(-1);
+    return {
+      operatorGrants: page.map(serializeOperatorGrant),
+      ...(hasMore && last
+        ? {
+            nextCursor: cursorCodec.encode(binding, {
+              sort: new Date(last.created_at).toISOString(),
+              id: last.id,
+            }),
+          }
+        : {}),
+    };
+  });
+
+  app.post("/v1/operator-grants", async (request, reply) => {
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const body = (request.body ?? {}) as {
+      workspaceTenantId?: unknown;
+      operatorTenantId?: unknown;
+      projectId?: unknown;
+      environmentId?: unknown;
+      grants?: unknown;
+      reason?: unknown;
+      expiresAt?: unknown;
+    };
+    const workspaceTenantId =
+      typeof body.workspaceTenantId === "string" && body.workspaceTenantId.trim()
+        ? body.workspaceTenantId.trim()
+        : auth.tenantId;
+    if (workspaceTenantId !== auth.tenantId) {
+      throw new ApiHttpError(403, "FORBIDDEN", "Only the workspace owner can create operator grants", {
+        retryable: false,
+      });
+    }
+    const operatorTenantId = typeof body.operatorTenantId === "string" ? body.operatorTenantId.trim() : "";
+    if (!operatorTenantId || operatorTenantId === auth.tenantId) {
+      throw new ApiHttpError(400, "INVALID_OPERATOR_GRANT", "operatorTenantId must name another organization", {
+        fieldPath: "operatorTenantId",
+        retryable: false,
+      });
+    }
+    const operatorTenant = await deps.db.one(`select id from tenants where id = $1`, [operatorTenantId]);
+    if (!operatorTenant) {
+      throw new ApiHttpError(400, "INVALID_OPERATOR_GRANT", "operatorTenantId does not exist", {
+        fieldPath: "operatorTenantId",
+        retryable: false,
+      });
+    }
+    if (!Array.isArray(body.grants) || body.grants.length === 0) {
+      throw new ApiHttpError(400, "INVALID_OPERATOR_GRANT", "grants must be a non-empty array", {
+        fieldPath: "grants",
+        retryable: false,
+      });
+    }
+    const grantList = body.grants.map((entry) => (typeof entry === "string" ? entry.trim() : ""));
+    if (grantList.some((entry) => !entry || entry.length > 100)) {
+      throw new ApiHttpError(400, "INVALID_OPERATOR_GRANT", "grants entries must be non-empty strings", {
+        fieldPath: "grants",
+        retryable: false,
+      });
+    }
+    let projectId = typeof body.projectId === "string" && body.projectId.trim() ? body.projectId.trim() : null;
+    const environmentId =
+      typeof body.environmentId === "string" && body.environmentId.trim() ? body.environmentId.trim() : null;
+    if (environmentId) {
+      const environment = await deps.db.one<{ id: string; project_id: string; tenant_id: string }>(
+        `select id, project_id, tenant_id from environments where id = $1`,
+        [environmentId],
+      );
+      if (!environment || environment.tenant_id !== auth.tenantId || (projectId && projectId !== environment.project_id)) {
+        throw new ApiHttpError(400, "INVALID_OPERATOR_GRANT", "environmentId does not belong to this workspace/project", {
+          fieldPath: "environmentId",
+          retryable: false,
+        });
+      }
+      projectId = environment.project_id;
+    }
+    if (projectId) {
+      const project = await deps.db.one<{ id: string; tenant_id: string }>(
+        `select id, tenant_id from projects where id = $1`,
+        [projectId],
+      );
+      if (!project || project.tenant_id !== auth.tenantId) {
+        throw new ApiHttpError(400, "INVALID_OPERATOR_GRANT", "projectId does not belong to this workspace", {
+          fieldPath: "projectId",
+          retryable: false,
+        });
+      }
+    }
+    let expiresAt: Date | null = null;
+    if (body.expiresAt !== undefined && body.expiresAt !== null) {
+      if (typeof body.expiresAt !== "string") {
+        throw new ApiHttpError(400, "INVALID_OPERATOR_GRANT", "expiresAt must be an ISO timestamp", {
+          fieldPath: "expiresAt",
+          retryable: false,
+        });
+      }
+      expiresAt = new Date(body.expiresAt);
+      if (Number.isNaN(expiresAt.getTime()) || expiresAt.getTime() <= Date.now()) {
+        throw new ApiHttpError(400, "INVALID_OPERATOR_GRANT", "expiresAt must be in the future", {
+          fieldPath: "expiresAt",
+          retryable: false,
+        });
+      }
+    }
+    const reason = typeof body.reason === "string" ? body.reason.trim().slice(0, 1000) : null;
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: "POST /v1/operator-grants",
+      payload: { operatorTenantId, projectId, environmentId, grants: grantList, reason, expiresAt: expiresAt?.toISOString() ?? null },
+      run: async (client) => {
+        const existing = await client.query(
+          `select id from operator_grants
+           where workspace_tenant_id = $1 and operator_tenant_id = $2
+             and revoked_at is null and project_id is null and environment_id is null`,
+          [auth.tenantId, operatorTenantId],
+        );
+        if (!projectId && !environmentId && existing.rows.length > 0) {
+          throw new ApiHttpError(409, "GRANT_EXISTS", "An active workspace-wide grant already exists for this operator", {
+            retryable: false,
+          });
+        }
+        const id = randomUUID();
+        const inserted = await client.query<OperatorGrantAccessRow>(
+          `insert into operator_grants(
+             id, workspace_tenant_id, operator_tenant_id, project_id, environment_id,
+             grants, reason, created_by_principal_id, expires_at
+           ) values ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9)
+           returning *`,
+          [
+            id,
+            auth.tenantId,
+            operatorTenantId,
+            projectId,
+            environmentId,
+            JSON.stringify(grantList),
+            reason,
+            auth.principalId,
+            expiresAt,
+          ],
+        );
+        const row = inserted.rows[0]!;
+        await audit(client, auth, "operator_grant.create", "operator_grant", id, {
+          operatorTenantId,
+          projectId,
+          environmentId,
+          grants: grantList,
+          ...(expiresAt ? { expiresAt: expiresAt.toISOString() } : {}),
+        });
+        return { status: 201, resourceId: id, body: { grant: serializeOperatorGrant(row) } };
+      },
+    });
+    reply.code(result.status);
+    reply.header("etag", etagForRevision(1));
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.post("/v1/operator-grants/:id/revoke", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const expected = parseExpectedRevision(request, body);
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: `POST /v1/operator-grants/${id}/revoke`,
+      payload: { expected: expected ?? null },
+      run: async (client) => {
+        const current = await client.query<OperatorGrantAccessRow>(
+          `select * from operator_grants where id = $1 for update`,
+          [id],
+        );
+        const row = current.rows[0];
+        if (!row || row.workspace_tenant_id !== auth.tenantId) {
+          throw new ApiHttpError(404, "NOT_FOUND", "operator grant not found", { retryable: false });
+        }
+        requireWorkspaceAdmin(auth, row.workspace_tenant_id);
+        if (expected === undefined) {
+          throw new ApiHttpError(400, "REVISION_REQUIRED", "If-Match or revision is required", {
+            fieldPath: "revision",
+            retryable: false,
+          });
+        }
+        if (Number(row.revision) !== expected) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "operator grant was updated concurrently", {
+            retryable: false,
+            details: { currentRevision: Number(row.revision) },
+          });
+        }
+        if (row.revoked_at) {
+          return { status: 200, resourceId: id, body: { grant: serializeOperatorGrant(row) } };
+        }
+        const updated = await client.query<OperatorGrantAccessRow>(
+          `update operator_grants
+           set revoked_at = now(), revoked_by_principal_id = $2, revision = revision + 1, updated_at = now()
+           where id = $1 and revision = $3
+           returning *`,
+          [id, auth.principalId, expected],
+        );
+        const next = updated.rows[0]!;
+        await audit(client, auth, "operator_grant.revoke", "operator_grant", id, {
+          operatorTenantId: next.operator_tenant_id,
+          revision: Number(next.revision),
+        });
+        return { status: 200, resourceId: id, body: { grant: serializeOperatorGrant(next) } };
+      },
+    });
+    reply.code(result.status);
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.get("/v1/template-references", async (request) => {
+    const auth = request.auth!;
+    const query = request.query as Record<string, unknown>;
+    const { limit, cursor } = parsePagination(query);
+    const binding = scopedCursorBinding(auth, null, { scope: "template-references" });
+    const position = cursor ? cursorCodec.decode(cursor, binding) : undefined;
+    const rows = await deps.db.query<Record<string, unknown>>(
+      `select * from template_references
+       where (source_tenant_id = $1 or (target_tenant_id = $1 and revoked_at is null))
+         and (
+           $2::timestamptz is null
+           or created_at < $2::timestamptz
+           or (created_at = $2::timestamptz and id < $3)
+         )
+       order by created_at desc, id desc
+       limit $4`,
+      [auth.tenantId, position?.sort ?? null, position?.id ?? null, limit + 1],
+    );
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page.at(-1);
+    return {
+      templateReferences: page.map(serializeTemplateReference),
+      ...(hasMore && last
+        ? {
+            nextCursor: cursorCodec.encode(binding, {
+              sort: new Date(last.created_at as string | Date).toISOString(),
+              id: String(last.id),
+            }),
+          }
+        : {}),
+    };
+  });
+
+  app.post("/v1/template-references", async (request, reply) => {
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const body = (request.body ?? {}) as {
+      sourceAgentId?: unknown;
+      targetTenantId?: unknown;
+      targetProjectId?: unknown;
+    };
+    const sourceAgentId = typeof body.sourceAgentId === "string" ? body.sourceAgentId.trim() : "";
+    const targetTenantId = typeof body.targetTenantId === "string" ? body.targetTenantId.trim() : "";
+    const targetProjectId =
+      typeof body.targetProjectId === "string" && body.targetProjectId.trim()
+        ? body.targetProjectId.trim()
+        : null;
+    if (!sourceAgentId || !targetTenantId) {
+      throw new ApiHttpError(400, "INVALID_TEMPLATE_REFERENCE", "sourceAgentId and targetTenantId are required", {
+        fieldPath: !sourceAgentId ? "sourceAgentId" : "targetTenantId",
+        retryable: false,
+      });
+    }
+    if (targetTenantId === auth.tenantId) {
+      throw new ApiHttpError(400, "INVALID_TEMPLATE_REFERENCE", "targetTenantId must be another organization", {
+        fieldPath: "targetTenantId",
+        retryable: false,
+      });
+    }
+    const sourceAgent = await deps.db.one<{ id: string; tenant_id: string }>(
+      `select id, tenant_id from agents where id = $1`,
+      [sourceAgentId],
+    );
+    if (!sourceAgent || sourceAgent.tenant_id !== auth.tenantId) {
+      throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
+    }
+    const targetTenant = await deps.db.one(`select id from tenants where id = $1`, [targetTenantId]);
+    if (!targetTenant) {
+      throw new ApiHttpError(400, "INVALID_TEMPLATE_REFERENCE", "targetTenantId does not exist", {
+        fieldPath: "targetTenantId",
+        retryable: false,
+      });
+    }
+    if (targetProjectId) {
+      const project = await deps.db.one<{ id: string; tenant_id: string }>(
+        `select id, tenant_id from projects where id = $1`,
+        [targetProjectId],
+      );
+      if (!project || project.tenant_id !== targetTenantId) {
+        throw new ApiHttpError(400, "INVALID_TEMPLATE_REFERENCE", "targetProjectId does not belong to the target tenant", {
+          fieldPath: "targetProjectId",
+          retryable: false,
+        });
+      }
+    }
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: "POST /v1/template-references",
+      payload: { sourceAgentId, targetTenantId, targetProjectId },
+      run: async (client) => {
+        const duplicate = await client.query(
+          `select id from template_references
+           where source_tenant_id = $1 and source_agent_id = $2 and target_tenant_id = $3
+             and coalesce(target_project_id, '') = coalesce($4, '') and revoked_at is null`,
+          [auth.tenantId, sourceAgentId, targetTenantId, targetProjectId],
+        );
+        if (duplicate.rows.length > 0) {
+          throw new ApiHttpError(409, "TEMPLATE_REFERENCE_EXISTS", "An active template reference already exists", {
+            retryable: false,
+          });
+        }
+        const id = randomUUID();
+        const inserted = await client.query<Record<string, unknown>>(
+          `insert into template_references(
+             id, source_tenant_id, source_agent_id, target_tenant_id, target_project_id, created_by_principal_id
+           ) values ($1, $2, $3, $4, $5, $6)
+           returning *`,
+          [id, auth.tenantId, sourceAgentId, targetTenantId, targetProjectId, auth.principalId],
+        );
+        await audit(client, auth, "template_reference.create", "template_reference", id, {
+          sourceAgentId,
+          targetTenantId,
+          targetProjectId,
+        });
+        return {
+          status: 201,
+          resourceId: id,
+          body: { templateReference: serializeTemplateReference(inserted.rows[0]!) },
+        };
+      },
+    });
+    reply.code(result.status);
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.get("/v1/template-references/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const row = await deps.db.one<Record<string, unknown>>(
+      `select * from template_references where id = $1`,
+      [id],
+    );
+    if (!row) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "template reference not found" } };
+    }
+    const isSource = row.source_tenant_id === auth.tenantId;
+    const isActiveTarget = row.target_tenant_id === auth.tenantId && !row.revoked_at;
+    if (!isSource && !isActiveTarget) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "template reference not found" } };
+    }
+    const agent = await deps.db.one<{ id: string; name: string }>(
+      `select id, name from agents where id = $1`,
+      [row.source_agent_id],
+    );
+    const version = await deps.db.one<{ version: number; config: unknown }>(
+      `select av.version, av.config from agent_versions av
+       join agents a on a.id = av.agent_id
+       where a.id = $1 and a.tenant_id = $2 and av.published = true
+       order by av.version desc limit 1`,
+      [row.source_agent_id, row.source_tenant_id],
+    );
+    return {
+      templateReference: serializeTemplateReference(row),
+      ...(agent && version
+        ? {
+            template: {
+              agentId: agent.id,
+              name: agent.name,
+              version: version.version,
+              readOnly: true,
+              definition: sanitizeTemplateDefinition(version.config),
+            },
+          }
+        : {}),
+    };
+  });
+
+  app.post("/v1/template-references/:id/revoke", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const expected = parseExpectedRevision(request, body);
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: `POST /v1/template-references/${id}/revoke`,
+      payload: { expected: expected ?? null },
+      run: async (client) => {
+        const current = await client.query<Record<string, unknown>>(
+          `select * from template_references where id = $1 for update`,
+          [id],
+        );
+        const row = current.rows[0];
+        if (!row || row.source_tenant_id !== auth.tenantId) {
+          throw new ApiHttpError(404, "NOT_FOUND", "template reference not found", { retryable: false });
+        }
+        requireWorkspaceAdmin(auth, String(row.source_tenant_id));
+        if (expected === undefined) {
+          throw new ApiHttpError(400, "REVISION_REQUIRED", "If-Match or revision is required", {
+            fieldPath: "revision",
+            retryable: false,
+          });
+        }
+        if (Number(row.revision) !== expected) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "template reference was updated concurrently", {
+            retryable: false,
+            details: { currentRevision: Number(row.revision) },
+          });
+        }
+        if (!row.revoked_at) {
+          const updated = await client.query<Record<string, unknown>>(
+            `update template_references
+             set revoked_at = now(), revoked_by_principal_id = $2, revision = revision + 1
+             where id = $1 and revision = $3
+             returning *`,
+            [id, auth.principalId, expected],
+          );
+          const next = updated.rows[0]!;
+          await audit(client, auth, "template_reference.revoke", "template_reference", id, {
+            targetTenantId: row.target_tenant_id,
+            revision: Number(next.revision),
+          });
+          return { status: 200, resourceId: id, body: { templateReference: serializeTemplateReference(next) } };
+        }
+        return { status: 200, resourceId: id, body: { templateReference: serializeTemplateReference(row) } };
+      },
+    });
+    reply.code(result.status);
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
   });
 
   app.post("/v1/agents", async (request, reply) => {
     const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
     try {
-      await checkQuota(deps.db, auth.tenantId, "agents");
+      await checkQuota(deps.db, scope.tenantId, "agents");
     } catch (error) {
       if (error instanceof QuotaExceededError) return quotaRejected(reply, error);
       throw error;
@@ -1263,28 +2524,65 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     try {
       await deps.db.tx(async (client) => {
         await client.query(
-          `insert into agents(id, tenant_id, name) values ($1, $2, $3)`,
-          [agentId, auth.tenantId, body.name],
+          `insert into agents(id, tenant_id, name, project_id, environment_id)
+           values ($1, $2, $3, $4, $5)`,
+          [agentId, scope.tenantId, body.name, scope.projectId, scope.environmentId],
+        );
+        await client.query(
+          `insert into ownership_links(
+             resource_type, resource_id, owning_tenant_id, project_id, environment_id,
+             created_by_tenant_id, created_by_principal_id
+           ) values ('agent', $1, $2, $3, $4, $5, $6)`,
+          [agentId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
         );
         await client.query(
           `insert into agent_versions(id, agent_id, version, config, config_hash)
            values ($1, $2, 1, $3::jsonb, $4)`,
           [versionId, agentId, JSON.stringify(config), hashConfig(config)],
         );
-        await bindToolsWithClient(client, auth.tenantId, versionId, config);
-        await bindInlineToolsWithClient(client, auth.tenantId, versionId, config);
+        await bindToolsWithClient(client, scope.tenantId, versionId, config);
+        await bindInlineToolsWithClient(client, scope.tenantId, versionId, config);
+        await auditScoped(client, auth, scope, "agent.create", "agent", agentId, {
+          versionId,
+          projectId: scope.projectId,
+          environmentId: scope.environmentId,
+        });
       });
     } catch (error) {
+      if (error instanceof ApiHttpError) throw error;
       return { error: { code: "INVALID_TOOL_REFERENCE", message: error instanceof Error ? error.message : String(error) } };
     }
-    await audit(deps.db, auth, "agent.create", "agent", agentId, { versionId });
-    return { id: agentId, versionId, version: 1, tenantId: auth.tenantId };
+    return {
+      id: agentId,
+      versionId,
+      version: 1,
+      tenantId: scope.tenantId,
+      projectId: scope.projectId,
+      environmentId: scope.environmentId,
+    };
   });
 
   app.get("/v1/agents", async (request) => {
     const auth = request.auth!;
-    const rows = await deps.db.query(
-      `select a.id, a.name, a.created_at,
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const paginated = query.limit !== undefined || query.cursor !== undefined;
+    const page = paginated ? parsePagination(query, { defaultLimit: 100, maxLimit: 200 }) : undefined;
+    const binding = scopedCursorBinding(
+      auth,
+      scope.environmentId,
+      { projectId: scope.projectId, workspaceTenantId: scope.tenantId },
+      scope.grantIds,
+    );
+    const position = page?.cursor ? cursorCodec.decode(page.cursor, binding) : undefined;
+    const scopeSql = scopeFilterSql(scope, "a", {
+      tenant: 1,
+      project: 2,
+      environment: 3,
+      legacyDefault: 4,
+    });
+    const rows = await deps.db.query<Record<string, unknown>>(
+      `select a.id, a.name, a.created_at, a.project_id, a.environment_id,
         v.version as latest_version, v.id as latest_version_id,
         v.config->'model'->>'model' as model,
         v.config->'role'->>'description' as description,
@@ -1296,22 +2594,55 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
        ) v on true
        left join lateral (
          select dep.id from deployments dep
-         where dep.agent_id = a.id order by dep.created_at desc limit 1
+         where dep.agent_id = a.id and dep.tenant_id = a.tenant_id
+           and dep.project_id = a.project_id and dep.environment_id = a.environment_id
+         order by dep.created_at desc limit 1
        ) d on true
-       where a.tenant_id = $1 order by a.created_at desc`,
-      [auth.tenantId],
+       where ${scopeSql}
+         and (
+           $5::timestamptz is null
+           or a.created_at < $5::timestamptz
+           or (a.created_at = $5::timestamptz and a.id < $6)
+         )
+       order by a.created_at desc, a.id desc
+       limit $7`,
+      [
+        scope.tenantId,
+        scope.projectId,
+        scope.environmentId,
+        legacyDefaultAllowed(scope),
+        position?.sort ?? null,
+        position?.id ?? null,
+        page ? page.limit + 1 : null,
+      ],
     );
-    return { agents: rows };
+    if (!page) return { agents: rows };
+    const hasMore = rows.length > page.limit;
+    const items = hasMore ? rows.slice(0, page.limit) : rows;
+    const last = items.at(-1);
+    return {
+      agents: items,
+      ...(hasMore && last
+        ? {
+            nextCursor: cursorCodec.encode(binding, {
+              sort: new Date(last.created_at as string | Date).toISOString(),
+              id: String(last.id),
+            }),
+          }
+        : {}),
+    };
   });
 
   app.get("/v1/agents/:id", async (request, reply) => {
     const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
     const { id } = request.params as { id: string };
-    const agent = await deps.db.one(
-      `select id, name, created_at, updated_at from agents where id = $1 and tenant_id = $2`,
-      [id, auth.tenantId],
+    const agent = await deps.db.one<Record<string, unknown>>(
+      `select id, name, created_at, updated_at, tenant_id, project_id, environment_id
+       from agents where id = $1 and tenant_id = $2`,
+      [id, scope.tenantId],
     );
-    if (!agent) {
+    if (!agent || !resourceInScope(agent as { tenant_id: string; project_id?: string | null; environment_id?: string | null }, scope)) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "agent not found" } };
     }
@@ -1321,15 +2652,33 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       [id],
     );
     const deployments = await deps.db.query(
-      `select id, name, version_id, created_at from deployments
-       where tenant_id = $1 and agent_id = $2 order by created_at desc`,
-      [auth.tenantId, id],
+      `select id, name, version_id, created_at from deployments d
+       where d.agent_id = $1 and ${scopeFilterSql(scope, "d", {
+         tenant: 2,
+         project: 3,
+         environment: 4,
+         legacyDefault: 5,
+       })}
+       order by d.created_at desc`,
+      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
     );
-    return { agent, versions, deployments };
+    return {
+      agent: {
+        id: agent.id,
+        name: agent.name,
+        created_at: agent.created_at,
+        updated_at: agent.updated_at,
+        project_id: agent.project_id,
+        environment_id: agent.environment_id,
+      },
+      versions,
+      deployments,
+    };
   });
 
   app.patch("/v1/agents/:id", async (request, reply) => {
     const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
     const { id } = request.params as { id: string };
     const body = request.body as { name?: string; expectedUpdatedAt?: string };
     if (!body?.name?.trim()) {
@@ -1340,18 +2689,27 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     try {
       updated = await deps.db.tx(async (client) => {
         await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [id]);
-        const current = await client.query(
-          `select id, updated_at from agents where id = $1 and tenant_id = $2 for update`,
-          [id, auth.tenantId],
+        const current = await client.query<{
+          id: string;
+          updated_at: Date;
+          tenant_id: string;
+          project_id: string | null;
+          environment_id: string | null;
+        }>(
+          `select id, updated_at, tenant_id, project_id, environment_id
+           from agents where id = $1 and tenant_id = $2 for update`,
+          [id, scope.tenantId],
         );
         if (current.rows.length === 0) return undefined;
-        if (body.expectedUpdatedAt && new Date(current.rows[0].updated_at).toISOString() !== new Date(body.expectedUpdatedAt).toISOString()) {
+        const row = current.rows[0]!;
+        if (!resourceInScope(row, scope)) return undefined;
+        if (body.expectedUpdatedAt && new Date(row.updated_at).toISOString() !== new Date(body.expectedUpdatedAt).toISOString()) {
           throw new Error("agent was updated concurrently");
         }
         const result = await client.query(
           `update agents set name = $3, updated_at = now() where id = $1 and tenant_id = $2
            returning id, name, updated_at`,
-          [id, auth.tenantId, body.name!.trim()],
+          [id, scope.tenantId, body.name!.trim()],
         );
         return result.rows[0];
       });
@@ -1368,6 +2726,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/agents/:id/versions", async (request, reply) => {
     const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
     const { id } = request.params as { id: string };
     const body = request.body as { config: AgentVersionConfig };
     const parsed = agentConfigSchema.safeParse(body?.config);
@@ -1375,11 +2734,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(400);
       return { error: { code: "INVALID_VERSION", message: parsed.error.issues.map((issue) => issue.message).join("; ") } };
     }
-    const agent = await deps.db.one<{ id: string }>(
-      `select id from agents where id = $1 and tenant_id = $2`,
-      [id, auth.tenantId],
+    const agent = await deps.db.one<{ id: string; tenant_id: string; project_id: string | null; environment_id: string | null }>(
+      `select id, tenant_id, project_id, environment_id from agents where id = $1 and tenant_id = $2`,
+      [id, scope.tenantId],
     );
-    if (!agent) {
+    if (!agent || !resourceInScope(agent, scope)) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "agent not found" } };
     }
@@ -1404,8 +2763,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           [versionId, id, version, JSON.stringify(config), hashConfig(config)],
         );
         const { bindInlineToolsWithClient, bindToolsWithClient } = await import("../../../packages/core/src/app-bind.js");
-        await bindToolsWithClient(client, auth.tenantId, versionId, config);
-        await bindInlineToolsWithClient(client, auth.tenantId, versionId, config);
+        await bindToolsWithClient(client, scope.tenantId, versionId, config);
+        await bindInlineToolsWithClient(client, scope.tenantId, versionId, config);
+        await auditScoped(client, auth, scope, "agent.version.create", "agent", id, { versionId, version });
       });
     } catch (error) {
       reply.code(409);
@@ -1416,34 +2776,63 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/agents/:id/deploy", async (request, reply) => {
     const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as { versionId?: string; name?: string };
+    const agent = await deps.db.one<{ id: string; tenant_id: string; project_id: string | null; environment_id: string | null }>(
+      `select id, tenant_id, project_id, environment_id from agents where id = $1 and tenant_id = $2`,
+      [id, scope.tenantId],
+    );
+    if (!agent || !resourceInScope(agent, scope)) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "agent version not found" } };
+    }
     const version = body.versionId
       ? await deps.db.one<{ id: string; agent_id: string }>(
-          `select av.id, av.agent_id from agent_versions av join agents a on a.id = av.agent_id
-           where av.id = $1 and a.tenant_id = $2`,
-          [body.versionId, auth.tenantId],
+          `select av.id, av.agent_id from agent_versions av
+           where av.id = $1 and av.agent_id = $2`,
+          [body.versionId, agent.id],
         )
       : await deps.db.one<{ id: string; agent_id: string }>(
-          `select av.id, av.agent_id from agent_versions av join agents a on a.id = av.agent_id
-           where av.agent_id = $1 and a.tenant_id = $2 order by av.version desc limit 1`,
-          [id, auth.tenantId],
+          `select av.id, av.agent_id from agent_versions av
+           where av.agent_id = $1 order by av.version desc limit 1`,
+          [agent.id],
         );
     if (!version) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "agent version not found" } };
     }
     const deploymentId = randomUUID();
-    await deps.db.query(
-      `insert into deployments(id, tenant_id, agent_id, version_id, name)
-       values ($1, $2, $3, $4, $5)`,
-      [deploymentId, auth.tenantId, version.agent_id, version.id, body.name ?? "default"],
-    );
-    return { id: deploymentId, agentId: version.agent_id, versionId: version.id };
+    await deps.db.tx(async (client) => {
+      await client.query(
+        `insert into deployments(id, tenant_id, agent_id, version_id, name, project_id, environment_id)
+         values ($1, $2, $3, $4, $5, $6, $7)`,
+        [deploymentId, scope.tenantId, version.agent_id, version.id, body.name ?? "default", scope.projectId, scope.environmentId],
+      );
+      await client.query(
+        `insert into ownership_links(
+           resource_type, resource_id, owning_tenant_id, project_id, environment_id,
+           created_by_tenant_id, created_by_principal_id
+         ) values ('deployment', $1, $2, $3, $4, $5, $6)`,
+        [deploymentId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
+      );
+      await auditScoped(client, auth, scope, "agent.deploy", "deployment", deploymentId, {
+        agentId: version.agent_id,
+        versionId: version.id,
+      });
+    });
+    return {
+      id: deploymentId,
+      agentId: version.agent_id,
+      versionId: version.id,
+      projectId: scope.projectId,
+      environmentId: scope.environmentId,
+    };
   });
 
   app.post("/v1/tools", async (request) => {
     const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "tools:write", requestedScope(request));
     const body = request.body as ToolBody;
     if (!body?.name || !body.inputSchema) {
       return { error: { code: "INVALID_TOOL", message: "name and inputSchema are required" } };
@@ -1453,29 +2842,43 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const config = body.config ?? {};
     await deps.db.tx(async (client) => {
       await client.query(
-        `insert into tools(id, tenant_id, name, kind, schema, config)
-         values ($1, $2, $3, $4, $5::jsonb, $6::jsonb)`,
-        [id, auth.tenantId, body.name, body.kind, JSON.stringify(body.inputSchema), JSON.stringify(config)],
+        `insert into tools(id, tenant_id, name, kind, schema, config, project_id, environment_id)
+         values ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8)`,
+        [id, scope.tenantId, body.name, body.kind, JSON.stringify(body.inputSchema), JSON.stringify(config), scope.projectId, scope.environmentId],
+      );
+      await client.query(
+        `insert into ownership_links(
+           resource_type, resource_id, owning_tenant_id, project_id, environment_id,
+           created_by_tenant_id, created_by_principal_id
+         ) values ('tool', $1, $2, $3, $4, $5, $6)`,
+        [id, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
       );
       await client.query(
         `insert into tool_versions(id, tool_id, version, schema, config, config_hash)
          values ($1, $2, 1, $3::jsonb, $4::jsonb, $5)`,
         [versionId, id, JSON.stringify(body.inputSchema), JSON.stringify(config), hashConfig({ schema: body.inputSchema, config })],
       );
+      await auditScoped(client, auth, scope, "tool.create", "tool", id, { versionId });
     });
-    await audit(deps.db, auth, "tool.create", "tool", id, { versionId });
-    return { id, versionId, name: body.name, kind: body.kind, version: 1 };
+    return { id, versionId, name: body.name, kind: body.kind, version: 1, projectId: scope.projectId, environmentId: scope.environmentId };
   });
 
   app.post("/v1/tools/:id/versions", async (request, reply) => {
     const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "tools:write", requestedScope(request));
     const { id } = request.params as { id: string };
     const body = request.body as { schema?: ToolConfig["inputSchema"]; config?: Record<string, unknown> };
-    const tool = await deps.db.one<{ id: string; kind: ToolConfig["kind"] }>(
-      `select id, kind from tools where id = $1 and tenant_id = $2`,
-      [id, auth.tenantId],
+    const tool = await deps.db.one<{
+      id: string;
+      kind: ToolConfig["kind"];
+      tenant_id: string;
+      project_id: string | null;
+      environment_id: string | null;
+    }>(
+      `select id, kind, tenant_id, project_id, environment_id from tools where id = $1 and tenant_id = $2`,
+      [id, scope.tenantId],
     );
-    if (!tool) {
+    if (!tool || !resourceInScope(tool, scope)) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "tool not found" } };
     }
@@ -1499,11 +2902,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/tools", async (request) => {
     const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "tools:read", requestedScope(request));
     const tools = await deps.db.query<{ config: unknown }>(
       `select t.id, t.name, t.kind, t.schema, t.config,
          (select max(version) from tool_versions tv where tv.tool_id = t.id) as latest_version
-       from tools t where t.tenant_id = $1 order by t.name`,
-      [auth.tenantId],
+       from tools t
+       where ${scopeFilterSql(scope, "t", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}
+       order by t.name`,
+      [scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
     );
     return {
       tools: tools.map((tool) => ({
@@ -1515,9 +2921,17 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/tools/:id", async (request, reply) => {
     const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "tools:read", requestedScope(request));
     const { id } = request.params as { id: string };
-    const tool = await deps.db.one(`select id, name, kind, schema, config from tools where id = $1 and tenant_id = $2`, [id, auth.tenantId]);
-    if (!tool) {
+    const tool = await deps.db.one<Record<string, unknown>>(
+      `select id, name, kind, schema, config, tenant_id, project_id, environment_id
+       from tools where id = $1 and tenant_id = $2`,
+      [id, scope.tenantId],
+    );
+    if (
+      !tool ||
+      !resourceInScope(tool as { tenant_id: string; project_id?: string | null; environment_id?: string | null }, scope)
+    ) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "tool not found" } };
     }
@@ -1528,8 +2942,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     );
     return {
       tool: {
-        ...(tool as object),
-        config: JSON.parse(redactSecrets(JSON.stringify((tool as { config: unknown }).config))),
+        id: tool.id,
+        name: tool.name,
+        kind: tool.kind,
+        schema: tool.schema,
+        config: JSON.parse(redactSecrets(JSON.stringify(tool.config))),
       },
       versions: versions.map((version) => ({
         ...version,
@@ -2015,6 +3432,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/sessions", async (request, reply) => {
     const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
     const body = request.body as {
       deploymentId?: string;
       agentId?: string;
@@ -2036,37 +3454,55 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { error: { code: "INVALID_TITLE", message: "title must be a string" } };
     }
     try {
-      await checkQuota(deps.db, auth.tenantId, "sessions");
+      await checkQuota(deps.db, scope.tenantId, "sessions");
     } catch (error) {
       if (error instanceof QuotaExceededError) return quotaRejected(reply, error);
       throw error;
     }
+    const scopeSql = (alias: string, base: number) =>
+      scopeFilterSql(scope, alias, {
+        tenant: base,
+        project: base + 1,
+        environment: base + 2,
+        legacyDefault: base + 3,
+      });
+    const deploymentScopeParams = [scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)];
     let deployment = body.deploymentId
       ? await deps.db.one<{ id: string; agent_id: string }>(
-          `select id, agent_id from deployments where id = $1 and tenant_id = $2`,
-          [body.deploymentId, auth.tenantId],
+          `select d.id, d.agent_id from deployments d
+           where d.id = $1 and ${scopeSql("d", 2)}`,
+          [body.deploymentId, ...deploymentScopeParams],
         )
       : await deps.db.one<{ id: string; agent_id: string }>(
-          `select id, agent_id from deployments
-           where tenant_id = $1 and agent_id = $2
-           order by created_at desc limit 1`,
-          [auth.tenantId, body.agentId],
+          `select d.id, d.agent_id from deployments d
+           where d.agent_id = $1 and ${scopeSql("d", 2)}
+           order by d.created_at desc limit 1`,
+          [body.agentId, ...deploymentScopeParams],
         );
     if (!deployment && body.agentId) {
       const version = await deps.db.one<{ id: string; agent_id: string }>(
         `select av.id, av.agent_id from agent_versions av
          join agents a on a.id = av.agent_id
-         where a.tenant_id = $1 and av.agent_id = $2
+         where av.agent_id = $1 and ${scopeSql("a", 2)}
          order by av.version desc limit 1`,
-        [auth.tenantId, body.agentId],
+        [body.agentId, ...deploymentScopeParams],
       );
       if (version) {
         const deploymentId = randomUUID();
-        await deps.db.query(
-          `insert into deployments(id, tenant_id, agent_id, version_id, name)
-           values ($1, $2, $3, $4, 'default')`,
-          [deploymentId, auth.tenantId, version.agent_id, version.id],
-        );
+        await deps.db.tx(async (client) => {
+          await client.query(
+            `insert into deployments(id, tenant_id, agent_id, version_id, name, project_id, environment_id)
+             values ($1, $2, $3, $4, 'default', $5, $6)`,
+            [deploymentId, scope.tenantId, version.agent_id, version.id, scope.projectId, scope.environmentId],
+          );
+          await client.query(
+            `insert into ownership_links(
+               resource_type, resource_id, owning_tenant_id, project_id, environment_id,
+               created_by_tenant_id, created_by_principal_id
+             ) values ('deployment', $1, $2, $3, $4, $5, $6)`,
+            [deploymentId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
+          );
+        });
         deployment = { id: deploymentId, agent_id: version.agent_id };
       }
     }
@@ -2076,14 +3512,24 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     const sessionId = randomUUID();
     const model = normalizeModel(body.model);
-    const session = await new PgSessionTranscriptStore(deps.db, auth.tenantId).createRootSession({
+    const session = await new PgSessionTranscriptStore(deps.db, scope.tenantId).createRootSession({
       sessionId,
       deploymentId: deployment.id,
       activeAgentId: deployment.agent_id,
       model: model ?? null,
       title: body.title ?? null,
+      projectId: scope.projectId,
+      environmentId: scope.environmentId,
     });
-    await audit(deps.db, auth, "session.create", "session", sessionId, {
+    await deps.db.query(
+      `insert into ownership_links(
+         resource_type, resource_id, owning_tenant_id, project_id, environment_id,
+         created_by_tenant_id, created_by_principal_id
+       ) values ('session', $1, $2, $3, $4, $5, $6)
+       on conflict (resource_type, resource_id) do nothing`,
+      [sessionId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
+    );
+    await auditScoped(deps.db, auth, scope, "session.create", "session", sessionId, {
       deploymentId: deployment.id,
       agentId: deployment.agent_id,
     });
@@ -2096,11 +3542,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       deploymentId: deployment.id,
       model: model ?? null,
       title: body.title ?? null,
+      projectId: scope.projectId,
+      environmentId: scope.environmentId,
     };
   });
 
   app.get("/v1/sessions", async (request) => {
     const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
     const query = request.query as {
       limit?: string;
       agentId?: string;
@@ -2112,7 +3561,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       `select s.session_id as id, s.session_id, s.kind, s.visibility,
               s.parent_session_id, s.root_session_id, s.deployment_id,
               s.active_agent_id, s.parent_agent_id, s.model, s.title,
-              s.head_sequence, s.created_at, s.updated_at,
+              s.head_sequence, s.created_at, s.updated_at, s.project_id, s.environment_id,
               a.name as agent_name,
               last.payload->>'content' as last_message,
               last.created_at as last_message_at,
@@ -2134,21 +3583,30 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
          where session_id = s.session_id and ui_visible = true and role = 'user'
          order by sequence asc limit 1
        ) first on true
-       where s.tenant_id = $1
-         and ($2::text is null or s.active_agent_id = $2)
+       where ${scopeFilterSql(scope, "s", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}
+         and ($5::text is null or s.active_agent_id = $5)
          and (
-           ($3::boolean and s.visibility in ('user', 'internal'))
-           or (not $3::boolean and s.visibility = 'user' and s.kind in ('root', 'fork'))
+           ($6::boolean and s.visibility in ('user', 'internal'))
+           or (not $6::boolean and s.visibility = 'user' and s.kind in ('root', 'fork'))
          )
        order by coalesce(last.created_at, s.updated_at) desc
-       limit $4`,
-      [auth.tenantId, query.agentId ?? null, includeChildren, limit],
+       limit $7`,
+      [
+        scope.tenantId,
+        scope.projectId,
+        scope.environmentId,
+        legacyDefaultAllowed(scope),
+        query.agentId ?? null,
+        includeChildren,
+        limit,
+      ],
     );
     return { sessions };
   });
 
   app.get("/v1/sessions/:id", async (request, reply) => {
     const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
     const { id } = request.params as { id: string };
     annotateRequest(request, "sessionId", id);
     const row = await deps.db.one<
@@ -2161,19 +3619,20 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       `select s.*, s.session_id as id, a.name as agent_name
        from sessions s
        left join agents a on a.id = s.active_agent_id
-       where s.session_id = $1 and s.tenant_id = $2`,
-      [id, auth.tenantId],
+       where s.session_id = $1
+         and ${scopeFilterSql(scope, "s", { tenant: 2, project: 3, environment: 4, legacyDefault: 5 })}`,
+      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
     );
     if (!row) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "session not found" } };
     }
     if (row.kind !== "root" && row.kind !== "fork") {
-      const messages = await new PgAgentSessionStore(deps.db, auth.tenantId).listMessages(id);
+      const messages = await new PgAgentSessionStore(deps.db, scope.tenantId).listMessages(id);
       return { session: row.descriptor, sessionId: id, messages };
     }
     const query = request.query as { limit?: string; before?: string };
-    const store = new PgSessionTranscriptStore(deps.db, auth.tenantId);
+    const store = new PgSessionTranscriptStore(deps.db, scope.tenantId);
     const messages = await store.listUiMessages(id, {
       limit: Number(query.limit ?? 100),
       ...(query.before ? { before: Number(query.before) } : {}),
@@ -2182,13 +3641,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       `select id, status, error, pending_approvals, created_at, updated_at
        from runs where session_id = $1 and tenant_id = $2
        order by created_at desc limit 1`,
-      [id, auth.tenantId],
+      [id, scope.tenantId],
     );
     return { session: row, messages, latestRun: latestRun ?? null };
   });
 
   app.patch("/v1/sessions/:id", async (request, reply) => {
     const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
     const { id } = request.params as { id: string };
     const body = request.body as { model?: string | null; title?: string | null };
     if (body.model === undefined && body.title === undefined) {
@@ -2204,8 +3664,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { error: { code: "INVALID_TITLE", message: "title must be a string" } };
     }
     const row = await deps.db.one<{ kind: string }>(
-      `select kind from sessions where session_id = $1 and tenant_id = $2`,
-      [id, auth.tenantId],
+      `select kind from sessions s
+       where s.session_id = $1 and ${scopeFilterSql(scope, "s", {
+         tenant: 2,
+         project: 3,
+         environment: 4,
+         legacyDefault: 5,
+       })}`,
+      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
     );
     if (!row) {
       reply.code(404);
@@ -2228,7 +3694,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         body.model !== undefined,
         body.title ?? null,
         body.title !== undefined,
-        auth.tenantId,
+        scope.tenantId,
       ],
     );
     return { session };
@@ -2236,10 +3702,17 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/sessions/:id/activity", async (request, reply) => {
     const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
     const { id } = request.params as { id: string };
     const row = await deps.db.one(
-      `select session_id from sessions where session_id = $1 and tenant_id = $2`,
-      [id, auth.tenantId],
+      `select s.session_id from sessions s
+       where s.session_id = $1 and ${scopeFilterSql(scope, "s", {
+         tenant: 2,
+         project: 3,
+         environment: 4,
+         legacyDefault: 5,
+       })}`,
+      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
     );
     if (!row) {
       reply.code(404);
@@ -2247,7 +3720,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     const query = request.query as { after?: string; limit?: string; includeInternal?: string };
     return {
-      events: await activity.list(auth.tenantId, {
+      events: await activity.list(scope.tenantId, {
         sessionId: id,
         ...(query.after ? { after: query.after } : {}),
         ...(query.limit ? { limit: Number(query.limit) } : {}),
@@ -2258,6 +3731,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/sessions/:id/messages", async (request, reply) => {
     const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    const effectiveAuth = scope.tenantId === auth.tenantId ? auth : { ...auth, tenantId: scope.tenantId };
     const { id } = request.params as { id: string };
     annotateRequest(request, "sessionId", id);
     const body = request.body as { content?: string; idempotencyKey?: string; model?: string };
@@ -2276,16 +3751,22 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       deployment_id: string;
       model: string | null;
     }>(
-      `select session_id, kind, active_agent_id, deployment_id, model
-       from sessions where session_id = $1 and tenant_id = $2`,
-      [id, auth.tenantId],
+      `select s.session_id, s.kind, s.active_agent_id, s.deployment_id, s.model
+       from sessions s
+       where s.session_id = $1 and ${scopeFilterSql(scope, "s", {
+         tenant: 2,
+         project: 3,
+         environment: 4,
+         legacyDefault: 5,
+       })}`,
+      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
     );
     if (!session) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "session not found" } };
     }
     if (session.kind !== "root" && session.kind !== "fork") {
-      const loaded = await sessionHandle({ db: deps.db, config: deps.config, modelFactory: deps.modelFactory, knowledge, webSearch }, auth, id);
+      const loaded = await sessionHandle({ db: deps.db, config: deps.config, modelFactory: deps.modelFactory, knowledge, webSearch }, effectiveAuth, id);
       if (!loaded) {
         reply.code(404);
         return { error: { code: "NOT_FOUND", message: "session not found" } };
@@ -2296,27 +3777,33 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { sessionId: id, status: loaded.handle.descriptor.status };
     }
     const runModel = normalizeModel(body.model) ?? session.model ?? undefined;
-    const transcriptStore = new PgSessionTranscriptStore(deps.db, auth.tenantId);
+    const transcriptStore = new PgSessionTranscriptStore(deps.db, scope.tenantId);
     const idempotencyScope = `session:${id}`;
 
     if (body.idempotencyKey) {
       const existing = await deps.db.one<{ run_id: string }>(
         `select run_id from run_idempotency where tenant_id = $1 and scope = $2 and key = $3`,
-        [auth.tenantId, idempotencyScope, body.idempotencyKey],
+        [scope.tenantId, idempotencyScope, body.idempotencyKey],
       );
       if (existing) return { runId: existing.run_id, idempotent: true };
     }
     try {
-      await checkQuota(deps.db, auth.tenantId, "runs");
+      await checkQuota(deps.db, scope.tenantId, "runs");
     } catch (error) {
       if (error instanceof QuotaExceededError) return quotaRejected(reply, error);
       throw error;
     }
 
     const deployment = await deps.db.one<{ id: string; version_id: string }>(
-      `select id, version_id from deployments
-       where tenant_id = $1 and agent_id = $2 order by created_at desc limit 1`,
-      [auth.tenantId, session.active_agent_id],
+      `select d.id, d.version_id from deployments d
+       where d.agent_id = $1 and ${scopeFilterSql(scope, "d", {
+         tenant: 2,
+         project: 3,
+         environment: 4,
+         legacyDefault: 5,
+       })}
+       order by d.created_at desc limit 1`,
+      [session.active_agent_id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
     );
     if (!deployment) {
       reply.code(409);
@@ -2330,18 +3817,19 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         await client.query(
           `update sessions set model = $2, updated_at = now()
            where session_id = $1 and tenant_id = $3`,
-          [id, runModel, auth.tenantId],
+          [id, runModel, scope.tenantId],
         );
       }
       await client.query(
         `insert into runs(
            id, tenant_id, principal_id, session_id,
-           agent_id, agent_version_id, status, input, idempotency_key
+           agent_id, agent_version_id, status, input, idempotency_key,
+           project_id, environment_id
          )
-         values ($1, $2, $3, $4, $5, $6, 'accepted', $7::jsonb, $8)`,
+         values ($1, $2, $3, $4, $5, $6, 'accepted', $7::jsonb, $8, $9, $10)`,
         [
           runId,
-          auth.tenantId,
+          scope.tenantId,
           auth.principalId,
           id,
           session.active_agent_id,
@@ -2354,6 +3842,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
               : {}),
           }),
           body.idempotencyKey ?? null,
+          scope.projectId,
+          scope.environmentId,
         ],
       );
       const prompt = await transcriptStore.appendUserPrompt(client, {
@@ -2369,7 +3859,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       );
       await client.query(
         `insert into outbox_jobs(tenant_id, run_id) values ($1, $2)`,
-        [auth.tenantId, runId],
+        [scope.tenantId, runId],
       );
       if (deps.config.executionMode === "queue" || deps.config.executionMode === "engine") {
         await client.query(
@@ -2380,7 +3870,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       if (body.idempotencyKey) {
         await client.query(
           `insert into run_idempotency(tenant_id, scope, key, run_id) values ($1, $2, $3, $4)`,
-          [auth.tenantId, idempotencyScope, body.idempotencyKey, runId],
+          [scope.tenantId, idempotencyScope, body.idempotencyKey, runId],
         );
       }
     });
@@ -2388,7 +3878,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (deps.config.executionMode === "inline") {
       await executor.executeRun(runId);
     }
-    await audit(deps.db, auth, "run.submit", "run", runId, { sessionId: id });
+    await auditScoped(deps.db, auth, scope, "run.submit", "run", runId, { sessionId: id });
     request.log.info({ runId, sessionId: id, agentId: session.active_agent_id }, "run.accepted");
     const run = await deps.db.one<RunRow>(`select * from runs where id = $1`, [runId]);
     return {

@@ -75,12 +75,30 @@
     <aside class="sidebar">
       <div class="sidebar-top">
         <div class="brand">kasitek</div>
+        <div class="scope-switcher" aria-label="Workspace scope">
+          <label class="scope-field" for="projectSelect">
+            <span>Project</span>
+            <select id="projectSelect" aria-label="Project"></select>
+          </label>
+          <label class="scope-field" for="environmentSelect">
+            <span>Environment</span>
+            <select id="environmentSelect" aria-label="Environment"></select>
+          </label>
+          <div class="scope-badges">
+            <span id="scopeOrgLabel" class="scope-org"></span>
+            <span id="productionLabel" class="production-label" hidden>Production</span>
+          </div>
+          <p id="scopeError" class="scope-error" role="alert" hidden></p>
+        </div>
         <button id="newAgent" class="btn primary new-agent" type="button">
           <span class="plus" aria-hidden="true">+</span> New agent
         </button>
       </div>
       <div class="sidebar-scroll">
         <section class="nav-section">
+          <button id="openHome" class="home-nav" type="button" aria-current="page">
+            <span>Home</span>
+          </button>
           <div class="nav-label">Agents</div>
           <div id="agentsList" class="agent-list"></div>
         </section>
@@ -105,6 +123,8 @@
               <span id="agentTitle">No agent</span>
               <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"></path></svg>
             </button>
+            <span id="headerScope" class="header-scope" hidden></span>
+            <span id="headerProductionLabel" class="production-label header-production" hidden>Production</span>
             <button id="runChip" class="run-status" type="button" title="Open activity" hidden>queued</button>
           </div>
         </div>
@@ -123,6 +143,41 @@
           </button>
         </div>
       </header>
+
+      <section id="homeView" class="home-view" aria-labelledby="homeTitle" hidden>
+        <div class="home-head">
+          <div>
+            <h2 id="homeTitle">Setup</h2>
+            <p id="homeScopeSummary" class="home-sub"></p>
+          </div>
+          <button id="homeRetry" class="btn secondary" type="button" hidden>Retry</button>
+        </div>
+        <div id="homeLoading" class="home-card" role="status">Loading readiness…</div>
+        <div id="homeUnavailable" class="home-card home-error" role="alert" hidden>
+          <h3>Backend unavailable</h3>
+          <p id="homeUnavailableDetail"></p>
+          <button id="homeRetryInline" class="btn secondary" type="button">Retry</button>
+        </div>
+        <div id="homeNoScope" class="home-card home-error" role="alert" hidden>
+          <h3>No accessible environment</h3>
+          <p>Choose another project or ask a workspace admin for access.</p>
+        </div>
+        <div id="homeContent" hidden>
+          <section class="home-card" aria-labelledby="setupChecklistTitle">
+            <h3 id="setupChecklistTitle">Setup checklist</h3>
+            <ul id="setupChecklist" class="setup-checklist"></ul>
+            <div class="button-row">
+              <button id="homeCreateAgent" class="btn primary" type="button">Create agent</button>
+              <button id="homeOpenSettings" class="btn secondary" type="button">Open settings</button>
+            </div>
+          </section>
+          <section class="home-card" aria-labelledby="homeAgentsTitle">
+            <h3 id="homeAgentsTitle">Agents in this environment</h3>
+            <p id="homeNoAgents" class="meta" hidden>No agents yet in this environment. Create one to complete setup.</p>
+            <div id="homeAgentList" class="home-agent-list"></div>
+          </section>
+        </div>
+      </section>
 
       <section id="agentHome" class="agent-home" hidden>
         <div class="agent-home-head">
@@ -267,6 +322,21 @@
       </div>
     </aside>
   </div>
+
+  <dialog id="unsavedDialog" class="dialog" aria-labelledby="unsavedTitle">
+    <form id="unsavedForm" method="dialog">
+      <div class="dialog-head">
+        <h2 id="unsavedTitle">Unsaved changes</h2>
+      </div>
+      <div class="dialog-body">
+        <p>You have unsaved agent edits. Discard them before switching environments?</p>
+        <div class="dialog-actions">
+          <button id="unsavedKeep" class="btn secondary" type="button">Keep editing</button>
+          <button id="unsavedDiscard" class="btn primary" type="button">Discard changes</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="agentDialog" class="dialog">
     <form id="agentForm">

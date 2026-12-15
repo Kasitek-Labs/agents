@@ -294,17 +294,9 @@ describe("MCP OAuth", () => {
         null,
         { timeout: 15_000 },
       );
-      await page
-        .waitForFunction(() => document.querySelector("#agentDialog")?.hasAttribute("open"), null, {
-          timeout: 15_000,
-        })
-        .catch(() => undefined);
-      if (await page.isVisible("#agentDialog[open]")) await page.click("#agentDialogCancel");
-      await page.waitForFunction(
-        () => !document.querySelector("#agentDialog")?.hasAttribute("open"),
-        null,
-        { timeout: 15_000 },
-      );
+      await page.waitForFunction(() => document.body.dataset.workspaceReady === "true", null, {
+        timeout: 15_000,
+      });
       await page.click("#openSystem");
       await page.click("#tabTools");
       await page.waitForFunction(
@@ -323,17 +315,9 @@ describe("MCP OAuth", () => {
         null,
         { timeout: 20_000 },
       );
-      await page
-        .waitForFunction(() => document.querySelector("#agentDialog")?.hasAttribute("open"), null, {
-          timeout: 15_000,
-        })
-        .catch(() => undefined);
-      if (await page.isVisible("#agentDialog[open]")) await page.click("#agentDialogCancel");
-      await page.waitForFunction(
-        () => !document.querySelector("#agentDialog")?.hasAttribute("open"),
-        null,
-        { timeout: 15_000 },
-      );
+      await page.waitForFunction(() => document.body.dataset.workspaceReady === "true", null, {
+        timeout: 15_000,
+      });
       await page.click("#openSystem");
       await page.click("#tabTools");
       await page.click("#mcpTabConnected");
@@ -380,17 +364,9 @@ describe("MCP OAuth", () => {
         null,
         { timeout: 15_000 },
       );
-      await page
-        .waitForFunction(() => document.querySelector("#agentDialog")?.hasAttribute("open"), null, {
-          timeout: 15_000,
-        })
-        .catch(() => undefined);
-      if (await page.isVisible("#agentDialog[open]")) await page.click("#agentDialogCancel");
-      await page.waitForFunction(
-        () => !document.querySelector("#agentDialog")?.hasAttribute("open"),
-        null,
-        { timeout: 15_000 },
-      );
+      await page.waitForFunction(() => document.body.dataset.workspaceReady === "true", null, {
+        timeout: 15_000,
+      });
       await page.click("#openSystem");
       await page.click("#tabTools");
       await page.click("#mcpTabConnected");
