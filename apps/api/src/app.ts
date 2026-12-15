@@ -150,6 +150,9 @@ import {
   createKnowledgeService,
   type CitationMode,
   type KnowledgeService,
+  evaluateDocumentAccess,
+  issueCitationGrant,
+  verifyCitationGrant,
 } from "../../../packages/core/src/knowledge/index.js";
 import {
   McpClientRegistrationRequired,
@@ -3279,6 +3282,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         legacyDefault: legacyDefaultAllowed(scope),
       },
       principalGrants: auth.grants,
+      principalId: auth.principalId,
     });
     return { plan };
   });
@@ -4029,7 +4033,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   async function activationPreflight(
     scope: Awaited<ReturnType<typeof resolveScope>>,
-    auth: { grants: readonly string[] },
+    auth: { grants: readonly string[]; principalId?: string },
     agent: { id: string; name: string },
     versionId: string,
     versionConfig: AgentVersionConfig,
@@ -4052,6 +4056,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         legacyDefault: legacyDefaultAllowed(scope),
       },
       principalGrants: auth.grants,
+      principalId: auth.principalId,
     });
     const blockers = [...plan.blockers];
     const mcpBlockers = await mcp.deploymentPreflightBlockers(scope.tenantId, versionId);
@@ -9070,6 +9075,69 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { cancelled: await knowledge.cancelUpload(auth.tenantId, id, sessionId) };
   });
 
+
+  // AGT-59 document access: current ACL + retention expiry are rechecked on
+  // every delivery surface. A presented citation grant must verify for this
+  // principal/document and never overrides the live ACL or expiry verdict.
+  const enforceDocumentAccess = (
+    reply: { code: (status: number) => void },
+    document: { id: string; acl: unknown; expires_at: Date | null },
+    identity: { principalId: string; grants: readonly string[] },
+    grantToken?: string,
+  ): { error: { code: string; message: string } } | null => {
+    const verdict = evaluateDocumentAccess({
+      acl: document.acl as never,
+      expiresAt: document.expires_at,
+      identity,
+    });
+    if (!verdict.accessible && verdict.reason === "expired") {
+      reply.code(410);
+      return { error: { code: "KNOWLEDGE_EXPIRED", message: "document retention has expired" } };
+    }
+    if (!verdict.accessible) {
+      reply.code(403);
+      return { error: { code: "KNOWLEDGE_ACCESS_DENIED", message: "document access denied" } };
+    }
+    if (
+      grantToken !== undefined &&
+      !verifyCitationGrant(secretsKeyFor(deps.config), grantToken, {
+        documentId: document.id,
+        principalId: identity.principalId,
+      })
+    ) {
+      reply.code(403);
+      return { error: { code: "KNOWLEDGE_ACCESS_DENIED", message: "citation grant is invalid or expired" } };
+    }
+    return null;
+  };
+
+  app.get("/v1/knowledge/citations/access", async (request, reply) => {
+    const auth = request.auth!;
+    const query = request.query as { documentId?: string };
+    const documentId = typeof query.documentId === "string" ? query.documentId : "";
+    if (!documentId) {
+      reply.code(400);
+      return { error: { code: "INVALID_REQUEST", message: "documentId query parameter is required" } };
+    }
+    const document = await knowledge.getDocumentById(auth.tenantId, documentId);
+    if (!document) {
+      return { accessible: false, reason: "not_found" as const, documentId };
+    }
+    const verdict = evaluateDocumentAccess({
+      acl: document.acl,
+      expiresAt: document.expires_at,
+      identity: { principalId: auth.principalId, grants: auth.grants },
+    });
+    if (!verdict.accessible) {
+      return { accessible: false, reason: verdict.reason, documentId };
+    }
+    const grant = issueCitationGrant(secretsKeyFor(deps.config), {
+      documentId,
+      principalId: auth.principalId,
+    });
+    return { accessible: true, documentId, grant };
+  });
+
   app.get("/v1/knowledge-bases/:id/documents", async (request) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
@@ -9079,6 +9147,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       ...(query.cursor ? { cursor: query.cursor } : {}),
       ...(query.status ? { status: query.status } : {}),
       ...(query.q ? { q: query.q } : {}),
+      identity: { principalId: auth.principalId, grants: auth.grants },
     });
   });
 
@@ -9090,16 +9159,35 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "document not found" } };
     }
+    const denied = enforceDocumentAccess(
+      reply,
+      document,
+      { principalId: auth.principalId, grants: auth.grants },
+      (request.query as { grant?: string }).grant,
+    );
+    if (denied) return denied;
     return {
       document,
       versions: await knowledge.listDocumentVersions(auth.tenantId, id, documentId),
     };
   });
 
-  app.get("/v1/knowledge-bases/:id/documents/:documentId/chunks", async (request) => {
+  app.get("/v1/knowledge-bases/:id/documents/:documentId/chunks", async (request, reply) => {
     const auth = request.auth!;
     const { id, documentId } = request.params as { id: string; documentId: string };
-    const query = request.query as { limit?: string; cursor?: string; includeParents?: string };
+    const query = request.query as { limit?: string; cursor?: string; includeParents?: string; grant?: string };
+    const document = await knowledge.getDocument(auth.tenantId, id, documentId);
+    if (!document) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "document not found" } };
+    }
+    const denied = enforceDocumentAccess(
+      reply,
+      document,
+      { principalId: auth.principalId, grants: auth.grants },
+      query.grant,
+    );
+    if (denied) return denied;
     return knowledge.getDocumentChunks(auth.tenantId, id, documentId, {
       ...(query.limit ? { limit: Number(query.limit) } : {}),
       ...(query.cursor ? { cursor: Number(query.cursor) } : {}),
@@ -9110,6 +9198,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.get("/v1/knowledge-bases/:id/documents/:documentId/download", async (request, reply) => {
     const auth = request.auth!;
     const { id, documentId } = request.params as { id: string; documentId: string };
+    const document = await knowledge.getDocument(auth.tenantId, id, documentId);
+    if (!document) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "document not found" } };
+    }
+    const denied = enforceDocumentAccess(
+      reply,
+      document,
+      { principalId: auth.principalId, grants: auth.grants },
+      (request.query as { grant?: string }).grant,
+    );
+    if (denied) return denied;
     const content = await knowledge.getDocumentContent(auth.tenantId, id, documentId);
     if (!content) {
       reply.code(404);
@@ -9148,6 +9248,33 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       }
       await audit(deps.db, auth, "knowledge.document.acl", "knowledge_document", documentId, {
         acl: body.acl,
+      });
+      return { document };
+    },
+  );
+
+  app.patch(
+    "/v1/knowledge-bases/:id/documents/:documentId/retention",
+    async (request, reply) => {
+      const auth = request.auth!;
+      const { id, documentId } = request.params as { id: string; documentId: string };
+      const body = (request.body ?? {}) as { expiresAt?: unknown };
+      if (body.expiresAt !== null && typeof body.expiresAt !== "string") {
+        reply.code(400);
+        return { error: { code: "INVALID_RETENTION", message: "expiresAt must be an ISO timestamp or null" } };
+      }
+      const expiresAt = body.expiresAt === null ? null : new Date(body.expiresAt);
+      if (expiresAt !== null && Number.isNaN(expiresAt.getTime())) {
+        reply.code(400);
+        return { error: { code: "INVALID_RETENTION", message: "expiresAt must be a valid timestamp" } };
+      }
+      const document = await knowledge.setDocumentRetention(auth.tenantId, id, documentId, expiresAt);
+      if (!document) {
+        reply.code(404);
+        return { error: { code: "NOT_FOUND", message: "document not found" } };
+      }
+      await audit(deps.db, auth, "knowledge.document.retention", "knowledge_document", documentId, {
+        expiresAt: expiresAt?.toISOString() ?? null,
       });
       return { document };
     },

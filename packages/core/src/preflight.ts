@@ -5,6 +5,7 @@ import { canonicalManifestJson } from "./applications.js";
 import { derivedPermissions, portableDefinitionDigest, type PortableAgentDefinition } from "./agent-definition.js";
 import { grantsSatisfy } from "./access.js";
 import { workspaceSpendUsd } from "./usage.js";
+import { documentAclAllows, isDocumentExpired } from "./knowledge/access.js";
 
 /**
  * Side-effect-free dependency preflight (AGT-21). Resolves every reference
@@ -30,7 +31,7 @@ export interface PreflightWarning {
 export interface PreflightBindings {
   tools: Array<{ ref: string; kind: string | null; toolId: string; name: string }>;
   connections: Array<{ ref: string; kind: "http" | "mcp"; connectionId: string; status: string }>;
-  knowledgeBases: Array<{ id: string; name: string; status: string }>;
+  knowledgeBases: Array<{ id: string; name: string; status: string; accessibleDocuments: number }>;
   delegates: Array<{ logical: string; agentId: string; name: string }>;
   providerConfigured: boolean;
   webSearchEnabled: boolean;
@@ -66,6 +67,7 @@ export async function preflightAgentDefinition(
     definition: PortableAgentDefinition;
     scope: PreflightScope;
     principalGrants: readonly string[];
+    principalId?: string;
   },
 ): Promise<PreflightPlan> {
   const { definition, scope } = input;
@@ -246,9 +248,24 @@ export async function preflightAgentDefinition(
       if (!row) {
         block(`/config/knowledgeBaseIds/${index}`, "KNOWLEDGE_BASE_NOT_FOUND", `knowledge base "${kbId}" was not found in this workspace`, "Create the knowledge base in this environment or remove the reference.");
       } else {
-        bindings.knowledgeBases.push({ id: row.id, name: row.name, status: row.status });
+        // AGT-59: count documents the deploying principal can actually
+        // retrieve (ready, unexpired, ACL-visible). Zero visibility is a
+        // warning, not a blocker: deployment may still be intended.
+        const identity = { principalId: input.principalId ?? "", grants: input.principalGrants };
+        const documents = await db.query<{ acl: Record<string, unknown>; expires_at: Date | null }>(
+          `select acl, expires_at from knowledge_documents
+           where tenant_id = $1 and kb_id = $2 and status = 'ready'`,
+          [scope.tenantId, row.id],
+        );
+        const accessibleDocuments = documents.filter(
+          (doc) => !isDocumentExpired(doc.expires_at) && documentAclAllows(doc.acl as never, identity),
+        ).length;
+        bindings.knowledgeBases.push({ id: row.id, name: row.name, status: row.status, accessibleDocuments });
         if (row.status !== "ready") {
           block(`/config/knowledgeBaseIds/${index}`, "KNOWLEDGE_BASE_NOT_READY", `knowledge base is not ready (status "${row.status}")`, "Finish indexing the knowledge base before deploying.");
+        }
+        if (accessibleDocuments === 0) {
+          warn(`/config/knowledgeBaseIds/${index}`, "KNOWLEDGE_NO_ACCESS", `knowledge base "${row.name}" has no documents accessible to the deploying principal`, "Grant the deploying principal access to documents in this knowledge base or remove the reference.");
         }
       }
     }

@@ -1010,6 +1010,16 @@ export const openapiOperations = [
     "method": "GET",
     "path": "/v1/usage-costs",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/knowledge/citations/access",
+    "description": null
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/knowledge-bases/{id}/documents/{documentId}/retention",
+    "description": null
   }
 ] as const;
 

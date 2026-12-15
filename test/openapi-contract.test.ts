@@ -91,6 +91,8 @@ describe("OpenAPI contract", () => {
       ["/v1/release-policies", "get"],
       ["/v1/release-policies", "put"],
       ["/v1/usage-costs", "get"],
+      ["/v1/knowledge/citations/access", "get"],
+      ["/v1/knowledge-bases/{id}/documents/{documentId}/retention", "patch"],
       ["/v1/agents/{id}/deploy", "post"],
       ["/v1/api-keys", "get"],
       ["/v1/api-keys", "post"],

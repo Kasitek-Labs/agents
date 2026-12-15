@@ -19,6 +19,7 @@ import {
   type KnowledgeStorage,
 } from "./storage.js";
 
+export * from "./access.js";
 export * from "./activity.js";
 export * from "./cache.js";
 export * from "./chunking.js";

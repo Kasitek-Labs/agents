@@ -464,6 +464,7 @@ export interface KnowledgeDocument {
   mime_type: string;
   current_version: number;
   status: string;
+  expires_at?: string | null;
   [key: string]: unknown;
 }
 
@@ -1281,6 +1282,9 @@ export class AgentServerClient {
   }
   deleteKnowledgeDocument(kbId: string, documentId: string) { return this.request<{ deleted: boolean }>("DELETE", `/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents/${encodeURIComponent(documentId)}`); }
   updateKnowledgeDocumentAcl(kbId: string, documentId: string, acl: Record<string, unknown>) { return this.request<{ document: KnowledgeDocument }>("PATCH", `/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents/${encodeURIComponent(documentId)}/acl`, { acl }); }
+  setKnowledgeDocumentRetention(kbId: string, documentId: string, expiresAt: string | null) { return this.request<{ document: KnowledgeDocument }>("PATCH", `/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents/${encodeURIComponent(documentId)}/retention`, { expiresAt }); }
+  getKnowledgeCitationAccess(documentId: string) { return this.request<{ accessible: boolean; reason?: string; documentId: string; grant?: string }>("GET", `/v1/knowledge/citations/access?documentId=${encodeURIComponent(documentId)}`); }
+  getKnowledgeUploadSession(kbId: string, sessionId: string) { return this.request<{ uploadSession: Record<string, unknown> }>("GET", `/v1/knowledge-bases/${encodeURIComponent(kbId)}/upload-sessions/${encodeURIComponent(sessionId)}`); }
   listKnowledgeRetrievalLogs(kbId: string, options: { limit?: number; cursor?: string } = {}) {
     const query = new URLSearchParams();
     if (options.limit !== undefined) query.set("limit", String(options.limit));
