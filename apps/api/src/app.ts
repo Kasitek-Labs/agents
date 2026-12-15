@@ -6,6 +6,7 @@ import type { AgentVersionConfig, RunRow, ToolConfig } from "../../../packages/c
 import type { Database } from "../../../packages/db/src/db.js";
 import type { ServerConfig } from "../../../packages/core/src/config.js";
 import { authenticate, hashApiKey } from "../../../packages/core/src/auth.js";
+import { ApiHttpError, apiErrorResponse } from "./contracts.js";
 import {
   AccountError,
   acceptInvitation,
@@ -322,7 +323,7 @@ function mcpError(
 }
 
 async function audit(
-  db: Database,
+  db: { query: (text: string, values?: unknown[]) => Promise<unknown> },
   auth: { tenantId: string; principalId: string },
   action: string,
   resourceType: string,
@@ -485,6 +486,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.server.timeout = deps.config.requestTimeoutMs ?? 30_000;
   app.server.maxRequestsPerSocket = deps.config.maxRequestsPerSocket ?? 1_000;
   app.setErrorHandler((error, request, reply) => {
+    if (error instanceof ApiHttpError) {
+      reply.code(error.statusCode).send(apiErrorResponse(reply, error));
+      return;
+    }
     request.log.error({ error: redactSecrets(error instanceof Error ? error.message : String(error)) }, "request failed");
     const statusCode = (error as { statusCode?: number }).statusCode;
     if (statusCode === 413) {
