@@ -153,6 +153,58 @@ export interface RunRow {
   updated_at: Date;
 }
 
+/** A named JSON Schema definition bundled with an application manifest. */
+export type ApplicationSchemaDefinition = JsonObject;
+
+export interface ApplicationToolManifest {
+  name: string;
+  transport: "mcp" | "http";
+  input: string;
+  output: string;
+  effect: "read" | "write" | "destructive" | "external" | "financial" | "admin";
+  retry?: "deduplicated" | "manual" | "none" | JsonObject;
+  connectionId?: string;
+  risk?: ToolRisk;
+}
+
+export interface ApplicationClientToolManifest {
+  name: string;
+  input: string;
+  output?: string;
+}
+
+export interface ApplicationComponentManifest {
+  name: string;
+  props: string;
+  response: string;
+}
+
+/**
+ * Versioned application manifest (AGT-10). A manifest is pure data: schema
+ * references, transports and effects. It never carries endpoint secrets or
+ * executable payloads, and it grants no access by itself.
+ */
+export interface ApplicationManifest {
+  kind: "Application";
+  name: string;
+  version: string;
+  title?: string;
+  description?: string;
+  identityModes?: readonly ("delegated-user" | "service")[];
+  connection?: string;
+  tools?: readonly ApplicationToolManifest[];
+  clientTools?: readonly ApplicationClientToolManifest[];
+  components?: readonly ApplicationComponentManifest[];
+  events?: readonly string[];
+  schemas?: Readonly<Record<string, ApplicationSchemaDefinition>>;
+}
+
+export interface ApplicationError {
+  path: string;
+  code: string;
+  message: string;
+}
+
 export interface DeploymentRow {
   id: string;
   tenant_id: string;

@@ -141,6 +141,23 @@ export interface TemplateReference {
   readOnly: boolean;
 }
 
+export interface Application {
+  id: string;
+  tenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  name: string;
+  version: string;
+  digest: string;
+  manifest: Record<string, unknown>;
+  enabled: boolean;
+  disabledAt: string | null;
+  revision: number;
+  createdByPrincipalId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface CapabilityDiscovery {
   tenantId: string;
   principalId: string;
@@ -459,6 +476,67 @@ export class AgentServerClient {
       matchedRuleId?: string;
       delegationMode?: string;
     }>("POST", "/v1/access/preview", input, { headers: this.scopeHeaders(input) });
+  }
+
+  validateApplication(manifest: Record<string, unknown>, scope: ScopeOptions = {}) {
+    return this.request<{
+      valid: boolean;
+      digest?: string;
+      errors: Array<{ path: string; code: string; message: string }>;
+    }>("POST", "/v1/applications/validate", { manifest }, { headers: this.scopeHeaders(scope) });
+  }
+
+  registerApplication(
+    manifest: Record<string, unknown>,
+    options: RequestOptions & ScopeOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
+    return this.request<{ application: Application; deduplicated?: boolean }>(
+      "POST",
+      "/v1/applications",
+      { manifest },
+      {
+        ...requestOptions,
+        headers: {
+          ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+          ...(requestOptions.headers ?? {}),
+        },
+      },
+    );
+  }
+
+  listApplications(options: ScopeOptions & { limit?: number; cursor?: string } = {}) {
+    const query = new URLSearchParams();
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.cursor) query.set("cursor", options.cursor);
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ applications: Application[]; nextCursor?: string }>(
+      "GET",
+      `/v1/applications${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getApplication(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ application: Application }>(
+      "GET",
+      `/v1/applications/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  disableApplication(id: string, options: RequestOptions & { revision?: number } = {}) {
+    const { revision, ...requestOptions } = options;
+    return this.request<{ application: Application }>(
+      "POST",
+      `/v1/applications/${encodeURIComponent(id)}/disable`,
+      revision !== undefined ? { revision } : {},
+      requestOptions,
+    );
   }
 
   getReadiness(scope: ScopeOptions = {}) {

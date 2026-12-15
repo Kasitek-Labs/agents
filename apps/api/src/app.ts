@@ -15,6 +15,7 @@ import {
   type DelegationConstraints,
   type DelegationMode,
 } from "../../../packages/core/src/access.js";
+import { validateApplicationManifest } from "../../../packages/core/src/applications.js";
 import {
   ApiHttpError,
   CursorCodec,
@@ -737,6 +738,22 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     revokedByPrincipalId: row.revoked_by_principal_id ?? null,
     revision: Number(row.revision),
     readOnly: true,
+  });
+  const serializeApplication = (row: Record<string, unknown>) => ({
+    id: row.id,
+    tenantId: row.tenant_id,
+    projectId: row.project_id ?? null,
+    environmentId: row.environment_id ?? null,
+    name: row.name,
+    version: row.version,
+    digest: row.digest,
+    manifest: row.manifest,
+    enabled: !row.disabled_at,
+    disabledAt: row.disabled_at instanceof Date ? row.disabled_at.toISOString() : row.disabled_at ?? null,
+    revision: Number(row.revision),
+    createdByPrincipalId: row.created_by_principal_id ?? null,
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
   });
   const uiSecureCookies = deps.config.ui?.secureCookies ?? false;
   const sessionPayload = (
@@ -2666,6 +2683,224 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           return { status: 200, resourceId: id, body: { templateReference: serializeTemplateReference(next) } };
         }
         return { status: 200, resourceId: id, body: { templateReference: serializeTemplateReference(row) } };
+      },
+    });
+    reply.code(result.status);
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  // ---------------------------------------------------------------------------
+  // Versioned application manifests (AGT-10)
+  // ---------------------------------------------------------------------------
+
+  app.post("/v1/applications/validate", async (request) => {
+    const auth = request.auth!;
+    await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const manifestInput = (body.manifest ?? body) as unknown;
+    const result = validateApplicationManifest(manifestInput);
+    return {
+      valid: result.valid,
+      ...(result.digest ? { digest: result.digest } : {}),
+      errors: result.errors,
+    };
+  });
+
+  app.post("/v1/applications", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWorkspaceAdmin(auth, scope.tenantId);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const manifestInput = (body.manifest ?? body) as unknown;
+    const validated = validateApplicationManifest(manifestInput);
+    if (!validated.valid || !validated.manifest || !validated.digest) {
+      throw new ApiHttpError(400, "INVALID_APPLICATION", "Application manifest is invalid", {
+        fieldPath: validated.errors[0]?.path ?? "/manifest",
+        retryable: false,
+        details: { errors: validated.errors },
+      });
+    }
+    const manifest = validated.manifest;
+    const digest = validated.digest;
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: "POST /v1/applications",
+      payload: manifestInput,
+      run: async (client) => {
+        const existing = await client.query<Record<string, unknown>>(
+          `select * from applications
+           where tenant_id = $1 and name = $2 and version = $3`,
+          [scope.tenantId, manifest.name, manifest.version],
+        );
+        const found = existing.rows[0];
+        if (found) {
+          if (String(found.digest) !== digest) {
+            throw new ApiHttpError(
+              409,
+              "APPLICATION_VERSION_CONFLICT",
+              `Application ${manifest.name}@${manifest.version} already exists with different content`,
+              { retryable: false, details: { existingDigest: String(found.digest) } },
+            );
+          }
+          return {
+            status: 200,
+            resourceId: String(found.id),
+            body: { application: serializeApplication(found), deduplicated: true },
+          };
+        }
+        const id = randomUUID();
+        const inserted = await client.query<Record<string, unknown>>(
+          `insert into applications(
+             id, tenant_id, project_id, environment_id, name, version, digest, manifest, created_by_principal_id
+           ) values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
+           returning *`,
+          [
+            id,
+            scope.tenantId,
+            scope.projectId,
+            scope.environmentId,
+            manifest.name,
+            manifest.version,
+            digest,
+            JSON.stringify(manifest),
+            auth.principalId,
+          ],
+        );
+        await audit(client, auth, "application.create", "application", id, {
+          name: manifest.name,
+          version: manifest.version,
+          digest,
+        });
+        return {
+          status: 201,
+          resourceId: id,
+          body: { application: serializeApplication(inserted.rows[0]!), deduplicated: false },
+        };
+      },
+    });
+    reply.code(result.status);
+    reply.header("etag", etagForRevision(1));
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.get("/v1/applications", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const { limit, cursor } = parsePagination(query);
+    const binding = scopedCursorBinding(
+      auth,
+      scope.environmentId,
+      { projectId: scope.projectId, workspaceTenantId: scope.tenantId },
+      scope.grantIds,
+    );
+    const position = cursor ? cursorCodec.decode(cursor, binding) : undefined;
+    const rows = await deps.db.query<Record<string, unknown>>(
+      `select * from applications a
+       where ${scopeFilterSql(scope, "a", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}
+         and (
+           $5::timestamptz is null
+           or a.created_at < $5::timestamptz
+           or (a.created_at = $5::timestamptz and a.id < $6)
+         )
+       order by a.created_at desc, a.id desc
+       limit $7`,
+      [
+        scope.tenantId,
+        scope.projectId,
+        scope.environmentId,
+        legacyDefaultAllowed(scope),
+        position?.sort ?? null,
+        position?.id ?? null,
+        limit + 1,
+      ],
+    );
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page.at(-1);
+    return {
+      applications: page.map(serializeApplication),
+      ...(hasMore && last
+        ? {
+            nextCursor: cursorCodec.encode(binding, {
+              sort: new Date(last.created_at as string | Date).toISOString(),
+              id: String(last.id),
+            }),
+          }
+        : {}),
+    };
+  });
+
+  app.get("/v1/applications/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const row = await deps.db.one<Record<string, unknown>>(
+      `select * from applications a
+       where a.id = $1 and ${scopeFilterSql(scope, "a", {
+         tenant: 2,
+         project: 3,
+         environment: 4,
+         legacyDefault: 5,
+       })}`,
+      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
+    );
+    if (!row) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "application not found" } };
+    }
+    reply.header("etag", etagForRevision(Number(row.revision)));
+    return { application: serializeApplication(row) };
+  });
+
+  app.post("/v1/applications/:id/disable", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const expected = parseExpectedRevision(request, body);
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: `POST /v1/applications/${id}/disable`,
+      payload: { expected: expected ?? null },
+      run: async (client) => {
+        const current = await client.query<Record<string, unknown>>(
+          `select * from applications where id = $1 for update`,
+          [id],
+        );
+        const row = current.rows[0];
+        if (!row || row.tenant_id !== auth.tenantId) {
+          throw new ApiHttpError(404, "NOT_FOUND", "application not found", { retryable: false });
+        }
+        requireWorkspaceAdmin(auth, String(row.tenant_id));
+        if (expected === undefined) {
+          throw new ApiHttpError(400, "REVISION_REQUIRED", "If-Match or revision is required", {
+            fieldPath: "revision",
+            retryable: false,
+          });
+        }
+        if (Number(row.revision) !== expected) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "application was updated concurrently", {
+            retryable: false,
+            details: { currentRevision: Number(row.revision) },
+          });
+        }
+        if (row.disabled_at) {
+          return { status: 200, resourceId: id, body: { application: serializeApplication(row) } };
+        }
+        const updated = await client.query<Record<string, unknown>>(
+          `update applications
+           set disabled_at = now(), revision = revision + 1, updated_at = now()
+           where id = $1 and revision = $2
+           returning *`,
+          [id, expected],
+        );
+        const next = updated.rows[0]!;
+        await audit(client, auth, "application.disable", "application", id, {
+          name: String(next.name),
+          version: String(next.version),
+          revision: Number(next.revision),
+        });
+        return { status: 200, resourceId: id, body: { application: serializeApplication(next) } };
       },
     });
     reply.code(result.status);

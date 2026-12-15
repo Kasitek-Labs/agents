@@ -805,6 +805,31 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/access/preview",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/applications/validate",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/applications",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/applications",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/applications/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/applications/{id}/disable",
+    "description": null
   }
 ] as const;
 
