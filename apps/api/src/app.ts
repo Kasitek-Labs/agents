@@ -23,6 +23,10 @@ import {
   serializePortableDefinition,
 } from "../../../packages/core/src/agent-definition.js";
 import {
+  validatePortableDefinition,
+} from "../../../packages/core/src/agent-definition.js";
+import { preflightAgentDefinition } from "../../../packages/core/src/preflight.js";
+import {
   CredentialRotationError,
   getUnifiedConnection,
   listConnectionRotations,
@@ -3247,6 +3251,31 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   // ---------------------------------------------------------------------------
   // Portable agent definitions (AGT-20): pure parse/serialize, no DB writes.
   // ---------------------------------------------------------------------------
+
+
+  app.post("/v1/agent-definitions/preflight", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as { definition?: unknown };
+    const validated = validatePortableDefinition(body.definition);
+    if (!validated.valid || !validated.definition) {
+      throw new ApiHttpError(400, "INVALID_DEFINITION", "portable definition is invalid", {
+        retryable: false,
+        details: { issues: validated.issues },
+      });
+    }
+    const plan = await preflightAgentDefinition(deps.db, deps.config, {
+      definition: validated.definition,
+      scope: {
+        tenantId: scope.tenantId,
+        projectId: scope.projectId,
+        environmentId: scope.environmentId,
+        legacyDefault: legacyDefaultAllowed(scope),
+      },
+      principalGrants: auth.grants,
+    });
+    return { plan };
+  });
 
   app.post("/v1/agent-definitions/parse", async (request) => {
     const auth = request.auth!;

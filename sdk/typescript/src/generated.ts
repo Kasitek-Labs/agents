@@ -940,6 +940,11 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/agent-definitions/serialize",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agent-definitions/preflight",
+    "description": null
   }
 ] as const;
 

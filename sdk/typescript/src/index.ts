@@ -226,6 +226,29 @@ export interface PortableAgentDefinition {
   config: Record<string, unknown>;
 }
 
+export interface PreflightPlan {
+  digest: string;
+  definitionDigest: string;
+  ready: boolean;
+  blockers: Array<{ path: string; code: string; message: string; remedy: string }>;
+  warnings: Array<{ path: string; code: string; message: string; remedy: string }>;
+  requiredCapabilities: string[];
+  bindings: {
+    tools: Array<{ ref: string; kind: string | null; toolId: string; name: string }>;
+    connections: Array<{ ref: string; kind: "http" | "mcp"; connectionId: string; status: string }>;
+    knowledgeBases: Array<{ id: string; name: string; status: string }>;
+    delegates: Array<{ logical: string; agentId: string; name: string }>;
+    providerConfigured: boolean;
+    webSearchEnabled: boolean;
+  };
+  expectedRevisions: {
+    tools: Record<string, { toolId: string; version: number }>;
+    httpConnections: Record<string, { status: string; revision: number }>;
+    mcpConnections: Record<string, { status: string }>;
+  };
+  scope: { tenantId: string; projectId: string | null; environmentId: string | null };
+}
+
 export interface AgentDraft {
   id: string;
   tenantId: string;
@@ -1287,6 +1310,12 @@ export class AgentServerClient {
   createAgent(name: string, config: Record<string, unknown>, scope: ScopeOptions = {}) {
     return this.request<Agent>("POST", "/v1/agents", { name, config }, { headers: this.scopeHeaders(scope) });
   }
+  preflightAgentDefinition(definition: PortableAgentDefinition, scope: ScopeOptions = {}) {
+    return this.request<{ plan: PreflightPlan }>("POST", "/v1/agent-definitions/preflight", { definition }, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
   parseAgentDefinition(input: { text: string; format?: "json" | "yaml" }) {
     return this.request<{ definition: PortableAgentDefinition; digest: string }>(
       "POST",

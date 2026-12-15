@@ -10196,6 +10196,88 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agent-definitions/preflight": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resolve a portable definition against this workspace without side effects (no secret reads) */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        definition: components["schemas"]["PortableAgentDefinition"];
+                        projectId?: string;
+                        environmentId?: string;
+                        workspaceTenantId?: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description Preflight plan */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            plan: {
+                                digest: string;
+                                definitionDigest: string;
+                                ready: boolean;
+                                blockers: {
+                                    [key: string]: unknown;
+                                }[];
+                                warnings?: {
+                                    [key: string]: unknown;
+                                }[];
+                                requiredCapabilities: string[];
+                                bindings: {
+                                    [key: string]: unknown;
+                                };
+                                expectedRevisions: {
+                                    [key: string]: unknown;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description invalid definition */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
