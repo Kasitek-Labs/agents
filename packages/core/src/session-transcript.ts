@@ -74,6 +74,8 @@ export interface CreateRootSessionInput {
   parentAgentId?: string;
   model?: string | null;
   title?: string | null;
+  projectId?: string | null;
+  environmentId?: string | null;
 }
 
 const TOOL_OUTPUT_CAP_BYTES = 32 * 1024;
@@ -124,7 +126,8 @@ export class PgSessionTranscriptStore {
     const row = await this.db.one<SessionRow>(
       `insert into sessions(
          session_id, tenant_id, kind, visibility, root_session_id, deployment_id,
-         active_agent_id, parent_agent_id, model, title, descriptor, created_at, updated_at
+         active_agent_id, parent_agent_id, model, title, descriptor, created_at, updated_at,
+         project_id, environment_id
        ) values (
          $1, $2, 'root', 'user', $1, $3, $4, $5, $6, $7,
          jsonb_build_object(
@@ -134,7 +137,7 @@ export class PgSessionTranscriptStore {
            'createdAtMs', (extract(epoch from now()) * 1000)::bigint,
            'updatedAtMs', (extract(epoch from now()) * 1000)::bigint
          ),
-         now(), now()
+         now(), now(), $8, $9
        )
        on conflict (session_id) do update set
          kind = 'root', visibility = 'user', root_session_id = excluded.root_session_id,
@@ -142,6 +145,8 @@ export class PgSessionTranscriptStore {
          parent_agent_id = excluded.parent_agent_id,
          model = coalesce(excluded.model, sessions.model),
          title = coalesce(excluded.title, sessions.title),
+         project_id = coalesce(excluded.project_id, sessions.project_id),
+         environment_id = coalesce(excluded.environment_id, sessions.environment_id),
          updated_at = now()
        returning *`,
       [
@@ -152,6 +157,8 @@ export class PgSessionTranscriptStore {
         input.parentAgentId ?? null,
         input.model ?? null,
         input.title ?? null,
+        input.projectId ?? null,
+        input.environmentId ?? null,
       ],
     );
     return row!;

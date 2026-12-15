@@ -715,6 +715,86 @@ export const openapiOperations = [
     "method": "GET",
     "path": "/v1/sessions/{id}/events/stream",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/capabilities",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/projects",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/projects",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/projects/{id}",
+    "description": null
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/projects/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/environments",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/environments",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/environments/{id}",
+    "description": null
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/environments/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/operator-grants",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/operator-grants",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/operator-grants/{id}/revoke",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/template-references",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/template-references",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/template-references/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/template-references/{id}/revoke",
+    "description": null
   }
 ] as const;
 

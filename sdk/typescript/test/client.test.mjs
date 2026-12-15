@@ -184,3 +184,64 @@ test("session event streams preserve error status, code and request id", async (
     (error) => error.status === 404 && error.code === "NOT_FOUND" && error.requestId === "req-1",
   );
 });
+
+test("exposes scoped workspace operations with headers and pagination", async () => {
+  const calls = [];
+  const client = new AgentServerClient({
+    baseUrl: "https://agent.example",
+    apiKey: "key",
+    fetchImpl: async (url, init) => {
+      calls.push({
+        method: init.method,
+        path: String(url).replace("https://agent.example", ""),
+        headers: init.headers,
+        body: init.body ? JSON.parse(init.body) : undefined,
+      });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+  await client.getCapabilities();
+  await client.listProjects({ limit: 10, cursor: "next", workspaceTenantId: "ws-1" });
+  await client.createProject({ name: "P" }, { idempotencyKey: "k1" });
+  await client.getProject("p 1");
+  await client.updateProject("p1", { name: "P2" }, { ifMatch: 2 });
+  await client.listEnvironments({ projectId: "p1", limit: 5 });
+  await client.createEnvironment({ name: "prod", projectId: "p1", isProduction: true });
+  await client.getEnvironment("e1");
+  await client.updateEnvironment("e1", { description: "d", revision: 3 });
+  await client.listOperatorGrants({ workspaceTenantId: "ws-1", includeRevoked: true });
+  await client.createOperatorGrant({
+    operatorTenantId: "op",
+    grants: ["agents:read"],
+  });
+  await client.revokeOperatorGrant("g1", { revision: 4 });
+  await client.listTemplateReferences({ cursor: "c2" });
+  await client.createTemplateReference({ sourceAgentId: "a1", targetTenantId: "t2" });
+  await client.getTemplateReference("r1");
+  await client.revokeTemplateReference("r1", { revision: 5 });
+  await client.listAgents({ environmentId: "e1", projectId: "p1", limit: 2 });
+  await client.createAgent("A", { instructions: "x" }, { environmentId: "e1" });
+
+  assert.equal(calls[0].path, "/v1/capabilities");
+  assert.equal(calls[1].path, "/v1/projects?limit=10&cursor=next&workspaceTenantId=ws-1");
+  assert.equal(calls[2].headers["idempotency-key"], "k1");
+  assert.equal(calls[3].path, "/v1/projects/p%201");
+  assert.equal(calls[4].headers["if-match"], "2");
+  assert.equal(calls[5].path, "/v1/environments?limit=5&projectId=p1");
+  assert.equal(calls[6].body.isProduction, true);
+  assert.equal(calls[7].path, "/v1/environments/e1");
+  assert.equal(calls[8].body.revision, 3);
+  assert.equal(
+    calls[9].path,
+    "/v1/operator-grants?workspaceTenantId=ws-1&includeRevoked=true",
+  );
+  assert.equal(calls[11].path, "/v1/operator-grants/g1/revoke");
+  assert.equal(calls[11].body.revision, 4);
+  assert.equal(calls[12].path, "/v1/template-references?cursor=c2");
+  assert.equal(calls[13].path, "/v1/template-references");
+  assert.equal(calls[15].path, "/v1/template-references/r1/revoke");
+  assert.equal(calls[16].path, "/v1/agents?limit=2");
+  assert.equal(calls[16].headers["x-environment-id"], "e1");
+  assert.equal(calls[16].headers["x-project-id"], "p1");
+  assert.equal(calls[17].headers["x-environment-id"], "e1");
+});

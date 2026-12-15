@@ -68,8 +68,8 @@ export async function resetDatabase(db: Database): Promise<void> {
       approval_dispatch, approval_decisions, approval_requests, approval_policies, engine_run_events, run_events, runs,
       agent_version_tools, tool_versions, tools, deployments,
       agent_versions, agents, api_keys, principals,
-      scope_backfill_mismatches, scope_backfill_checkpoints, operator_grants, ownership_links,
-      environments, projects, tenants
+      scope_backfill_mismatches, scope_backfill_checkpoints, template_references,
+      operator_grants, ownership_links, environments, projects, tenants
     restart identity cascade
   `);
 }

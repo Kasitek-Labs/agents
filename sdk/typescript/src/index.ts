@@ -71,9 +71,89 @@ export interface AgentServerError extends Error {
 
 export interface RequestOptions {
   idempotencyKey?: string;
+  headers?: Record<string, string>;
   signal?: AbortSignal;
   timeoutMs?: number;
   maxRetries?: number;
+}
+
+export interface ScopeOptions {
+  projectId?: string;
+  environmentId?: string;
+  workspaceTenantId?: string;
+}
+
+export interface Project {
+  id: string;
+  tenantId: string;
+  name: string;
+  description?: string | null;
+  isDefault: boolean;
+  revision: number;
+  access?: "owner" | "delegated";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Environment {
+  id: string;
+  tenantId: string;
+  projectId: string;
+  name: string;
+  description?: string | null;
+  isDefault: boolean;
+  isProduction: boolean;
+  revision: number;
+  access?: "owner" | "delegated";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OperatorGrant {
+  id: string;
+  workspaceTenantId: string;
+  operatorTenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  grants: string[];
+  reason: string | null;
+  createdByPrincipalId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  revokedByPrincipalId: string | null;
+  revision: number;
+  active: boolean;
+}
+
+export interface TemplateReference {
+  id: string;
+  sourceTenantId: string;
+  sourceAgentId: string;
+  targetTenantId: string;
+  targetProjectId: string | null;
+  createdByPrincipalId: string | null;
+  createdAt: string;
+  revokedAt: string | null;
+  revokedByPrincipalId: string | null;
+  revision: number;
+  readOnly: boolean;
+}
+
+export interface CapabilityDiscovery {
+  tenantId: string;
+  principalId: string;
+  role: "admin" | "user";
+  execution: {
+    mode: string;
+    enabledModes: string[];
+    engineConfigured: boolean;
+    queueConfigured: boolean;
+  };
+  resourceKinds: string[];
+  operations: Record<string, Record<string, boolean>>;
+  defaultScope: { projectId: string; environmentId: string };
 }
 
 export interface StreamOptions {
@@ -257,6 +337,14 @@ export class AgentServerClient {
     return `Bearer ${token}`;
   }
 
+  private scopeHeaders(scope: ScopeOptions = {}): Record<string, string> | undefined {
+    const headers: Record<string, string> = {};
+    if (scope.projectId) headers["x-project-id"] = scope.projectId;
+    if (scope.environmentId) headers["x-environment-id"] = scope.environmentId;
+    if (scope.workspaceTenantId) headers["x-workspace-tenant-id"] = scope.workspaceTenantId;
+    return Object.keys(headers).length ? headers : undefined;
+  }
+
   private async request<T>(method: string, path: string, body?: unknown, options: RequestOptions = {}): Promise<T> {
     const attempts = Math.max(0, options.maxRetries ?? this.maxRetries);
     let lastError: unknown;
@@ -276,6 +364,7 @@ export class AgentServerClient {
             authorization: await this.authorization(),
             ...(body !== undefined ? { "content-type": "application/json" } : {}),
             ...(options.idempotencyKey ? { "idempotency-key": options.idempotencyKey } : {}),
+            ...(options.headers ?? {}),
           },
           ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
           signal,
@@ -310,7 +399,17 @@ export class AgentServerClient {
     throw lastError instanceof Error ? lastError : new Error("agent server request failed");
   }
 
-  listAgents() { return this.request<{ agents: Agent[] }>("GET", "/v1/agents"); }
+  listAgents(options: ScopeOptions & { limit?: number; cursor?: string } = {}) {
+    const query = new URLSearchParams();
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.cursor) query.set("cursor", options.cursor);
+    return this.request<{ agents: Agent[]; nextCursor?: string }>(
+      "GET",
+      `/v1/agents${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
 
   getAuthMe() {
     return this.request<{
@@ -319,7 +418,185 @@ export class AgentServerClient {
       role: "admin" | "user";
       grants: string[];
       serverVersion: string;
+      defaultScope?: {
+        projectId: string;
+        environmentId: string;
+        projectName: string;
+        environmentName: string;
+        isProduction: boolean;
+      };
     }>("GET", "/v1/auth/me");
+  }
+
+  getCapabilities() {
+    return this.request<CapabilityDiscovery>("GET", "/v1/capabilities");
+  }
+
+  listProjects(options: { limit?: number; cursor?: string; workspaceTenantId?: string } = {}) {
+    const query = new URLSearchParams();
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.cursor) query.set("cursor", options.cursor);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ projects: Project[]; nextCursor?: string }>(
+      "GET",
+      `/v1/projects${query.size ? `?${query}` : ""}`,
+    );
+  }
+
+  createProject(input: { name: string; description?: string }, options: RequestOptions = {}) {
+    return this.request<{ project: Project }>("POST", "/v1/projects", input, options);
+  }
+
+  getProject(id: string) {
+    return this.request<{ project: Project }>("GET", `/v1/projects/${encodeURIComponent(id)}`);
+  }
+
+  updateProject(
+    id: string,
+    input: { name?: string; description?: string | null; revision?: number },
+    options: RequestOptions & { ifMatch?: number | string } = {},
+  ) {
+    const { ifMatch, ...requestOptions } = options;
+    return this.request<{ project: Project }>(
+      "PATCH",
+      `/v1/projects/${encodeURIComponent(id)}`,
+      input,
+      {
+        ...requestOptions,
+        ...(ifMatch !== undefined ? { headers: { "if-match": String(ifMatch), ...(requestOptions.headers ?? {}) } } : {}),
+      },
+    );
+  }
+
+  listEnvironments(options: { limit?: number; cursor?: string; projectId?: string; workspaceTenantId?: string } = {}) {
+    const query = new URLSearchParams();
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.cursor) query.set("cursor", options.cursor);
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ environments: Environment[]; nextCursor?: string }>(
+      "GET",
+      `/v1/environments${query.size ? `?${query}` : ""}`,
+    );
+  }
+
+  createEnvironment(
+    input: { name: string; projectId?: string; description?: string; isProduction?: boolean },
+    options: RequestOptions = {},
+  ) {
+    return this.request<{ environment: Environment }>("POST", "/v1/environments", input, options);
+  }
+
+  getEnvironment(id: string) {
+    return this.request<{ environment: Environment; project?: Record<string, unknown> }>(
+      "GET",
+      `/v1/environments/${encodeURIComponent(id)}`,
+    );
+  }
+
+  updateEnvironment(
+    id: string,
+    input: { name?: string; description?: string | null; isProduction?: boolean; revision?: number },
+    options: RequestOptions & { ifMatch?: number | string } = {},
+  ) {
+    const { ifMatch, ...requestOptions } = options;
+    return this.request<{ environment: Environment }>(
+      "PATCH",
+      `/v1/environments/${encodeURIComponent(id)}`,
+      input,
+      {
+        ...requestOptions,
+        ...(ifMatch !== undefined ? { headers: { "if-match": String(ifMatch), ...(requestOptions.headers ?? {}) } } : {}),
+      },
+    );
+  }
+
+  listOperatorGrants(options: {
+    limit?: number;
+    cursor?: string;
+    workspaceTenantId?: string;
+    operatorTenantId?: string;
+    includeRevoked?: boolean;
+  } = {}) {
+    const query = new URLSearchParams();
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.cursor) query.set("cursor", options.cursor);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    if (options.operatorTenantId) query.set("operatorTenantId", options.operatorTenantId);
+    if (options.includeRevoked) query.set("includeRevoked", "true");
+    return this.request<{ operatorGrants: OperatorGrant[]; nextCursor?: string }>(
+      "GET",
+      `/v1/operator-grants${query.size ? `?${query}` : ""}`,
+    );
+  }
+
+  createOperatorGrant(
+    input: {
+      operatorTenantId: string;
+      projectId?: string;
+      environmentId?: string;
+      grants: string[];
+      reason?: string;
+      expiresAt?: string;
+    },
+    options: RequestOptions = {},
+  ) {
+    return this.request<{ grant: OperatorGrant }>("POST", "/v1/operator-grants", input, options);
+  }
+
+  revokeOperatorGrant(
+    id: string,
+    options: RequestOptions & { revision?: number } = {},
+  ) {
+    const { revision, ...requestOptions } = options;
+    return this.request<{ grant: OperatorGrant }>(
+      "POST",
+      `/v1/operator-grants/${encodeURIComponent(id)}/revoke`,
+      revision !== undefined ? { revision } : {},
+      requestOptions,
+    );
+  }
+
+  listTemplateReferences(options: { limit?: number; cursor?: string } = {}) {
+    const query = new URLSearchParams();
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.cursor) query.set("cursor", options.cursor);
+    return this.request<{ templateReferences: TemplateReference[]; nextCursor?: string }>(
+      "GET",
+      `/v1/template-references${query.size ? `?${query}` : ""}`,
+    );
+  }
+
+  createTemplateReference(
+    input: { sourceAgentId: string; targetTenantId: string; targetProjectId?: string },
+    options: RequestOptions = {},
+  ) {
+    return this.request<{ templateReference: TemplateReference }>(
+      "POST",
+      "/v1/template-references",
+      input,
+      options,
+    );
+  }
+
+  getTemplateReference(id: string) {
+    return this.request<{ templateReference: TemplateReference; template?: Record<string, unknown> }>(
+      "GET",
+      `/v1/template-references/${encodeURIComponent(id)}`,
+    );
+  }
+
+  revokeTemplateReference(
+    id: string,
+    options: RequestOptions & { revision?: number } = {},
+  ) {
+    const { revision, ...requestOptions } = options;
+    return this.request<{ templateReference: TemplateReference }>(
+      "POST",
+      `/v1/template-references/${encodeURIComponent(id)}/revoke`,
+      revision !== undefined ? { revision } : {},
+      requestOptions,
+    );
   }
 
   getTool(id: string) {
@@ -574,33 +851,79 @@ export class AgentServerClient {
       }
     }
   }
-  getAgent(id: string) { return this.request<{ agent: Agent; versions: unknown[]; deployments: Deployment[] }>("GET", `/v1/agents/${encodeURIComponent(id)}`); }
-  createAgent(name: string, config: Record<string, unknown>) { return this.request<Agent>("POST", "/v1/agents", { name, config }); }
-  createVersion(id: string, config: Record<string, unknown>) { return this.request<{ id: string; version: number }>("POST", `/v1/agents/${encodeURIComponent(id)}/versions`, { config }); }
-  deploy(id: string, body: { versionId?: string; name?: string } = {}) { return this.request<Deployment>("POST", `/v1/agents/${encodeURIComponent(id)}/deploy`, body); }
-  async createSession(deploymentId: string, options: { model?: string; title?: string } = {}) {
-    return this.request<Session & { sessionId: string }>("POST", "/v1/sessions", {
-      deploymentId,
-      ...(options.model ? { model: options.model } : {}),
-      ...(options.title ? { title: options.title } : {}),
-    });
+  getAgent(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ agent: Agent; versions: unknown[]; deployments: Deployment[] }>(
+      "GET",
+      `/v1/agents/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+  createAgent(name: string, config: Record<string, unknown>, scope: ScopeOptions = {}) {
+    return this.request<Agent>("POST", "/v1/agents", { name, config }, { headers: this.scopeHeaders(scope) });
+  }
+  createVersion(id: string, config: Record<string, unknown>, scope: ScopeOptions = {}) {
+    return this.request<{ id: string; version: number }>(
+      "POST",
+      `/v1/agents/${encodeURIComponent(id)}/versions`,
+      { config },
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+  deploy(id: string, body: { versionId?: string; name?: string } = {}, scope: ScopeOptions = {}) {
+    return this.request<Deployment>(
+      "POST",
+      `/v1/agents/${encodeURIComponent(id)}/deploy`,
+      body,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+  async createSession(
+    deploymentId: string,
+    options: { model?: string; title?: string } & ScopeOptions = {},
+  ) {
+    return this.request<Session & { sessionId: string }>(
+      "POST",
+      "/v1/sessions",
+      {
+        deploymentId,
+        ...(options.model ? { model: options.model } : {}),
+        ...(options.title ? { title: options.title } : {}),
+      },
+      { headers: this.scopeHeaders(options) },
+    );
   }
 
-  async createAgentSession(agentId: string, options: { model?: string; title?: string } = {}) {
-    return this.request<Session & { sessionId: string }>("POST", "/v1/sessions", {
-      agentId,
-      ...(options.model ? { model: options.model } : {}),
-      ...(options.title ? { title: options.title } : {}),
-    });
+  async createAgentSession(
+    agentId: string,
+    options: { model?: string; title?: string } & ScopeOptions = {},
+  ) {
+    return this.request<Session & { sessionId: string }>(
+      "POST",
+      "/v1/sessions",
+      {
+        agentId,
+        ...(options.model ? { model: options.model } : {}),
+        ...(options.title ? { title: options.title } : {}),
+      },
+      { headers: this.scopeHeaders(options) },
+    );
   }
 
-  async listSessions(options: { limit?: number; agentId?: string; includeChildren?: boolean } = {}) {
+  async listSessions(
+    options: { limit?: number; agentId?: string; includeChildren?: boolean } & ScopeOptions = {},
+  ) {
     const query = new URLSearchParams();
     if (options.limit) query.set("limit", String(options.limit));
     if (options.agentId) query.set("agentId", options.agentId);
     if (options.includeChildren) query.set("includeChildren", "true");
     const suffix = query.size ? `?${query}` : "";
-    const payload = await this.request<{ sessions: Session[] }>("GET", `/v1/sessions${suffix}`);
+    const payload = await this.request<{ sessions: Session[] }>(
+      "GET",
+      `/v1/sessions${suffix}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
     return { sessions: payload.sessions };
   }
 
