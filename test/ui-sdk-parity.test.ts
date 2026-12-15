@@ -120,7 +120,8 @@ async function collectSse(
   let buffer = "";
   const events: Array<{ id: string; type: string }> = [];
   try {
-    while (true) {
+    let stopped = false;
+    while (!stopped) {
       const chunk = await reader.read();
       if (chunk.done) break;
       buffer += decoder.decode(chunk.value, { stream: true });
@@ -136,10 +137,11 @@ async function collectSse(
         }
         if (id && type) events.push({ id, type });
         index = buffer.indexOf("\n\n");
-      }
-      if (stop(events, true)) {
-        controller.abort();
-        break;
+        if (stop(events, true)) {
+          stopped = true;
+          controller.abort();
+          break;
+        }
       }
     }
   } catch (error) {
