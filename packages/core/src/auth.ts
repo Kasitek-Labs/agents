@@ -6,6 +6,21 @@ export interface AuthContext {
   principalId: string;
   grants: readonly string[];
   role: "admin" | "user";
+  /**
+   * Set when the caller authenticated with a deployment-scoped browser
+   * session token (AGT-26) instead of an API key. Route enforcement in the
+   * API layer restricts these tokens to interaction routes bound to one
+   * deployment.
+   */
+  embedded?: {
+    sessionId: string;
+    audience: string;
+    allowedOrigins: readonly string[];
+    agentId: string;
+    deploymentId: string;
+    businessSubject: string | null;
+    expiresAt: string;
+  };
 }
 
 export function hashApiKey(key: string): string {
@@ -60,7 +75,45 @@ export async function authenticate(db: Database, header: string | undefined): Pr
      where k.key_hash = $1 and k.revoked_at is null`,
     [keyHash],
   );
-  if (!row) return undefined;
+  if (!row) {
+    // Deployment-scoped browser session tokens (AGT-26): lookup by hash,
+    // honoring expiry and revocation on every request.
+    const embedded = await db.one<{
+      id: string;
+      tenant_id: string;
+      principal_id: string;
+      business_subject: string | null;
+      audience: string;
+      allowed_origins: string[];
+      agent_id: string;
+      deployment_id: string;
+      expires_at: Date;
+      role: string;
+    }>(
+      `select bs.id, bs.tenant_id, bs.principal_id, bs.business_subject, bs.audience,
+              bs.allowed_origins, bs.agent_id, bs.deployment_id, bs.expires_at, p.role
+       from browser_sessions bs
+       join principals p on p.id = bs.principal_id and p.tenant_id = bs.tenant_id
+       where bs.token_hash = $1 and bs.revoked_at is null and bs.expires_at > now()`,
+      [keyHash],
+    );
+    if (!embedded) return undefined;
+    return {
+      tenantId: embedded.tenant_id,
+      principalId: embedded.principal_id,
+      grants: [],
+      role: embedded.role === "admin" ? "admin" : "user",
+      embedded: {
+        sessionId: embedded.id,
+        audience: embedded.audience,
+        allowedOrigins: embedded.allowed_origins ?? [],
+        agentId: embedded.agent_id,
+        deploymentId: embedded.deployment_id,
+        businessSubject: embedded.business_subject,
+        expiresAt: embedded.expires_at instanceof Date ? embedded.expires_at.toISOString() : String(embedded.expires_at),
+      },
+    };
+  }
   if (row.expires_at && row.expires_at.getTime() <= Date.now()) return undefined;
   await db.query(
     `update api_keys set last_used_at = now()

@@ -1020,6 +1020,26 @@ export const openapiOperations = [
     "method": "PATCH",
     "path": "/v1/knowledge-bases/{id}/documents/{documentId}/retention",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/embedded-sessions",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/embedded-sessions",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/embedded-sessions/{id}/renew",
+    "description": null
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/embedded-sessions/{id}",
+    "description": null
   }
 ] as const;
 

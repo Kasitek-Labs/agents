@@ -1,11 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { AgentVersionConfig, RunRow, ToolConfig } from "../../../packages/contracts/src/types.js";
 import type { Database } from "../../../packages/db/src/db.js";
 import type { ServerConfig } from "../../../packages/core/src/config.js";
-import { authenticate, hashApiKey } from "../../../packages/core/src/auth.js";
+import { authenticate, hashApiKey, type AuthContext } from "../../../packages/core/src/auth.js";
 import {
   evaluateEffectiveAccess,
   grantsSatisfy,
@@ -402,6 +402,63 @@ async function audit(
   );
 }
 
+const EMBEDDED_ROUTE_ALLOWLIST: Array<{ method: string; pattern: RegExp }> = [
+  { method: "GET", pattern: /^\/v1\/sessions$/ },
+  { method: "POST", pattern: /^\/v1\/sessions$/ },
+  { method: "GET", pattern: /^\/v1\/sessions\/[^/]+$/ },
+  { method: "POST", pattern: /^\/v1\/sessions\/[^/]+\/messages$/ },
+  { method: "GET", pattern: /^\/v1\/sessions\/[^/]+\/transcript$/ },
+  { method: "GET", pattern: /^\/v1\/sessions\/[^/]+\/activity$/ },
+  { method: "GET", pattern: /^\/v1\/auth\/me$/ },
+];
+
+/**
+ * Browser-session token enforcement (AGT-26): origin must be allowlisted,
+ * only interaction routes are reachable, and session creation/access stays
+ * bound to the token's deployment. Returns a denial or null.
+ */
+async function embeddedRequestDenial(
+  request: FastifyRequest,
+  auth: AuthContext,
+): Promise<{ code: string; message: string } | null> {
+  const embedded = auth.embedded!;
+  const origin = request.headers.origin;
+  if (origin && !embedded.allowedOrigins.includes(origin)) {
+    return { code: "EMBEDDED_ORIGIN_DENIED", message: "origin is not allowed for this browser session" };
+  }
+  const pathname = request.url.split("?")[0]!;
+  const allowed = EMBEDDED_ROUTE_ALLOWLIST.some(
+    (entry) => entry.method === request.method && entry.pattern.test(pathname),
+  );
+  if (!allowed) {
+    return { code: "EMBEDDED_TOKEN_FORBIDDEN", message: "browser session tokens cannot access management routes" };
+  }
+  if (request.method === "POST" && pathname === "/v1/sessions") {
+    const body = (request.body ?? {}) as { deploymentId?: unknown; agentId?: unknown };
+    if (typeof body.deploymentId === "string" && body.deploymentId !== embedded.deploymentId) {
+      return { code: "EMBEDDED_DEPLOYMENT_MISMATCH", message: "browser session is bound to a different deployment" };
+    }
+    if (typeof body.agentId === "string" && body.agentId !== embedded.agentId) {
+      return { code: "EMBEDDED_DEPLOYMENT_MISMATCH", message: "browser session is bound to a different agent" };
+    }
+    if (!body.deploymentId && !body.agentId) {
+      request.body = { ...body, deploymentId: embedded.deploymentId };
+    }
+  }
+  const sessionMatch = pathname.match(/^\/v1\/sessions\/([^/]+)/);
+  if (sessionMatch) {
+    const db = (request.server as unknown as { db: Database }).db;
+    const row = await db.one<{ deployment_id: string | null }>(
+      `select deployment_id from sessions where session_id = $1 and tenant_id = $2`,
+      [sessionMatch[1], auth.tenantId],
+    );
+    if (row && row.deployment_id && row.deployment_id !== embedded.deploymentId) {
+      return { code: "EMBEDDED_DEPLOYMENT_MISMATCH", message: "browser session is bound to a different deployment" };
+    }
+  }
+  return null;
+}
+
 async function requireAuth(request: FastifyRequest, reply: FastifyReply): Promise<void> {
   const auth = await authenticate((request.server as unknown as { db: Database }).db, request.headers.authorization);
   if (!auth) {
@@ -409,6 +466,15 @@ async function requireAuth(request: FastifyRequest, reply: FastifyReply): Promis
     return;
   }
   request.auth = auth;
+  if (auth.embedded) {
+    const denial = await embeddedRequestDenial(request, auth);
+    if (denial) {
+      reply.code(403).send({
+        error: { code: denial.code, message: denial.message, requestId: request.id },
+      });
+      return;
+    }
+  }
 }
 
 async function sessionHandle(
@@ -4094,6 +4160,288 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       });
     }
   };
+
+  // ---------------------------------------------------------------------------
+  // Deployment-scoped browser sessions (AGT-26). A host backend exchanges its
+  // own credentials for a short-lived browser token bound to one deployment;
+  // browsers never see an admin/API key. Renewal revalidates the principal
+  // and that the deployment is still the environment pointer target.
+  // ---------------------------------------------------------------------------
+
+  const isoOrNull = (value: unknown): string | null =>
+    value instanceof Date ? value.toISOString() : value ? String(value) : null;
+
+  const serializeBrowserSession = (row: Record<string, unknown>, token?: string) => ({
+    id: row.id,
+    tenantId: row.tenant_id,
+    principalId: row.principal_id,
+    businessSubject: row.business_subject ?? null,
+    audience: row.audience,
+    allowedOrigins: row.allowed_origins ?? [],
+    projectId: row.project_id ?? null,
+    environmentId: row.environment_id ?? null,
+    agentId: row.agent_id,
+    deploymentId: row.deployment_id,
+    expiresAt: isoOrNull(row.expires_at),
+    revokedAt: isoOrNull(row.revoked_at),
+    createdAt: isoOrNull(row.created_at),
+    ...(token ? { token } : {}),
+  });
+
+  const requireEmbeddedExchangeAuthority = (
+    auth: { grants: readonly string[] },
+    scope: Awaited<ReturnType<typeof resolveScope>>,
+  ) => {
+    if (scope.via !== "member") return;
+    if (!grantsSatisfy(auth.grants, ["agents:write"])) {
+      throw new ApiHttpError(403, "FORBIDDEN", "agents:write grant is required to mint browser sessions", {
+        retryable: false,
+      });
+    }
+  };
+
+  const clampBrowserTtl = (value: unknown): number => {
+    const parsed = typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : 900;
+    return Math.min(Math.max(parsed, 60), 3600);
+  };
+
+  app.post("/v1/embedded-sessions", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireEmbeddedExchangeAuthority(auth, scope);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const audience = typeof body.audience === "string" ? body.audience.trim() : "";
+    if (!audience) {
+      throw new ApiHttpError(400, "INVALID_EMBEDDED_SESSION", "audience is required", { fieldPath: "audience", retryable: false });
+    }
+    const allowedOrigins = Array.isArray(body.allowedOrigins)
+      ? body.allowedOrigins.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+      : [];
+    if (allowedOrigins.length === 0) {
+      throw new ApiHttpError(400, "INVALID_EMBEDDED_SESSION", "allowedOrigins must list at least one origin", {
+        fieldPath: "allowedOrigins",
+        retryable: false,
+      });
+    }
+    const principalId = typeof body.principalId === "string" ? body.principalId.trim() : "";
+    if (!principalId) {
+      throw new ApiHttpError(400, "INVALID_EMBEDDED_SESSION", "principalId is required", { fieldPath: "principalId", retryable: false });
+    }
+    const principal = await deps.db.one<{ id: string }>(
+      `select id from principals where id = $1 and tenant_id = $2`,
+      [principalId, scope.tenantId],
+    );
+    if (!principal) {
+      throw new ApiHttpError(404, "NOT_FOUND", "principal not found in this workspace", { fieldPath: "principalId", retryable: false });
+    }
+    const businessSubject =
+      typeof body.businessSubject === "string" && body.businessSubject.trim() ? body.businessSubject.trim() : null;
+
+    let deployment: { id: string; tenant_id: string; agent_id: string; project_id: string | null; environment_id: string | null } | undefined;
+    const deploymentId = typeof body.deploymentId === "string" && body.deploymentId ? body.deploymentId : null;
+    const agentId = typeof body.agentId === "string" && body.agentId ? body.agentId : null;
+    if (deploymentId) {
+      deployment = await deps.db.one(
+        `select id, tenant_id, agent_id, project_id, environment_id from deployments where id = $1 and tenant_id = $2`,
+        [deploymentId, scope.tenantId],
+      );
+      if (!deployment || !resourceInScope(deployment, scope)) {
+        throw new ApiHttpError(404, "NOT_FOUND", "deployment not found in this scope", { fieldPath: "deploymentId", retryable: false });
+      }
+    } else if (agentId) {
+      const agent = await deps.db.one<{ id: string; tenant_id: string; project_id: string | null; environment_id: string | null }>(
+        `select id, tenant_id, project_id, environment_id from agents where id = $1 and tenant_id = $2`,
+        [agentId, scope.tenantId],
+      );
+      if (!agent || !resourceInScope(agent, scope)) {
+        throw new ApiHttpError(404, "NOT_FOUND", "agent not found in this scope", { fieldPath: "agentId", retryable: false });
+      }
+      const pointer = await deps.db.one<{ deployment_id: string }>(
+        `select deployment_id from environment_pointers
+         where tenant_id = $1 and agent_id = $2 and coalesce(project_id, '') = $3 and coalesce(environment_id, '') = $4`,
+        [scope.tenantId, agentId, scope.projectId ?? "", scope.environmentId ?? ""],
+      );
+      if (pointer) {
+        deployment = await deps.db.one(
+          `select id, tenant_id, agent_id, project_id, environment_id from deployments where id = $1 and tenant_id = $2`,
+          [pointer.deployment_id, scope.tenantId],
+        );
+      }
+      deployment ??= await deps.db.one(
+        `select id, tenant_id, agent_id, project_id, environment_id from deployments d
+         where d.agent_id = $1 and ${scopeFilterSql(scope, "d", { tenant: 2, project: 3, environment: 4, legacyDefault: 5 })}
+         order by d.created_at desc limit 1`,
+        [agentId, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
+      );
+      if (!deployment) {
+        throw new ApiHttpError(400, "INVALID_EMBEDDED_SESSION", "agent has no deployment to bind a browser session to", {
+          fieldPath: "agentId",
+          retryable: false,
+        });
+      }
+    } else {
+      throw new ApiHttpError(400, "INVALID_EMBEDDED_SESSION", "deploymentId or agentId is required", {
+        fieldPath: "deploymentId",
+        retryable: false,
+      });
+    }
+
+    const token = randomBytes(32).toString("base64url");
+    const expiresAt = new Date(Date.now() + clampBrowserTtl(body.ttlSeconds) * 1000);
+    const inserted = await deps.db.one<Record<string, unknown>>(
+      `insert into browser_sessions(
+         id, tenant_id, principal_id, business_subject, audience, allowed_origins,
+         project_id, environment_id, agent_id, deployment_id, token_hash, expires_at,
+         created_by_principal_id
+       ) values ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13)
+       returning *`,
+      [
+        randomUUID(),
+        scope.tenantId,
+        principalId,
+        businessSubject,
+        audience,
+        JSON.stringify(allowedOrigins),
+        deployment.project_id,
+        deployment.environment_id,
+        deployment.agent_id,
+        deployment.id,
+        hashApiKey(token),
+        expiresAt.toISOString(),
+        auth.principalId,
+      ],
+    );
+    await audit(deps.db, auth, "embedded_session.create", "browser_session", String(inserted!.id), {
+      audience,
+      principalId,
+      deploymentId: deployment.id,
+    });
+    reply.code(201);
+    return { session: serializeBrowserSession(inserted!, token) };
+  });
+
+  app.post("/v1/embedded-sessions/:id/renew", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireEmbeddedExchangeAuthority(auth, scope);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { ttlSeconds?: unknown };
+    const current = await deps.db.one<Record<string, unknown>>(
+      `select * from browser_sessions where id = $1 and tenant_id = $2 and revoked_at is null`,
+      [id, scope.tenantId],
+    );
+    if (!current) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "browser session not found" } };
+    }
+    const principal = await deps.db.one<{ id: string }>(
+      `select id from principals where id = $1 and tenant_id = $2`,
+      [current.principal_id, scope.tenantId],
+    );
+    if (!principal) {
+      throw new ApiHttpError(409, "EMBEDDED_PRINCIPAL_INVALID", "browser session principal no longer exists in this workspace", { retryable: false });
+    }
+    const deployment = await deps.db.one<{ id: string }>(
+      `select id from deployments where id = $1 and tenant_id = $2`,
+      [current.deployment_id, scope.tenantId],
+    );
+    if (!deployment) {
+      throw new ApiHttpError(409, "EMBEDDED_DEPLOYMENT_INVALID", "browser session deployment no longer exists", { retryable: false });
+    }
+    const pointer = await deps.db.one<{ deployment_id: string }>(
+      `select deployment_id from environment_pointers
+       where tenant_id = $1 and agent_id = $2 and coalesce(project_id, '') = $3 and coalesce(environment_id, '') = $4`,
+      [
+        scope.tenantId,
+        current.agent_id,
+        (current.project_id as string | null) ?? "",
+        (current.environment_id as string | null) ?? "",
+      ],
+    );
+    if (pointer && String(pointer.deployment_id) !== String(current.deployment_id)) {
+      throw new ApiHttpError(409, "EMBEDDED_DEPLOYMENT_SUPERSEDED", "the environment pointer moved; mint a fresh browser session for the active deployment", {
+        retryable: false,
+      });
+    }
+    const token = randomBytes(32).toString("base64url");
+    const expiresAt = new Date(Date.now() + clampBrowserTtl(body.ttlSeconds) * 1000);
+    const renewed = await deps.db.tx(async (client) => {
+      await client.query(`update browser_sessions set revoked_at = now() where id = $1`, [id]);
+      const inserted = await client.query<Record<string, unknown>>(
+        `insert into browser_sessions(
+           id, tenant_id, principal_id, business_subject, audience, allowed_origins,
+           project_id, environment_id, agent_id, deployment_id, token_hash, expires_at,
+           created_by_principal_id
+         ) values ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13)
+         returning *`,
+        [
+          randomUUID(),
+          current.tenant_id,
+          current.principal_id,
+          current.business_subject ?? null,
+          current.audience,
+          JSON.stringify(current.allowed_origins ?? []),
+          current.project_id ?? null,
+          current.environment_id ?? null,
+          current.agent_id,
+          current.deployment_id,
+          hashApiKey(token),
+          expiresAt.toISOString(),
+          auth.principalId,
+        ],
+      );
+      return inserted.rows[0]!;
+    });
+    await audit(deps.db, auth, "embedded_session.renew", "browser_session", String(renewed.id), {
+      replaces: id,
+      deploymentId: String(current.deployment_id),
+    });
+    return { session: serializeBrowserSession(renewed, token) };
+  });
+
+  app.delete("/v1/embedded-sessions/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireEmbeddedExchangeAuthority(auth, scope);
+    const { id } = request.params as { id: string };
+    const updated = await deps.db.one<{ id: string }>(
+      `update browser_sessions set revoked_at = now()
+       where id = $1 and tenant_id = $2 and revoked_at is null returning id`,
+      [id, scope.tenantId],
+    );
+    if (!updated) {
+      const existing = await deps.db.one<{ id: string }>(
+        `select id from browser_sessions where id = $1 and tenant_id = $2`,
+        [id, scope.tenantId],
+      );
+      if (!existing) {
+        reply.code(404);
+        return { error: { code: "NOT_FOUND", message: "browser session not found" } };
+      }
+      return { revoked: true };
+    }
+    await audit(deps.db, auth, "embedded_session.revoke", "browser_session", id, {});
+    return { revoked: true };
+  });
+
+  app.get("/v1/embedded-sessions", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const limit = Math.min(Math.max(Number(query.limit ?? 50), 1), 200);
+    const principalId = typeof query.principalId === "string" && query.principalId ? query.principalId : null;
+    const agentId = typeof query.agentId === "string" && query.agentId ? query.agentId : null;
+    const rows = await deps.db.query<Record<string, unknown>>(
+      `select * from browser_sessions bs
+       where ${scopeFilterSql(scope, "bs", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}
+         and ($5::text is null or bs.principal_id = $5)
+         and ($6::text is null or bs.agent_id = $6)
+       order by bs.created_at desc
+       limit $7`,
+      [scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope), principalId, agentId, limit],
+    );
+    return { sessions: rows.map((row) => serializeBrowserSession(row)) };
+  });
 
   app.post("/v1/agents/:id/activate", async (request, reply) => {
     const auth = request.auth!;

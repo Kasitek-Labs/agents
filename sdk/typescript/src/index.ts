@@ -1,6 +1,7 @@
 import type { paths } from "./schema.js";
 
 export type OpenAPIPaths = paths;
+export * from "./browser.js";
 
 export interface Agent {
   id: string;
@@ -15,6 +16,24 @@ export interface Deployment {
   agentId?: string;
   versionId?: string;
   [key: string]: unknown;
+}
+
+export interface EmbeddedSession {
+  id: string;
+  tenantId: string;
+  principalId: string;
+  businessSubject: string | null;
+  audience: string;
+  allowedOrigins: string[];
+  projectId: string | null;
+  environmentId: string | null;
+  agentId: string;
+  deploymentId: string;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  createdAt: string | null;
+  /** Present only on create/renew responses (single-use disclosure). */
+  token?: string;
 }
 
 export interface Session {
@@ -1702,6 +1721,57 @@ export class AgentServerClient {
       { headers: this.scopeHeaders(scope) },
     );
   }
+  createEmbeddedSession(
+    input: {
+      audience: string;
+      allowedOrigins: string[];
+      principalId: string;
+      businessSubject?: string;
+      deploymentId?: string;
+      agentId?: string;
+      ttlSeconds?: number;
+    },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ session: EmbeddedSession }>("POST", "/v1/embedded-sessions", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  renewEmbeddedSession(id: string, input: { ttlSeconds?: number } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ session: EmbeddedSession }>(
+      "POST",
+      `/v1/embedded-sessions/${encodeURIComponent(id)}/renew`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  revokeEmbeddedSession(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ revoked: boolean }>(
+      "DELETE",
+      `/v1/embedded-sessions/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  listEmbeddedSessions(options: ScopeOptions & { principalId?: string; agentId?: string; limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.principalId) query.set("principalId", options.principalId);
+    if (options.agentId) query.set("agentId", options.agentId);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ sessions: EmbeddedSession[] }>(
+      "GET",
+      `/v1/embedded-sessions${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
   async createSession(
     deploymentId: string,
     options: { model?: string; title?: string } & ScopeOptions = {},

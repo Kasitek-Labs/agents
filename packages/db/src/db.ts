@@ -67,7 +67,7 @@ export async function resetDatabase(db: Database): Promise<void> {
       web_search_usage, web_fetch_cache, web_search_cache, web_search_credentials, web_search_settings,
       approval_dispatch, approval_decisions, approval_requests, approval_policies, engine_run_events, run_events, runs,
       agent_version_tools, tool_versions, tools, deployments,
-      usage_cost_records, release_evidence, release_policies, deployment_history, environment_pointers, agent_draft_test_runs, agent_drafts, agent_versions, agents, api_keys, principals,
+      browser_sessions, usage_cost_records, release_evidence, release_policies, deployment_history, environment_pointers, agent_draft_test_runs, agent_drafts, agent_versions, agents, api_keys, principals,
       scope_backfill_mismatches, scope_backfill_checkpoints, template_references,
       operator_grants, ownership_links, environments, projects, tenants
     restart identity cascade
