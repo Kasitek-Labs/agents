@@ -1345,6 +1345,7 @@ export class KnowledgeService {
       status?: string;
       q?: string;
       identity?: { principalId: string; grants: readonly string[] };
+      includeExpired?: boolean;
     } = {},
   ): Promise<{ documents: KnowledgeDocumentRow[]; nextCursor?: string }> {
     const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
@@ -1353,7 +1354,7 @@ export class KnowledgeService {
     // that are unexpired and ACL-visible to that identity (same clause the
     // retrieval backends use, evaluated before pagination).
     const identityClause = options.identity
-      ? `and (expires_at is null or expires_at > now())
+      ? `and (${options.includeExpired ? "true" : "expires_at is null or expires_at > now()"})
          and (
            acl = '{}'::jsonb
            or acl->>'public' = 'true'

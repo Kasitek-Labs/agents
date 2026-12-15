@@ -1274,6 +1274,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     reply.code(injected.statusCode);
     const responseType = injected.headers["content-type"];
     if (typeof responseType === "string") reply.type(responseType);
+    const disposition = injected.headers["content-disposition"];
+    if (typeof disposition === "string") reply.header("content-disposition", disposition);
     return injected.body;
   });
   app.get("/health", async () => ({ status: "ok" }));
@@ -1453,6 +1455,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       tenantId: auth.tenantId,
       principalId: auth.principalId,
       role: auth.role,
+      memory: {
+        enabled: deps.config.memory?.enabled === true,
+      },
       execution: {
         mode: deps.config.executionMode,
         enabledModes,
@@ -9141,13 +9146,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.get("/v1/knowledge-bases/:id/documents", async (request) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
-    const query = request.query as { limit?: string; cursor?: string; status?: string; q?: string };
+    const query = request.query as { limit?: string; cursor?: string; status?: string; q?: string; includeExpired?: string };
     return knowledge.listDocuments(auth.tenantId, id, {
       ...(query.limit ? { limit: Number(query.limit) } : {}),
       ...(query.cursor ? { cursor: query.cursor } : {}),
       ...(query.status ? { status: query.status } : {}),
       ...(query.q ? { q: query.q } : {}),
       identity: { principalId: auth.principalId, grants: auth.grants },
+      includeExpired: query.includeExpired === "true",
     });
   });
 

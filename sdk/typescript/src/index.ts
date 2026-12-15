@@ -162,6 +162,7 @@ export interface CapabilityDiscovery {
   tenantId: string;
   principalId: string;
   role: "admin" | "user";
+  memory: { enabled: boolean };
   execution: {
     mode: string;
     enabledModes: string[];

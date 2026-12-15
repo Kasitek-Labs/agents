@@ -5254,29 +5254,161 @@ function saveAttachKnowledge(event) {
   setAgentKnowledgeStatus("Collection selection updated. Save changes to apply.");
 }
 
+function knowledgeDocumentExpired(doc) {
+  return Boolean(doc.expires_at && new Date(doc.expires_at).getTime() <= Date.now());
+}
+
+async function refreshKnowledgePreviewDocuments(documentId, message) {
+  const kbId = state.previewKnowledgeBaseId;
+  if (!kbId) return;
+  try {
+    const payload = await api(
+      "GET",
+      `/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents?limit=20&includeExpired=true`,
+    );
+    renderKnowledgePreviewDocuments(payload.documents || []);
+    if (documentId && message) {
+      const escaped = window.CSS?.escape ? window.CSS.escape(documentId) : documentId;
+      const node = document.querySelector(
+        `#knowledgePreviewDocuments [data-document-id="${escaped}"] .knowledge-doc-status`,
+      );
+      if (node) node.textContent = message;
+    }
+  } catch (error) {
+    $("knowledgePreviewDocuments").textContent = error.message;
+  }
+}
+
 function renderKnowledgePreviewDocuments(documents) {
   const container = $("knowledgePreviewDocuments");
   container.replaceChildren();
   if (documents.length === 0) {
     const empty = document.createElement("p");
     empty.className = "meta";
-    empty.textContent = "No documents in this collection yet.";
+    empty.textContent = "No documents you can access in this collection yet.";
     container.append(empty);
     return;
   }
+  const kbId = state.previewKnowledgeBaseId;
   for (const doc of documents) {
+    const expired = knowledgeDocumentExpired(doc);
     const row = document.createElement("div");
     row.className = "knowledge-document";
+    row.dataset.documentId = doc.id;
     const text = document.createElement("div");
     const name = document.createElement("div");
     name.className = "knowledge-name";
     name.textContent = doc.filename;
     const meta = document.createElement("div");
     meta.className = "meta";
-    meta.textContent = `${doc.status} · v${doc.current_version} · ${Math.round((doc.size_bytes || 0) / 1024)} KB`;
+    const retentionText = expired
+      ? "expired"
+      : doc.expires_at
+        ? `expires ${new Date(doc.expires_at).toLocaleDateString()}`
+        : "no expiry";
+    meta.textContent = `${doc.status} · v${doc.current_version} · ${Math.round((doc.size_bytes || 0) / 1024)} KB · ${retentionText}${doc.error ? ` · ${doc.error}` : ""}`;
     text.append(name, meta);
     row.append(text);
+
+    const actions = document.createElement("div");
+    actions.className = "knowledge-actions";
+    const status = document.createElement("span");
+    status.className = "meta knowledge-doc-status";
+    actions.append(status);
+
+    if (doc.error || doc.status === "error") {
+      const reindex = document.createElement("button");
+      reindex.type = "button";
+      reindex.className = "text-button";
+      reindex.textContent = "Reindex";
+      reindex.addEventListener("click", async () => {
+        status.textContent = "Reindexing…";
+        try {
+          await api("POST", `/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents/${encodeURIComponent(doc.id)}/reindex`, {});
+          status.textContent = "Reindex queued.";
+        } catch (error) {
+          status.textContent = error.message;
+        }
+      });
+      actions.append(reindex);
+    }
+
+    const dateInput = document.createElement("input");
+    dateInput.type = "date";
+    dateInput.className = "knowledge-retention-date";
+    dateInput.setAttribute("aria-label", `Retention expiry for ${doc.filename}`);
+    if (doc.expires_at) dateInput.value = new Date(doc.expires_at).toISOString().slice(0, 10);
+    const saveRetention = document.createElement("button");
+    saveRetention.type = "button";
+    saveRetention.className = "text-button";
+    saveRetention.textContent = "Set expiry";
+    saveRetention.addEventListener("click", async () => {
+      if (!dateInput.value) {
+        status.textContent = "Choose a date first.";
+        return;
+      }
+      status.textContent = "Saving…";
+      try {
+        await api("PATCH", `/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents/${encodeURIComponent(doc.id)}/retention`, {
+          expiresAt: new Date(`${dateInput.value}T23:59:59`).toISOString(),
+        });
+        await refreshKnowledgePreviewDocuments(doc.id, "Expiry saved.");
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    });
+    actions.append(dateInput, saveRetention);
+
+    if (doc.expires_at) {
+      const clearRetention = document.createElement("button");
+      clearRetention.type = "button";
+      clearRetention.className = "text-button";
+      clearRetention.textContent = expired ? "Clear expiry" : "Remove expiry";
+      clearRetention.addEventListener("click", async () => {
+        status.textContent = "Saving…";
+        try {
+          await api("PATCH", `/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents/${encodeURIComponent(doc.id)}/retention`, {
+            expiresAt: null,
+          });
+          await refreshKnowledgePreviewDocuments(doc.id, "Expiry cleared.");
+        } catch (error) {
+          status.textContent = error.message;
+        }
+      });
+      actions.append(clearRetention);
+    }
+    row.append(actions);
     container.append(row);
+  }
+}
+
+async function openCitationArtifact(citation, kbId, statusNode) {
+  const documentId = String(citation.id || "").split("#")[0];
+  if (!documentId) return;
+  // Open the tab synchronously within the click so popup blockers allow it;
+  // navigate it only after the access check passes.
+  const popup = window.open("", "_blank");
+  statusNode.textContent = "Checking access…";
+  try {
+    const access = await api(
+      "GET",
+      `/v1/knowledge/citations/access?documentId=${encodeURIComponent(documentId)}`,
+    );
+    if (!access.accessible) {
+      popup?.close();
+      statusNode.textContent =
+        access.reason === "expired"
+          ? "This artifact has expired and can no longer be downloaded."
+          : "You no longer have access to this artifact.";
+      return;
+    }
+    statusNode.textContent = "Opening artifact…";
+    const url = `/ui/api/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents/${encodeURIComponent(documentId)}/download?grant=${encodeURIComponent(access.grant)}`;
+    if (popup) popup.location.href = url;
+    else window.location.href = url;
+  } catch (error) {
+    popup?.close();
+    statusNode.textContent = error.message;
   }
 }
 
@@ -5293,7 +5425,7 @@ async function openKnowledgePreview(kbId) {
   try {
     const payload = await api(
       "GET",
-      `/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents?limit=20`,
+      `/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents?limit=20&includeExpired=true`,
     );
     renderKnowledgePreviewDocuments(payload.documents || []);
   } catch (error) {
@@ -5333,6 +5465,36 @@ async function searchKnowledgePreview() {
       meta.textContent = `${snippet.source}${snippet.score !== undefined ? ` · score ${Number(snippet.score).toFixed(2)}` : ""}`;
       card.append(title, body, meta);
       container.append(card);
+    }
+    if ((result.citations || []).length > 0) {
+      const heading = document.createElement("h3");
+      heading.className = "settings-title";
+      heading.textContent = "Citations";
+      container.append(heading);
+      for (const citation of result.citations) {
+        const row = document.createElement("div");
+        row.className = "knowledge-document";
+        const text = document.createElement("div");
+        const title = document.createElement("div");
+        title.className = "knowledge-name";
+        title.textContent = citation.title || citation.source;
+        const meta = document.createElement("div");
+        meta.className = "meta";
+        meta.textContent = citation.source;
+        text.append(title, meta);
+        const actions = document.createElement("div");
+        actions.className = "knowledge-actions";
+        const status = document.createElement("span");
+        status.className = "meta";
+        const open = document.createElement("button");
+        open.type = "button";
+        open.className = "text-button";
+        open.textContent = "Open artifact";
+        open.addEventListener("click", () => void openCitationArtifact(citation, kbId, status));
+        actions.append(open, status);
+        row.append(text, actions);
+        container.append(row);
+      }
     }
   } catch (error) {
     container.textContent = error.message;

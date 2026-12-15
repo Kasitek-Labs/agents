@@ -3113,3 +3113,4 @@ body { font-size: 14px; }
   max-height: 260px; overflow-y: auto;
 }
 .draft-yaml { width: 100%; font-family: ui-monospace, monospace; font-size: 12px; }
+.knowledge-retention-date { max-width: 150px; }

@@ -110,6 +110,8 @@ export interface ServerConfig {
   ui?: UiConfig;
   registrationMode: "setup" | "invite" | "open" | "closed";
   secretsKey?: string;
+  /** Optional memory subsystem (capability discovery only; absent = disabled). */
+  memory?: { enabled?: boolean };
   knowledge?: KnowledgeConfig;
   mcp?: McpConfig;
   publicBaseUrl?: string;
