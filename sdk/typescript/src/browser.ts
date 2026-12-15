@@ -49,6 +49,39 @@ export class BrowserClientError extends Error {
   }
 }
 
+export interface SessionStreamEvent {
+  /** Committed run-event id (monotonic per session stream). */
+  id: string;
+  type: string;
+  data: any;
+}
+
+export interface SessionStreamSnapshot {
+  headCursor: number;
+  messages: unknown[];
+}
+
+export interface SessionStreamHandlers {
+  onEvent?: (event: SessionStreamEvent) => void;
+  onSnapshot?: (snapshot: SessionStreamSnapshot) => void;
+  onClose?: (info: { reason: string; error?: unknown }) => void;
+  /** AbortSignal that stops the subscription (cancellation). */
+  signal?: AbortSignal;
+  /** Resume from this committed event id (Last-Event-ID). */
+  lastEventId?: string | number;
+  /** Base reconnect delay in ms (server retry hint wins when sent). */
+  retryMs?: number;
+  /** Stop reconnecting after this many consecutive failures (default 5). */
+  maxReconnects?: number;
+}
+
+export interface SessionStreamHandle {
+  close(): void;
+  /** Resolves when the subscription has fully stopped. */
+  done: Promise<void>;
+  readonly lastEventId: string;
+}
+
 export interface EmbeddedBrowserClient {
   /** Create a session on the token's bound deployment (no ids needed). */
   createSession(options?: { model?: string; title?: string }): Promise<BrowserSession>;
@@ -57,6 +90,12 @@ export interface EmbeddedBrowserClient {
   getSession(sessionId: string): Promise<Record<string, unknown>>;
   getTranscript(sessionId: string): Promise<Record<string, unknown>>;
   getMe(): Promise<Record<string, unknown>>;
+  /**
+   * Subscribe to committed session events with cursor resume, snapshot
+   * recovery and dedupe. Reconnects automatically unless aborted/closed
+   * or authorization is lost.
+   */
+  streamSessionEvents(sessionId: string, handlers: SessionStreamHandlers): SessionStreamHandle;
 }
 
 export function createBrowserClient(options: BrowserClientOptions): EmbeddedBrowserClient {
@@ -102,6 +141,130 @@ export function createBrowserClient(options: BrowserClientOptions): EmbeddedBrow
     },
     async getMe() {
       return request("GET", "/v1/auth/me");
+    },
+    streamSessionEvents(sessionId, handlers = {}) {
+      let lastEventId = String(handlers.lastEventId ?? "0");
+      let closed = false;
+      const controller = new AbortController();
+      const external = handlers.signal;
+      const closeStream = () => {
+        if (closed) return;
+        closed = true;
+        controller.abort();
+        external?.removeEventListener("abort", closeStream);
+      };
+      if (external) {
+        if (external.aborted) closeStream();
+        else external.addEventListener("abort", closeStream, { once: true });
+      }
+      const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+      async function consume(body: ReadableStream<Uint8Array>, state: { retryMs: number }): Promise<void> {
+        const reader = body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let boundary = buffer.indexOf("\n\n");
+            while (boundary >= 0) {
+              const block = buffer.slice(0, boundary);
+              buffer = buffer.slice(boundary + 2);
+              boundary = buffer.indexOf("\n\n");
+              let id = "";
+              let type = "message";
+              const dataLines: string[] = [];
+              for (const line of block.split("\n")) {
+                if (line.startsWith("id:")) id = line.slice(3).trim();
+                else if (line.startsWith("event:")) type = line.slice(6).trim();
+                else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+                else if (line.startsWith("retry:")) {
+                  const parsed = Number(line.slice(6).trim());
+                  if (Number.isFinite(parsed) && parsed >= 0) state.retryMs = parsed;
+                }
+              }
+              if (!id && dataLines.length === 0) continue;
+              let data: any;
+              try {
+                data = JSON.parse(dataLines.join("\n"));
+              } catch {
+                data = dataLines.join("\n");
+              }
+              if (type === "snapshot") {
+                const headCursor = Number(data?.headCursor ?? id ?? 0);
+                lastEventId = String(headCursor);
+                handlers.onSnapshot?.({ headCursor, messages: Array.isArray(data?.messages) ? data.messages : [] });
+                continue;
+              }
+              if (id) {
+                const numericId = Number(id);
+                if (Number.isFinite(numericId) && numericId <= Number(lastEventId || 0)) continue;
+                lastEventId = id;
+              }
+              if (type === "closed") {
+                closed = true;
+                handlers.onClose?.({ reason: String(data?.reason ?? "closed") });
+                return;
+              }
+              handlers.onEvent?.({ id, type, data });
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      }
+
+      const done = (async () => {
+        let failures = 0;
+        let attemptRetryMs = handlers.retryMs ?? 1000;
+        while (!closed) {
+          try {
+            const response = await fetchImpl(
+              `${baseUrl}/v1/sessions/${encodeURIComponent(sessionId)}/events/stream`,
+              {
+                headers: {
+                  authorization: `Bearer ${options.token}`,
+                  "last-event-id": lastEventId,
+                },
+                signal: controller.signal,
+              },
+            );
+            if (response.status === 401 || response.status === 403) {
+              handlers.onClose?.({ reason: "authorization_lost" });
+              return;
+            }
+            if (!response.ok || !response.body) {
+              throw new Error(`stream failed: HTTP ${response.status}`);
+            }
+            failures = 0;
+            const state = { retryMs: attemptRetryMs };
+            await consume(response.body, state);
+            attemptRetryMs = state.retryMs;
+            if (closed) return;
+          } catch (error) {
+            if (closed || controller.signal.aborted) return;
+            failures += 1;
+            const maxReconnects = handlers.maxReconnects ?? 5;
+            if (failures > maxReconnects) {
+              handlers.onClose?.({ reason: "reconnect_exhausted", error });
+              return;
+            }
+          }
+          if (closed) return;
+          await sleep(attemptRetryMs);
+        }
+      })();
+
+      const handle: SessionStreamHandle = {
+        close: closeStream,
+        done,
+        get lastEventId() {
+          return lastEventId;
+        },
+      };
+      return handle;
     },
   };
 }

@@ -409,6 +409,7 @@ const EMBEDDED_ROUTE_ALLOWLIST: Array<{ method: string; pattern: RegExp }> = [
   { method: "POST", pattern: /^\/v1\/sessions\/[^/]+\/messages$/ },
   { method: "GET", pattern: /^\/v1\/sessions\/[^/]+\/transcript$/ },
   { method: "GET", pattern: /^\/v1\/sessions\/[^/]+\/activity$/ },
+  { method: "GET", pattern: /^\/v1\/sessions\/[^/]+\/events\/stream$/ },
   { method: "GET", pattern: /^\/v1\/auth\/me$/ },
 ];
 
@@ -9098,7 +9099,28 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "session not found" } };
     }
-    return streamEvents(request, reply, deps.db, auth.tenantId, "session_id", id, metrics);
+    return streamEvents(request, reply, deps.db, auth.tenantId, "session_id", id, metrics, {
+      snapshotMessages: async () =>
+        deps.db.query(
+          `select sequence, payload from session_messages
+           where session_id = $1 order by sequence asc limit 1000`,
+          [id],
+        ),
+      reauthorize: async () => {
+        if (auth.embedded) {
+          const row = await deps.db.one<{ ok: boolean }>(
+            `select (revoked_at is null and expires_at > now()) as ok from browser_sessions where id = $1`,
+            [auth.embedded.sessionId],
+          );
+          if (!row?.ok) return false;
+        }
+        const principal = await deps.db.one<{ id: string }>(
+          `select id from principals where id = $1 and tenant_id = $2`,
+          [auth.principalId, auth.tenantId],
+        );
+        return Boolean(principal);
+      },
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -10165,6 +10187,10 @@ function streamEvents(
   column: "run_id" | "session_id",
   value: string,
   metrics: { sseConnections: number },
+  options: {
+    snapshotMessages?: () => Promise<unknown[]>;
+    reauthorize?: () => Promise<boolean>;
+  } = {},
 ): void {
   const query = request.query as { after?: string };
   let lastId = Number(request.headers["last-event-id"] ?? query.after ?? 0);
@@ -10177,8 +10203,23 @@ function streamEvents(
   reply.raw.write(`retry: 1000\n\n`);
   metrics.sseConnections += 1;
   let closed = false;
+  const close = (notify = false) => {
+    if (closed) return;
+    closed = true;
+    metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
+    clearInterval(timer);
+    clearInterval(heartbeat);
+    if (notify) {
+      reply.raw.write(`event: closed\ndata: ${JSON.stringify({ reason: "authorization_lost" })}\n\n`);
+    }
+    reply.raw.end();
+  };
   const send = async () => {
     if (closed) return;
+    if (options.reauthorize && !(await options.reauthorize())) {
+      close(true);
+      return;
+    }
     const events = await db.query<{ id: string; type: string; data: unknown; created_at: Date }>(
       `select id, type, data, created_at from run_events
        where tenant_id = $1 and ${column} = $2 and id > $3 order by id asc limit 100`,
@@ -10189,17 +10230,32 @@ function streamEvents(
       reply.raw.write(`id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
     }
   };
-  void send();
-  const timer = setInterval(() => { void send(); }, 250);
+  const connect = async () => {
+    // Snapshot recovery (AGT-27): a cursor ahead of the head or behind the
+    // oldest retained event cannot be resumed incrementally; send the
+    // committed transcript snapshot at the head cursor, then stream live.
+    if (options.snapshotMessages && lastId > 0) {
+      const bounds = await db.one<{ min_id: string | null; max_id: string | null }>(
+        `select min(id)::text as min_id, max(id)::text as max_id from run_events
+         where tenant_id = $1 and ${column} = $2`,
+        [tenantId, value],
+      );
+      const head = bounds?.max_id ? Number(bounds.max_id) : 0;
+      const oldest = bounds?.min_id ? Number(bounds.min_id) : null;
+      if (lastId > head || (oldest !== null && lastId < oldest - 1)) {
+        const messages = await options.snapshotMessages();
+        reply.raw.write(
+          `id: ${head}\nevent: snapshot\ndata: ${JSON.stringify({ headCursor: head, messages })}\n\n`,
+        );
+        lastId = head;
+      }
+    }
+    await send();
+  };
+  void connect().catch(() => close(false));
+  const timer = setInterval(() => { void send().catch(() => close(false)); }, 250);
   const heartbeat = setInterval(() => { if (!closed) reply.raw.write(": ping\n\n"); }, 15000);
-  request.raw.on("close", () => {
-    if (closed) return;
-    closed = true;
-    metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
-    clearInterval(timer);
-    clearInterval(heartbeat);
-    reply.raw.end();
-  });
+  request.raw.on("close", () => close(false));
 }
 
 function streamKnowledgeEvents(
