@@ -216,6 +216,45 @@ export interface McpTool {
   [key: string]: unknown;
 }
 
+export interface ConnectionSummary {
+  id: string;
+  kind: "provider" | "web-search" | "secret-ref" | "mcp" | "http";
+  nativeId: string;
+  name: string;
+  status: "available" | "unavailable" | "needs_auth" | "error" | "disabled";
+  projectId: string | null;
+  environmentId: string | null;
+  health: { status: string; checkedAt: string | null; lastErrorCode: string | null };
+}
+
+export interface ConnectionDependencies {
+  agents: Array<{ id: string; name: string }>;
+  deployments: Array<{ id: string; name: string; agentId: string }>;
+  tools: Array<{ id: string; name: string }>;
+}
+
+export interface ConnectionDetail extends ConnectionSummary {
+  detail: Record<string, unknown>;
+  dependencies: ConnectionDependencies;
+}
+
+export interface HttpConnection {
+  id: string;
+  tenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  name: string;
+  baseUrl: string;
+  healthPath: string;
+  hasAuth: boolean;
+  status: string;
+  lastHealthAt: string | null;
+  lastErrorCode: string | null;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface McpDiscoverySnapshot {
   id: string;
   connectionId: string;
@@ -563,6 +602,112 @@ export class AgentServerClient {
       `/v1/applications/${encodeURIComponent(id)}/disable`,
       revision !== undefined ? { revision } : {},
       requestOptions,
+    );
+  }
+
+  listConnections(options: ScopeOptions & { kind?: string; limit?: number; cursor?: string } = {}) {
+    const query = new URLSearchParams();
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.cursor) query.set("cursor", options.cursor);
+    if (options.kind) query.set("kind", options.kind);
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ connections: ConnectionSummary[]; nextCursor?: string }>(
+      "GET",
+      `/v1/connections${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getConnection(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ connection: ConnectionDetail }>(
+      "GET",
+      `/v1/connections/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getConnectionDependencies(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ dependencies: ConnectionDependencies }>(
+      "GET",
+      `/v1/connections/${encodeURIComponent(id)}/dependencies`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  testConnection(id: string) {
+    return this.request<{ result: { ok: boolean; status: string; latencyMs: number; message: string } }>(
+      "POST",
+      `/v1/connections/${encodeURIComponent(id)}/test`,
+      {},
+    );
+  }
+
+  createHttpConnection(
+    input: { name: string; baseUrl: string; healthPath?: string; secretRefId?: string },
+    options: RequestOptions & ScopeOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
+    return this.request<{ connection: HttpConnection }>("POST", "/v1/http-connections", input, {
+      ...requestOptions,
+      headers: {
+        ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+        ...(requestOptions.headers ?? {}),
+      },
+    });
+  }
+
+  listHttpConnections(options: ScopeOptions & { limit?: number; cursor?: string } = {}) {
+    const query = new URLSearchParams();
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.cursor) query.set("cursor", options.cursor);
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ connections: HttpConnection[]; nextCursor?: string }>(
+      "GET",
+      `/v1/http-connections${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getHttpConnection(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ connection: HttpConnection }>(
+      "GET",
+      `/v1/http-connections/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  updateHttpConnection(
+    id: string,
+    input: { name?: string; baseUrl?: string; healthPath?: string; secretRefId?: string | null; revision?: number },
+    options: RequestOptions & { ifMatch?: number | string } = {},
+  ) {
+    const { ifMatch, ...requestOptions } = options;
+    return this.request<{ connection: HttpConnection }>(
+      "PATCH",
+      `/v1/http-connections/${encodeURIComponent(id)}`,
+      input,
+      {
+        ...requestOptions,
+        ...(ifMatch !== undefined
+          ? { headers: { "if-match": String(ifMatch), ...(requestOptions.headers ?? {}) } }
+          : {}),
+      },
+    );
+  }
+
+  deleteHttpConnection(id: string) {
+    return this.request<{ deleted: boolean; disabled: boolean; references: number }>(
+      "DELETE",
+      `/v1/http-connections/${encodeURIComponent(id)}`,
     );
   }
 

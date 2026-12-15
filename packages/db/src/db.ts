@@ -63,7 +63,7 @@ export async function resetDatabase(db: Database): Promise<void> {
       knowledge_feedback, knowledge_retrieval_logs, knowledge_evaluations, knowledge_jobs,
       knowledge_upload_parts, knowledge_upload_sessions, knowledge_chunks,
       knowledge_document_versions, knowledge_documents, agent_knowledge_bases, knowledge_bases,
-      applications, access_controls, idempotency_receipts, rate_limit_windows, tenant_quotas, ui_sessions, tool_effects, run_idempotency, outbox_jobs, session_state, session_messages, session_checkpoints, session_transcript, sessions,
+      http_connections, applications, access_controls, idempotency_receipts, rate_limit_windows, tenant_quotas, ui_sessions, tool_effects, run_idempotency, outbox_jobs, session_state, session_messages, session_checkpoints, session_transcript, sessions,
       web_search_usage, web_fetch_cache, web_search_cache, web_search_credentials, web_search_settings,
       approval_dispatch, approval_decisions, approval_requests, approval_policies, engine_run_events, run_events, runs,
       agent_version_tools, tool_versions, tools, deployments,

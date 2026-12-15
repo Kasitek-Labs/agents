@@ -17,6 +17,13 @@ import {
 } from "../../../packages/core/src/access.js";
 import { validateApplicationManifest } from "../../../packages/core/src/applications.js";
 import {
+  getUnifiedConnection,
+  listUnifiedConnections,
+  parseConnectionId,
+  serializeHttpConnection,
+  testUnifiedConnection,
+} from "../../../packages/core/src/connections.js";
+import {
   ApiHttpError,
   CursorCodec,
   apiErrorResponse,
@@ -3553,6 +3560,432 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { error: { code: "NOT_FOUND", message: "MCP connection not found" } };
     }
     return { tools: connection.tools ?? [] };
+  });
+
+  // ---------------------------------------------------------------------------
+  // Unified connection lifecycle (AGT-14)
+  // ---------------------------------------------------------------------------
+
+  const validateHttpConnectionUrl = (raw: unknown): string => {
+    const value = typeof raw === "string" ? raw.trim() : "";
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "baseUrl must be a valid URL", {
+        fieldPath: "baseUrl",
+        retryable: false,
+      });
+    }
+    if (url.username || url.password) {
+      throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "baseUrl must not embed credentials", {
+        fieldPath: "baseUrl",
+        retryable: false,
+      });
+    }
+    const host = url.hostname.toLowerCase();
+    const loopback = host === "localhost" || host.endsWith(".localhost") || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+    const privateIpv4 = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host);
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) {
+      throw new ApiHttpError(
+        400,
+        "INVALID_HTTP_CONNECTION",
+        loopback || privateIpv4
+          ? "baseUrl must use https, or http only for loopback development endpoints"
+          : "baseUrl must use https",
+        { fieldPath: "baseUrl", retryable: false },
+      );
+    }
+    return value.replace(/\/$/, "");
+  };
+
+  app.get("/v1/connections", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const { limit, cursor } = parsePagination(query);
+    const kindFilter = typeof query.kind === "string" && query.kind ? query.kind : null;
+    const binding = scopedCursorBinding(auth, scope.environmentId, { kind: kindFilter }, scope.grantIds);
+    const position = cursor ? cursorCodec.decode(cursor, binding) : undefined;
+    const all = await listUnifiedConnections(deps.db, deps.config, scope.tenantId, {
+      projectId: scope.projectId,
+      environmentId: scope.environmentId,
+      legacyDefault: legacyDefaultAllowed(scope),
+    });
+    const filtered = (kindFilter ? all.filter((item) => item.kind === kindFilter) : all).filter((item) => {
+      if (!position) return true;
+      const cursorKind = position.sort.split("\u0000")[0] ?? "";
+      const cursorName = position.sort.split("\u0000").slice(1).join("\u0000");
+      if (item.kind !== cursorKind) return item.kind > cursorKind;
+      if (item.name !== cursorName) return item.name > cursorName;
+      return item.id > position.id;
+    });
+    const page = filtered.slice(0, limit + 1);
+    const hasMore = page.length > limit;
+    const items = hasMore ? page.slice(0, limit) : page;
+    const last = items.at(-1);
+    return {
+      connections: items,
+      ...(hasMore && last
+        ? {
+            nextCursor: cursorCodec.encode(binding, {
+              sort: `${last.kind}\u0000${last.name}`,
+              id: last.id,
+            }),
+          }
+        : {}),
+    };
+  });
+
+  app.get("/v1/connections/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const connection = await getUnifiedConnection(deps.db, deps.config, scope.tenantId, id, {
+      projectId: scope.projectId,
+      environmentId: scope.environmentId,
+      legacyDefault: legacyDefaultAllowed(scope),
+    });
+    if (!connection) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "connection not found" } };
+    }
+    return { connection };
+  });
+
+  app.get("/v1/connections/:id/dependencies", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const connection = await getUnifiedConnection(deps.db, deps.config, scope.tenantId, id, {
+      projectId: scope.projectId,
+      environmentId: scope.environmentId,
+      legacyDefault: legacyDefaultAllowed(scope),
+    });
+    if (!connection) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "connection not found" } };
+    }
+    return { dependencies: connection.dependencies };
+  });
+
+  app.post("/v1/connections/:id/test", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin") {
+      reply.code(403);
+      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+    }
+    const { id } = request.params as { id: string };
+    const result = await testUnifiedConnection(deps.db, deps.config, webSearch, auth.tenantId, id);
+    if (!result) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "connection not found" } };
+    }
+    const parsed = parseConnectionId(id);
+    await audit(deps.db, auth, "connection.test", "connection", id, {
+      kind: parsed?.kind ?? null,
+      ok: result.ok,
+      status: result.status,
+    });
+    return { result };
+  });
+
+  app.post("/v1/http-connections", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWorkspaceAdmin(auth, scope.tenantId);
+    const body = (request.body ?? {}) as {
+      name?: unknown;
+      baseUrl?: unknown;
+      healthPath?: unknown;
+      secretRefId?: unknown;
+    };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name || name.length > 200) {
+      throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "name is required", {
+        fieldPath: "name",
+        retryable: false,
+      });
+    }
+    const baseUrl = validateHttpConnectionUrl(body.baseUrl);
+    const healthPath =
+      body.healthPath === undefined || body.healthPath === null
+        ? "/health"
+        : typeof body.healthPath === "string" && body.healthPath.startsWith("/")
+          ? body.healthPath
+          : (() => {
+              throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "healthPath must start with /", {
+                fieldPath: "healthPath",
+                retryable: false,
+              });
+            })();
+    const secretRefId =
+      typeof body.secretRefId === "string" && body.secretRefId.trim() ? body.secretRefId.trim() : null;
+    if (secretRefId) {
+      const ref = await deps.db.one(
+        `select id from secret_refs where id = $1 and tenant_id = $2`,
+        [secretRefId, scope.tenantId],
+      );
+      if (!ref) {
+        throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "secretRefId does not exist in this workspace", {
+          fieldPath: "secretRefId",
+          retryable: false,
+        });
+      }
+    }
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: "POST /v1/http-connections",
+      payload: { name, baseUrl, healthPath, secretRefId },
+      run: async (client) => {
+        const duplicate = await client.query(
+          `select id from http_connections where tenant_id = $1 and lower(name) = lower($2)`,
+          [scope.tenantId, name],
+        );
+        if (duplicate.rows.length > 0) {
+          throw new ApiHttpError(409, "HTTP_CONNECTION_EXISTS", "An HTTP connection with that name already exists", {
+            fieldPath: "name",
+            retryable: false,
+          });
+        }
+        const id = randomUUID();
+        const inserted = await client.query<Record<string, unknown>>(
+          `insert into http_connections(
+             id, tenant_id, project_id, environment_id, name, base_url, health_path,
+             auth_secret_ref_id, created_by_principal_id
+           ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           returning *`,
+          [id, scope.tenantId, scope.projectId, scope.environmentId, name, baseUrl, healthPath, secretRefId, auth.principalId],
+        );
+        await audit(client, auth, "http_connection.create", "http_connection", id, { name, baseUrl });
+        return {
+          status: 201,
+          resourceId: id,
+          body: { connection: serializeHttpConnection(inserted.rows[0]!) },
+        };
+      },
+    });
+    reply.code(result.status);
+    reply.header("etag", etagForRevision(1));
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.get("/v1/http-connections", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const { limit, cursor } = parsePagination(query);
+    const binding = scopedCursorBinding(
+      auth,
+      scope.environmentId,
+      { projectId: scope.projectId, workspaceTenantId: scope.tenantId },
+      scope.grantIds,
+    );
+    const position = cursor ? cursorCodec.decode(cursor, binding) : undefined;
+    const rows = await deps.db.query<Record<string, unknown>>(
+      `select * from http_connections h
+       where ${scopeFilterSql(scope, "h", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}
+         and (
+           $5::timestamptz is null
+           or h.created_at < $5::timestamptz
+           or (h.created_at = $5::timestamptz and h.id < $6)
+         )
+       order by h.created_at desc, h.id desc
+       limit $7`,
+      [
+        scope.tenantId,
+        scope.projectId,
+        scope.environmentId,
+        legacyDefaultAllowed(scope),
+        position?.sort ?? null,
+        position?.id ?? null,
+        limit + 1,
+      ],
+    );
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page.at(-1);
+    return {
+      connections: page.map(serializeHttpConnection),
+      ...(hasMore && last
+        ? {
+            nextCursor: cursorCodec.encode(binding, {
+              sort: new Date(last.created_at as string | Date).toISOString(),
+              id: String(last.id),
+            }),
+          }
+        : {}),
+    };
+  });
+
+  app.get("/v1/http-connections/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const row = await deps.db.one<Record<string, unknown>>(
+      `select * from http_connections h
+       where h.id = $1 and ${scopeFilterSql(scope, "h", {
+         tenant: 2,
+         project: 3,
+         environment: 4,
+         legacyDefault: 5,
+       })}`,
+      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
+    );
+    if (!row) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "HTTP connection not found" } };
+    }
+    reply.header("etag", etagForRevision(Number(row.revision)));
+    return { connection: serializeHttpConnection(row) };
+  });
+
+  app.patch("/v1/http-connections/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const expected = parseExpectedRevision(request, body);
+    if (expected === undefined) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "If-Match or revision is required", {
+        fieldPath: "revision",
+        retryable: false,
+      });
+    }
+    const name =
+      body.name === undefined
+        ? undefined
+        : typeof body.name === "string" && body.name.trim()
+          ? body.name.trim()
+          : (() => {
+              throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "name must be non-empty", {
+                fieldPath: "name",
+                retryable: false,
+              });
+            })();
+    const baseUrl = body.baseUrl === undefined ? undefined : validateHttpConnectionUrl(body.baseUrl);
+    const healthPath =
+      body.healthPath === undefined
+        ? undefined
+        : typeof body.healthPath === "string" && body.healthPath.startsWith("/")
+          ? body.healthPath
+          : (() => {
+              throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "healthPath must start with /", {
+                fieldPath: "healthPath",
+                retryable: false,
+              });
+            })();
+    const secretRefProvided = "secretRefId" in body;
+    const secretRefId =
+      body.secretRefId === null || body.secretRefId === undefined
+        ? null
+        : typeof body.secretRefId === "string" && body.secretRefId.trim()
+          ? body.secretRefId.trim()
+          : (() => {
+              throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "secretRefId must be a string or null", {
+                fieldPath: "secretRefId",
+                retryable: false,
+              });
+            })();
+    const result = await executeIdempotentMutation(deps.db, request, auth, {
+      scope: `PATCH /v1/http-connections/${id}`,
+      payload: { name, baseUrl, healthPath, secretRefProvided, secretRefId, expected },
+      run: async (client) => {
+        const current = await client.query<Record<string, unknown>>(
+          `select * from http_connections where id = $1 for update`,
+          [id],
+        );
+        const row = current.rows[0];
+        if (!row || row.tenant_id !== auth.tenantId) {
+          throw new ApiHttpError(404, "NOT_FOUND", "HTTP connection not found", { retryable: false });
+        }
+        requireWorkspaceAdmin(auth, String(row.tenant_id));
+        if (Number(row.revision) !== expected) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "HTTP connection was updated concurrently", {
+            retryable: false,
+            details: { currentRevision: Number(row.revision) },
+          });
+        }
+        if (secretRefId) {
+          const ref = await client.query(`select id from secret_refs where id = $1 and tenant_id = $2`, [
+            secretRefId,
+            auth.tenantId,
+          ]);
+          if (ref.rows.length === 0) {
+            throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "secretRefId does not exist in this workspace", {
+              fieldPath: "secretRefId",
+              retryable: false,
+            });
+          }
+        }
+        if (name !== undefined) {
+          const duplicate = await client.query(
+            `select id from http_connections where tenant_id = $1 and lower(name) = lower($2) and id <> $3`,
+            [auth.tenantId, name, id],
+          );
+          if (duplicate.rows.length > 0) {
+            throw new ApiHttpError(409, "HTTP_CONNECTION_EXISTS", "An HTTP connection with that name already exists", {
+              fieldPath: "name",
+              retryable: false,
+            });
+          }
+        }
+        const updated = await client.query<Record<string, unknown>>(
+          `update http_connections
+           set name = coalesce($2, name),
+               base_url = coalesce($3, base_url),
+               health_path = coalesce($4, health_path),
+               auth_secret_ref_id = case when $5::boolean then $6::text else auth_secret_ref_id end,
+               status = case when $2 is not null or $3 is not null then 'unavailable' else status end,
+               revision = revision + 1,
+               updated_at = now()
+           where id = $1 and revision = $7
+           returning *`,
+          [id, name ?? null, baseUrl ?? null, healthPath ?? null, secretRefProvided, secretRefId, expected],
+        );
+        if (updated.rows.length === 0) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "HTTP connection was updated concurrently", { retryable: false });
+        }
+        const next = updated.rows[0]!;
+        await audit(client, auth, "http_connection.update", "http_connection", id, {
+          revision: Number(next.revision),
+        });
+        return { status: 200, resourceId: id, body: { connection: serializeHttpConnection(next) } };
+      },
+    });
+    reply.code(result.status);
+    reply.header("etag", etagForRevision(Number((result.body as { connection: Record<string, unknown> }).connection.revision)));
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.delete("/v1/http-connections/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const row = await deps.db.one<Record<string, unknown>>(
+      `select * from http_connections where id = $1`,
+      [id],
+    );
+    if (!row || row.tenant_id !== auth.tenantId) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "HTTP connection not found" } };
+    }
+    requireWorkspaceAdmin(auth, String(row.tenant_id));
+    const refs = await deps.db.one<{ count: number }>(
+      `select count(*)::int as count from tools where http_connection_id = $1 and tenant_id = $2`,
+      [id, auth.tenantId],
+    );
+    const references = refs?.count ?? 0;
+    if (references > 0) {
+      await deps.db.query(
+        `update http_connections set status = 'disabled', revision = revision + 1, updated_at = now() where id = $1`,
+        [id],
+      );
+      await audit(deps.db, auth, "http_connection.disable", "http_connection", id, { references });
+      return { deleted: false, disabled: true, references };
+    }
+    await deps.db.query(`delete from http_connections where id = $1 and tenant_id = $2`, [id, auth.tenantId]);
+    await audit(deps.db, auth, "http_connection.delete", "http_connection", id, { references });
+    return { deleted: true, disabled: false, references };
   });
 
   app.post("/v1/mcp/connections/:id/oauth/start", async (request, reply) => {

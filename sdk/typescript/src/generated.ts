@@ -845,6 +845,51 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/mcp/connections/{id}/discovery/reject",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/connections",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/connections/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/connections/{id}/dependencies",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/connections/{id}/test",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/http-connections",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/http-connections",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/http-connections/{id}",
+    "description": null
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/http-connections/{id}",
+    "description": null
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/http-connections/{id}",
+    "description": null
   }
 ] as const;
 
