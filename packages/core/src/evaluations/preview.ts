@@ -154,15 +154,15 @@ export async function previewEvaluation(
   let candidate: EvaluationPreview["candidate"] = null;
   const isolationMode: EvaluationPreview["isolationMode"] = input.mode === "mock" ? "mock" : "sandbox-test-deployment";
   const target = input.target ?? {};
-  if (input.mode === "mock" && (target.deploymentId || target.versionId)) {
-    blockers.push(blocker("/target", "TARGET_MODE_CONFLICT", "mock mode does not bind a deployment candidate; remove deploymentId/versionId or use sandbox mode"));
+  if (input.mode === "mock" && target.deploymentId) {
+    blockers.push(blocker("/target", "TARGET_MODE_CONFLICT", "mock mode binds a version, not an existing deployment; remove deploymentId or use sandbox mode"));
   }
   if (input.mode === "sandbox" && !target.agentId && !target.deploymentId && !target.versionId) {
     blockers.push(blocker("/target", "TARGET_REQUIRED", "sandbox mode requires an agent, deployment or version to bind", "Provide target.agentId, target.deploymentId or target.versionId"));
   }
   let candidateConfig: Record<string, any> = {};
   let candidateModel = "";
-  if (input.mode === "sandbox" && (target.agentId || target.deploymentId || target.versionId)) {
+  if (target.agentId || target.deploymentId || target.versionId) {
     let deploymentRow: { id: string; agent_id: string; version_id: string; tenant_id: string; project_id: string | null; environment_id: string | null } | undefined;
     let agentId = target.agentId;
     if (target.deploymentId) {

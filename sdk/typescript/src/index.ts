@@ -154,6 +154,54 @@ export interface EvaluationPreview {
   scope: { tenantId: string; projectId: string | null; environmentId: string | null };
 }
 
+export interface EvaluationRun {
+  id: string;
+  tenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  suiteId: string;
+  suiteRevision: number;
+  suiteDigest: string;
+  candidate: Record<string, unknown>;
+  mode: string;
+  status: string;
+  previewDigest: string | null;
+  repeatOfRunId: string | null;
+  sandboxDeploymentId: string | null;
+  repeat: number;
+  maxConcurrent: number;
+  budget: Record<string, unknown>;
+  totalTrials: number;
+  completedTrials: number;
+  failedTrials: number;
+  cancelledTrials: number;
+  costUsd: number;
+  createdByPrincipalId: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  completedAt: string | null;
+  cancelledAt: string | null;
+  statusUrl: string;
+}
+
+export interface EvaluationTrial {
+  id: string;
+  runId: string;
+  trialId: string;
+  taskId: string;
+  trial: number;
+  datasetRowId: string | null;
+  status: string;
+  score: number | null;
+  passed: boolean | null;
+  grades: Array<Record<string, unknown>>;
+  executionSummary: Record<string, unknown>;
+  error: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  completedAt: string | null;
+}
+
 export interface Session {
   id: string;
   sessionId?: string;
@@ -2177,6 +2225,77 @@ export class AgentServerClient {
     return this.request<{ preview: EvaluationPreview }>("POST", "/v1/evaluations/preview", input, {
       headers: this.scopeHeaders(scope),
     });
+  }
+
+  startEvaluationRun(
+    input: {
+      suiteId: string;
+      revision?: number;
+      mode: "mock" | "sandbox";
+      target?: { agentId?: string; deploymentId?: string; versionId?: string };
+      repeat?: number;
+      maxConcurrent?: number;
+      budget?: { currency?: string; limitMinor?: number; limitUsd?: number; hardLimit?: boolean };
+      previewDigest?: string;
+      idempotencyKey?: string;
+    },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ run: EvaluationRun; deduplicated?: boolean }>("POST", "/v1/evaluations/runs", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  listEvaluationRuns(options: ScopeOptions & { suiteId?: string; status?: string; limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.suiteId) query.set("suiteId", options.suiteId);
+    if (options.status) query.set("status", options.status);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ runs: EvaluationRun[] }>("GET", `/v1/evaluations/runs${query.size ? `?${query}` : ""}`, undefined, {
+      headers: this.scopeHeaders(options),
+    });
+  }
+
+  getEvaluationRun(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ run: EvaluationRun }>("GET", `/v1/evaluations/runs/${encodeURIComponent(id)}`, undefined, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  listEvaluationTrials(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ trials: EvaluationTrial[] }>(
+      "GET",
+      `/v1/evaluations/runs/${encodeURIComponent(id)}/trials`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getEvaluationEvidence(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ evidence: Record<string, unknown> }>(
+      "GET",
+      `/v1/evaluations/runs/${encodeURIComponent(id)}/evidence`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  cancelEvaluationRun(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ run: EvaluationRun }>("POST", `/v1/evaluations/runs/${encodeURIComponent(id)}/cancel`, {}, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  repeatEvaluationRun(id: string, input: { idempotencyKey?: string } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ run: EvaluationRun; deduplicated?: boolean }>(
+      "POST",
+      `/v1/evaluations/runs/${encodeURIComponent(id)}/repeat`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
   }
 
   exportEvaluationSuite(id: string, revision?: number, scope: ScopeOptions = {}) {

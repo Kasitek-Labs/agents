@@ -55,6 +55,7 @@ import {
   listCatalogResources,
   publishCatalogRevision,
   updateCatalogDraft,
+  suiteDependencies,
   validateDatasetPayload,
   validateGraderPayload,
   validateSuitePayload,
@@ -62,6 +63,21 @@ import {
   type EvaluationImportRemapping,
 } from "../../../packages/core/src/evaluations/catalog.js";
 import { previewEvaluation } from "../../../packages/core/src/evaluations/preview.js";
+import {
+  cancelEvaluationRun,
+  claimNextEvaluationTrial,
+  createEvaluationRun,
+  evaluationRunPayloadHash,
+  expandEvaluationTrials,
+  finalizeEvaluationRunIfDone,
+  finalizeEvaluationTrial,
+  gradeLocalTrial,
+  listEvaluationRuns,
+  listEvaluationTrials,
+  loadEvaluationRun,
+  resumeInterruptedEvaluationRuns,
+  type ExpandedTrialSpec,
+} from "../../../packages/core/src/evaluations/runs.js";
 import {
   cancelInteraction,
   createInteraction,
@@ -135,7 +151,7 @@ import {
   secretsKeyFor,
   testProviderConnection,
 } from "../../../packages/core/src/providers.js";
-import { buildAgentDefinition, createSessionPort, type ModelFactory } from "../../../packages/core/src/runtime.js";
+import { buildAgentDefinition, createSessionPort, type ModelFactory , createDeterministicModelFactory } from "../../../packages/core/src/runtime.js";
 import { PgAgentSessionStore } from "../../../packages/core/src/session-store.js";
 import { PgSessionTranscriptStore } from "../../../packages/core/src/session-transcript.js";
 import { WebSearchService } from "../../../packages/core/src/web-search/service.js";
@@ -775,6 +791,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     webSearch,
     logger: app.log,
   });
+  void resumeInterruptedEvaluationRuns(deps.db)
+    .then((ids) => {
+      for (const id of ids) void runEvaluationWorker(id);
+    })
+    .catch(() => undefined);
   const limiter: RateLimiter =
     (deps.config.rateLimitStore ?? "memory") === "postgres"
       ? new PgRateLimiter(deps.db)
@@ -5315,6 +5336,649 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     } catch (error) {
       return catalogError(error);
     }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Customer evaluation runs (AGT-64): bounded worker over the run/trial
+  // ledger, executing trials against an isolated sandbox deployment.
+  // Mock mode swaps in the deterministic model factory; sandbox mode uses
+  // the server executor. Admission recomputes the preview and verifies the
+  // digest before anything is dispatched.
+  // ---------------------------------------------------------------------------
+
+  const mockExecutor = new LocalRunExecutor({
+    db: deps.db,
+    config: deps.config,
+    modelFactory: createDeterministicModelFactory(),
+    knowledge,
+    mcp,
+    webSearch,
+    logger: app.log,
+  });
+  const evaluationWorkersRunning = new Set<string>();
+
+  const serializeEvaluationRun = (row: Record<string, unknown>) => ({
+    id: row.id,
+    tenantId: row.tenant_id,
+    projectId: row.project_id ?? null,
+    environmentId: row.environment_id ?? null,
+    suiteId: row.suite_id,
+    suiteRevision: Number(row.suite_revision),
+    suiteDigest: row.suite_digest,
+    candidate: row.candidate ?? {},
+    mode: row.mode,
+    status: row.status,
+    previewDigest: row.preview_digest ?? null,
+    repeatOfRunId: row.repeat_of_run_id ?? null,
+    sandboxDeploymentId: row.sandbox_deployment_id ?? null,
+    repeat: Number(row.repeat_count),
+    maxConcurrent: Number(row.max_concurrent),
+    budget: row.budget ?? {},
+    totalTrials: Number(row.total_trials),
+    completedTrials: Number(row.completed_trials),
+    failedTrials: Number(row.failed_trials),
+    cancelledTrials: Number(row.cancelled_trials),
+    costUsd: Number(row.cost_usd ?? 0),
+    createdByPrincipalId: row.created_by_principal_id ?? null,
+    createdAt: isoOrNull(row.created_at),
+    updatedAt: isoOrNull(row.updated_at),
+    completedAt: isoOrNull(row.completed_at),
+    cancelledAt: isoOrNull(row.cancelled_at),
+    statusUrl: `/v1/evaluations/runs/${row.id}`,
+  });
+
+  const serializeEvaluationTrial = (row: Record<string, unknown>) => ({
+    id: row.id,
+    runId: row.run_id,
+    trialId: row.trial_id,
+    taskId: row.task_id,
+    trial: Number(row.trial),
+    datasetRowId: row.dataset_row_id ?? null,
+    status: row.status,
+    score: row.score !== null && row.score !== undefined ? Number(row.score) : null,
+    passed: row.passed ?? null,
+    grades: row.grades ?? [],
+    executionSummary: row.execution_summary ?? {},
+    error: row.error ?? null,
+    createdAt: isoOrNull(row.created_at),
+    updatedAt: isoOrNull(row.updated_at),
+    completedAt: isoOrNull(row.completed_at),
+  });
+
+  async function loadTrialSpecs(run: Record<string, unknown>) {
+    const scope = {
+      tenantId: String(run.tenant_id),
+      projectId: (run.project_id as string | null) ?? null,
+      environmentId: (run.environment_id as string | null) ?? null,
+      legacyDefault: false,
+    };
+    const { revision } = await getCatalogRevision(deps.db, "suite", scope, String(run.suite_id), Number(run.suite_revision));
+    const depsMap = suiteDependencies(revision.payload);
+    const datasetsByName = new Map<string, { rows: Array<Record<string, any>> }>();
+    for (const dep of depsMap.datasets) {
+      const found = await deps.db.one<{ payload: { rows?: Array<Record<string, any>> } }>(
+        `select r.payload from evaluation_datasets d
+         join evaluation_dataset_revisions r on r.dataset_id = d.id
+         where d.tenant_id = $1 and coalesce(d.project_id, '') = $2 and coalesce(d.environment_id, '') = $3
+           and d.name = $4 and d.archived_at is null
+         order by (r.status = 'published') desc, r.revision desc limit 1`,
+        [scope.tenantId, scope.projectId ?? "", scope.environmentId ?? "", dep.name],
+      );
+      if (found) datasetsByName.set(dep.name, { rows: found.payload?.rows ?? [] });
+    }
+    return new Map(
+      expandEvaluationTrials({
+        suitePayload: revision.payload,
+        datasetsByName,
+        repeat: Number(run.repeat_count),
+      }).map((spec) => [spec.trialId, spec]),
+    );
+  }
+
+  async function executeEvaluationTrial(
+    run: Record<string, unknown>,
+    trialRow: Record<string, unknown>,
+    spec: ExpandedTrialSpec,
+  ): Promise<void> {
+    const tenantId = String(run.tenant_id);
+    const candidate = (run.candidate ?? {}) as { agentId?: string; versionId?: string };
+    const agentId = String(candidate.agentId ?? "");
+    const sessionId = randomUUID();
+    const agentRunIds: string[] = [];
+    let error: string | null = null;
+    let finalOutput = "";
+    let assistantTranscript = "";
+    const toolCalls: Array<{ name: string; arguments?: Record<string, unknown>; status?: string }> = [];
+    let costUsd = 0;
+    let totalTokens = 0;
+    try {
+      const transcriptStore = new PgSessionTranscriptStore(deps.db, tenantId);
+      await transcriptStore.createRootSession({
+        sessionId,
+        deploymentId: String(run.sandbox_deployment_id),
+        activeAgentId: agentId,
+        model: null,
+        title: `Evaluation ${String(run.id).slice(0, 8)}:${spec.trialId}`,
+        projectId: (run.project_id as string | null) ?? null,
+        environmentId: (run.environment_id as string | null) ?? null,
+      });
+      const trialExecutor = run.mode === "mock" ? mockExecutor : executor;
+      for (const turn of spec.turns.length ? spec.turns : [{ content: "" }]) {
+        const turnRunId = randomUUID();
+        agentRunIds.push(turnRunId);
+        await deps.db.tx(async (client) => {
+          await client.query(
+            `insert into runs(id, tenant_id, principal_id, session_id, agent_id, agent_version_id, status, input, project_id, environment_id)
+             values ($1, $2, $3, $4, $5, $6, 'accepted', $7::jsonb, $8, $9)`,
+            [
+              turnRunId,
+              tenantId,
+              String(run.created_by_principal_id),
+              sessionId,
+              agentId,
+              String(candidate.versionId),
+              JSON.stringify({ prompt: turn.content, evaluationRunId: run.id, evaluationTrialId: spec.trialId }),
+              run.project_id ?? null,
+              run.environment_id ?? null,
+            ],
+          );
+          const prompt = await transcriptStore.appendUserPrompt(client, {
+            sessionId,
+            runId: turnRunId,
+            messageId: `message:${turnRunId}:user`,
+            content: turn.content,
+            agentId,
+          });
+          await client.query(`update runs set base_sequence = $2 where id = $1`, [turnRunId, prompt.sequence]);
+          await client.query(`insert into outbox_jobs(tenant_id, run_id) values ($1, $2)`, [tenantId, turnRunId]);
+        });
+        await trialExecutor.executeRun(turnRunId);
+        const turnRow = await deps.db.one<{ status: string; output: Record<string, any> | null }>(
+          `select status, output from runs where id = $1`,
+          [turnRunId],
+        );
+        if (turnRow?.status === "failed") {
+          error = `agent run failed on turn: ${JSON.stringify(turnRow.output ?? {}).slice(0, 300)}`;
+          break;
+        }
+        const counters = (turnRow?.output?.counters ?? {}) as Record<string, unknown>;
+        costUsd += Number(counters.costUsd ?? 0) || 0;
+        totalTokens += Number(counters.totalTokens ?? 0) || 0;
+        if (typeof turnRow?.output?.output === "string") finalOutput = turnRow.output.output;
+      }
+      const messages = await deps.db.query<{ payload: Record<string, any> }>(
+        `select payload from session_messages where session_id = $1 order by sequence asc`,
+        [sessionId],
+      );
+      const assistantTexts: string[] = [];
+      for (const message of messages) {
+        const payload = message.payload ?? {};
+        if (payload.role === "assistant") {
+          if (typeof payload.content === "string" && payload.content) assistantTexts.push(payload.content);
+          for (const call of payload.toolCalls ?? []) {
+            toolCalls.push({ name: String(call.name), arguments: call.arguments ?? {}, status: "ok" });
+          }
+        }
+        if (payload.role === "tool") {
+          const existing = toolCalls.find((c) => c.name === payload.toolName && c.status === "ok");
+          if (existing && payload.isError) existing.status = "error";
+        }
+      }
+      assistantTranscript = assistantTexts.join("\n");
+      if (!finalOutput && assistantTexts.length) finalOutput = assistantTexts[assistantTexts.length - 1] ?? "";
+    } catch (caught) {
+      error = caught instanceof Error ? caught.message : String(caught);
+    }
+
+    if (error) {
+      await finalizeEvaluationTrial(deps.db, {
+        trialRowId: String(trialRow.id),
+        status: "failed",
+        score: null,
+        passed: false,
+        grades: [],
+        executionSummary: { costUsd, finalOutput: redactSecrets(finalOutput).slice(0, 2000), toolCalls: toolCalls.map((c) => ({ name: c.name, status: c.status ?? "ok" })) },
+        error: redactSecrets(error).slice(0, 500),
+        agentSessionId: sessionId,
+        agentRunIds,
+        costUsd,
+      });
+      return;
+    }
+    const graded = gradeLocalTrial({
+      graders: spec.graders,
+      finalOutput,
+      assistantTranscript,
+      toolCalls,
+      outcomeState: {},
+      metrics: { costUsd, totalTokens },
+    });
+    await finalizeEvaluationTrial(deps.db, {
+      trialRowId: String(trialRow.id),
+      status: "completed",
+      score: graded.score,
+      passed: graded.passed,
+      grades: graded.grades,
+      executionSummary: {
+        costUsd,
+        totalTokens,
+        finalOutput: redactSecrets(finalOutput).slice(0, 2000),
+        toolCalls: toolCalls.map((c) => ({ name: c.name, status: c.status ?? "ok" })),
+      },
+      error: null,
+      agentSessionId: sessionId,
+      agentRunIds,
+      costUsd,
+    });
+  }
+
+  async function runEvaluationWorker(runId: string): Promise<void> {
+    if (evaluationWorkersRunning.has(runId)) return;
+    evaluationWorkersRunning.add(runId);
+    try {
+      const run = await deps.db.one<Record<string, unknown>>(
+        `select * from evaluation_runs where id = $1`,
+        [runId],
+      );
+      if (!run) return;
+      await deps.db.query(`update evaluation_runs set status = 'running', updated_at = now() where id = $1 and status = 'queued'`, [runId]);
+      const specs = await loadTrialSpecs(run);
+      const slots = Math.max(1, Number(run.max_concurrent ?? 1));
+      const slot = async () => {
+        for (;;) {
+          const claimed = await claimNextEvaluationTrial(deps.db, runId);
+          if (!claimed) return;
+          const spec = specs.get(String(claimed.trial_id));
+          if (!spec) {
+            await finalizeEvaluationTrial(deps.db, {
+              trialRowId: String(claimed.id),
+              status: "failed",
+              score: null,
+              passed: false,
+              grades: [],
+              executionSummary: {},
+              error: "trial spec not found in frozen expansion",
+              agentSessionId: null,
+              agentRunIds: [],
+              costUsd: 0,
+            });
+            continue;
+          }
+          await executeEvaluationTrial(run, claimed, spec);
+        }
+      };
+      await Promise.all(Array.from({ length: slots }, () => slot()));
+    } catch (error) {
+      app.log.error({ error: redactSecrets(error instanceof Error ? error.message : String(error)), runId }, "evaluation worker failed");
+    } finally {
+      evaluationWorkersRunning.delete(runId);
+      await finalizeEvaluationRunIfDone(deps.db, runId).catch(() => undefined);
+    }
+  }
+
+  app.post("/v1/evaluations/runs", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, any>;
+    const mode = body.mode === "sandbox" ? "sandbox" : body.mode === "mock" ? "mock" : null;
+    if (!mode) {
+      throw new ApiHttpError(400, "INVALID_EVALUATION_RUN", 'mode must be "mock" or "sandbox"', { fieldPath: "mode", retryable: false });
+    }
+    if (typeof body.suiteId !== "string" || !body.suiteId) {
+      throw new ApiHttpError(400, "INVALID_EVALUATION_RUN", "suiteId is required", { fieldPath: "suiteId", retryable: false });
+    }
+    const preview = await previewEvaluation(deps.db, {
+      scope: catalogScopeOf(scope),
+      principalId: auth.principalId,
+      suiteId: body.suiteId,
+      revision: typeof body.revision === "number" ? body.revision : undefined,
+      mode,
+      target: {
+        agentId: typeof body.target?.agentId === "string" ? body.target.agentId : undefined,
+        deploymentId: typeof body.target?.deploymentId === "string" ? body.target.deploymentId : undefined,
+        versionId: typeof body.target?.versionId === "string" ? body.target.versionId : undefined,
+      },
+      repeat: typeof body.repeat === "number" ? body.repeat : undefined,
+      maxConcurrent: typeof body.maxConcurrent === "number" ? body.maxConcurrent : undefined,
+      budget: {
+        currency: typeof body.budget?.currency === "string" ? body.budget.currency : undefined,
+        limitMinor: typeof body.budget?.limitMinor === "number" ? body.budget.limitMinor : undefined,
+        limitUsd: typeof body.budget?.limitUsd === "number" ? body.budget.limitUsd : undefined,
+        hardLimit: body.budget?.hardLimit === true,
+      },
+    }).catch((error) => catalogError(error));
+    if (preview!.blockers.length > 0) {
+      throw new ApiHttpError(409, "EVALUATION_BLOCKED", "evaluation preview has blockers; admission refused", {
+        retryable: false,
+        details: { blockers: preview!.blockers },
+      });
+    }
+    if (!preview!.candidate) {
+      throw new ApiHttpError(409, "EVALUATION_BLOCKED", "execution requires a bound candidate version", {
+        retryable: false,
+        details: { blockers: [{ path: "/target", code: "TARGET_REQUIRED", message: "execution requires target agent/version" }] },
+      });
+    }
+    if (typeof body.previewDigest === "string" && body.previewDigest !== preview!.previewDigest) {
+      throw new ApiHttpError(409, "STALE_PREVIEW", "preview digest no longer matches current bindings; re-preview before admission", {
+        retryable: true,
+        details: { expectedPreviewDigest: body.previewDigest, actualPreviewDigest: preview!.previewDigest },
+      });
+    }
+    const admissionPayload = {
+      suiteId: body.suiteId,
+      revision: preview!.suite.revision,
+      mode,
+      target: body.target ?? null,
+      repeat: preview!.repeat,
+      maxConcurrent: preview!.maxConcurrent,
+      budget: body.budget ?? null,
+    };
+    const payloadHash = evaluationRunPayloadHash(admissionPayload);
+    const idempotencyKey =
+      typeof body.idempotencyKey === "string" && body.idempotencyKey
+        ? body.idempotencyKey
+        : typeof request.headers["idempotency-key"] === "string"
+          ? request.headers["idempotency-key"]
+          : null;
+    const scopeForRun = catalogScopeOf(scope);
+    // Expand trials from the frozen revision + catalog datasets.
+    const { revision } = await getCatalogRevision(deps.db, "suite", scopeForRun, body.suiteId, preview!.suite.revision);
+    const depsMap = suiteDependencies(revision.payload);
+    const datasetsByName = new Map<string, { rows: Array<Record<string, any>> }>();
+    for (const dep of depsMap.datasets) {
+      const found = await deps.db.one<{ payload: { rows?: Array<Record<string, any>> } }>(
+        `select r.payload from evaluation_datasets d
+         join evaluation_dataset_revisions r on r.dataset_id = d.id
+         where d.tenant_id = $1 and coalesce(d.project_id, '') = $2 and coalesce(d.environment_id, '') = $3
+           and d.name = $4 and d.archived_at is null
+         order by (r.status = 'published') desc, r.revision desc limit 1`,
+        [scope.tenantId, scope.projectId ?? "", scope.environmentId ?? "", dep.name],
+      );
+      if (found) datasetsByName.set(dep.name, { rows: found.payload?.rows ?? [] });
+    }
+    const trials = expandEvaluationTrials({
+      suitePayload: revision.payload,
+      datasetsByName,
+      repeat: preview!.repeat,
+    });
+    const candidate = preview!.candidate!;
+    const sandboxDeploymentId = randomUUID();
+    await deps.db.tx(async (client) => {
+      await client.query(
+        `insert into deployments(id, tenant_id, agent_id, version_id, name, project_id, environment_id)
+         values ($1, $2, $3, $4, $5, $6, $7)`,
+        [
+          sandboxDeploymentId,
+          scope.tenantId,
+          candidate.agentId,
+          candidate.versionId,
+          `eval-${sandboxDeploymentId.slice(0, 8)}`,
+          scope.projectId,
+          scope.environmentId,
+        ],
+      );
+      await client.query(
+        `insert into ownership_links(resource_type, resource_id, owning_tenant_id, project_id, environment_id, created_by_tenant_id, created_by_principal_id)
+         values ('deployment', $1, $2, $3, $4, $5, $6)
+         on conflict (resource_type, resource_id) do nothing`,
+        [sandboxDeploymentId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
+      );
+    });
+    let createdRun: Record<string, unknown>;
+    let deduplicated: boolean;
+    try {
+      const created = await createEvaluationRun(deps.db, {
+        scope: scopeForRun,
+        suiteId: body.suiteId,
+        suiteRevision: preview!.suite.revision,
+        suiteDigest: preview!.suite.digest,
+        candidate: {
+          agentId: candidate.agentId,
+          agentName: candidate.agentName,
+          versionId: candidate.versionId,
+          version: candidate.version,
+        },
+        mode,
+        previewDigest: preview!.previewDigest,
+        payloadHash,
+        idempotencyKey,
+        repeatOfRunId: null,
+        sandboxDeploymentId,
+        repeatCount: preview!.repeat,
+        maxConcurrent: preview!.maxConcurrent,
+        budget: {
+          currency: preview!.budget.currency,
+          limitMinor: preview!.budget.limitMinor,
+          limitUsd: preview!.budget.limitUsd,
+          hardLimit: preview!.budget.hardLimit,
+        },
+        principalId: auth.principalId,
+        trials,
+      });
+      createdRun = created.run;
+      deduplicated = created.deduplicated;
+    } catch (error) {
+      await deps.db.query(`delete from deployments where id = $1`, [sandboxDeploymentId]).catch(() => undefined);
+      return catalogError(error);
+    }
+    if (deduplicated) {
+      await deps.db.query(`delete from deployments where id = $1`, [sandboxDeploymentId]).catch(() => undefined);
+      reply.code(200);
+      return { run: serializeEvaluationRun(createdRun), deduplicated: true };
+    }
+    await audit(deps.db, auth, "evaluation_run.create", "evaluation_run", String(createdRun.id), {
+      suiteId: body.suiteId,
+      mode,
+      previewDigest: preview!.previewDigest,
+    });
+    void runEvaluationWorker(String(createdRun.id));
+    reply.code(202);
+    return { run: serializeEvaluationRun(createdRun), deduplicated: false };
+  });
+
+  app.get("/v1/evaluations/runs", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const rows = await listEvaluationRuns(deps.db, catalogScopeOf(scope), {
+      suiteId: typeof query.suiteId === "string" ? query.suiteId : undefined,
+      status: typeof query.status === "string" ? query.status : undefined,
+      limit: typeof query.limit === "string" ? Number(query.limit) : undefined,
+    });
+    return { runs: rows.map(serializeEvaluationRun) };
+  });
+
+  app.get("/v1/evaluations/runs/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const run = await loadEvaluationRun(deps.db, catalogScopeOf(scope), id);
+    if (!run) {
+      throw new ApiHttpError(404, "NOT_FOUND", "evaluation run not found", { retryable: false });
+    }
+    return { run: serializeEvaluationRun(run) };
+  });
+
+  app.get("/v1/evaluations/runs/:id/trials", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const trials = await listEvaluationTrials(deps.db, catalogScopeOf(scope), id);
+      return { trials: trials.map(serializeEvaluationTrial) };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.get("/v1/evaluations/runs/:id/evidence", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const run = await loadEvaluationRun(deps.db, catalogScopeOf(scope), id);
+    if (!run) {
+      throw new ApiHttpError(404, "NOT_FOUND", "evaluation run not found", { retryable: false });
+    }
+    const trials = await listEvaluationTrials(deps.db, catalogScopeOf(scope), id);
+    const passedTrials = trials.filter((t) => t.passed === true).length;
+    const scored = trials.filter((t) => t.score !== null && t.score !== undefined);
+    return {
+      evidence: {
+        runId: run.id,
+        status: run.status,
+        mode: run.mode,
+        suiteId: run.suite_id,
+        suiteRevision: Number(run.suite_revision),
+        suiteDigest: run.suite_digest,
+        previewDigest: run.preview_digest ?? null,
+        candidate: run.candidate ?? {},
+        totalTrials: Number(run.total_trials),
+        completedTrials: Number(run.completed_trials),
+        failedTrials: Number(run.failed_trials),
+        cancelledTrials: Number(run.cancelled_trials),
+        passedTrials,
+        passAt1: trials.length ? passedTrials / trials.length : 0,
+        meanScore: scored.length ? Number((scored.reduce((sum, t) => sum + Number(t.score), 0) / scored.length).toFixed(6)) : 0,
+        costUsd: Number(run.cost_usd ?? 0),
+        createdAt: isoOrNull(run.created_at),
+        completedAt: isoOrNull(run.completed_at),
+        trials: trials.map((t) => ({
+          trialId: t.trial_id,
+          taskId: t.task_id,
+          status: t.status,
+          passed: t.passed ?? null,
+          score: t.score !== null && t.score !== undefined ? Number(t.score) : null,
+          grades: t.grades ?? [],
+        })),
+      },
+    };
+  });
+
+  app.post("/v1/evaluations/runs/:id/cancel", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const run = await cancelEvaluationRun(deps.db, catalogScopeOf(scope), id);
+      await audit(deps.db, auth, "evaluation_run.cancel", "evaluation_run", id, {});
+      void runEvaluationWorker(id);
+      return { run: serializeEvaluationRun(run) };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/runs/:id/repeat", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const original = await loadEvaluationRun(deps.db, catalogScopeOf(scope), id);
+    if (!original) {
+      throw new ApiHttpError(404, "NOT_FOUND", "evaluation run not found", { retryable: false });
+    }
+    const candidate = (original.candidate ?? {}) as { agentId?: string; versionId?: string };
+    const body = (request.body ?? {}) as Record<string, any>;
+    const preview = await previewEvaluation(deps.db, {
+      scope: catalogScopeOf(scope),
+      principalId: auth.principalId,
+      suiteId: String(original.suite_id),
+      revision: Number(original.suite_revision),
+      mode: original.mode as "mock" | "sandbox",
+      target: { versionId: candidate.versionId, agentId: candidate.agentId },
+      repeat: Number(original.repeat_count),
+      maxConcurrent: Number(original.max_concurrent),
+      budget: {
+        currency: typeof (original.budget as any)?.currency === "string" ? (original.budget as any).currency : undefined,
+        limitMinor: typeof (original.budget as any)?.limitMinor === "number" ? (original.budget as any).limitMinor : undefined,
+        limitUsd: typeof (original.budget as any)?.limitUsd === "number" ? (original.budget as any).limitUsd : undefined,
+        hardLimit: (original.budget as any)?.hardLimit === true,
+      },
+    }).catch((error) => catalogError(error));
+    if (preview!.blockers.length > 0 || !preview!.candidate) {
+      throw new ApiHttpError(409, "EVALUATION_BLOCKED", "repeat preview has blockers; admission refused", {
+        retryable: false,
+        details: { blockers: preview!.blockers },
+      });
+    }
+    const { revision } = await getCatalogRevision(deps.db, "suite", catalogScopeOf(scope), String(original.suite_id), preview!.suite.revision);
+    const depsMap = suiteDependencies(revision.payload);
+    const datasetsByName = new Map<string, { rows: Array<Record<string, any>> }>();
+    for (const dep of depsMap.datasets) {
+      const found = await deps.db.one<{ payload: { rows?: Array<Record<string, any>> } }>(
+        `select r.payload from evaluation_datasets d
+         join evaluation_dataset_revisions r on r.dataset_id = d.id
+         where d.tenant_id = $1 and coalesce(d.project_id, '') = $2 and coalesce(d.environment_id, '') = $3
+           and d.name = $4 and d.archived_at is null
+         order by (r.status = 'published') desc, r.revision desc limit 1`,
+        [scope.tenantId, scope.projectId ?? "", scope.environmentId ?? "", dep.name],
+      );
+      if (found) datasetsByName.set(dep.name, { rows: found.payload?.rows ?? [] });
+    }
+    const trials = expandEvaluationTrials({
+      suitePayload: revision.payload,
+      datasetsByName,
+      repeat: preview!.repeat,
+    });
+    const sandboxDeploymentId = randomUUID();
+    await deps.db.tx(async (client) => {
+      await client.query(
+        `insert into deployments(id, tenant_id, agent_id, version_id, name, project_id, environment_id)
+         values ($1, $2, $3, $4, $5, $6, $7)`,
+        [
+          sandboxDeploymentId,
+          scope.tenantId,
+          preview!.candidate!.agentId,
+          preview!.candidate!.versionId,
+          `eval-${sandboxDeploymentId.slice(0, 8)}`,
+          scope.projectId,
+          scope.environmentId,
+        ],
+      );
+      await client.query(
+        `insert into ownership_links(resource_type, resource_id, owning_tenant_id, project_id, environment_id, created_by_tenant_id, created_by_principal_id)
+         values ('deployment', $1, $2, $3, $4, $5, $6)
+         on conflict (resource_type, resource_id) do nothing`,
+        [sandboxDeploymentId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
+      );
+    });
+    const created = await createEvaluationRun(deps.db, {
+      scope: catalogScopeOf(scope),
+      suiteId: String(original.suite_id),
+      suiteRevision: preview!.suite.revision,
+      suiteDigest: preview!.suite.digest,
+      candidate: {
+        agentId: preview!.candidate!.agentId,
+        agentName: preview!.candidate!.agentName,
+        versionId: preview!.candidate!.versionId,
+        version: preview!.candidate!.version,
+      },
+      mode: original.mode as "mock" | "sandbox",
+      previewDigest: preview!.previewDigest,
+      payloadHash: evaluationRunPayloadHash({ repeatOf: id, previewDigest: preview!.previewDigest }),
+      idempotencyKey: typeof body.idempotencyKey === "string" ? body.idempotencyKey : null,
+      repeatOfRunId: id,
+      sandboxDeploymentId,
+      repeatCount: preview!.repeat,
+      maxConcurrent: preview!.maxConcurrent,
+      budget: {
+        currency: preview!.budget.currency,
+        limitMinor: preview!.budget.limitMinor,
+        limitUsd: preview!.budget.limitUsd,
+        hardLimit: preview!.budget.hardLimit,
+      },
+      principalId: auth.principalId,
+      trials,
+    });
+    if (created.deduplicated) {
+      await deps.db.query(`delete from deployments where id = $1`, [sandboxDeploymentId]).catch(() => undefined);
+      reply.code(200);
+      return { run: serializeEvaluationRun(created.run), deduplicated: true };
+    }
+    await audit(deps.db, auth, "evaluation_run.repeat", "evaluation_run", String(created.run.id), { repeatOfRunId: id });
+    void runEvaluationWorker(String(created.run.id));
+    reply.code(201);
+    return { run: serializeEvaluationRun(created.run), deduplicated: false };
   });
 
   app.post("/v1/agents/:id/activate", async (request, reply) => {
