@@ -152,7 +152,7 @@ export async function previewEvaluation(
 
   // --- candidate resolution (sandbox binds a version; mock binds nothing) ---
   let candidate: EvaluationPreview["candidate"] = null;
-  let isolationMode: EvaluationPreview["isolationMode"] = input.mode === "mock" ? "mock" : "sandbox-test-deployment";
+  const isolationMode: EvaluationPreview["isolationMode"] = input.mode === "mock" ? "mock" : "sandbox-test-deployment";
   const target = input.target ?? {};
   if (input.mode === "mock" && (target.deploymentId || target.versionId)) {
     blockers.push(blocker("/target", "TARGET_MODE_CONFLICT", "mock mode does not bind a deployment candidate; remove deploymentId/versionId or use sandbox mode"));
