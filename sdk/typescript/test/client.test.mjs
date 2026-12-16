@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { AgentServerClient } from "../dist/index.js";
+import { createBrowserClient } from "../dist/browser.js";
 
 test("client sends auth and parses responses", async () => {
   const calls = [];
@@ -268,4 +269,49 @@ test("previews effective access with scope headers", async () => {
   assert.equal(calls[0].headers["x-project-id"], "p1");
   assert.equal(calls[0].headers["x-environment-id"], "e1");
   assert.equal(calls[0].body.toolName, "create_item");
+});
+
+test("browser stream stops processing buffered events after close from onEvent", async () => {
+  const firstChunk = [
+    'id: 1\nevent: run.started\ndata: {"id":"1","type":"run.started","data":{}}\n\n',
+    'id: 2\nevent: message.completed\ndata: {"id":"2","type":"message.completed","data":{}}\n\n',
+    'id: 3\nevent: run.completed\ndata: {"id":"3","type":"run.completed","data":{}}\n\n',
+  ].join("");
+  const resumeChunk =
+    'id: 3\nevent: run.completed\ndata: {"id":"3","type":"run.completed","data":{}}\n\n';
+  const cursors = [];
+  const client = createBrowserClient({
+    baseUrl: "https://agents.example.test",
+    token: "scoped-token",
+    fetchImpl: async (_url, init) => {
+      const cursor = String(init.headers["last-event-id"] ?? "0");
+      cursors.push(cursor);
+      const body = cursor === "0" ? firstChunk : resumeChunk;
+      return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+    },
+  });
+
+  const first = [];
+  let firstHandle;
+  firstHandle = client.streamSessionEvents("s1", {
+    onEvent: (event) => {
+      first.push(event.id);
+      if (first.length === 2) firstHandle.close();
+    },
+  });
+  await firstHandle.done;
+  assert.deepEqual(first, ["1", "2"]);
+  assert.equal(firstHandle.lastEventId, "2");
+
+  const resumed = [];
+  const resumeHandle = client.streamSessionEvents("s1", {
+    lastEventId: firstHandle.lastEventId,
+    onEvent: (event) => {
+      resumed.push(event.id);
+      resumeHandle.close();
+    },
+  });
+  await resumeHandle.done;
+  assert.deepEqual(cursors, ["0", "2"]);
+  assert.deepEqual(resumed, ["3"]);
 });

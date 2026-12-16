@@ -2,7 +2,7 @@
 
 - Date: 2026-12-16
 - Owner: Agents platform / Evals delivery
-- Status: implementation complete; branches pushed and PRs opened for review (runtime #69, execution #110, evals #124, agents #118).
+- Status: implementation complete; runtime #69, execution #110, and evals #124 merged to main on 2026-12-16; agents #118 awaiting green CI after the browser-stream close fix.
 
 ## Repository state
 
@@ -42,6 +42,7 @@ All four feature branches were pushed to `origin` and PRs opened against `main`:
 
 - `f398248` — closed a portal-capability disclosure: `GET /v1/workflow-approvals/:id` now returns `portalUrl` only to admins, the original requester, or the portal caller; ineligible/unrelated readers get redacted coordination metadata only. Regression assertions added in `test/workflow-approvals.test.ts`.
 - `f4fb727` — workflow worker hardening: migration `0057_workflow_run_leases` adds renewable Postgres claim leases with stale-takeover support so two worker instances cannot process one workflow run in parallel; workflow agent steps now load configured/bound tools, pass the shared `PgToolEffectStore`, and rewrite tool idempotency keys to deterministic workflow-step keys so replay after a crash reuses committed provider effects instead of re-invoking tools. Tests in `test/workflow-runs.test.ts` cover blocked concurrent worker, stale lease takeover, configured-tool execution, and agent-step replay with one provider hit.
+- Browser stream hardening — `createBrowserClient().streamSessionEvents` now stops processing remaining buffered SSE events once `close()` is called from a callback, so `lastEventId` reflects only delivered events and a resume from that cursor cannot skip `run.completed`. Regression test added in `sdk/typescript/test/client.test.mjs` (covers multiple events in one chunk and resume). Fixes the CI timeout observed in `test/embedded-streams.test.ts` ("resumes from the last committed cursor without duplicates").
 - `f4fb727` — webhook hardening: added `WebhookDispatcher` loop wired into both `worker-main` and `engine-supervisor-main` (always-on outbox delivery in worker processes in addition to the controlled dispatch tick); rotation grace now emits `x-kasitek-signature-previous` + `x-kasitek-signature-key-previous` headers during `previousKeyExpiresAt` so consumers holding the old secret can verify while rotating; request-ID lookup now also searches tool-effect input/output/receipt/error JSON for provider/host request IDs. Tests added in `test/webhooks-delivery.test.ts` and `test/run-inspector-ui.test.ts`.
 
 ## Decisions and remaining risks
@@ -53,7 +54,7 @@ All four feature branches were pushed to `origin` and PRs opened against `main`:
 - Workflow waits remain backed by the PostgreSQL run/wait/outbox ledger under `executionMode=engine`; the Execution engine journal is used for agent runs, not workflow transitions. Workflow worker leases (`0057`) now prevent multi-instance duplicate processing, and tool effects within workflow steps are replay-safe.
 - Memory lane remains a non-goal of Plan 5; `memory` repo still only contains its initial placeholder commit. The Gate G5 forgotten-preference behavior is verified at the Runtime/Execution boundary with a test memory adapter; MEM-10/11 implementation is deferred to the memory wave.
 - Field-service suite contains intentionally failing injected cases and is kept out of `validate:*` CLI scripts (which require all reference solutions to pass) to preserve its negative-case evidence.
-- PRs are open and awaiting review/merge; CI results and review feedback still need to be addressed, and release notes should be attached to the wave-exit tracking issue.
+- Runtime #69, execution #110 and evals #124 are merged to main; agents #118 is open awaiting CI on the browser-stream close fix. Release notes should be attached to the wave-exit tracking issue.
 
 ## Next action
 
