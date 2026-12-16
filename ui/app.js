@@ -619,8 +619,10 @@ async function loadScope(preferred = {}) {
   const useUrl = preferred.projectId === undefined && preferred.environmentId === undefined;
   const requestedProject = useUrl ? params.get("project") : preferred.projectId;
   const requestedEnvironment = useUrl ? params.get("env") : preferred.environmentId;
-  const [me, projectsPayload, environmentsPayload] = await Promise.all([
-    api("GET", "/v1/auth/me"),
+  // /v1/auth/me ensures the default project/environment exist before the
+  // scoped list calls, avoiding an empty first-workspace race.
+  const me = await api("GET", "/v1/auth/me");
+  const [projectsPayload, environmentsPayload] = await Promise.all([
     api("GET", "/v1/projects?limit=200"),
     api("GET", "/v1/environments?limit=200"),
   ]);
