@@ -44,6 +44,9 @@ import {
 } from "../../../packages/core/src/frontend-tools.js";
 import {
   archiveCatalogResource,
+  commitEvaluationImport,
+  exportEvaluationSuite,
+  planEvaluationImport,
   CatalogError,
   createCatalogResource,
   evaluationPayloadDigest,
@@ -56,6 +59,7 @@ import {
   validateGraderPayload,
   validateSuitePayload,
   type EvaluationResourceKind,
+  type EvaluationImportRemapping,
 } from "../../../packages/core/src/evaluations/catalog.js";
 import {
   cancelInteraction,
@@ -5212,6 +5216,66 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   registerCatalogRoutes("suite", "/v1/evaluations/suites", validateSuitePayload);
   registerCatalogRoutes("dataset", "/v1/evaluations/datasets", validateDatasetPayload);
   registerCatalogRoutes("grader", "/v1/evaluations/graders", validateGraderPayload);
+
+
+  app.get("/v1/evaluations/suites/:id/export", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const revisionParam = (request.query as Record<string, unknown>).revision;
+    try {
+      const document = await exportEvaluationSuite(deps.db, {
+        scope: catalogScopeOf(scope),
+        suiteId: id,
+        revision: typeof revisionParam === "string" ? Number(revisionParam) : undefined,
+      });
+      return { document };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/imports/preview", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as { document?: unknown; remapping?: EvaluationImportRemapping };
+    try {
+      const plan = await planEvaluationImport(deps.db, {
+        scope: catalogScopeOf(scope),
+        document: body.document,
+        remapping: body.remapping,
+      });
+      return { plan };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/imports", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const body = (request.body ?? {}) as { document?: unknown; remapping?: EvaluationImportRemapping };
+    try {
+      const result = await commitEvaluationImport(deps.db, {
+        scope: catalogScopeOf(scope),
+        document: body.document,
+        remapping: body.remapping,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "evaluation_suite.import", "evaluation_suite", String(result.suite.id), {
+        sourceDigest: result.plan.sourceDigest,
+        suiteName: result.plan.suiteName,
+      });
+      reply.code(201);
+      return {
+        resource: serializeCatalogResource(result.suite),
+        revision: serializeCatalogRevision("suite", result.revision as unknown as Record<string, unknown>),
+        plan: result.plan,
+      };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
 
   app.post("/v1/agents/:id/activate", async (request, reply) => {
     const auth = request.auth!;

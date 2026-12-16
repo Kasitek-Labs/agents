@@ -420,3 +420,331 @@ export async function archiveCatalogResource(
   if (!updated) throw new CatalogError(404, "NOT_FOUND", `${table.label} not found`);
   return updated;
 }
+
+// ---------------------------------------------------------------------------
+// Portable import/export (AGT-62)
+// ---------------------------------------------------------------------------
+
+export interface EvaluationSuiteExportDocument {
+  schemaVersion: "1.0";
+  kind: "EvaluationSuiteExport";
+  exportedAt: string;
+  suite: { name: string; revision: number; digest: string; payload: unknown };
+  datasets: Array<{ name: string; revision: number; digest: string; payload: unknown }>;
+  graders: Array<{ name: string; revision: number; digest: string; payload: unknown }>;
+}
+
+const SECRET_KEY_PATTERN = /secret|token|apikey|api_key|password|authorization|credential/i;
+const EXECUTABLE_KEY_PATTERN = /^(code|handler|script|exec|shell|command|eval)$/i;
+
+function scanPortableDocument(value: unknown, path: string, issues: Array<{ path: string; code: string; message: string }>): void {
+  if (Array.isArray(value)) {
+    value.forEach((entry, index) => scanPortableDocument(entry, `${path}/${index}`, issues));
+    return;
+  }
+  if (value && typeof value === "object") {
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (EXECUTABLE_KEY_PATTERN.test(key)) {
+        issues.push({ path: `${path}/${key}`, code: "EXECUTABLE_REJECTED", message: `executable key "${key}" is not allowed in portable documents` });
+      } else if (SECRET_KEY_PATTERN.test(key) && typeof entry === "string" && entry.length > 0) {
+        issues.push({ path: `${path}/${key}`, code: "CREDENTIALS_REJECTED", message: `credential-bearing key "${key}" must not be exported or imported` });
+      }
+      scanPortableDocument(entry, `${path}/${key}`, issues);
+    }
+  }
+}
+
+function sanitizePortableValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sanitizePortableValue);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([key, entry]) => [
+        key,
+        SECRET_KEY_PATTERN.test(key) && typeof entry === "string" ? "[redacted]" : sanitizePortableValue(entry),
+      ]),
+    );
+  }
+  return value;
+}
+
+async function latestPublishedOrDraft(
+  db: Database,
+  kind: EvaluationResourceKind,
+  scope: CatalogScope,
+  name: string,
+): Promise<{ resource: Record<string, unknown>; revision: CatalogRevisionRow } | undefined> {
+  const table = TABLES[kind];
+  const resource = await db.one<Record<string, unknown>>(
+    `select * from ${table.identity} where tenant_id = $1 and coalesce(project_id, '') = $2 and coalesce(environment_id, '') = $3 and name = $4 and archived_at is null`,
+    [scope.tenantId, scope.projectId ?? "", scope.environmentId ?? "", name],
+  );
+  if (!resource) return undefined;
+  const revision = await db.one<CatalogRevisionRow>(
+    `select * from ${table.revisions} where ${table.fk} = $1 and tenant_id = $2
+     order by (status = 'published') desc, revision desc limit 1`,
+    [resource.id, scope.tenantId],
+  );
+  return revision ? { resource, revision } : undefined;
+}
+
+/** Immutable sanitized export snapshot for one suite revision (AGT-62). */
+export async function exportEvaluationSuite(
+  db: Database,
+  input: { scope: CatalogScope; suiteId: string; revision?: number },
+): Promise<EvaluationSuiteExportDocument> {
+  const { resource, revision } = await getCatalogRevision(db, "suite", input.scope, input.suiteId, input.revision);
+  const deps = suiteDependencies(revision.payload);
+  const datasets: EvaluationSuiteExportDocument["datasets"] = [];
+  for (const dep of deps.datasets) {
+    const found = await latestPublishedOrDraft(db, "dataset", input.scope, dep.name);
+    if (found) {
+      datasets.push({
+        name: String(found.resource.name),
+        revision: Number(found.revision.revision),
+        digest: String(found.revision.digest),
+        payload: sanitizePortableValue(found.revision.payload),
+      });
+    }
+  }
+  const graders: EvaluationSuiteExportDocument["graders"] = [];
+  for (const graderId of deps.graders) {
+    const found = await latestPublishedOrDraft(db, "grader", input.scope, graderId);
+    if (found) {
+      graders.push({
+        name: String(found.resource.name),
+        revision: Number(found.revision.revision),
+        digest: String(found.revision.digest),
+        payload: sanitizePortableValue(found.revision.payload),
+      });
+    }
+  }
+  return {
+    schemaVersion: "1.0",
+    kind: "EvaluationSuiteExport",
+    exportedAt: new Date().toISOString(),
+    suite: {
+      name: String(resource.name),
+      revision: Number(revision.revision),
+      digest: String(revision.digest),
+      payload: sanitizePortableValue(revision.payload),
+    },
+    datasets,
+    graders,
+  };
+}
+
+export interface EvaluationImportRemapping {
+  suiteName?: string;
+  datasets?: Record<string, string>;
+  graders?: Record<string, string>;
+}
+
+export interface EvaluationImportPlan {
+  suiteName: string;
+  sourceDigest: string;
+  actions: Array<{ kind: string; source: string; destination: string; action: "create" | "reuse" | "conflict" }>;
+  blockers: Array<{ path: string; code: string; message: string }>;
+}
+
+function parseExportDocument(raw: unknown): EvaluationSuiteExportDocument {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new CatalogError(400, "INVALID_IMPORT", "import document must be an object", { fieldPath: "/" });
+  }
+  const doc = raw as Record<string, unknown>;
+  if (doc.schemaVersion !== "1.0" || doc.kind !== "EvaluationSuiteExport") {
+    throw new CatalogError(400, "UNSUPPORTED_IMPORT_SCHEMA", 'expected schemaVersion "1.0" EvaluationSuiteExport', { fieldPath: "/" });
+  }
+  const suite = doc.suite as Record<string, unknown> | undefined;
+  if (!suite || typeof suite.name !== "string" || !suite.name || !("payload" in suite)) {
+    throw new CatalogError(400, "INVALID_IMPORT", "document.suite {name,payload} is required", { fieldPath: "/suite" });
+  }
+  const issues: Array<{ path: string; code: string; message: string }> = [];
+  scanPortableDocument(doc, "", issues);
+  if (issues.length > 0) {
+    const first = issues[0]!;
+    throw new CatalogError(400, first.code, first.message, { fieldPath: first.path, details: { issues } });
+  }
+  return doc as unknown as EvaluationSuiteExportDocument;
+}
+
+function remapSuitePayload(
+  payload: unknown,
+  remapping: EvaluationImportRemapping,
+): unknown {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
+  const clone = JSON.parse(JSON.stringify(payload)) as Record<string, unknown>;
+  if (Array.isArray(clone.tasks)) {
+    for (const task of clone.tasks as Array<Record<string, unknown>>) {
+      if (task && typeof task === "object") {
+        if (task.datasetRef && typeof task.datasetRef === "object") {
+          const ref = task.datasetRef as Record<string, unknown>;
+          if (typeof ref.name === "string" && remapping.datasets?.[ref.name]) ref.name = remapping.datasets[ref.name];
+        }
+        if (Array.isArray(task.datasets)) {
+          for (const ref of task.datasets) {
+            if (ref && typeof ref === "object" && typeof (ref as any).name === "string") {
+              const name = (ref as any).name as string;
+              if (remapping.datasets?.[name]) (ref as any).name = remapping.datasets[name];
+            }
+          }
+        }
+        if (Array.isArray(task.graderRefs)) {
+          for (const ref of task.graderRefs) {
+            if (ref && typeof ref === "object" && typeof (ref as any).id === "string") {
+              const id = (ref as any).id as string;
+              if (remapping.graders?.[id]) (ref as any).id = remapping.graders[id];
+            }
+          }
+        }
+      }
+    }
+  }
+  return clone;
+}
+
+/** Dry-run import resolution: creates nothing; blockers are precise (AGT-62). */
+export async function planEvaluationImport(
+  db: Database,
+  input: { scope: CatalogScope; document: unknown; remapping?: EvaluationImportRemapping },
+): Promise<EvaluationImportPlan> {
+  const doc = parseExportDocument(input.document);
+  const remapping = input.remapping ?? {};
+  const blockers: Array<{ path: string; code: string; message: string }> = [];
+  for (const issue of validateSuitePayload(doc.suite.payload)) {
+    blockers.push({ path: `/suite/payload${issue.path}`, code: issue.code, message: issue.message });
+  }
+  const suiteName = remapping.suiteName ?? doc.suite.name;
+  const actions: EvaluationImportPlan["actions"] = [];
+  const existingSuite = await latestPublishedOrDraft(db, "suite", input.scope, suiteName);
+  if (existingSuite) {
+    const deps = (existingSuite.revision.dependencies as Record<string, any> | undefined) ?? {};
+    if (deps?.import?.sourceDigest === doc.suite.digest && !remapping.suiteName) {
+      blockers.push({
+        path: "/suite/name",
+        code: "IMPORT_ALREADY_APPLIED",
+        message: `suite "${suiteName}" was already imported from this exact export`,
+      });
+    } else {
+      blockers.push({
+        path: "/suite/name",
+        code: "NAME_COLLISION",
+        message: `suite "${suiteName}" already exists in this scope; provide remapping.suiteName`,
+      });
+    }
+    actions.push({ kind: "suite", source: doc.suite.name, destination: suiteName, action: "conflict" });
+  } else {
+    actions.push({ kind: "suite", source: doc.suite.name, destination: suiteName, action: "create" });
+  }
+
+  const deps = suiteDependencies(doc.suite.payload);
+  const bundledDatasets = new Map((doc.datasets ?? []).map((entry) => [entry.name, entry]));
+  for (const dep of deps.datasets) {
+    const destination = remapping.datasets?.[dep.name] ?? dep.name;
+    const existing = await latestPublishedOrDraft(db, "dataset", input.scope, destination);
+    if (existing) {
+      actions.push({ kind: "dataset", source: dep.name, destination, action: "reuse" });
+    } else if (bundledDatasets.has(dep.name)) {
+      actions.push({ kind: "dataset", source: dep.name, destination, action: "create" });
+    } else {
+      blockers.push({
+        path: "/suite/payload",
+        code: "UNRESOLVED_DEPENDENCY",
+        message: `dataset "${dep.name}" is neither in the workspace nor bundled in the export`,
+      });
+      actions.push({ kind: "dataset", source: dep.name, destination, action: "conflict" });
+    }
+  }
+  const bundledGraders = new Map((doc.graders ?? []).map((entry) => [entry.name, entry]));
+  for (const graderId of deps.graders) {
+    const destination = remapping.graders?.[graderId] ?? graderId;
+    const existing = await latestPublishedOrDraft(db, "grader", input.scope, destination);
+    if (existing) {
+      actions.push({ kind: "grader", source: graderId, destination, action: "reuse" });
+    } else if (bundledGraders.has(graderId)) {
+      actions.push({ kind: "grader", source: graderId, destination, action: "create" });
+    } else {
+      blockers.push({
+        path: "/suite/payload",
+        code: "UNRESOLVED_DEPENDENCY",
+        message: `grader "${graderId}" is neither in the workspace nor bundled in the export`,
+      });
+      actions.push({ kind: "grader", source: graderId, destination, action: "conflict" });
+    }
+  }
+  return { suiteName, sourceDigest: doc.suite.digest, actions, blockers };
+}
+
+/** Commit a planned import: creates suite + missing dependencies atomically-ish (AGT-62). */
+export async function commitEvaluationImport(
+  db: Database,
+  input: {
+    scope: CatalogScope;
+    document: unknown;
+    remapping?: EvaluationImportRemapping;
+    principalId: string;
+  },
+): Promise<{ suite: Record<string, unknown>; revision: CatalogRevisionRow; plan: EvaluationImportPlan }> {
+  const plan = await planEvaluationImport(db, input);
+  if (plan.blockers.length > 0) {
+    const first = plan.blockers[0]!;
+    throw new CatalogError(first.code === "IMPORT_ALREADY_APPLIED" ? 409 : 400, first.code, first.message, {
+      fieldPath: first.path,
+      details: { blockers: plan.blockers },
+    });
+  }
+  const doc = parseExportDocument(input.document);
+  const remapping = input.remapping ?? {};
+  const bundledDatasets = new Map((doc.datasets ?? []).map((entry) => [entry.name, entry]));
+  const bundledGraders = new Map((doc.graders ?? []).map((entry) => [entry.name, entry]));
+  for (const action of plan.actions) {
+    if (action.action !== "create") continue;
+    if (action.kind === "dataset") {
+      const bundled = bundledDatasets.get(action.source)!;
+      const issues = validateDatasetPayload(bundled.payload);
+      if (issues.length > 0) {
+        throw new CatalogError(400, "INVALID_PAYLOAD", `bundled dataset "${action.source}" is invalid`, { details: { issues } });
+      }
+      await createCatalogResource(db, {
+        kind: "dataset",
+        scope: input.scope,
+        name: action.destination,
+        payload: bundled.payload,
+        principalId: input.principalId,
+      });
+    }
+    if (action.kind === "grader") {
+      const bundled = bundledGraders.get(action.source)!;
+      const issues = validateGraderPayload(bundled.payload);
+      if (issues.length > 0) {
+        throw new CatalogError(400, "INVALID_PAYLOAD", `bundled grader "${action.source}" is invalid`, { details: { issues } });
+      }
+      await createCatalogResource(db, {
+        kind: "grader",
+        scope: input.scope,
+        name: action.destination,
+        payload: bundled.payload,
+        principalId: input.principalId,
+      });
+    }
+  }
+  const remappedPayload = remapSuitePayload(doc.suite.payload, remapping);
+  const created = await createCatalogResource(db, {
+    kind: "suite",
+    scope: input.scope,
+    name: plan.suiteName,
+    payload: remappedPayload,
+    principalId: input.principalId,
+  });
+  // Record provenance (source digest) on the created revision dependencies.
+  const table = TABLES.suite;
+  const updated = await db.one<CatalogRevisionRow>(
+    `update ${table.revisions}
+     set dependencies = dependencies || $2::jsonb
+     where id = $1 returning *`,
+    [
+      created.revision.id,
+      JSON.stringify({ import: { sourceDigest: doc.suite.digest, sourceSuite: doc.suite.name, sourceRevision: doc.suite.revision } }),
+    ],
+  );
+  return { suite: created.resource, revision: updated!, plan };
+}

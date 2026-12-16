@@ -95,6 +95,28 @@ export interface EvaluationCatalogRevision {
   publishedAt: string | null;
 }
 
+export interface EvaluationSuiteExportDocument {
+  schemaVersion: "1.0";
+  kind: "EvaluationSuiteExport";
+  exportedAt: string;
+  suite: { name: string; revision: number; digest: string; payload: unknown };
+  datasets: Array<{ name: string; revision: number; digest: string; payload: unknown }>;
+  graders: Array<{ name: string; revision: number; digest: string; payload: unknown }>;
+}
+
+export interface EvaluationImportRemapping {
+  suiteName?: string;
+  datasets?: Record<string, string>;
+  graders?: Record<string, string>;
+}
+
+export interface EvaluationImportPlan {
+  suiteName: string;
+  sourceDigest: string;
+  actions: Array<{ kind: string; source: string; destination: string; action: "create" | "reuse" | "conflict" }>;
+  blockers: Array<{ path: string; code: string; message: string }>;
+}
+
 export interface Session {
   id: string;
   sessionId?: string;
@@ -2101,6 +2123,38 @@ export class AgentServerClient {
       {},
       { headers: this.scopeHeaders(scope) },
     );
+  }
+
+  exportEvaluationSuite(id: string, revision?: number, scope: ScopeOptions = {}) {
+    const query = revision !== undefined ? `?revision=${revision}` : "";
+    return this.request<{ document: EvaluationSuiteExportDocument }>(
+      "GET",
+      `/v1/evaluations/suites/${encodeURIComponent(id)}/export${query}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  previewEvaluationImport(
+    document: EvaluationSuiteExportDocument,
+    remapping?: EvaluationImportRemapping,
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ plan: EvaluationImportPlan }>("POST", "/v1/evaluations/imports/preview", { document, remapping }, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  importEvaluationSuite(
+    document: EvaluationSuiteExportDocument,
+    remapping?: EvaluationImportRemapping,
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{
+      resource: EvaluationCatalogResource;
+      revision: EvaluationCatalogRevision;
+      plan: EvaluationImportPlan;
+    }>("POST", "/v1/evaluations/imports", { document, remapping }, { headers: this.scopeHeaders(scope) });
   }
 
   createEmbeddedSession(

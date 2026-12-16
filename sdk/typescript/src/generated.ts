@@ -1235,6 +1235,21 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/evaluations/graders/{id}/archive",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/suites/{id}/export",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/imports/preview",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/imports",
+    "description": null
   }
 ] as const;
 
