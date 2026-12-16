@@ -71,6 +71,7 @@ import {
   expandEvaluationTrials,
   finalizeEvaluationRunIfDone,
   finalizeEvaluationTrial,
+  emitEvaluationRunEvent,
   gradeLocalTrial,
   listEvaluationRuns,
   listEvaluationTrials,
@@ -480,6 +481,12 @@ const EMBEDDED_ROUTE_ALLOWLIST: Array<{ method: string; pattern: RegExp }> = [
   { method: "GET", pattern: /^\/v1\/interactions\/pending$/ },
   { method: "GET", pattern: /^\/v1\/interactions\/[^/]+$/ },
   { method: "POST", pattern: /^\/v1\/interactions\/[^/]+\/respond$/ },
+  { method: "GET", pattern: /^\/v1\/evaluations\/runs$/ },
+  { method: "GET", pattern: /^\/v1\/evaluations\/runs\/[^/]+$/ },
+  { method: "GET", pattern: /^\/v1\/evaluations\/runs\/[^/]+\/trials$/ },
+  { method: "GET", pattern: /^\/v1\/evaluations\/runs\/[^/]+\/trials\/[^/]+$/ },
+  { method: "GET", pattern: /^\/v1\/evaluations\/runs\/[^/]+\/evidence$/ },
+  { method: "GET", pattern: /^\/v1\/evaluations\/runs\/[^/]+\/events\/stream$/ },
 ];
 
 /**
@@ -5532,6 +5539,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
     if (error) {
       await finalizeEvaluationTrial(deps.db, {
+        tenantId,
         trialRowId: String(trialRow.id),
         status: "failed",
         score: null,
@@ -5554,6 +5562,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       metrics: { costUsd, totalTokens },
     });
     await finalizeEvaluationTrial(deps.db, {
+      tenantId,
       trialRowId: String(trialRow.id),
       status: "completed",
       score: graded.score,
@@ -5588,9 +5597,16 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         for (;;) {
           const claimed = await claimNextEvaluationTrial(deps.db, runId);
           if (!claimed) return;
+          await emitEvaluationRunEvent(deps.db, {
+            tenantId: String(run.tenant_id),
+            runId,
+            type: "trial.started",
+            data: { trialId: String(claimed.trial_id), trialRowId: String(claimed.id) },
+          }).catch(() => undefined);
           const spec = specs.get(String(claimed.trial_id));
           if (!spec) {
             await finalizeEvaluationTrial(deps.db, {
+              tenantId: String(run.tenant_id),
               trialRowId: String(claimed.id),
               status: "failed",
               score: null,
@@ -5800,16 +5816,168 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { run: serializeEvaluationRun(run) };
   });
 
+  const canViewEvaluationTrace = (auth: AuthContext): boolean =>
+    auth.role === "admin" || grantsSatisfy(auth.grants, ["evaluations:trace"]);
+
+  const serializeSafeEvaluationTrial = (row: Record<string, unknown>) => {
+    const full = serializeEvaluationTrial(row);
+    const summary = (full.executionSummary ?? {}) as Record<string, any>;
+    return {
+      ...full,
+      grades: ((full.grades ?? []) as Array<Record<string, unknown>>).map((g) => ({
+        type: g.type,
+        status: g.status,
+        passed: g.passed,
+      })),
+      executionSummary: {
+        costUsd: summary.costUsd ?? 0,
+        totalTokens: summary.totalTokens ?? 0,
+        toolCalls: Array.isArray(summary.toolCalls)
+          ? summary.toolCalls.map((c: any) => ({ name: c?.name, status: c?.status }))
+          : [],
+      },
+    };
+  };
+
   app.get("/v1/evaluations/runs/:id/trials", async (request) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
     const { id } = request.params as { id: string };
+    const query = request.query as Record<string, unknown>;
     try {
-      const trials = await listEvaluationTrials(deps.db, catalogScopeOf(scope), id);
-      return { trials: trials.map(serializeEvaluationTrial) };
+      let trials = await listEvaluationTrials(deps.db, catalogScopeOf(scope), id);
+      if (typeof query.status === "string" && query.status) {
+        trials = trials.filter((t) => t.status === query.status);
+      }
+      if (query.passed === "true" || query.passed === "false") {
+        const wanted = query.passed === "true";
+        trials = trials.filter((t) => t.passed === wanted);
+      }
+      if (typeof query.taskId === "string" && query.taskId) {
+        trials = trials.filter((t) => t.task_id === query.taskId);
+      }
+      const trace = canViewEvaluationTrace(auth);
+      return {
+        trials: trials.map((row) =>
+          trace ? serializeEvaluationTrial(row) : serializeSafeEvaluationTrial(row),
+        ),
+        traceVisible: trace,
+      };
     } catch (error) {
       return catalogError(error);
     }
+  });
+
+  app.get("/v1/evaluations/runs/:id/trials/:trialId", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id, trialId } = request.params as { id: string; trialId: string };
+    try {
+      const trials = await listEvaluationTrials(deps.db, catalogScopeOf(scope), id);
+      const row = trials.find((t) => t.trial_id === trialId);
+      if (!row) {
+        throw new ApiHttpError(404, "NOT_FOUND", "evaluation trial not found", { retryable: false });
+      }
+      const trace = canViewEvaluationTrace(auth);
+      return {
+        trial: trace ? serializeEvaluationTrial(row) : serializeSafeEvaluationTrial(row),
+        traceVisible: trace,
+      };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.get("/v1/evaluations/runs/:id/events/stream", async (request: FastifyRequest, reply: FastifyReply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const run = await loadEvaluationRun(deps.db, catalogScopeOf(scope), id);
+    if (!run) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "evaluation run not found" } };
+    }
+    const query = request.query as { cursor?: string; after?: string };
+    let lastId = Number(request.headers["last-event-id"] ?? query.cursor ?? query.after ?? 0);
+    if (!Number.isFinite(lastId) || lastId < 0) lastId = 0;
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    reply.raw.write(`retry: 1000\n\n`);
+    metrics.sseConnections += 1;
+    let closed = false;
+    const close = (notify = false) => {
+      if (closed) return;
+      closed = true;
+      metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
+      clearInterval(timer);
+      clearInterval(heartbeat);
+      if (notify) {
+        reply.raw.write(`event: closed\ndata: ${JSON.stringify({ reason: "authorization_lost" })}\n\n`);
+      }
+      reply.raw.end();
+    };
+    const reauthorize = async (): Promise<boolean> => {
+      if (auth.embedded) {
+        const row = await deps.db.one<{ ok: boolean }>(
+          `select (revoked_at is null and expires_at > now()) as ok from browser_sessions where id = $1`,
+          [auth.embedded.sessionId],
+        );
+        if (!row?.ok) return false;
+      }
+      const principal = await deps.db.one<{ id: string }>(
+        `select id from principals where id = $1 and tenant_id = $2`,
+        [auth.principalId, auth.tenantId],
+      );
+      return Boolean(principal);
+    };
+    const send = async () => {
+      if (closed) return;
+      if (!(await reauthorize())) {
+        close(true);
+        return;
+      }
+      const events = await deps.db.query<{ id: string; type: string; data: unknown; created_at: Date }>(
+        `select id, type, data, created_at from evaluation_run_events
+         where tenant_id = $1 and run_id = $2 and id > $3 order by id asc limit 100`,
+        [scope.tenantId, id, lastId],
+      );
+      for (const event of events) {
+        lastId = Number(event.id);
+        reply.raw.write(`id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      }
+    };
+    const connect = async () => {
+      if (lastId > 0) {
+        const bounds = await deps.db.one<{ min_id: string | null; max_id: string | null }>(
+          `select min(id)::text as min_id, max(id)::text as max_id from evaluation_run_events
+           where tenant_id = $1 and run_id = $2`,
+          [scope.tenantId, id],
+        );
+        const head = bounds?.max_id ? Number(bounds.max_id) : 0;
+        const oldest = bounds?.min_id ? Number(bounds.min_id) : null;
+        if (lastId > head || (oldest !== null && lastId < oldest - 1)) {
+          const fresh = await loadEvaluationRun(deps.db, catalogScopeOf(scope), id);
+          const trials = await listEvaluationTrials(deps.db, catalogScopeOf(scope), id).catch(() => []);
+          reply.raw.write(
+            `id: ${head}\nevent: snapshot\ndata: ${JSON.stringify({
+              headCursor: head,
+              run: fresh ? serializeEvaluationRun(fresh) : null,
+              trials: trials.map((t) => ({ trialId: t.trial_id, status: t.status, passed: t.passed ?? null, score: t.score !== null && t.score !== undefined ? Number(t.score) : null })),
+            })}\n\n`,
+          );
+          lastId = head;
+        }
+      }
+      await send();
+    };
+    void connect().catch(() => close(false));
+    const timer = setInterval(() => { void send().catch(() => close(false)); }, 250);
+    const heartbeat = setInterval(() => { if (!closed) reply.raw.write(": ping\n\n"); }, 15000);
+    request.raw.on("close", () => close(false));
   });
 
   app.get("/v1/evaluations/runs/:id/evidence", async (request) => {
@@ -5843,6 +6011,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         costUsd: Number(run.cost_usd ?? 0),
         createdAt: isoOrNull(run.created_at),
         completedAt: isoOrNull(run.completed_at),
+        links: {
+          trials: `/v1/evaluations/runs/${run.id}/trials`,
+          stream: `/v1/evaluations/runs/${run.id}/events/stream`,
+        },
         trials: trials.map((t) => ({
           trialId: t.trial_id,
           taskId: t.task_id,

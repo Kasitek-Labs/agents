@@ -1619,6 +1619,59 @@ export class AgentServerClient {
       }
     }
   }
+  async *streamEvaluationRunEvents(
+    runId: string,
+    options: { lastEventId?: string; signal?: AbortSignal } = {},
+  ): AsyncGenerator<{ id: string; type: string; data: any }> {
+    const response = await this.fetchImpl(
+      `${this.baseUrl}/v1/evaluations/runs/${encodeURIComponent(runId)}/events/stream`,
+      {
+        headers: {
+          authorization: await this.authorization(),
+          accept: "text/event-stream",
+          ...(options.lastEventId ? { "last-event-id": options.lastEventId } : {}),
+        },
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
+    );
+    if (!response.ok || !response.body) {
+      throw new Error(`evaluation run stream failed: HTTP ${response.status}`);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += decoder.decode(chunk.value, { stream: true });
+      let index = buffer.indexOf("\n\n");
+      while (index >= 0) {
+        const block = buffer.slice(0, index);
+        buffer = buffer.slice(index + 2);
+        let id = "";
+        let type = "message";
+        const dataLines: string[] = [];
+        for (const line of block.split("\n")) {
+          if (line.startsWith("id:")) id = line.slice(3).trim();
+          else if (line.startsWith("event:")) type = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+        }
+        if (dataLines.length === 0) {
+          index = buffer.indexOf("\n\n");
+          continue;
+        }
+        let data: any;
+        try {
+          data = JSON.parse(dataLines.join("\n"));
+        } catch {
+          data = dataLines.join("\n");
+        }
+        yield { id, type, data };
+        index = buffer.indexOf("\n\n");
+      }
+    }
+  }
+
   getAgent(id: string, scope: ScopeOptions = {}) {
     return this.request<{ agent: Agent; versions: unknown[]; deployments: Deployment[] }>(
       "GET",

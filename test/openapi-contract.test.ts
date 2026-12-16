@@ -97,6 +97,8 @@ describe("OpenAPI contract", () => {
       ["/v1/principals", "get"],
       ["/v1/evaluations/preview", "post"],
       ["/v1/evaluations/runs", "post"],
+      ["/v1/evaluations/runs/{id}/events/stream", "get"],
+      ["/v1/evaluations/runs/{id}/trials/{trialId}", "get"],
       ["/v1/evaluations/runs", "get"],
       ["/v1/evaluations/runs/{id}", "get"],
       ["/v1/evaluations/runs/{id}/trials", "get"],

@@ -292,6 +292,12 @@ export async function createEvaluationRun(
         [randomUUID(), runId, input.scope.tenantId, trial.trialId, trial.taskId, trial.trial, trial.datasetRowId],
       );
     }
+    await emitEvaluationRunEvent(client, {
+      tenantId: input.scope.tenantId,
+      runId,
+      type: "run.queued",
+      data: { status: "queued", totalTrials: input.trials.length },
+    }).catch(() => undefined);
     return { run: inserted.rows[0]!, deduplicated: false };
   });
 }
@@ -330,6 +336,21 @@ export async function listEvaluationRuns(
   );
 }
 
+type EventRunner = {
+  query(text: string, values?: unknown[]): Promise<any>;
+};
+
+/** Append a committed run event (safe diagnostics only by construction). */
+export async function emitEvaluationRunEvent(
+  runner: EventRunner,
+  input: { tenantId: string; runId: string; type: string; data: Record<string, unknown> },
+): Promise<void> {
+  await runner.query(
+    `insert into evaluation_run_events(tenant_id, run_id, type, data) values ($1, $2, $3, $4::jsonb)`,
+    [input.tenantId, input.runId, input.type, JSON.stringify(input.data)],
+  );
+}
+
 /** Atomically claim the next pending trial; returns undefined when none remain. */
 export async function claimNextEvaluationTrial(
   db: Database,
@@ -346,6 +367,7 @@ export async function claimNextEvaluationTrial(
 export async function finalizeEvaluationTrial(
   db: Database,
   input: {
+    tenantId: string;
     trialRowId: string;
     status: "completed" | "failed" | "cancelled";
     score: number | null;
@@ -388,6 +410,17 @@ export async function finalizeEvaluationTrial(
     );
     const row = counts.rows[0];
     if (row) {
+      await emitEvaluationRunEvent(client, {
+        tenantId: input.tenantId,
+        runId: row.run_id,
+        type: input.status === "completed" ? "trial.completed" : input.status === "failed" ? "trial.failed" : "trial.cancelled",
+        data: {
+          trialRowId: input.trialRowId,
+          status: input.status,
+          passed: input.passed,
+          score: input.score,
+        },
+      }).catch(() => undefined);
       await client.query(
         `update evaluation_runs
          set completed_trials = $2, failed_trials = $3, cancelled_trials = $4,
@@ -458,6 +491,12 @@ export async function finalizeEvaluationRunIfDone(db: Database, runId: string): 
        where id = $1 returning *`,
       [runId, status, c.completed, c.failed, c.cancelled],
     );
+    await emitEvaluationRunEvent(client, {
+      tenantId: String(run.tenant_id),
+      runId,
+      type: status === "completed" ? "run.completed" : status,
+      data: { status, completedTrials: c.completed, failedTrials: c.failed, cancelledTrials: c.cancelled },
+    }).catch(() => undefined);
     return updated.rows[0];
   });
 }
