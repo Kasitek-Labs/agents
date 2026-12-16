@@ -3,7 +3,7 @@ import type { Database } from "../../../db/src/db.js";
 import type { ServerConfig } from "../config.js";
 import { canonicalManifestJson } from "../applications.js";
 import { WorkflowError, type WorkflowScope } from "./store.js";
-import { cancelWorkflowRun, createWorkflowRun } from "./runtime.js";
+import { assertWorkflowExecutionMode, cancelWorkflowRun, createWorkflowRun } from "./runtime.js";
 
 /**
  * Versioned workflow trigger bindings (AGT-38).
@@ -597,7 +597,7 @@ export async function createWorkflowTriggerVersion(
 
 export async function activateWorkflowTriggerVersion(
   db: Database,
-  input: { scope: WorkflowScope; triggerId: string; version: number; principalId?: string },
+  input: { scope: WorkflowScope; triggerId: string; version: number; principalId?: string; config: ServerConfig },
 ): Promise<{ trigger: Record<string, unknown>; version: Record<string, unknown> }> {
   return db.tx(async (client) => {
     const triggerResult = await client.query<WorkflowTriggerRow>(
@@ -618,6 +618,12 @@ export async function activateWorkflowTriggerVersion(
       throw new WorkflowError(409, "DEPLOYMENT_NOT_ACTIVE", "trigger binding requires an active deployment");
     }
     const revision = await loadPublishedWorkflowRevision(db, scope, version.workflow_id, version.workflow_revision);
+    const definitionRow = await client.query<{ definition: unknown }>(
+      `select definition from workflow_revisions where workflow_id = $1 and tenant_id = $2 and revision = $3`,
+      [version.workflow_id, trigger.tenant_id, version.workflow_revision],
+    );
+    // Preflight the execution mode before activating a trigger binding.
+    assertWorkflowExecutionMode(input.config, definitionRow.rows[0]?.definition);
     const service = await requiredServiceIdentity(db, {
       tenant_id: trigger.tenant_id,
       service_principal_id: version.service_principal_id,

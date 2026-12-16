@@ -7237,6 +7237,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         triggerId: id,
         version: body.version,
         principalId: auth.principalId,
+        config: deps.config,
       });
       await audit(deps.db, auth, "workflow_trigger.activate", "workflow_trigger", id, {
         version: body.version,

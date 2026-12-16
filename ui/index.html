@@ -105,6 +105,9 @@
           <button id="openEvaluations" class="home-nav" type="button">
             <span>Evaluations</span>
           </button>
+          <button id="openWorkflows" class="home-nav" type="button">
+            <span>Workflows</span>
+          </button>
           <div class="nav-label">Agents</div>
           <div id="agentsList" class="agent-list"></div>
         </section>
@@ -394,6 +397,106 @@
             <div id="evalBaselineInfo" class="meta"></div>
             <div id="evalBaselineStatus" class="invite-status" role="status" aria-live="polite"></div>
             <div id="evalBaselineHistory" class="eval-revision-list"></div>
+          </section>
+        </div>
+      </section>
+
+      <section id="workflowsView" class="home-view" aria-labelledby="workflowsTitle" hidden>
+        <div class="home-head">
+          <div>
+            <h2 id="workflowsTitle">Workflows</h2>
+            <p id="workflowsModeInfo" class="home-sub"></p>
+          </div>
+          <button id="workflowsRefresh" class="btn secondary" type="button">Refresh</button>
+        </div>
+        <div id="workflowsError" class="home-card home-error" role="alert" hidden></div>
+        <div class="tabs eval-tabs" role="tablist" aria-label="Workflow sections">
+          <button type="button" class="tab active" role="tab" aria-selected="true" data-workflow-tab="author">Author &amp; simulate</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-workflow-tab="triggers">Triggers</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-workflow-tab="inspector">Inspector</button>
+        </div>
+
+        <div data-workflow-panel="author">
+          <section class="home-card" aria-labelledby="wfAuthorTitle">
+            <h3 id="wfAuthorTitle">Workflow definition</h3>
+            <div class="eval-form-grid">
+              <label class="field"><span>Existing workflow</span><select id="wfSelect"></select></label>
+              <label class="field"><span>Name</span><input id="wfName" autocomplete="off" placeholder="field-service" /></label>
+            </div>
+            <div class="button-row">
+              <button id="wfLoad" class="btn secondary" type="button">Load</button>
+              <button id="wfNew" class="btn secondary" type="button">New draft</button>
+              <button id="wfSave" class="btn primary" type="button">Save draft</button>
+              <button id="wfValidate" class="btn secondary" type="button">Validate</button>
+              <button id="wfSimulate" class="btn secondary" type="button">Simulate fixtures</button>
+              <button id="wfPublish" class="btn primary" type="button">Publish</button>
+            </div>
+            <div id="wfStatus" class="invite-status" role="status" aria-live="polite"></div>
+            <label class="field"><span>Definition (JSON-compatible schema editor)</span>
+              <textarea id="wfDefinition" rows="12" class="code" spellcheck="false"></textarea>
+            </label>
+            <label class="field"><span>Simulation fixtures (JSON array; no live effects)</span>
+              <textarea id="wfFixtures" rows="4" class="code" spellcheck="false"></textarea>
+            </label>
+            <div id="wfRevisionInfo" class="meta"></div>
+            <div id="wfDiagnostics" class="eval-revision-list" role="list" aria-label="Validation diagnostics"></div>
+            <pre id="wfOutput" class="draft-compare" hidden></pre>
+            <h4>Read-only step graph</h4>
+            <div id="wfGraph" class="wf-graph" aria-label="Workflow step graph"></div>
+            <h4>Pinned revisions</h4>
+            <div id="wfHistory" class="eval-revision-list"></div>
+          </section>
+        </div>
+
+        <div data-workflow-panel="triggers" hidden>
+          <section class="home-card" aria-labelledby="wtTitle">
+            <h3 id="wtTitle">Trigger bindings</h3>
+            <div class="eval-form-grid">
+              <label class="field"><span>Name</span><input id="wtName" autocomplete="off" placeholder="daily-dispatch" /></label>
+              <label class="field"><span>Active deployment id</span><input id="wtDeploymentId" autocomplete="off" placeholder="deployment id" /></label>
+              <label class="field"><span>Workflow</span><select id="wtWorkflow"></select></label>
+              <label class="field"><span>Kind</span>
+                <select id="wtKind">
+                  <option value="schedule">Schedule</option>
+                  <option value="event">Event</option>
+                </select>
+              </label>
+              <label class="field"><span>Service principal</span><input id="wtServicePrincipal" autocomplete="off" placeholder="service principal id" /></label>
+            </div>
+            <label class="field"><span>Config (JSON)</span>
+              <textarea id="wtConfig" rows="4" class="code" spellcheck="false"></textarea>
+            </label>
+            <div class="button-row">
+              <button id="wtCreate" class="btn primary" type="button">Create trigger draft</button>
+            </div>
+            <div id="wtStatus" class="invite-status" role="status" aria-live="polite"></div>
+            <div class="eval-form-grid">
+              <label class="field"><span>Existing trigger</span><select id="wtSelect"></select></label>
+              <label class="field"><span>Version to activate</span><input id="wtActivateVersion" type="number" min="1" value="1" /></label>
+            </div>
+            <div class="button-row">
+              <button id="wtLoad" class="btn secondary" type="button">Load</button>
+              <button id="wtCreateVersion" class="btn secondary" type="button">New version with config</button>
+              <button id="wtActivate" class="btn primary" type="button">Activate</button>
+              <button id="wtStop" class="btn secondary" type="button">Stop condition</button>
+              <button id="wtTick" class="btn secondary" type="button">Tick scheduler</button>
+            </div>
+            <div class="eval-form-grid">
+              <label class="field"><span>Stop condition</span><input id="wtStopCondition" autocomplete="off" placeholder="reply" /></label>
+              <label class="field"><span>Tick clock (ISO, optional)</span><input id="wtTickNow" autocomplete="off" placeholder="2026-01-05T14:00:00Z" /></label>
+            </div>
+            <div id="wtDetail" class="meta"></div>
+            <div id="wtVersions" class="eval-revision-list"></div>
+            <pre id="wtTickOutput" class="draft-compare" hidden></pre>
+            <h4>Triggers</h4>
+            <div id="wtList" class="eval-revision-list"></div>
+          </section>
+        </div>
+
+        <div data-workflow-panel="inspector" hidden>
+          <section class="home-card" aria-labelledby="inspectorTitle">
+            <h3 id="inspectorTitle">Run timeline &amp; reconciliation</h3>
+            <div id="inspectorPlaceholder" class="meta">Run inspector is available on run detail views.</div>
           </section>
         </div>
       </section>

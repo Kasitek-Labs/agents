@@ -87,6 +87,7 @@ const state = {
   httpConnections: [],
   secretRefsForHttp: [],
   evaluations: null,
+  workflows: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -433,6 +434,14 @@ async function bootWorkspace() {
     });
     return;
   }
+  if (view === "workflows") {
+    await showWorkflowsView({
+      updateLocation: false,
+      workflowId: params.get("workflowId"),
+      tab: params.get("workflowTab") || "author",
+    });
+    return;
+  }
   const requestedAgent = params.get("agent");
   if (requestedAgent && state.agents.some((agent) => agent.id === requestedAgent)) {
     await selectAgent(requestedAgent);
@@ -684,6 +693,8 @@ function clearScopeState() {
   stopEvaluationStream();
   state.evaluations = null;
   resetEvaluationsView();
+  state.workflows = null;
+  resetWorkflowsView();
   state.applications = [];
   state.selectedApplication = null;
   state.discovery = null;
@@ -829,8 +840,10 @@ function showHomeView({ updateLocation = true } = {}) {
   stopEvaluationStream();
   $("applicationsView").hidden = true;
   $("evaluationsView").hidden = true;
+  $("workflowsView").hidden = true;
   $("openApplications")?.removeAttribute("aria-current");
   $("openEvaluations")?.removeAttribute("aria-current");
+  $("openWorkflows")?.removeAttribute("aria-current");
   $("openHome")?.setAttribute("aria-current", "page");
   $("homeView").hidden = false;
   $("agentHome").hidden = true;
@@ -851,6 +864,7 @@ async function showApplicationsView({ updateLocation = true, applicationId = nul
   stopEvaluationStream();
   $("homeView").hidden = true;
   $("evaluationsView").hidden = true;
+  $("workflowsView").hidden = true;
   $("agentHome").hidden = true;
   $("chatScroll").hidden = true;
   $("composerWrap").hidden = true;
@@ -858,6 +872,7 @@ async function showApplicationsView({ updateLocation = true, applicationId = nul
   $("applicationsView").hidden = false;
   $("openHome").removeAttribute("aria-current");
   $("openEvaluations")?.removeAttribute("aria-current");
+  $("openWorkflows")?.removeAttribute("aria-current");
   $("openApplications").setAttribute("aria-current", "page");
   const project = state.scope?.project;
   const environment = state.scope?.environment;
@@ -1724,7 +1739,9 @@ function showAgentHome({ updateLocation = true } = {}) {
   $("homeView").hidden = true;
   $("applicationsView").hidden = true;
   $("evaluationsView").hidden = true;
+  $("workflowsView").hidden = true;
   $("openEvaluations")?.removeAttribute("aria-current");
+  $("openWorkflows")?.removeAttribute("aria-current");
   $("agentHome").hidden = false;
   $("chatScroll").hidden = true;
   $("composerWrap").hidden = true;
@@ -1779,7 +1796,9 @@ async function selectConversation(conversationId, { updateLocation = true } = {}
   $("homeView").hidden = true;
   $("applicationsView").hidden = true;
   $("evaluationsView").hidden = true;
+  $("workflowsView").hidden = true;
   $("openEvaluations")?.removeAttribute("aria-current");
+  $("openWorkflows")?.removeAttribute("aria-current");
   $("agentHome").hidden = true;
   $("chatScroll").hidden = false;
   $("composerWrap").hidden = false;
@@ -2997,7 +3016,7 @@ function updateUrl(conversationId, options = {}) {
   else url.searchParams.delete("project");
   if (state.scope.environmentId) url.searchParams.set("env", state.scope.environmentId);
   else url.searchParams.delete("env");
-  const agentId = view === "evaluations" ? null : state.agent?.id;
+  const agentId = view === "evaluations" || view === "workflows" ? null : state.agent?.id;
   if (agentId) url.searchParams.set("agent", agentId);
   else url.searchParams.delete("agent");
   if (conversationId) url.searchParams.set("session", conversationId);
@@ -3019,7 +3038,17 @@ function updateUrl(conversationId, options = {}) {
     url.searchParams.delete("evalSuite");
     url.searchParams.delete("evalAgent");
   }
-  if (view === "home" || view === "applications" || view === "evaluations") url.searchParams.set("view", view);
+  if (view === "workflows") {
+    url.searchParams.set("view", "workflows");
+    if (options.workflowId) url.searchParams.set("workflowId", options.workflowId);
+    else url.searchParams.delete("workflowId");
+    if (options.workflowTab) url.searchParams.set("workflowTab", options.workflowTab);
+    else url.searchParams.delete("workflowTab");
+  } else {
+    url.searchParams.delete("workflowId");
+    url.searchParams.delete("workflowTab");
+  }
+  if (view === "home" || view === "applications" || view === "evaluations" || view === "workflows") url.searchParams.set("view", view);
   else url.searchParams.delete("view");
   history.replaceState({}, "", url);
 }
@@ -8336,12 +8365,12 @@ async function showEvaluationsView({
 } = {}) {
   const ev = evalState();
   state.view = "evaluations";
-  for (const id of ["homeView", "applicationsView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
+  for (const id of ["homeView", "applicationsView", "workflowsView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
     const node = $(id);
     if (node) node.hidden = true;
   }
   $("evaluationsView").hidden = false;
-  for (const id of ["openHome", "openApplications", "openEvaluations"]) $(id)?.removeAttribute("aria-current");
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows"]) $(id)?.removeAttribute("aria-current");
   $("openEvaluations")?.setAttribute("aria-current", "page");
   const project = state.scope?.project;
   const environment = state.scope?.environment;
@@ -9909,6 +9938,833 @@ async function promoteEvaluationBaseline() {
 
 
 
+// ---------------------------------------------------------------------------
+// Workflows console (AGT-46): schema-driven workflow editor, read-only step
+// graph, fixture simulation with branch evidence, mode diagnostics and
+// versioned trigger management.
+// ---------------------------------------------------------------------------
+
+function wfState() {
+  if (!state.workflows) {
+    state.workflows = {
+      workflows: [],
+      triggers: [],
+      capabilities: null,
+      selectedId: null,
+      latestRevision: null,
+      publishedRevision: null,
+      revisions: [],
+      definition: null,
+      revisionDetail: null,
+      validation: null,
+      selectedTriggerId: null,
+      triggerDetail: null,
+      inspector: null,
+    };
+  }
+  return state.workflows;
+}
+
+function resetWorkflowsView() {
+  for (const id of [
+    "wfSelect",
+    "wfDiagnostics",
+    "wfGraph",
+    "wfHistory",
+    "wtSelect",
+    "wtWorkflow",
+    "wtVersions",
+    "wtList",
+  ]) {
+    const node = $(id);
+    if (node) node.replaceChildren();
+  }
+  for (const id of ["wfOutput", "wtTickOutput", "wfRevisionInfo", "wtDetail", "wfStatus", "wtStatus"]) {
+    const node = $(id);
+    if (node && node.tagName === "PRE") node.hidden = true;
+    else if (node) node.textContent = "";
+  }
+  for (const id of ["wfName", "wfDefinition", "wfFixtures", "wtName", "wtDeploymentId", "wtServicePrincipal", "wtConfig", "wtStopCondition", "wtTickNow"]) {
+    const node = $(id);
+    if (node) node.value = "";
+  }
+}
+
+function showWorkflowTab(tab) {
+  for (const button of document.querySelectorAll("[data-workflow-tab]")) {
+    const active = button.dataset.workflowTab === tab;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+  }
+  for (const panel of document.querySelectorAll("[data-workflow-panel]")) {
+    panel.hidden = panel.dataset.workflowPanel !== tab;
+  }
+  if (tab === "inspector" && typeof window.renderWorkflowInspector === "function") {
+    window.renderWorkflowInspector();
+  }
+}
+
+function renderWorkflowModeInfo() {
+  const wf = wfState();
+  const host = $("workflowsModeInfo");
+  if (!host) return;
+  const caps = wf.capabilities?.execution;
+  if (!caps) {
+    host.textContent = "";
+    return;
+  }
+  host.textContent =
+    `Execution mode: ${caps.mode} · capabilities: ${(caps.capabilities || []).join(", ") || "none"}` +
+    (Array.isArray(caps.modes)
+      ? ` · modes: ${caps.modes.map((entry) => `${entry.mode} [${(entry.capabilities || []).join(",")}]`).join("; ")}`
+      : "");
+}
+
+function showWorkflowsView({ updateLocation = true, workflowId = null, tab = null } = {}) {
+  const wf = wfState();
+  state.view = "workflows";
+  stopEvaluationStream();
+  for (const id of ["homeView", "applicationsView", "evaluationsView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
+    const node = $(id);
+    if (node) node.hidden = true;
+  }
+  $("workflowsView").hidden = false;
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows"]) {
+    $(id)?.removeAttribute("aria-current");
+  }
+  $("openWorkflows")?.setAttribute("aria-current", "page");
+  if (tab) showWorkflowTab(tab);
+  if (workflowId) wf.selectedId = workflowId;
+  if (updateLocation) {
+    updateUrl(null, { view: "workflows", workflowId: workflowId ?? wf.selectedId, workflowTab: tab || activeWorkflowTab() });
+  }
+  renderHeaderTitle();
+  return loadWorkflowConsole({ workflowId: workflowId ?? wf.selectedId });
+}
+
+function activeWorkflowTab() {
+  const active = document.querySelector("[data-workflow-tab].active");
+  return active?.dataset.workflowTab || "author";
+}
+
+async function loadWorkflowConsole({ workflowId = null } = {}) {
+  const epoch = state.scopeEpoch;
+  const wf = wfState();
+  try {
+    const [workflowsPayload, capabilitiesPayload, triggersPayload] = await Promise.all([
+      api("GET", "/v1/workflows"),
+      api("GET", "/v1/capabilities"),
+      api("GET", "/v1/workflow-triggers"),
+    ]);
+    if (epoch !== state.scopeEpoch) return;
+    wf.workflows = workflowsPayload.workflows || [];
+    wf.capabilities = capabilitiesPayload;
+    wf.triggers = triggersPayload.triggers || [];
+    $("workflowsError").hidden = true;
+    renderWorkflowModeInfo();
+    renderWorkflowSelectors();
+    renderWorkflowTriggerSelectors();
+    renderWorkflowTriggerList();
+    const targetId = workflowId || wf.selectedId;
+    if (targetId && wf.workflows.some((entry) => entry.id === targetId)) {
+      await loadWorkflowResource(targetId);
+    }
+    if (wf.selectedTriggerId) {
+      await loadWorkflowTrigger(wf.selectedTriggerId).catch(() => undefined);
+    }
+  } catch (error) {
+    if (epoch !== state.scopeEpoch) return;
+    $("workflowsError").hidden = false;
+    $("workflowsError").textContent = `${error.message || "Workflows are unavailable."}${error.requestId ? ` Request ID: ${error.requestId}` : ""}`;
+  }
+}
+
+function renderWorkflowSelectors() {
+  const wf = wfState();
+  const select = $("wfSelect");
+  if (select) {
+    const previous = select.value || wf.selectedId || "";
+    select.replaceChildren();
+    for (const workflow of wf.workflows) {
+      const option = document.createElement("option");
+      option.value = workflow.id;
+      option.textContent = `${workflow.name} (r${workflow.latestRevision}, ${workflow.publishedRevision ? `published r${workflow.publishedRevision}` : "draft"})`;
+      select.appendChild(option);
+    }
+    if (previous && wf.workflows.some((workflow) => workflow.id === previous)) select.value = previous;
+  }
+  const triggerWorkflow = $("wtWorkflow");
+  if (triggerWorkflow) {
+    const previous = triggerWorkflow.value;
+    triggerWorkflow.replaceChildren();
+    for (const workflow of wf.workflows) {
+      const option = document.createElement("option");
+      option.value = workflow.id;
+      option.textContent = `${workflow.name} (published r${workflow.publishedRevision ?? "?"})`;
+      triggerWorkflow.appendChild(option);
+    }
+    if (previous && wf.workflows.some((workflow) => workflow.id === previous)) triggerWorkflow.value = previous;
+  }
+}
+
+function defaultWorkflowTemplate() {
+  return {
+    schemaVersion: "1.0",
+    id: "field-service-ui",
+    title: "Field service UI workflow",
+    entry: "select",
+    inputSchema: {
+      type: "object",
+      required: ["caseId"],
+      properties: { caseId: { type: "string" } },
+    },
+    steps: [
+      { id: "select", kind: "wait", waitFor: "input", prompt: "Pick a slot", timeoutMs: 600000 },
+      { id: "route", kind: "branch" },
+      { id: "record", kind: "tool", tool: "record_tool" },
+      { id: "done", kind: "complete", result: { done: true } },
+      { id: "overtime", kind: "complete", result: { overtime: true } },
+      { id: "expired", kind: "complete", result: { expired: true } },
+    ],
+    edges: [
+      { from: "select", to: "route", on: "success" },
+      { from: "route", to: "overtime", when: { field: "facts.overtime", op: "eq", value: true }, label: "overtime" },
+      { from: "route", to: "record", when: { field: "facts.overtime", op: "eq", value: false }, label: "regular" },
+      { from: "record", to: "done", on: "success" },
+      { from: "select", to: "expired", on: "timeout" },
+    ],
+    fixtures: [
+      {
+        name: "regular",
+        input: { caseId: "case-regular" },
+        facts: { overtime: false },
+        outputs: { record: { slot: "2026-01-05T10:00" } },
+        expect: { terminalStep: "done" },
+      },
+      {
+        name: "overtime",
+        input: { caseId: "case-overtime" },
+        facts: { overtime: true },
+        expect: { terminalStep: "overtime" },
+      },
+    ],
+  };
+}
+
+function newWorkflowDraft() {
+  const wf = wfState();
+  wf.selectedId = null;
+  wf.latestRevision = null;
+  wf.publishedRevision = null;
+  wf.revisions = [];
+  wf.revisionDetail = null;
+  wf.validation = null;
+  const template = defaultWorkflowTemplate();
+  wf.definition = template;
+  $("wfName").value = "";
+  $("wfDefinition").value = JSON.stringify(template, null, 2);
+  $("wfFixtures").value = JSON.stringify(template.fixtures, null, 2);
+  $("wfStatus").textContent = "New draft — save to create it or validate/simulate before saving.";
+  renderWorkflowDiagnostics([]);
+  renderWorkflowGraph(template, null);
+  renderWorkflowRevisionInfo();
+  renderWorkflowHistory();
+  setWorkflowOutput([]);
+}
+
+function setWorkflowOutput(lines) {
+  const output = $("wfOutput");
+  if (!output) return;
+  if (!lines || lines.length === 0) {
+    output.hidden = true;
+    output.textContent = "";
+    return;
+  }
+  output.textContent = lines.join("\n");
+  output.hidden = false;
+}
+
+function parseWorkflowDefinitionField() {
+  const raw = $("wfDefinition").value;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("definition must be an object");
+    return parsed;
+  } catch (error) {
+    $("wfStatus").textContent = `Could not parse definition JSON: ${error.message}`;
+    return null;
+  }
+}
+
+function diagnoseFailingSteps(definition, validation) {
+  const failing = new Set();
+  const diagnostics = validation?.diagnostics || [];
+  const edges = Array.isArray(definition?.edges) ? definition.edges : [];
+  for (const diagnostic of diagnostics) {
+    if (typeof diagnostic.stepId === "string" && diagnostic.stepId) failing.add(diagnostic.stepId);
+    if (Array.isArray(diagnostic.details?.cycle)) {
+      for (const stepId of diagnostic.details.cycle) {
+        if (typeof stepId === "string" && stepId) failing.add(stepId);
+      }
+    }
+    const path = String(diagnostic.path || "");
+    const stepMatch = path.match(/^\/steps\/([^/]+)/);
+    if (stepMatch) failing.add(stepMatch[1]);
+    const edgeMatch = path.match(/^\/edges\/(\d+)/);
+    if (edgeMatch) {
+      const edge = edges[Number(edgeMatch[1])];
+      if (edge?.from) failing.add(edge.from);
+      if (edge?.to) failing.add(edge.to);
+    }
+  }
+  return failing;
+}
+
+function renderWorkflowGraph(definition, validation) {
+  const host = $("wfGraph");
+  if (!host) return;
+  host.replaceChildren();
+  const steps = Array.isArray(definition?.steps) ? definition.steps : [];
+  if (steps.length === 0) {
+    host.appendChild(evalEl("p", "meta", "No steps declared."));
+    return;
+  }
+  const edges = Array.isArray(definition?.edges) ? definition.edges : [];
+  const stepById = new Map(steps.filter((step) => step && typeof step.id === "string").map((step) => [step.id, step]));
+  const order = Array.isArray(validation?.topologicalOrder) && validation.topologicalOrder.length > 0
+    ? [...validation.topologicalOrder]
+    : steps.map((step) => step?.id).filter(Boolean);
+  for (const step of steps) {
+    if (step?.id && !order.includes(step.id)) order.push(step.id);
+  }
+  const failing = diagnoseFailingSteps(definition, validation);
+  for (const stepId of order) {
+    const step = stepById.get(stepId);
+    if (!step) continue;
+    const card = evalEl("div", `wf-graph-step${failing.has(stepId) ? " step-error" : ""}`);
+    card.dataset.stepId = stepId;
+    const head = evalEl("div", "wf-step-head");
+    head.appendChild(evalEl("span", "wf-step-kind", String(step.kind || "step")));
+    head.appendChild(evalEl("strong", "", String(step.title || step.id)));
+    head.appendChild(evalEl("span", "meta", step.id !== step.title ? `(${step.id})` : ""));
+    card.appendChild(head);
+    const details = [];
+    if (step.agent) details.push(`agent ${step.agent}`);
+    if (step.tool) details.push(`tool ${step.tool}`);
+    if (step.timeoutMs !== undefined) details.push(`timeout ${step.timeoutMs}ms`);
+    if (step.delayMs !== undefined) details.push(`delay ${step.delayMs}ms`);
+    if (Array.isArray(step.approvers) && step.approvers.length) details.push(`approvers ${step.approvers.join(", ")}`);
+    if (step.separationOfDuty) details.push("separation of duty");
+    if (Array.isArray(step.actionFields) && step.actionFields.length) details.push(`action fields ${step.actionFields.join(", ")}`);
+    if (details.length) card.appendChild(evalEl("div", "wf-step-meta", details.join(" · ")));
+    const outgoing = edges.filter((edge) => edge.from === stepId);
+    for (const edge of outgoing) {
+      const label = edge.label ? `${edge.label}: ` : "";
+      const predicate = edge.when ? ` when ${JSON.stringify(edge.when)}` : "";
+      const loop = edge.loop ? ` loop≤${edge.maxIterations ?? "?"}` : "";
+      card.appendChild(
+        evalEl("div", "wf-edge", `→ ${edge.to} [${edge.on ?? (edge.when ? "when" : "next")}] ${label}${predicate}${loop}`.trim()),
+      );
+    }
+    host.appendChild(card);
+  }
+}
+
+function renderWorkflowDiagnostics(diagnostics) {
+  const host = $("wfDiagnostics");
+  if (!host) return;
+  host.replaceChildren();
+  for (const diagnostic of diagnostics || []) {
+    const row = evalEl("div", "wf-diagnostic");
+    row.setAttribute("role", "listitem");
+    row.dataset.code = diagnostic.code || "";
+    row.dataset.path = diagnostic.path || "";
+    if (diagnostic.stepId) row.dataset.stepId = diagnostic.stepId;
+    row.textContent = `${diagnostic.code}${diagnostic.stepId ? ` (step ${diagnostic.stepId})` : ""} at ${diagnostic.path || "/"}: ${diagnostic.message}`;
+    host.appendChild(row);
+  }
+}
+
+function renderWorkflowRevisionInfo() {
+  const wf = wfState();
+  const host = $("wfRevisionInfo");
+  if (!host) return;
+  if (wf.revisionDetail) {
+    const revision = wf.revisionDetail;
+    host.textContent = `Pinned revision r${revision.revision} (${revision.status}) · digest ${revision.digest} · workflow ${revision.workflowId}`;
+    return;
+  }
+  if (!wf.selectedId) {
+    host.textContent = "Unsaved draft · validate or simulate without live effects.";
+    return;
+  }
+  const latest = wf.revisions[wf.revisions.length - 1];
+  host.textContent =
+    `Latest revision r${wf.latestRevision} (${latest?.status ?? "?"}) · digest ${latest?.digest ?? "?"}` +
+    ` · published ${wf.publishedRevision ? `r${wf.publishedRevision}` : "none"} · workflow ${wf.selectedId}`;
+}
+
+function renderWorkflowHistory() {
+  const wf = wfState();
+  const host = $("wfHistory");
+  if (!host) return;
+  host.replaceChildren();
+  if (!wf.selectedId || wf.revisions.length === 0) {
+    host.appendChild(evalEl("p", "meta", "No saved revisions."));
+    return;
+  }
+  for (const revision of [...wf.revisions].reverse()) {
+    const row = evalEl("div", "wf-graph-step");
+    row.dataset.revision = String(revision.revision);
+    row.appendChild(
+      evalEl(
+        "div",
+        "wf-step-meta",
+        `r${revision.revision} · ${revision.status} · digest ${String(revision.digest).slice(0, 16)}… · ${revision.createdAt || ""}`,
+      ),
+    );
+    const view = evalEl("button", "btn secondary", "View pinned revision");
+    view.type = "button";
+    view.addEventListener("click", () => void viewWorkflowRevision(revision.revision));
+    row.appendChild(view);
+    host.appendChild(row);
+  }
+}
+
+async function viewWorkflowRevision(revisionNumber) {
+  const wf = wfState();
+  if (!wf.selectedId) return;
+  try {
+    const payload = await api(
+      "GET",
+      `/v1/workflows/${encodeURIComponent(wf.selectedId)}/revisions/${encodeURIComponent(revisionNumber)}`,
+    );
+    wf.revisionDetail = payload.revision;
+    wf.definition = payload.revision.definition;
+    $("wfDefinition").value = JSON.stringify(payload.revision.definition, null, 2);
+    renderWorkflowRevisionInfo();
+    renderWorkflowGraph(payload.revision.definition, null);
+    $("wfStatus").textContent = `Viewing pinned revision r${payload.revision.revision} (${payload.revision.status}).`;
+  } catch (error) {
+    $("wfStatus").textContent = error.message;
+  }
+}
+
+async function loadWorkflowResource(id) {
+  const wf = wfState();
+  const payload = await api("GET", `/v1/workflows/${encodeURIComponent(id)}`);
+  const revisions = payload.revisions || [];
+  const latest = revisions[revisions.length - 1];
+  if (!latest) throw new Error("workflow has no revisions");
+  wf.selectedId = id;
+  wf.revisions = revisions;
+  wf.latestRevision = latest.revision;
+  wf.publishedRevision = payload.workflow.publishedRevision;
+  wf.revisionDetail = null;
+  wf.validation = null;
+  wf.definition = latest.definition;
+  $("wfSelect").value = id;
+  $("wfName").value = payload.workflow.name;
+  $("wfDefinition").value = JSON.stringify(latest.definition, null, 2);
+  $("wfFixtures").value = JSON.stringify(latest.definition?.fixtures ?? [], null, 2);
+  renderWorkflowRevisionInfo();
+  renderWorkflowHistory();
+  renderWorkflowDiagnostics([]);
+  renderWorkflowGraph(latest.definition, null);
+  $("wfStatus").textContent = `Loaded ${payload.workflow.name} · latest r${latest.revision} (${latest.status}) · published ${payload.workflow.publishedRevision ?? "none"}.`;
+  return payload;
+}
+
+async function saveWorkflowDraft() {
+  const wf = wfState();
+  const definition = parseWorkflowDefinitionField();
+  if (!definition) return false;
+  const name = $("wfName").value.trim();
+  if (!wf.selectedId && !name) {
+    $("wfStatus").textContent = "Name is required for a new workflow.";
+    return false;
+  }
+  try {
+    let id = wf.selectedId;
+    if (id) {
+      await api("PUT", `/v1/workflows/${encodeURIComponent(id)}/draft`, {
+        definition,
+        expectedRevision: wf.latestRevision,
+      });
+    } else {
+      const created = await api("POST", "/v1/workflows", { name, definition });
+      id = created.workflow.id;
+      wf.selectedId = id;
+    }
+    const payload = await loadWorkflowResource(id);
+    const latest = payload.revisions[payload.revisions.length - 1];
+    $("wfStatus").textContent = `Draft saved · revision ${latest.revision} (${latest.status}) · digest ${latest.digest}`;
+    renderWorkflowSelectors();
+    renderWorkflowTriggerSelectors();
+    return true;
+  } catch (error) {
+    $("wfStatus").textContent = `Draft save failed: ${error.code ? `${error.code}: ` : ""}${error.message}`;
+    return false;
+  }
+}
+
+async function validateWorkflowEditor() {
+  const wf = wfState();
+  const definition = parseWorkflowDefinitionField();
+  if (!definition) return;
+  $("wfStatus").textContent = "Validating…";
+  try {
+    const payload = wf.selectedId
+      ? await api("POST", `/v1/workflows/${encodeURIComponent(wf.selectedId)}/validate`, { definition })
+      : await api("POST", "/v1/workflows/validate", { definition });
+    const validation = payload.validation;
+    wf.validation = validation;
+    renderWorkflowDiagnostics(validation.diagnostics || []);
+    renderWorkflowGraph(definition, validation);
+    $("wfStatus").textContent = validation.valid
+      ? `Valid · digest ${validation.digest} · topological order: ${validation.topologicalOrder.join(" → ")}`
+      : `Invalid graph: ${(validation.diagnostics || []).map((entry) => entry.code).join(", ")} — local edits kept for review.`;
+  } catch (error) {
+    $("wfStatus").textContent = error.message;
+  }
+}
+
+async function simulateWorkflowEditor() {
+  const wf = wfState();
+  const definition = parseWorkflowDefinitionField();
+  if (!definition) return;
+  let fixtures;
+  const rawFixtures = $("wfFixtures").value.trim();
+  if (rawFixtures) {
+    try {
+      fixtures = JSON.parse(rawFixtures);
+      if (!Array.isArray(fixtures)) throw new Error("fixtures must be an array");
+    } catch (error) {
+      $("wfStatus").textContent = `Could not parse fixtures JSON: ${error.message}`;
+      return;
+    }
+  } else if (Array.isArray(definition.fixtures)) {
+    fixtures = definition.fixtures;
+  } else {
+    fixtures = [];
+  }
+  $("wfStatus").textContent = "Simulating fixtures (no live effects)…";
+  try {
+    const payload = wf.selectedId
+      ? await api("POST", `/v1/workflows/${encodeURIComponent(wf.selectedId)}/simulate`, { definition, fixtures })
+      : await api("POST", "/v1/workflows/simulate", { definition, fixtures });
+    const validation = payload.validation;
+    const simulation = payload.simulation;
+    wf.validation = validation;
+    renderWorkflowDiagnostics(validation.diagnostics || []);
+    renderWorkflowGraph(definition, validation);
+    const lines = [
+      `Simulation ${simulation.passed ? "passed" : "failed"} · ${simulation.fixtures.length} fixture(s) · no live effects`,
+    ];
+    for (const fixture of simulation.fixtures || []) {
+      lines.push(
+        `${fixture.fixture}: ${fixture.passed ? "passed" : "failed"} · terminal ${fixture.terminalStep ?? "(none)"} · path ${fixture.path.join(" → ")}`,
+      );
+      for (const decision of fixture.branchEvidence || []) {
+        lines.push(
+          `  branch at ${decision.stepId} edge ${decision.edgeIndex}${decision.label ? ` (${decision.label})` : ""} → ${decision.to} ${decision.matched ? "matched" : "unmatched"}${decision.on ? ` [${decision.on}]` : ""}`,
+        );
+      }
+      for (const error of fixture.errors || []) {
+        lines.push(`  error ${error.code} at ${error.path}: ${error.message}`);
+      }
+    }
+    setWorkflowOutput(lines);
+    $("wfStatus").textContent = simulation.passed
+      ? "Simulation passed all fixtures; no live effects performed."
+      : "Simulation found failing fixtures; review branch evidence and errors.";
+  } catch (error) {
+    $("wfStatus").textContent = error.message;
+  }
+}
+
+async function publishWorkflowEditor() {
+  const wf = wfState();
+  if (!wf.selectedId) {
+    $("wfStatus").textContent = "Save the draft first before publishing.";
+    return;
+  }
+  try {
+    const payload = await api("POST", `/v1/workflows/${encodeURIComponent(wf.selectedId)}/publish`, {
+      expectedRevision: wf.latestRevision,
+    });
+    await loadWorkflowResource(wf.selectedId);
+    $("wfStatus").textContent = `Published revision ${payload.revision.revision} · digest ${payload.revision.digest}`;
+    renderWorkflowSelectors();
+    renderWorkflowTriggerSelectors();
+  } catch (error) {
+    $("wfStatus").textContent = `Publish failed: ${error.code ? `${error.code}: ` : ""}${error.message}`;
+  }
+}
+
+function renderWorkflowTriggerSelectors() {
+  const wf = wfState();
+  const select = $("wtSelect");
+  if (!select) return;
+  const previous = select.value || wf.selectedTriggerId || "";
+  select.replaceChildren();
+  for (const trigger of wf.triggers) {
+    const option = document.createElement("option");
+    option.value = trigger.id;
+    option.textContent = `${trigger.name} (${trigger.kind}, ${trigger.status})`;
+    select.appendChild(option);
+  }
+  if (previous && wf.triggers.some((trigger) => trigger.id === previous)) select.value = previous;
+}
+
+function renderWorkflowTriggerList() {
+  const wf = wfState();
+  const host = $("wtList");
+  if (!host) return;
+  host.replaceChildren();
+  if (wf.triggers.length === 0) {
+    host.appendChild(evalEl("p", "meta", "No trigger bindings in this scope."));
+    return;
+  }
+  for (const trigger of wf.triggers) {
+    const row = evalEl("div", "wf-graph-step");
+    row.dataset.triggerId = trigger.id;
+    const statusText = `status ${trigger.status}${trigger.stopCondition ? ` · stop ${trigger.stopCondition}` : ""}`;
+    row.appendChild(
+      evalEl(
+        "div",
+        "wf-step-head",
+        `${trigger.name} · ${trigger.kind} · ${statusText} · service ${trigger.servicePrincipalId}`,
+      ),
+    );
+    row.appendChild(
+      evalEl(
+        "div",
+        "wf-step-meta",
+        `target deployment ${trigger.deploymentId} · workflow ${trigger.workflowId} r${trigger.workflowRevision}` +
+          `${trigger.nextRunAt ? ` · next run ${trigger.nextRunAt}` : ""}` +
+          `${trigger.currentVersion ? ` · active version v${trigger.currentVersion}` : " · not activated"}`,
+      ),
+    );
+    const load = evalEl("button", "btn secondary", "Load");
+    load.type = "button";
+    load.addEventListener("click", () => {
+      $("wtSelect").value = trigger.id;
+      void loadWorkflowTrigger(trigger.id);
+    });
+    row.appendChild(load);
+    host.appendChild(row);
+  }
+}
+
+async function loadWorkflowTrigger(id) {
+  const wf = wfState();
+  const payload = await api("GET", `/v1/workflow-triggers/${encodeURIComponent(id)}`);
+  const trigger = payload.trigger;
+  wf.selectedTriggerId = trigger.id;
+  wf.triggerDetail = payload;
+  $("wtSelect").value = trigger.id;
+  $("wtDetail").textContent =
+    `${trigger.name} · ${trigger.kind} · status ${trigger.status}` +
+    `${trigger.stopCondition ? ` · stop condition ${trigger.stopCondition}` : ""}` +
+    ` · service principal ${trigger.servicePrincipalId} · target deployment ${trigger.deploymentId}` +
+    ` · workflow ${trigger.workflowId} r${trigger.workflowRevision}` +
+    ` · active version ${trigger.currentVersion ? `v${trigger.currentVersion}` : "none"}` +
+    `${trigger.nextRunAt ? ` · next run ${trigger.nextRunAt}` : ""}`;
+  const versionHost = $("wtVersions");
+  versionHost.replaceChildren();
+  for (const version of payload.versions || []) {
+    const row = evalEl("div", "eval-revision-row");
+    row.dataset.version = String(version.version);
+    row.append(
+      evalEl("span", "", `v${version.version} · ${version.status}`),
+      evalEl(
+        "span",
+        "eval-rev-meta",
+        `${String(version.digest).slice(0, 16)}… · deployment ${version.deploymentId} · ${JSON.stringify(version.config)}`,
+      ),
+    );
+    versionHost.appendChild(row);
+  }
+  const versions = payload.versions || [];
+  const latest = versions[versions.length - 1];
+  if (latest) $("wtActivateVersion").value = String(latest.version);
+  $("wtConfig").value = JSON.stringify(trigger.config ?? {}, null, 2);
+  return payload;
+}
+
+async function refreshWorkflowTriggerConsole() {
+  const payload = await api("GET", "/v1/workflow-triggers");
+  wfState().triggers = payload.triggers || [];
+  renderWorkflowTriggerSelectors();
+  renderWorkflowTriggerList();
+}
+
+async function createWorkflowTriggerFromUi() {
+  const name = $("wtName").value.trim();
+  const deploymentId = $("wtDeploymentId").value.trim();
+  const workflowId = $("wtWorkflow").value;
+  const kind = $("wtKind").value === "event" ? "event" : "schedule";
+  const servicePrincipalId = $("wtServicePrincipal").value.trim();
+  let config;
+  try {
+    config = JSON.parse($("wtConfig").value || "{}");
+  } catch (error) {
+    $("wtStatus").textContent = `Could not parse config JSON: ${error.message}`;
+    return;
+  }
+  if (!name || !deploymentId || !workflowId || !servicePrincipalId) {
+    $("wtStatus").textContent = "Name, deployment id, workflow and service principal are required.";
+    return;
+  }
+  try {
+    const created = await api("POST", "/v1/workflow-triggers", {
+      name,
+      deploymentId,
+      workflowId,
+      kind,
+      config,
+      servicePrincipalId,
+    });
+    wfState().selectedTriggerId = created.trigger.id;
+    await refreshWorkflowTriggerConsole();
+    await loadWorkflowTrigger(created.trigger.id);
+    $("wtStatus").textContent = `Trigger draft created: ${created.trigger.name} (v${created.version.version}, draft).`;
+  } catch (error) {
+    $("wtStatus").textContent = `Trigger creation failed: ${error.code ? `${error.code}: ` : ""}${error.message}`;
+  }
+}
+
+async function createWorkflowTriggerVersionFromUi() {
+  const wf = wfState();
+  if (!wf.selectedTriggerId) {
+    $("wtStatus").textContent = "Load a trigger first.";
+    return;
+  }
+  let config;
+  try {
+    config = JSON.parse($("wtConfig").value || "{}");
+  } catch (error) {
+    $("wtStatus").textContent = `Could not parse config JSON: ${error.message}`;
+    return;
+  }
+  try {
+    const created = await api("POST", `/v1/workflow-triggers/${encodeURIComponent(wf.selectedTriggerId)}/versions`, { config });
+    await refreshWorkflowTriggerConsole();
+    await loadWorkflowTrigger(wf.selectedTriggerId);
+    $("wtActivateVersion").value = String(created.version.version);
+    $("wtStatus").textContent = `Created draft version v${created.version.version} · digest ${created.version.digest.slice(0, 16)}…`;
+  } catch (error) {
+    $("wtStatus").textContent = `Version creation failed: ${error.code ? `${error.code}: ` : ""}${error.message}`;
+  }
+}
+
+async function activateWorkflowTriggerFromUi() {
+  const wf = wfState();
+  if (!wf.selectedTriggerId) {
+    $("wtStatus").textContent = "Load a trigger first.";
+    return;
+  }
+  const version = Number($("wtActivateVersion").value);
+  if (!Number.isInteger(version) || version < 1) {
+    $("wtStatus").textContent = "Enter a positive version number to activate.";
+    return;
+  }
+  $("wtStatus").textContent = "Activating trigger version…";
+  try {
+    const payload = await api("POST", `/v1/workflow-triggers/${encodeURIComponent(wf.selectedTriggerId)}/activate`, {
+      version,
+    });
+    await refreshWorkflowTriggerConsole();
+    await loadWorkflowTrigger(wf.selectedTriggerId);
+    $("wtStatus").textContent =
+      `Activated version v${payload.version.version} · service principal ${payload.trigger.servicePrincipalId}` +
+      ` · target deployment ${payload.trigger.deploymentId} · workflow ${payload.trigger.workflowId} r${payload.trigger.workflowRevision}`;
+  } catch (error) {
+    $("wtStatus").textContent = `Activation blocked: ${error.code ? `${error.code}: ` : ""}${error.message}`;
+    $("wtDetail").textContent = "";
+  }
+}
+
+async function stopWorkflowTriggerFromUi() {
+  const wf = wfState();
+  if (!wf.selectedTriggerId) {
+    $("wtStatus").textContent = "Load a trigger first.";
+    return;
+  }
+  const condition = $("wtStopCondition").value.trim() || "manual_stop";
+  try {
+    const payload = await api("POST", `/v1/workflow-triggers/${encodeURIComponent(wf.selectedTriggerId)}/stop`, {
+      condition,
+      reason: "operator stop from console",
+    });
+    await refreshWorkflowTriggerConsole();
+    await loadWorkflowTrigger(wf.selectedTriggerId);
+    $("wtStatus").textContent = `Trigger stopped by condition "${condition}"${payload.cancelledRunIds?.length ? ` · cancelled runs ${payload.cancelledRunIds.join(", ")}` : ""}`;
+  } catch (error) {
+    $("wtStatus").textContent = `Stop failed: ${error.code ? `${error.code}: ` : ""}${error.message}`;
+  }
+}
+
+async function tickWorkflowTriggersFromUi() {
+  const now = $("wtTickNow").value.trim();
+  const body = {};
+  if (now) body.now = now;
+  try {
+    const payload = await api("POST", "/v1/workflow-triggers/tick", body);
+    const lines = [`Control clock ${payload.now}`];
+    if (!payload.invocations?.length) lines.push("No scheduled triggers were due.");
+    for (const invocation of payload.invocations || []) {
+      lines.push(
+        `${invocation.triggerId} v${invocation.triggerVersion} · ${invocation.status}` +
+          `${invocation.runId ? ` · run ${invocation.runId}` : ""} · ${JSON.stringify(invocation.detail)}`,
+      );
+    }
+    const output = $("wtTickOutput");
+    output.textContent = lines.join("\n");
+    output.hidden = false;
+    $("wtStatus").textContent = `Scheduler tick processed ${payload.invocations?.length || 0} invocation(s).`;
+    await refreshWorkflowTriggerConsole();
+    if (wfState().selectedTriggerId) {
+      await loadWorkflowTrigger(wfState().selectedTriggerId).catch(() => undefined);
+    }
+  } catch (error) {
+    $("wtStatus").textContent = `Scheduler tick failed: ${error.code ? `${error.code}: ` : ""}${error.message}`;
+  }
+}
+
+function bindWorkflowConsoleEvents() {
+  $("openWorkflows")?.addEventListener("click", () => void showWorkflowsView());
+  $("workflowsRefresh")?.addEventListener("click", () => void loadWorkflowConsole());
+  for (const button of document.querySelectorAll("[data-workflow-tab]")) {
+    button.addEventListener("click", () => showWorkflowTab(button.dataset.workflowTab));
+  }
+  $("wfLoad")?.addEventListener("click", () => {
+    const id = $("wfSelect").value;
+    if (!id) return;
+    void loadWorkflowResource(id).catch((error) => {
+      $("wfStatus").textContent = error.message;
+    });
+  });
+  $("wfNew")?.addEventListener("click", () => newWorkflowDraft());
+  $("wfSave")?.addEventListener("click", () => void saveWorkflowDraft());
+  $("wfValidate")?.addEventListener("click", () => void validateWorkflowEditor());
+  $("wfSimulate")?.addEventListener("click", () => void simulateWorkflowEditor());
+  $("wfPublish")?.addEventListener("click", () => void publishWorkflowEditor());
+  $("wtCreate")?.addEventListener("click", () => void createWorkflowTriggerFromUi());
+  $("wtLoad")?.addEventListener("click", () => {
+    const id = $("wtSelect").value;
+    if (!id) return;
+    void loadWorkflowTrigger(id).catch((error) => {
+      $("wtStatus").textContent = error.message;
+    });
+  });
+  $("wtCreateVersion")?.addEventListener("click", () => void createWorkflowTriggerVersionFromUi());
+  $("wtActivate")?.addEventListener("click", () => void activateWorkflowTriggerFromUi());
+  $("wtStop")?.addEventListener("click", () => void stopWorkflowTriggerFromUi());
+  $("wtTick")?.addEventListener("click", () => void tickWorkflowTriggersFromUi());
+}
+
 function bindEvaluationEvents() {
   $("openEvaluations")?.addEventListener("click", () => void showEvaluationsView());
   $("evaluationsRefresh")?.addEventListener("click", () => void loadEvaluations());
@@ -10409,6 +11265,7 @@ function bindEvents() {
   });
   bindUploadDropZone();
   bindEvaluationEvents();
+  bindWorkflowConsoleEvents();
 }
 
 bindEvents();
