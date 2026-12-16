@@ -2588,6 +2588,94 @@ export class AgentServerClient {
     );
   }
 
+  listWorkflowApprovals(options: ScopeOptions & { status?: string; runId?: string; limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.status) query.set("status", options.status);
+    if (options.runId) query.set("runId", options.runId);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ approvals: Array<Record<string, unknown>> }>(
+      "GET",
+      `/v1/workflow-approvals${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getWorkflowApproval(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ approval: Record<string, unknown> }>(
+      "GET",
+      `/v1/workflow-approvals/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  decideWorkflowApproval(
+    id: string,
+    input: { approved: boolean; reason?: string; expectedDigest?: string },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ approval: Record<string, unknown>; decision: Record<string, unknown> }>(
+      "POST",
+      `/v1/workflow-approvals/${encodeURIComponent(id)}/decision`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  revokeWorkflowApproval(id: string, input: { reason?: string } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ approval: Record<string, unknown>; alreadyRevoked?: boolean }>(
+      "POST",
+      `/v1/workflow-approvals/${encodeURIComponent(id)}/revoke`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  requestWorkflowChange(
+    id: string,
+    input: { changes: Record<string, unknown>; reason?: string },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ run: Record<string, unknown>; invalidatedApprovals: Array<Record<string, unknown>> }>(
+      "POST",
+      `/v1/workflow-runs/${encodeURIComponent(id)}/changes`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  updateWorkflowConsent(
+    id: string,
+    input: { granted?: boolean; optOut?: boolean; reason?: string },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ run: Record<string, unknown>; consent: Record<string, unknown>; invalidatedApprovalIds: string[] }>(
+      "POST",
+      `/v1/workflow-runs/${encodeURIComponent(id)}/consent`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getPortalApproval(token: string) {
+    return this.request<{ approval: Record<string, unknown> }>(
+      "GET",
+      `/v1/client-portal/approvals/${encodeURIComponent(token)}`,
+    );
+  }
+
+  decidePortalApproval(token: string, input: { approved: boolean; reason?: string; expectedDigest?: string }) {
+    return this.request<{ approval: Record<string, unknown>; decision: Record<string, unknown> }>(
+      "POST",
+      `/v1/client-portal/approvals/${encodeURIComponent(token)}/decision`,
+      input,
+    );
+  }
+
   previewEvaluation(
     input: {
       suiteId: string;

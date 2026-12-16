@@ -89,6 +89,17 @@ import {
   type WorkflowWorkerContext,
 } from "../../../packages/core/src/workflows/runtime.js";
 import {
+  decideWorkflowApproval,
+  getWorkflowApproval,
+  getWorkflowApprovalByPortalToken,
+  listWorkflowApprovals,
+  requestWorkflowChange,
+  revokeWorkflowApproval,
+  serializeWorkflowApproval,
+  updateWorkflowConsent,
+  type ApprovalCaller,
+} from "../../../packages/core/src/workflows/approvals.js";
+import {
   computeEvaluationComparison,
   createEvaluationExperiment,
   listBaselines,
@@ -1640,6 +1651,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.addHook("preHandler", async (request, reply) => {
     if (request.url.startsWith("/v1/mcp/oauth/callback")) return;
+    if (request.url.startsWith("/v1/client-portal/")) return;
     if (!request.url.startsWith("/v1/")) return;
     await requireAuth(request, reply);
     if (!request.auth) return;
@@ -6781,6 +6793,251 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     } catch (error) {
       return workflowError(error);
     }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Workflow action approvals (AGT-36): digest-bound approvals with eligible
+  // responders, separation of duty, expiry, consent/opt-out and portal review.
+  // ---------------------------------------------------------------------------
+
+  const approvalCallerOf = (auth: {
+    principalId: string;
+    role: "admin" | "user";
+    grants?: readonly string[];
+  }): ApprovalCaller => ({
+    principalId: auth.principalId,
+    role: auth.role,
+    grants: auth.grants ?? [],
+  });
+
+  const workflowApprovalFailure = (outcome: Record<string, any>): never => {
+    throw new ApiHttpError(Number(outcome.status ?? 400), String(outcome.code ?? "WORKFLOW_APPROVAL_ERROR"), String(outcome.message ?? "workflow approval error"), {
+      retryable: false,
+      ...(outcome.details ? { details: outcome.details } : {}),
+    });
+  };
+
+  app.get("/v1/workflow-approvals", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const approvals = await listWorkflowApprovals(deps.db, workflowScopeOf(scope), {
+      status: typeof query.status === "string" ? query.status : undefined,
+      runId: typeof query.runId === "string" ? query.runId : undefined,
+      limit: typeof query.limit === "string" ? Number(query.limit) : undefined,
+      caller: approvalCallerOf(auth),
+    });
+    return { approvals };
+  });
+
+  app.get("/v1/workflow-approvals/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const approval = await getWorkflowApproval(deps.db, workflowScopeOf(scope), id, approvalCallerOf(auth));
+      return { approval };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-approvals/:id/decision", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.approved !== "boolean") {
+      throw new ApiHttpError(400, "INVALID_DECISION", "approved must be boolean", {
+        fieldPath: "approved",
+        retryable: false,
+      });
+    }
+    try {
+      const outcome = await decideWorkflowApproval(deps.db, {
+        scope: workflowScopeOf(scope),
+        approvalId: id,
+        approved: body.approved,
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+        expectedDigest: typeof body.expectedDigest === "string" ? body.expectedDigest : undefined,
+        responder: {
+          kind: "principal",
+          principalId: auth.principalId,
+          role: auth.role,
+          grants: auth.grants ?? [],
+        },
+      });
+      if (!outcome.ok) return workflowApprovalFailure(outcome);
+      await audit(deps.db, auth, "workflow_approval.decide", "workflow_approval", id, {
+        approved: body.approved,
+        runId: outcome.runId,
+      });
+      void runWorkflowWorker(workflowWorkerContext(), String(outcome.runId)).catch((error) => {
+        app.log.error({ error: error instanceof Error ? error.message : String(error), runId: outcome.runId }, "workflow worker failed");
+      });
+      return {
+        approval: outcome.approval,
+        decision: {
+          runId: outcome.runId,
+          waitId: outcome.waitId,
+          responseId: outcome.responseId,
+          approved: outcome.approved,
+        },
+      };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-approvals/:id/revoke", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const outcome = await revokeWorkflowApproval(deps.db, {
+        scope: workflowScopeOf(scope),
+        approvalId: id,
+        actor: approvalCallerOf(auth),
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+      });
+      if (!outcome.ok) return workflowApprovalFailure(outcome);
+      await audit(deps.db, auth, "workflow_approval.revoke", "workflow_approval", id, {
+        runId: outcome.runId,
+      });
+      if (outcome.runId) {
+        void runWorkflowWorker(workflowWorkerContext(), String(outcome.runId)).catch(() => undefined);
+      }
+      return {
+        approval: outcome.approval,
+        ...(outcome.alreadyRevoked ? { alreadyRevoked: true } : {}),
+      };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-runs/:id/changes", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (!body.changes || typeof body.changes !== "object" || Array.isArray(body.changes)) {
+      throw new ApiHttpError(400, "INVALID_CHANGE_REQUEST", "changes (object) is required", {
+        fieldPath: "changes",
+        retryable: false,
+      });
+    }
+    try {
+      const result = await requestWorkflowChange(deps.db, {
+        scope: workflowScopeOf(scope),
+        runId: id,
+        changes: body.changes as Record<string, unknown>,
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow_run.change_request", "workflow_run", id, {
+        changedFacts: result.changedFacts,
+        invalidatedApprovals: (result.invalidatedApprovals as unknown[]).length,
+      });
+      if ((result.invalidatedApprovals as Array<{ approvalId: string }>).length > 0) {
+        void runWorkflowWorker(workflowWorkerContext(), id).catch(() => undefined);
+      }
+      return {
+        run: serializeWorkflowRun(result.run as never),
+        invalidatedApprovals: result.invalidatedApprovals,
+      };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-runs/:id/consent", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const result = await updateWorkflowConsent(deps.db, {
+        scope: workflowScopeOf(scope),
+        runId: id,
+        principalId: auth.principalId,
+        ...(typeof body.granted === "boolean" ? { granted: body.granted } : {}),
+        ...(typeof body.optOut === "boolean" ? { optOut: body.optOut } : {}),
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+      });
+      await audit(deps.db, auth, "workflow_run.consent", "workflow_run", id, {
+        granted: body.granted ?? null,
+        optOut: body.optOut ?? null,
+        invalidatedApprovals: (result.invalidatedApprovalIds as unknown[]).length,
+      });
+      if ((result.invalidatedApprovalIds as string[]).length > 0) {
+        void runWorkflowWorker(workflowWorkerContext(), id).catch(() => undefined);
+      }
+      return {
+        run: serializeWorkflowRun(result.run as never),
+        consent: result.consent,
+        invalidatedApprovalIds: result.invalidatedApprovalIds,
+      };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.get("/v1/client-portal/approvals/:token", async (request, reply) => {
+    const { token } = request.params as { token: string };
+    const approval = await getWorkflowApprovalByPortalToken(deps.db, token);
+    if (!approval) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "portal approval not found" } };
+    }
+    const serialized = serializeWorkflowApproval(approval, { portal: true });
+    return { approval: { ...serialized, eligible: true, portal: true } };
+  });
+
+  app.post("/v1/client-portal/approvals/:token/decision", async (request, reply) => {
+    const { token } = request.params as { token: string };
+    const approval = await getWorkflowApprovalByPortalToken(deps.db, token);
+    if (!approval) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "portal approval not found" } };
+    }
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.approved !== "boolean") {
+      throw new ApiHttpError(400, "INVALID_DECISION", "approved must be boolean", {
+        fieldPath: "approved",
+        retryable: false,
+      });
+    }
+    const portalEntry = approval.eligible_responders.find((entry) => entry.startsWith("portal:") || entry === "portal");
+    const outcome = await decideWorkflowApproval(deps.db, {
+      scope: {
+        tenantId: approval.tenant_id,
+        projectId: approval.project_id ?? null,
+        environmentId: approval.environment_id ?? null,
+        legacyDefault: approval.project_id === null && approval.environment_id === null,
+      },
+      approvalId: approval.id,
+      approved: body.approved,
+      reason: typeof body.reason === "string" ? body.reason : undefined,
+      expectedDigest: typeof body.expectedDigest === "string" ? body.expectedDigest : undefined,
+      responder: {
+        kind: "portal",
+        token,
+        label: portalEntry?.startsWith("portal:") ? portalEntry.slice("portal:".length) : "client-portal",
+      },
+    });
+    if (!outcome.ok) return workflowApprovalFailure(outcome);
+    void runWorkflowWorker(workflowWorkerContext(), String(outcome.runId)).catch(() => undefined);
+    return {
+      approval: outcome.approval,
+      decision: {
+        runId: outcome.runId,
+        waitId: outcome.waitId,
+        responseId: outcome.responseId,
+        approved: outcome.approved,
+      },
+    };
   });
 
   app.post("/v1/agents/:id/activate", async (request, reply) => {

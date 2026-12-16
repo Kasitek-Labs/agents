@@ -15,6 +15,13 @@ import {
   type WorkflowStep,
 } from "./contract.js";
 import { WorkflowError, type WorkflowScope } from "./store.js";
+import {
+  buildWorkflowActionApprovalRecord,
+  currentPrincipalGrants,
+  grantsSatisfyList,
+  insertWorkflowActionApproval,
+  recheckWorkflowApprovalAtExecution,
+} from "./approvals.js";
 
 /**
  * Durable workflow runtime (AGT-35).
@@ -103,6 +110,9 @@ interface WorkflowRunRow {
   current_step: string | null;
   current_wait_id: string | null;
   approved_identity: { tenantId?: string; principalId?: string; grants?: string[] };
+  opt_out_at: Date | null;
+  opt_out_reason: string | null;
+  consent: Record<string, unknown> | null;
   orchestration_mode: string;
   engine_execution_id: string | null;
   created_by_principal_id: string | null;
@@ -229,6 +239,9 @@ export function serializeWorkflowRun(
       principalId: row.approved_identity?.principalId ?? row.created_by_principal_id ?? null,
       grants: Array.isArray(row.approved_identity?.grants) ? row.approved_identity.grants : [],
     },
+    consent: row.consent ?? { granted: true },
+    optOutAt: iso(row.opt_out_at),
+    optOutReason: row.opt_out_reason ?? null,
     orchestrationMode: row.orchestration_mode,
     engineExecutionId: row.engine_execution_id ?? null,
     createdAt: iso(row.created_at),
@@ -832,7 +845,33 @@ async function executeWorkflowStep(
     return { kind: "completed", output: parsed as Record<string, unknown>, next: edge.edge.to };
   }
   // tool step
-  const toolConfig = (await resolveToolByName(ctx.db, run, String(step.tool ?? ""))) as unknown as ToolConfig;
+  const freshRun = await ctx.db.one<WorkflowRunRow>(`select * from workflow_runs where id = $1`, [run.id]);
+  if (!freshRun || freshRun.status === "cancelled" || freshRun.cancelled_at || signal.aborted) {
+    throw new WorkflowError(409, "WORKFLOW_CANCELLED", "workflow run was cancelled before the tool step");
+  }
+  if (freshRun.opt_out_at || (isRecord(freshRun.consent) && freshRun.consent.granted === false)) {
+    throw new WorkflowError(409, "CONSENT_WITHDRAWN", "client consent was withdrawn before execution");
+  }
+  const toolConfig = (await resolveToolByName(ctx.db, freshRun, String(step.tool ?? ""))) as unknown as ToolConfig;
+  const requesterPrincipal =
+    freshRun.approved_identity?.principalId ?? freshRun.created_by_principal_id ?? "";
+  const currentGrants = await currentPrincipalGrants(ctx.db, freshRun.tenant_id, requesterPrincipal);
+  if (!currentGrants) {
+    throw new WorkflowError(403, "GRANTS_REVOKED", "workflow requester principal is no longer active", {
+      principalId: requesterPrincipal,
+    });
+  }
+  if (!grantsSatisfyList(currentGrants, toolConfig.requiredGrants)) {
+    throw new WorkflowError(403, "WORKFLOW_TOOL_FORBIDDEN", `requester lacks grants required for tool "${toolConfig.name}"`, {
+      requiredGrants: toolConfig.requiredGrants ?? [],
+    });
+  }
+  await recheckWorkflowApprovalAtExecution(ctx.db, {
+    run: freshRun,
+    definition,
+    stepId: step.id,
+    requiredGrants: toolConfig.requiredGrants,
+  });
   const args = inputContext(run, state);
   if (step.inputSchema !== undefined) {
     const issues = validateSchemaValue(args, step.inputSchema, "input.");
@@ -852,8 +891,8 @@ async function executeWorkflowStep(
   const definitionForTool = toolDefinition(toolConfig, effectStore);
   const identity = {
     tenantId: run.tenant_id,
-    principalId: run.approved_identity?.principalId ?? run.created_by_principal_id ?? "workflow",
-    grants: Array.isArray(run.approved_identity?.grants) ? run.approved_identity.grants : [],
+    principalId: requesterPrincipal || "workflow",
+    grants: currentGrants,
   };
   const output = await definitionForTool.execute(args as never, {
     runId: run.id,
@@ -908,7 +947,7 @@ async function executeWaitStep(
         : step.kind === "approval"
           ? `Approve ${step.id}`
           : null;
-  if (waitKind !== "timer") {
+  if (waitKind !== "timer" && waitKind !== "approval") {
     const early = await ctx.db.one<ResponseRow>(
       `select * from workflow_wait_responses
        where tenant_id = $1 and run_id = $2 and step_id = $3 and status = 'pending'
@@ -991,6 +1030,15 @@ async function executeWaitStep(
        where id = $1`,
       [run.id, step.id, waitId, JSON.stringify(state)],
     );
+    if (waitKind === "approval") {
+      const approvalRecord = buildWorkflowActionApprovalRecord({
+        run,
+        step,
+        waitId,
+        expiresAt: timeoutAt,
+      });
+      await insertWorkflowActionApproval(client, approvalRecord);
+    }
   });
   return { kind: "waiting" };
 }
@@ -1070,6 +1118,14 @@ async function settleExistingWait(
          where id = $1 and status = 'pending' returning *`,
         [wait.id, JSON.stringify({ expired: true })],
       );
+      if (wait.kind === "approval") {
+        await client.query(
+          `update workflow_action_approvals
+           set status = 'expired', invalidation_reason = 'expired', invalidated_at = now(), updated_at = now()
+           where wait_id = $1 and status = 'pending'`,
+          [wait.id],
+        );
+      }
       await client.query(
         `update workflow_wait_responses
          set status = 'stale', updated_at = now()
@@ -1195,6 +1251,12 @@ export async function submitWorkflowSignal(
       }
       targetWait = wait;
     } else if (input.stepId) {
+      const targetStep = (Array.isArray(run.definition?.steps) ? run.definition.steps : []).find(
+        (step) => step.id === input.stepId,
+      );
+      if (targetStep?.kind === "approval") {
+        throw new WorkflowError(409, "APPROVAL_DECISION_REQUIRED", "approval waits are decided through the workflow approvals API");
+      }
       if (activeWait && activeWait.step_id === input.stepId) {
         targetWait = activeWait;
       } else {
@@ -1211,6 +1273,9 @@ export async function submitWorkflowSignal(
       targetWait = activeWait;
     } else {
       throw new WorkflowError(400, "WAIT_REQUIRED", "waitId or stepId is required when no wait is active");
+    }
+    if (targetWait?.kind === "approval") {
+      throw new WorkflowError(409, "APPROVAL_DECISION_REQUIRED", "approval waits are decided through the workflow approvals API");
     }
     if (targetWait) {
       const existingPending = await client.query<{ id: string }>(

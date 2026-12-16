@@ -1410,6 +1410,46 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/workflow-runs/{id}/cancel",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workflow-approvals",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workflow-approvals/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-approvals/{id}/decision",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-approvals/{id}/revoke",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-runs/{id}/changes",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-runs/{id}/consent",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/client-portal/approvals/{token}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/client-portal/approvals/{token}/decision",
+    "description": null
   }
 ] as const;
 
