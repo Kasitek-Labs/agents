@@ -65,6 +65,19 @@ import {
 } from "../../../packages/core/src/evaluations/catalog.js";
 import { previewEvaluation } from "../../../packages/core/src/evaluations/preview.js";
 import {
+  createWorkflow,
+  getWorkflow,
+  getWorkflowRevision,
+  listWorkflows,
+  publishWorkflow,
+  simulateWorkflowForScope,
+  updateWorkflowDraft,
+  validateWorkflowForScope,
+  WorkflowError,
+  type WorkflowScope,
+} from "../../../packages/core/src/workflows/store.js";
+import type { WorkflowFixture } from "../../../packages/core/src/workflows/contract.js";
+import {
   computeEvaluationComparison,
   createEvaluationExperiment,
   listBaselines,
@@ -6429,6 +6442,199 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
   });
 
+
+  // ---------------------------------------------------------------------------
+  // Durable workflows (AGT-32): versioned workflow definitions with static
+  // validation, immutable published revisions and a fixture simulator.
+  // ---------------------------------------------------------------------------
+
+  const workflowScopeOf = (scope: Awaited<ReturnType<typeof resolveScope>>): WorkflowScope => ({
+    tenantId: scope.tenantId,
+    projectId: scope.projectId,
+    environmentId: scope.environmentId,
+    legacyDefault: legacyDefaultAllowed(scope),
+  });
+
+  const workflowError = (error: unknown): never => {
+    if (error instanceof WorkflowError) {
+      throw new ApiHttpError(error.status, error.code, error.message, {
+        ...(error.fieldPath ? { fieldPath: error.fieldPath } : {}),
+        retryable: false,
+        details: error.details,
+      });
+    }
+    throw error;
+  };
+
+  app.post("/v1/workflows", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const result = await createWorkflow(deps.db, {
+        scope: workflowScopeOf(scope),
+        name: typeof body.name === "string" ? body.name : "",
+        description: typeof body.description === "string" ? body.description : undefined,
+        definition: body.definition,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow.create", "workflow", String(result.workflow.id), {
+        revision: result.revision.revision,
+        digest: result.revision.digest,
+      });
+      reply.code(201);
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.get("/v1/workflows", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const workflows = await listWorkflows(
+      deps.db,
+      workflowScopeOf(scope),
+      typeof query.limit === "string" ? Number(query.limit) : undefined,
+    );
+    return { workflows };
+  });
+
+  app.post("/v1/workflows/validate", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const validation = await validateWorkflowForScope(deps.db, workflowScopeOf(scope), body.definition);
+    return { validation };
+  });
+
+  app.post("/v1/workflows/simulate", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const fixtures = Array.isArray(body.fixtures) ? (body.fixtures as WorkflowFixture[]) : undefined;
+    const result = await simulateWorkflowForScope(deps.db, workflowScopeOf(scope), body.definition, fixtures);
+    return { validation: result, simulation: result.simulation };
+  });
+
+  app.get("/v1/workflows/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      return await getWorkflow(deps.db, workflowScopeOf(scope), id);
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.get("/v1/workflows/:id/revisions/:revision", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id, revision } = request.params as { id: string; revision: string };
+    try {
+      return await getWorkflowRevision(deps.db, workflowScopeOf(scope), id, Number(revision));
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.put("/v1/workflows/:id/draft", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "expectedRevision (integer) is required", {
+        fieldPath: "expectedRevision",
+        retryable: false,
+      });
+    }
+    try {
+      const result = await updateWorkflowDraft(deps.db, {
+        scope: workflowScopeOf(scope),
+        workflowId: id,
+        definition: body.definition,
+        expectedRevision: body.expectedRevision,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow.update_draft", "workflow", id, {
+        revision: result.revision.revision,
+        digest: result.revision.digest,
+      });
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflows/:id/validate", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      let definition: unknown = body.definition;
+      if (definition === undefined) {
+        const revision =
+          typeof body.revision === "number" ? body.revision : undefined;
+        const loaded = await getWorkflowRevision(deps.db, workflowScopeOf(scope), id, revision);
+        definition = loaded.revision.definition;
+      }
+      const validation = await validateWorkflowForScope(deps.db, workflowScopeOf(scope), definition);
+      return { validation };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflows/:id/publish", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "expectedRevision (integer) is required", {
+        fieldPath: "expectedRevision",
+        retryable: false,
+      });
+    }
+    try {
+      const result = await publishWorkflow(deps.db, {
+        scope: workflowScopeOf(scope),
+        workflowId: id,
+        expectedRevision: body.expectedRevision,
+      });
+      await audit(deps.db, auth, "workflow.publish", "workflow", id, {
+        revision: result.revision.revision,
+        digest: result.revision.digest,
+      });
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflows/:id/simulate", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      let definition: unknown = body.definition;
+      if (definition === undefined) {
+        const revision = typeof body.revision === "number" ? body.revision : undefined;
+        const loaded = await getWorkflowRevision(deps.db, workflowScopeOf(scope), id, revision);
+        definition = loaded.revision.definition;
+      }
+      const fixtures = Array.isArray(body.fixtures) ? (body.fixtures as WorkflowFixture[]) : undefined;
+      const result = await simulateWorkflowForScope(deps.db, workflowScopeOf(scope), definition, fixtures);
+      return { validation: result, simulation: result.simulation };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
 
   app.post("/v1/agents/:id/activate", async (request, reply) => {
     const auth = request.auth!;

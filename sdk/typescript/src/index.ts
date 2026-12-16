@@ -2432,6 +2432,109 @@ export class AgentServerClient {
     );
   }
 
+  createWorkflow(input: { name: string; description?: string; definition: Record<string, unknown> }, scope: ScopeOptions = {}) {
+    return this.request<{ workflow: Record<string, unknown>; revision: Record<string, unknown> }>("POST", "/v1/workflows", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  listWorkflows(options: ScopeOptions & { limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ workflows: Array<Record<string, unknown>> }>(
+      "GET",
+      `/v1/workflows${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  validateWorkflow(definition: Record<string, unknown>, scope: ScopeOptions = {}) {
+    return this.request<{ validation: Record<string, unknown> }>(
+      "POST",
+      "/v1/workflows/validate",
+      { definition },
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  simulateWorkflowInline(
+    input: { definition: Record<string, unknown>; fixtures?: unknown[] },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ validation: Record<string, unknown>; simulation: Record<string, unknown> }>(
+      "POST",
+      "/v1/workflows/simulate",
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getWorkflow(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ workflow: Record<string, unknown>; revisions: Array<Record<string, unknown>> }>(
+      "GET",
+      `/v1/workflows/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getWorkflowRevision(id: string, revision: number, scope: ScopeOptions = {}) {
+    return this.request<{ workflow: Record<string, unknown>; revision: Record<string, unknown> }>(
+      "GET",
+      `/v1/workflows/${encodeURIComponent(id)}/revisions/${revision}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  updateWorkflowDraft(
+    id: string,
+    input: { definition: Record<string, unknown>; expectedRevision: number },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ revision: Record<string, unknown> }>(
+      "PUT",
+      `/v1/workflows/${encodeURIComponent(id)}/draft`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  validateWorkflowById(id: string, input: { definition?: Record<string, unknown>; revision?: number } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ validation: Record<string, unknown> }>(
+      "POST",
+      `/v1/workflows/${encodeURIComponent(id)}/validate`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  publishWorkflow(id: string, input: { expectedRevision: number }, scope: ScopeOptions = {}) {
+    return this.request<{ revision: Record<string, unknown> }>(
+      "POST",
+      `/v1/workflows/${encodeURIComponent(id)}/publish`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  simulateWorkflow(
+    id: string,
+    input: { definition?: Record<string, unknown>; revision?: number; fixtures?: unknown[] } = {},
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ validation: Record<string, unknown>; simulation: Record<string, unknown> }>(
+      "POST",
+      `/v1/workflows/${encodeURIComponent(id)}/simulate`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
   previewEvaluation(
     input: {
       suiteId: string;

@@ -6,6 +6,7 @@ import { derivedPermissions, portableDefinitionDigest, type PortableAgentDefinit
 import { grantsSatisfy } from "./access.js";
 import { workspaceSpendUsd } from "./usage.js";
 import { documentAclAllows, isDocumentExpired } from "./knowledge/access.js";
+import { resolveWorkflowReference } from "./workflows/store.js";
 
 /**
  * Side-effect-free dependency preflight (AGT-21). Resolves every reference
@@ -35,6 +36,13 @@ export interface PreflightBindings {
   delegates: Array<{ logical: string; agentId: string; name: string }>;
   providerConfigured: boolean;
   webSearchEnabled: boolean;
+  workflows: Array<{
+    ref: string;
+    workflowId: string;
+    name: string;
+    revision: number;
+    digest: string;
+  }>;
 }
 
 export interface PreflightPlan {
@@ -49,6 +57,7 @@ export interface PreflightPlan {
     tools: Record<string, { toolId: string; version: number }>;
     httpConnections: Record<string, { status: string; revision: number }>;
     mcpConnections: Record<string, { status: string }>;
+    workflows: Record<string, { workflowId: string; revision: number; digest: string }>;
   };
   scope: { tenantId: string; projectId: string | null; environmentId: string | null };
 }
@@ -82,11 +91,13 @@ export async function preflightAgentDefinition(
     delegates: [],
     providerConfigured: false,
     webSearchEnabled: false,
+    workflows: [],
   };
   const expectedRevisions: PreflightPlan["expectedRevisions"] = {
     tools: {},
     httpConnections: {},
     mcpConnections: {},
+    workflows: {},
   };
   const block = (path: string, code: string, message: string, remedy: string) =>
     blockers.push({ path, code, message, remedy });
@@ -318,7 +329,68 @@ export async function preflightAgentDefinition(
   }
   if (metadata.workflow !== undefined) {
     capabilities.add("workflow");
-    block("/config/metadata/workflow", "UNSUPPORTED_CAPABILITY", "workflow contracts are not available in this workspace yet", "Remove the workflow contract until workflow support ships.");
+    const raw = metadata.workflow;
+    let refName = "";
+    let refId: string | undefined;
+    let version: number | undefined;
+    let refValid = true;
+    if (typeof raw === "string") {
+      refName = raw.trim();
+    } else if (isRecord(raw)) {
+      if (typeof raw.name === "string") refName = raw.name.trim();
+      else if (typeof raw.workflow === "string") refName = raw.workflow.trim();
+      if (typeof raw.id === "string") refId = raw.id.trim();
+      if (raw.version !== undefined) {
+        if (typeof raw.version === "number" && Number.isInteger(raw.version) && raw.version > 0) {
+          version = raw.version;
+        } else {
+          refValid = false;
+          block("/config/metadata/workflow/version", "INVALID_WORKFLOW_REF", "workflow version must be a positive integer", "Use a published workflow revision number or omit version to follow the latest published revision.");
+        }
+      }
+    } else {
+      refValid = false;
+    }
+    if (refValid && !refName && !refId) {
+      refValid = false;
+    }
+    if (!refValid) {
+      block("/config/metadata/workflow", "INVALID_WORKFLOW_REF", "workflow reference must be a name, id or { name, version } object", "Reference a workflow by logical name/id or { name, version }.");
+    } else {
+      const resolved = await resolveWorkflowReference(
+        db,
+        {
+          tenantId: scope.tenantId,
+          projectId: scope.projectId,
+          environmentId: scope.environmentId,
+          legacyDefault: scope.legacyDefault,
+        },
+        { ...(refName ? { name: refName } : {}), ...(refId ? { id: refId } : {}), ...(version !== undefined ? { version } : {}) },
+      );
+      if (!resolved.ok) {
+        const remedy =
+          resolved.code === "WORKFLOW_NOT_FOUND"
+            ? "Create and publish the workflow in this environment or fix the reference."
+            : resolved.code === "WORKFLOW_NOT_PUBLISHED"
+              ? "Publish a workflow revision before referencing it."
+              : "Use an existing published revision or omit version.";
+        block("/config/metadata/workflow", resolved.code, resolved.message, remedy);
+      } else {
+        const ref = refName || refId || resolved.resolved.workflowId;
+        bindings.workflows.push({
+          ref,
+          workflowId: resolved.resolved.workflowId,
+          name: resolved.resolved.name,
+          revision: resolved.resolved.revision,
+          digest: resolved.resolved.digest,
+        });
+        expectedRevisions.workflows[ref] = {
+          workflowId: resolved.resolved.workflowId,
+          revision: resolved.resolved.revision,
+          digest: resolved.resolved.digest,
+        };
+      }
+    }
   }
   if (metadata.ui !== undefined) capabilities.add("ui");
 

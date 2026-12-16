@@ -1335,6 +1335,56 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/evaluations/baselines",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflows",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workflows",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflows/validate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflows/simulate",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workflows/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workflows/{id}/revisions/{revision}",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/workflows/{id}/draft",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflows/{id}/validate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflows/{id}/publish",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflows/{id}/simulate",
+    "description": null
   }
 ] as const;
 
