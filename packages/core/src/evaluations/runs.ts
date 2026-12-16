@@ -532,7 +532,7 @@ export async function finalizeEvaluationRunIfDone(db: Database, runId: string): 
     await emitEvaluationRunEvent(client, {
       tenantId: String(run.tenant_id),
       runId,
-      type: status === "completed" ? "run.completed" : status,
+      type: status === "completed" ? "run.completed" : status === "failed" ? "run.failed" : "run.cancelled",
       data: { status, completedTrials: c.completed, failedTrials: c.failed, cancelledTrials: c.cancelled },
     }).catch(() => undefined);
     return updated.rows[0];

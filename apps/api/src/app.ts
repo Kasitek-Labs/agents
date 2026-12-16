@@ -5554,6 +5554,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       });
       const trialExecutor = run.mode === "mock" ? mockExecutor : executor;
       for (const turn of spec.turns.length ? spec.turns : [{ content: "" }]) {
+        await checkQuota(deps.db, tenantId, "runs");
         const turnRunId = randomUUID();
         agentRunIds.push(turnRunId);
         await deps.db.tx(async (client) => {
@@ -5617,7 +5618,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       assistantTranscript = assistantTexts.join("\n");
       if (!finalOutput && assistantTexts.length) finalOutput = assistantTexts[assistantTexts.length - 1] ?? "";
     } catch (caught) {
-      error = caught instanceof Error ? caught.message : String(caught);
+      error =
+        caught instanceof QuotaExceededError
+          ? `QUOTA_EXCEEDED: ${caught.message}`
+          : caught instanceof Error
+            ? caught.message
+            : String(caught);
     }
 
     if (error) {
@@ -5718,6 +5724,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/evaluations/runs", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    try {
+      await checkQuota(deps.db, scope.tenantId, "runs");
+    } catch (error) {
+      if (error instanceof QuotaExceededError) return quotaRejected(reply, error);
+      throw error;
+    }
     const body = (request.body ?? {}) as Record<string, any>;
     const mode = body.mode === "sandbox" ? "sandbox" : body.mode === "mock" ? "mock" : null;
     if (!mode) {
@@ -6144,6 +6156,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/evaluations/runs/:id/repeat", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    try {
+      await checkQuota(deps.db, scope.tenantId, "runs");
+    } catch (error) {
+      if (error instanceof QuotaExceededError) return quotaRejected(reply, error);
+      throw error;
+    }
     const { id } = request.params as { id: string };
     const original = await loadEvaluationRun(deps.db, catalogScopeOf(scope), id);
     if (!original) {

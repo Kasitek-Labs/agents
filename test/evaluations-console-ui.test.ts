@@ -957,6 +957,24 @@ describe("AGT-69 run setup, monitoring and trial inspection", () => {
     expect(detailText).toContain("observed:");
     expect(detailText).toContain("deterministic:Hello");
     expect(detailText).toContain('["never-here"]');
+    // Totals shown by the console agree with the SDK run record.
+    const sdkClient = new AgentServerClient({ baseUrl, apiKey: "operator-key" });
+    const sdkRun = (await sdkClient.getEvaluationRun(runId)).run;
+    expect(sdkRun.status).toBe("completed");
+    expect(sdkRun.totalTrials).toBe(1);
+    expect(sdkRun.completedTrials).toBe(1);
+    expect(sdkRun.passedTrials).toBe(0);
+    const uiStats = await page.evaluate(() =>
+      Object.fromEntries(
+        [...document.querySelectorAll("#evalRunSummaryStats .metric")].map((cell) => [
+          cell.querySelector(".metric-label")?.textContent || "",
+          cell.querySelector(".metric-value")?.textContent || "",
+        ]),
+      ),
+    );
+    expect(uiStats["Total trials"]).toBe(String(sdkRun.totalTrials));
+    expect(uiStats.Passed).toBe(String(sdkRun.passedTrials ?? 0));
+    expect(uiStats.Failed).toBe("1");
 
     // A viewer without evaluations:trace sees only safe results.
     const viewerPage = await browser.newPage();
@@ -1097,6 +1115,84 @@ describe("AGT-69 run setup, monitoring and trial inspection", () => {
     expect(cancelledAfter.body.evidence.runId).toBe(cancelledRunId);
     expect(cancelledAfter.body.evidence.totalTrials).toBe(2);
   }, 150_000);
+
+  it("stops a trial when the tenant run quota is exhausted and surfaces the failure", async () => {
+    await startServer();
+    const agent = await createAgent("Quota Agent");
+    const suite = await createPublishedSuite("Quota suite", {
+      schemaVersion: "1.0",
+      id: "quota-suite",
+      title: "Quota suite",
+      suiteKind: "regression",
+      tasks: [
+        {
+          id: "tone",
+          title: "Tone",
+          turns: [{ content: "First turn" }, { content: "Second turn" }],
+          graders: [{ type: "text", op: "contains", value: "deterministic:" }],
+        },
+      ],
+    });
+    const quota = await call("PUT", "/v1/quotas", { maxRuns: 1 });
+    expect(quota.status).toBe(200);
+
+    const browser = await launch();
+    const page = await browser.newPage();
+    await page.goto(`${baseUrl}/ui`);
+    await signIn(page, "operator-key");
+    await openEvaluations(page);
+    await page.waitForFunction(
+      () => {
+        const suiteSelect = document.querySelector("#evalStartSuite") as HTMLSelectElement | null;
+        return Boolean(suiteSelect?.options.length === 1);
+      },
+      null,
+      { timeout: 15_000 },
+    );
+    await page.selectOption("#evalStartSuite", suite);
+    await page.selectOption("#evalStartAgent", agent.id);
+    await page.selectOption("#evalStartMode", "mock");
+    await page.fill("#evalStartRepeat", "1");
+    await page.click("#evalPreviewButton");
+    await waitForText(page, "#evalStartStatus", "Preview ready");
+    await page.click("#evalStartButton");
+    await page.waitForFunction(
+      () => document.querySelector("#evalRunStatusBadge")?.textContent?.includes("failed"),
+      null,
+      { timeout: 25_000 },
+    );
+    const run = await page.evaluate(() => state.evaluations?.run);
+    expect(run?.status).toBe("failed");
+    expect(run?.failedTrials).toBe(1);
+    const quotaStats = await page.evaluate(() =>
+      Object.fromEntries(
+        [...document.querySelectorAll("#evalRunSummaryStats .metric")].map((cell) => [
+          cell.querySelector(".metric-label")?.textContent || "",
+          cell.querySelector(".metric-value")?.textContent || "",
+        ]),
+      ),
+    );
+    expect(quotaStats.Failed).toBe("1");
+    await page.locator("#evalRunTrials .eval-trial-row button").first().click();
+    await page.waitForSelector("#evalTrialDetail:not([hidden])", { timeout: 15_000 });
+    await waitForText(page, "#evalTrialDetail", "QUOTA_EXCEEDED: tenant quota runs exceeded (limit 1)");
+
+    const rejectedAdmission = await call(
+      "POST",
+      "/v1/evaluations/runs",
+      {
+        suiteId: suite,
+        mode: "mock",
+        target: { agentId: agent.id, versionId: agent.versionId },
+        repeat: 1,
+        maxConcurrent: 1,
+      },
+      "operator-key",
+    );
+    expect(rejectedAdmission.status).toBe(429);
+    expect(rejectedAdmission.body.error.code).toBe("QUOTA_EXCEEDED");
+    expect(rejectedAdmission.body.error.resource).toBe("runs");
+  }, 90_000);
 });
 
 describe("AGT-70 experiment comparison and baseline review", () => {
