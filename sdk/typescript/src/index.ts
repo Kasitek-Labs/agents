@@ -202,6 +202,86 @@ export interface EvaluationTrial {
   completedAt: string | null;
 }
 
+export interface EvaluationExperiment {
+  id: string;
+  tenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  name: string;
+  description: string | null;
+  suiteId: string;
+  baselineRunId: string;
+  candidateRunId: string;
+  variable: string;
+  taskIds: string[] | null;
+  fixtureRef: string | null;
+  createdByPrincipalId: string | null;
+  createdAt: string | null;
+}
+
+export interface EvaluationComparisonTaskDelta {
+  taskId: string;
+  baselinePassed: number;
+  baselineTotal: number;
+  candidatePassed: number;
+  candidateTotal: number;
+  baselineMeanScore: number;
+  candidateMeanScore: number;
+  scoreDelta: number;
+  passDelta: number;
+  regression: boolean;
+  improvement: boolean;
+  baselineCostUsd: number;
+  candidateCostUsd: number;
+}
+
+export interface EvaluationComparison {
+  baselineRunId: string;
+  candidateRunId: string;
+  comparable: boolean;
+  blockers: Array<{ path: string; code: string; message: string }>;
+  releaseReady: boolean;
+  suite: {
+    baselineSuiteId: string;
+    candidateSuiteId: string;
+    baselineSuiteDigest: string;
+    candidateSuiteDigest: string;
+    suiteChanged: boolean;
+  };
+  changedInputs: {
+    variable: string | null;
+    targetChanged: boolean;
+    baselineTarget: Record<string, unknown>;
+    candidateTarget: Record<string, unknown>;
+    modeChanged: boolean;
+    baselineMode: string;
+    candidateMode: string;
+  };
+  missing: { missingInCandidate: string[]; missingInBaseline: string[]; trialCountDelta: number };
+  totals: Record<string, number>;
+  tasks: EvaluationComparisonTaskDelta[];
+  regressions: EvaluationComparisonTaskDelta[];
+  improvements: EvaluationComparisonTaskDelta[];
+}
+
+export interface EvaluationBaseline {
+  id: string;
+  tenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  scopeKey: string;
+  revision: number;
+  runId: string;
+  suiteId: string;
+  suiteDigest: string;
+  label: string;
+  note: string | null;
+  approvedByPrincipalId: string | null;
+  isActive: boolean;
+  supersededAt: string | null;
+  createdAt: string | null;
+}
+
 export interface Session {
   id: string;
   sessionId?: string;
@@ -2259,6 +2339,89 @@ export class AgentServerClient {
       "POST",
       `/v1/evaluations/graders/${encodeURIComponent(id)}/archive`,
       {},
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  createEvaluationExperiment(input: {
+    name: string;
+    description?: string;
+    baselineRunId: string;
+    candidateRunId: string;
+    variable?: "model" | "prompt" | "target" | "dataset" | "grader" | "unspecified";
+    taskIds?: string[];
+    fixtureRef?: string;
+  }, scope: ScopeOptions = {}) {
+    return this.request<{ experiment: EvaluationExperiment }>("POST", "/v1/evaluations/experiments", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  listEvaluationExperiments(options: ScopeOptions & { limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ experiments: EvaluationExperiment[] }>(
+      "GET",
+      `/v1/evaluations/experiments${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getEvaluationExperiment(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ experiment: EvaluationExperiment; comparison: EvaluationComparison }>(
+      "GET",
+      `/v1/evaluations/experiments/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getEvaluationExperimentComparison(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ comparison: EvaluationComparison }>(
+      "GET",
+      `/v1/evaluations/experiments/${encodeURIComponent(id)}/comparison`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  compareEvaluationRuns(input: { baselineRunId: string; candidateRunId: string; variable?: string; taskIds?: string[] }, scope: ScopeOptions = {}) {
+    return this.request<{ comparison: EvaluationComparison }>("POST", "/v1/evaluations/comparisons", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  getEvaluationBaseline(options: ScopeOptions & { suiteId: string; agentId?: string }) {
+    const query = new URLSearchParams();
+    query.set("suiteId", options.suiteId);
+    if (options.agentId) query.set("agentId", options.agentId);
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ active: EvaluationBaseline | null; history: EvaluationBaseline[]; scopeKey: string }>(
+      "GET",
+      `/v1/evaluations/baselines?${query}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  promoteEvaluationBaseline(input: {
+    suiteId: string;
+    runId: string;
+    expectedRevision: number;
+    label?: string;
+    note?: string;
+    agentId?: string;
+  }, scope: ScopeOptions = {}) {
+    return this.request<{ baseline: EvaluationBaseline; replacedRevision: number | null }>(
+      "POST",
+      "/v1/evaluations/baselines",
+      input,
       { headers: this.scopeHeaders(scope) },
     );
   }

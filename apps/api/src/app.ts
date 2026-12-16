@@ -64,6 +64,15 @@ import {
 } from "../../../packages/core/src/evaluations/catalog.js";
 import { previewEvaluation } from "../../../packages/core/src/evaluations/preview.js";
 import {
+  computeEvaluationComparison,
+  createEvaluationExperiment,
+  listBaselines,
+  listExperiments,
+  loadExperiment,
+  promoteBaseline,
+  serializeExperiment,
+} from "../../../packages/core/src/evaluations/experiments.js";
+import {
   cancelEvaluationRun,
   claimNextEvaluationTrial,
   createEvaluationRun,
@@ -6152,6 +6161,161 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     reply.code(201);
     return { run: serializeEvaluationRun(created.run), deduplicated: false };
   });
+
+  // ---------------------------------------------------------------------------
+  // Paired evaluation experiments, comparison and scoped baselines (AGT-66)
+  // ---------------------------------------------------------------------------
+
+  const canPromoteBaseline = (auth: AuthContext): boolean =>
+    auth.role === "admin" || grantsSatisfy(auth.grants, ["evaluations:baseline"]);
+
+  app.post("/v1/evaluations/experiments", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, any>;
+    try {
+      const experiment = await createEvaluationExperiment(deps.db, {
+        scope: catalogScopeOf(scope),
+        principalId: auth.principalId,
+        experiment: {
+          name: typeof body.name === "string" ? body.name : "",
+          description: typeof body.description === "string" ? body.description : undefined,
+          baselineRunId: String(body.baselineRunId ?? ""),
+          candidateRunId: String(body.candidateRunId ?? ""),
+          variable: body.variable,
+          taskIds: Array.isArray(body.taskIds) ? body.taskIds : undefined,
+          fixtureRef: typeof body.fixtureRef === "string" ? body.fixtureRef : undefined,
+        },
+      });
+      await audit(deps.db, auth, "evaluation_experiment.create", "evaluation_experiment", String(experiment.id), {
+        baselineRunId: body.baselineRunId,
+        candidateRunId: body.candidateRunId,
+        variable: experiment.variable,
+      });
+      reply.code(201);
+      return { experiment: serializeExperiment(experiment) };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.get("/v1/evaluations/experiments", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const rows = await listExperiments(deps.db, catalogScopeOf(scope), typeof query.limit === "string" ? Number(query.limit) : undefined);
+    return { experiments: rows.map(serializeExperiment) };
+  });
+
+  app.get("/v1/evaluations/experiments/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const experiment = await loadExperiment(deps.db, catalogScopeOf(scope), id);
+      const comparison = await computeEvaluationComparison(deps.db, catalogScopeOf(scope), {
+        baselineRunId: String(experiment.baseline_run_id),
+        candidateRunId: String(experiment.candidate_run_id),
+        variable: String(experiment.variable),
+        taskIds: (experiment.task_ids as string[] | null) ?? null,
+      });
+      return { experiment: serializeExperiment(experiment), comparison };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.get("/v1/evaluations/experiments/:id/comparison", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const experiment = await loadExperiment(deps.db, catalogScopeOf(scope), id);
+      const comparison = await computeEvaluationComparison(deps.db, catalogScopeOf(scope), {
+        baselineRunId: String(experiment.baseline_run_id),
+        candidateRunId: String(experiment.candidate_run_id),
+        variable: String(experiment.variable),
+        taskIds: (experiment.task_ids as string[] | null) ?? null,
+      });
+      return { comparison };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/comparisons", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, any>;
+    if (typeof body.baselineRunId !== "string" || typeof body.candidateRunId !== "string") {
+      throw new ApiHttpError(400, "INVALID_COMPARISON", "baselineRunId and candidateRunId are required", { retryable: false });
+    }
+    try {
+      const comparison = await computeEvaluationComparison(deps.db, catalogScopeOf(scope), {
+        baselineRunId: body.baselineRunId,
+        candidateRunId: body.candidateRunId,
+        variable: typeof body.variable === "string" ? body.variable : null,
+        taskIds: Array.isArray(body.taskIds) ? body.taskIds.filter((id: unknown): id is string => typeof id === "string") : null,
+      });
+      return { comparison };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.get("/v1/evaluations/baselines", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const suiteId = typeof query.suiteId === "string" ? query.suiteId : "";
+    if (!suiteId) {
+      throw new ApiHttpError(400, "INVALID_REQUEST", "suiteId is required", { fieldPath: "suiteId", retryable: false });
+    }
+    const result = await listBaselines(deps.db, catalogScopeOf(scope), {
+      suiteId,
+      agentId: typeof query.agentId === "string" && query.agentId ? query.agentId : null,
+    });
+    return result;
+  });
+
+  app.post("/v1/evaluations/baselines", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    if (!canPromoteBaseline(auth)) {
+      throw new ApiHttpError(403, "FORBIDDEN", "baseline promotion requires the evaluations:baseline grant or admin role", {
+        retryable: false,
+      });
+    }
+    const body = (request.body ?? {}) as Record<string, any>;
+    if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "expectedRevision (integer) is required", {
+        fieldPath: "expectedRevision",
+        retryable: false,
+      });
+    }
+    try {
+      const result = await promoteBaseline(deps.db, {
+        scope: catalogScopeOf(scope),
+        suiteId: String(body.suiteId ?? ""),
+        agentId: typeof body.agentId === "string" && body.agentId ? body.agentId : null,
+        runId: String(body.runId ?? ""),
+        label: typeof body.label === "string" ? body.label : undefined,
+        note: typeof body.note === "string" ? body.note : undefined,
+        expectedRevision: body.expectedRevision,
+        approvedByPrincipalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "evaluation_baseline.promote", "evaluation_baseline", String(result.baseline.id), {
+        suiteId: body.suiteId,
+        runId: body.runId,
+        revision: result.baseline.revision,
+      });
+      reply.code(201);
+      return result;
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
 
   app.post("/v1/agents/:id/activate", async (request, reply) => {
     const auth = request.auth!;

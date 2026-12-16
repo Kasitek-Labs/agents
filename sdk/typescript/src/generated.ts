@@ -1300,6 +1300,41 @@ export const openapiOperations = [
     "method": "GET",
     "path": "/v1/evaluations/runs/{id}/trials/{trialId}",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/experiments",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/experiments",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/experiments/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/experiments/{id}/comparison",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/comparisons",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/baselines",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/baselines",
+    "description": null
   }
 ] as const;
 
