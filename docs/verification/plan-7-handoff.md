@@ -2,7 +2,7 @@
 
 - Date: 2026-12-16
 - Owner: Agents platform / Evals delivery
-- Status: implementation complete on `feat/c11-qualify-pilot`, opened for review (PR pending); branch includes `cca6f6c` (Plan 7 schema migration `0059`) and the Plan 7 implementation commits (`feat/c11-qualify-pilot` in Agents and Evals).
+- Status: implementation complete on `feat/c11-qualify-pilot`, opened for review: Agents PR #121 and Evals PR #125; branch includes `cca6f6c` (Plan 7 schema migration `0059`) and the Plan 7 implementation commits (`feat/c11-qualify-pilot` in Agents and Evals).
 
 ## Scope delivered (C11 · AGT-50–54, AGT-78)
 
