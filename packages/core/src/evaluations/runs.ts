@@ -84,6 +84,7 @@ export interface LocalGrade {
   passed: boolean;
   message: string;
   hardGate?: boolean;
+  required?: boolean;
   expected?: string;
   observed?: string;
 }
@@ -138,7 +139,15 @@ export function gradeLocalTrial(input: {
   for (const grader of input.graders) {
     const type = String(grader.type ?? "");
     const hardGate = grader.hardGate === true;
-    const unsupported = (message: string): LocalGrade => ({ type, status: "unsupported", passed: false, message, ...(hardGate ? { hardGate: true } : {}) });
+    const required = grader.required !== false;
+    const unsupported = (message: string): LocalGrade => ({
+      type,
+      status: "unsupported",
+      passed: false,
+      message,
+      required,
+      ...(hardGate ? { hardGate: true } : {}),
+    });
     let grade: LocalGrade;
     if (type === "text") {
       const scope = grader.scope === "all_assistant" ? input.assistantTranscript : input.finalOutput;
@@ -242,11 +251,17 @@ export function gradeLocalTrial(input: {
     } else {
       grade = unsupported(`grader type "${type}" is not supported by Agents-local grading; use the Evals CLI for canonical grading`);
     }
+    grade.required = required;
     grades.push(grade);
     if (hardGate && !grade.passed) hardGateViolations += 1;
   }
-  const score = grades.length === 0 ? 0 : grades.filter((g) => g.passed).length / grades.length;
-  const passed = hardGateViolations === 0 && grades.every((g) => g.status !== "unsupported") && score >= 1;
+  const decisive = grades.filter((grade) => grade.required !== false);
+  const evaluated = decisive.length > 0 ? decisive : grades;
+  const score = evaluated.length === 0 ? 0 : evaluated.filter((g) => g.passed).length / evaluated.length;
+  const passed =
+    hardGateViolations === 0 &&
+    evaluated.every((g) => g.status !== "unsupported" && g.passed === true) &&
+    score >= 1;
   return { grades, score, passed, hardGateViolations };
 }
 
@@ -348,6 +363,8 @@ export async function createEvaluationRun(
     maxConcurrent: number;
     budget: Record<string, unknown>;
     principalId: string;
+    requestId?: string | null;
+    traceId?: string | null;
     trials: ExpandedTrialSpec[];
   },
 ): Promise<{ run: Record<string, unknown>; deduplicated: boolean }> {
@@ -372,8 +389,9 @@ export async function createEvaluationRun(
          id, tenant_id, project_id, environment_id, suite_id, suite_revision, suite_digest,
          candidate, mode, status, preview_digest, payload_hash, idempotency_key, repeat_of_run_id,
          replay_of_run_id, evaluation_isolation,
-         sandbox_deployment_id, repeat_count, max_concurrent, budget, total_trials, created_by_principal_id
-       ) values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,'queued',$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20,$21)
+         sandbox_deployment_id, repeat_count, max_concurrent, budget, total_trials, created_by_principal_id,
+         request_id, trace_id
+       ) values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,'queued',$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20,$21,$22,$23)
        returning *`,
       [
         runId,
@@ -397,6 +415,8 @@ export async function createEvaluationRun(
         JSON.stringify(input.budget),
         input.trials.length,
         input.principalId,
+        input.requestId ?? null,
+        input.traceId ?? null,
       ],
     );
     for (const trial of input.trials) {

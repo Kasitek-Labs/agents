@@ -5,6 +5,10 @@ import type { ServerConfig } from "../config.js";
 import { buildAgentDefinition, toolDefinition, type ModelFactory } from "../runtime.js";
 import { loadTools } from "../executor.js";
 import { canonicalManifestJson } from "../applications.js";
+import {
+  BudgetExhaustedError,
+  assertTenantBudgetAvailable,
+} from "../operations.js";
 import type { AgentVersionConfig } from "../../../contracts/src/types.js";
 import { executionModeCapabilities } from "../engine-executor.js";
 import { PgToolEffectStore } from "../tool-effects.js";
@@ -313,6 +317,8 @@ export async function createWorkflowRun(
     facts?: Record<string, unknown>;
     principalId: string;
     principalGrants: readonly string[];
+    requestId?: string | null;
+    traceId?: string | null;
     config: ServerConfig;
   },
 ): Promise<Record<string, unknown>> {
@@ -361,8 +367,9 @@ export async function createWorkflowRun(
   const row = await db.one<WorkflowRunRow>(
     `insert into workflow_runs(
        id, tenant_id, project_id, environment_id, workflow_id, workflow_revision, workflow_digest,
-       definition, status, input, state, approved_identity, orchestration_mode, created_by_principal_id
-     ) values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'queued', $9::jsonb, $10::jsonb, $11::jsonb, $12, $13)
+       definition, status, input, state, approved_identity, orchestration_mode, created_by_principal_id,
+       request_id, trace_id
+     ) values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'queued', $9::jsonb, $10::jsonb, $11::jsonb, $12, $13, $14, $15)
      returning *`,
     [
       id,
@@ -382,6 +389,8 @@ export async function createWorkflowRun(
       }),
       discovery.mode,
       input.principalId,
+      input.requestId ?? null,
+      input.traceId ?? null,
     ],
   );
   return serializeWorkflowRun(row!);
@@ -979,6 +988,17 @@ async function executeWorkflowStep(
           ? { limits: { ...(built.limits ?? {}), maxTurns: step.maxTurns } }
           : {}),
       };
+      try {
+        await assertTenantBudgetAvailable(ctx.db, ctx.config, run.tenant_id, {
+          ...(run.project_id ? { projectId: run.project_id } : {}),
+          ...(run.environment_id ? { environmentId: run.environment_id } : {}),
+        });
+      } catch (error) {
+        if (error instanceof BudgetExhaustedError) {
+          throw new WorkflowError(402, "BUDGET_EXHAUSTED", error.message);
+        }
+        throw error;
+      }
       const model = await ctx.modelFactory(config, run.tenant_id);
       const runtime = createAgentRuntime({
         model,

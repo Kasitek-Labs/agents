@@ -17,6 +17,62 @@ import {
   type DelegationMode,
 } from "../../../packages/core/src/access.js";
 import { canonicalManifestJson, validateApplicationManifest } from "../../../packages/core/src/applications.js";
+import { outboundEffectsDisabled } from "../../../packages/core/src/quarantine.js";
+import {
+  BudgetExhaustedError,
+  assertTenantBudgetAvailable,
+  getOperationsHealth,
+  listOperationalIncidents,
+  lookupOperationalIncident,
+  renderTenantPrometheusMetrics,
+  type OperationsScope,
+} from "../../../packages/core/src/operations.js";
+import {
+  EnterpriseError,
+  createIdentityGroupMapping,
+  createIdentityProvider,
+  deleteIdentityGroupMapping,
+  exchangeFederatedLogin,
+  getIdentityProvider,
+  listIdentityGroupMappings,
+  listIdentityProviderRevisions,
+  listIdentityProviders,
+  reconcileFederatedPrincipal,
+  rollbackIdentityProvider,
+  setIdentityProviderStatus,
+  updateIdentityGroupMapping,
+  updateIdentityProvider,
+} from "../../../packages/core/src/enterprise.js";
+import {
+  SecretResolverError,
+  createSecretResolver,
+  getSecretResolver,
+  listSecretResolverRevisions,
+  listSecretResolvers,
+  rollbackSecretResolver,
+  rotateSecretResolver,
+  setSecretResolverStatus,
+  testSecretResolver,
+  updateSecretResolver,
+} from "../../../packages/core/src/secrets.js";
+import {
+  PrivateConnectorError,
+  claimConnectorInvocations,
+  completeConnectorInvocation,
+  connectorInvoke,
+  createPrivateConnector,
+  exchangeConnectorEnrollment,
+  getPrivateConnector,
+  heartbeatConnector,
+  heartbeatConnectorInvocation,
+  listPrivateConnectors,
+  renewConnectorSession,
+  rotateConnectorEnrollment,
+  setPrivateConnectorStatus,
+  updatePrivateConnector,
+  authenticateConnectorSession,
+  type PrivateConnectorScope,
+} from "../../../packages/core/src/private-connectivity.js";
 import {
   PortableDefinitionError,
   derivedPermissions,
@@ -389,6 +445,8 @@ export interface AppDependencies {
   webSearch?: WebSearchService;
   /** Optional observer used by contract tests to inventory registered routes. */
   onRoute?: (route: { method: string | string[]; url: string }) => void;
+  /** Plan 7: deterministic model factory for mock evaluation runs (defaults to built-in deterministic adapter). */
+  evaluationMockModelFactory?: ModelFactory;
 }
 
 interface AgentBody {
@@ -814,7 +872,15 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   ) {
     throw new Error("UI_SESSION_SECRET (32+ characters) is required in production");
   }
-  const app = Fastify({ logger: deps.logger ?? false, bodyLimit: 1024 * 1024 });
+  const app = Fastify({
+    logger: deps.logger ?? false,
+    bodyLimit: 1024 * 1024,
+    genReqId: (rawRequest) => {
+      const header = rawRequest.headers["x-request-id"];
+      const value = Array.isArray(header) ? header[0] : header;
+      return typeof value === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(value) ? value : randomUUID();
+    },
+  });
   if (deps.onRoute) {
     const observe = deps.onRoute;
     app.addHook("onRoute", (route) => {
@@ -949,11 +1015,13 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     webSearch,
     logger: app.log,
   });
-  void resumeInterruptedEvaluationRuns(deps.db)
-    .then((ids) => {
-      for (const id of ids) void runEvaluationWorker(id);
-    })
-    .catch(() => undefined);
+  if (deps.config.evaluationWorkerInline !== false && !outboundEffectsDisabled(deps.config)) {
+    void resumeInterruptedEvaluationRuns(deps.db)
+      .then((ids) => {
+        for (const id of ids) if (deps.config.evaluationWorkerInline !== false && !outboundEffectsDisabled(deps.config)) void runEvaluationWorker(id);
+      })
+      .catch(() => undefined);
+  }
   const limiter: RateLimiter =
     (deps.config.rateLimitStore ?? "memory") === "postgres"
       ? new PgRateLimiter(deps.db)
@@ -977,6 +1045,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   };
   app.addHook("onRequest", async (request, reply) => {
     metrics.requests += 1;
+    reply.header("x-request-id", request.id);
     if (activeRequests >= maxConcurrentRequests) {
       metrics.busy += 1;
       reply.code(503).send({
@@ -1135,6 +1204,41 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         limit: error.limit,
       },
     };
+  };
+
+  const operationsScopeOf = (scope: ResolvedScope): OperationsScope => ({
+    tenantId: scope.tenantId,
+    projectId: scope.projectId,
+    environmentId: scope.environmentId,
+    legacyDefault: legacyDefaultAllowed(scope),
+  });
+  const requestTraceId = (request: FastifyRequest): string => {
+    const raw = typeof request.headers.traceparent === "string" ? request.headers.traceparent : undefined;
+    return parseTraceparent(raw)?.traceId ?? createTraceId();
+  };
+  const requestCorrelation = (request: FastifyRequest): { requestId: string; traceId: string } => ({
+    requestId: request.id,
+    traceId: requestTraceId(request),
+  });
+  const assertBudgetAvailable = async (
+    scope: { tenantId: string; projectId?: string | null; environmentId?: string | null },
+    additionalUsd = 0,
+  ): Promise<void> => {
+    try {
+      await assertTenantBudgetAvailable(deps.db, deps.config, scope.tenantId, {
+        ...(scope.projectId ? { projectId: scope.projectId } : {}),
+        ...(scope.environmentId ? { environmentId: scope.environmentId } : {}),
+        additionalUsd,
+      });
+    } catch (error) {
+      if (error instanceof BudgetExhaustedError) {
+        throw new ApiHttpError(402, "BUDGET_EXHAUSTED", error.message, {
+          retryable: false,
+          details: error.details,
+        });
+      }
+      throw error;
+    }
   };
 
   // First-party OAuth bridge for local evaluation clients.
@@ -1672,109 +1776,55 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(401);
       return { error: { code: "UNAUTHORIZED", message: "A valid bearer API key is required" } };
     }
-    const runs = await deps.db.query<{ status: string; count: string }>(
-      `select status, count(*)::text as count from runs where tenant_id = $1 group by status`,
-      [auth.tenantId],
+    const scope = await resolveScope(deps.db, auth, "projects:read", requestedScope(request));
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const windowSeconds =
+      typeof query.windowSeconds === "string" && Number.isFinite(Number(query.windowSeconds))
+        ? Number(query.windowSeconds)
+        : undefined;
+    const health = await getOperationsHealth(deps.db, operationsScopeOf(scope), {
+      ...(windowSeconds !== undefined ? { windowSeconds } : {}),
+      config: deps.config,
+    });
+    const sessionCounts = await deps.db.one<{ sessions: string; root_sessions: string }>(
+      `select count(*)::text as sessions,
+              count(*) filter (where s.visibility = 'user' and s.kind in ('root', 'fork'))::text as root_sessions
+       from sessions s
+       where ${scopeFilterSql(scope, "s", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}`,
+      [scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
     );
-    const [
-      queue,
-      rootSessions,
-      sessions,
-      queueStats,
-      approvals,
-      toolEffects,
-      deadJobs,
-      expiredLeases,
-      knowledgePending,
-      knowledgeDead,
-      knowledgeFailed,
-      knowledgeOldest,
-      knowledgeSearches,
-      knowledgeNoEvidence,
-      knowledgeLatency,
-      mcpConnections,
-    ] = await Promise.all([
-      deps.db.one<{ count: string }>(`select count(*)::text as count from outbox_jobs where tenant_id = $1 and status = 'pending'`, [auth.tenantId]),
-      deps.db.one<{ count: string }>(
-        `select count(*)::text as count from sessions
-         where tenant_id = $1 and visibility = 'user' and kind in ('root', 'fork')`,
-        [auth.tenantId],
-      ),
-      deps.db.one<{ count: string }>(`select count(*)::text as count from sessions where tenant_id = $1`, [auth.tenantId]),
-      deps.db.one<{ age: string }>(`select coalesce(max(extract(epoch from now() - created_at)), 0)::text as age from outbox_jobs where tenant_id = $1 and status = 'pending'`, [auth.tenantId]),
-      deps.db.one<{ count: string }>(`select count(*)::text as count from approval_dispatch where tenant_id = $1 and status = 'pending'`, [auth.tenantId]),
-      deps.db.query<{ status: string; count: string }>(`select status, count(*)::text as count from tool_effects where tenant_id = $1 group by status`, [auth.tenantId]),
-      deps.db.one<{ count: string }>(`select count(*)::text as count from outbox_jobs where tenant_id = $1 and status = 'dead'`, [auth.tenantId]),
-      deps.db.one<{ count: string }>(`select count(*)::text as count from outbox_jobs where tenant_id = $1 and status = 'running' and lease_expires_at < now()`, [auth.tenantId]),
-      deps.db.one<{ count: string }>(`select count(*)::text as count from knowledge_jobs where tenant_id = $1 and status in ('pending', 'running')`, [auth.tenantId]),
-      deps.db.one<{ count: string }>(`select count(*)::text as count from knowledge_jobs where tenant_id = $1 and status = 'dead'`, [auth.tenantId]),
-      deps.db.one<{ count: string }>(`select count(*)::text as count from knowledge_documents where tenant_id = $1 and status = 'failed'`, [auth.tenantId]),
-      deps.db.one<{ age: string }>(`select coalesce(max(extract(epoch from now() - created_at)), 0)::text as age from knowledge_jobs where tenant_id = $1 and status = 'pending'`, [auth.tenantId]),
-      deps.db.one<{ count: string }>(`select count(*)::text as count from knowledge_retrieval_logs where tenant_id = $1 and created_at >= date_trunc('day', now())`, [auth.tenantId]),
-      deps.db.one<{ count: string }>(`select count(*)::text as count from knowledge_retrieval_logs where tenant_id = $1 and created_at >= date_trunc('day', now()) and selected_chunk_ids = '[]'::jsonb`, [auth.tenantId]),
-      deps.db.one<{ avg: string | null }>(`select avg(latency_ms)::text as avg from knowledge_retrieval_logs where tenant_id = $1 and created_at >= now() - interval '1 day'`, [auth.tenantId]),
-      deps.db.query<{ status: string; count: string }>(
-        `select status, count(*)::text as count from mcp_connections where tenant_id = $1 group by status`,
-        [auth.tenantId],
-      ),
-    ]);
-    const lines = [
-      "# HELP kasitek_runs_total Runs by status",
-      "# TYPE kasitek_runs_total gauge",
-      ...runs.map((row) => `kasitek_runs_total{status="${row.status}"} ${row.count}`),
-      `kasitek_queue_depth ${queue?.count ?? "0"}`,
-      `kasitek_queue_oldest_pending_seconds ${queueStats?.age ?? "0"}`,
-      `kasitek_pending_approvals ${approvals?.count ?? "0"}`,
-      `kasitek_dead_jobs ${deadJobs?.count ?? "0"}`,
-      `kasitek_expired_leases ${expiredLeases?.count ?? "0"}`,
-      ...toolEffects.map((row) => `kasitek_tool_effects{status="${row.status}"} ${row.count}`),
-      `kasitek_root_sessions ${rootSessions?.count ?? "0"}`,
-      `kasitek_sessions ${sessions?.count ?? "0"}`,
-      `kasitek_http_requests_total ${metrics.requests}`,
-      `kasitek_http_errors_total ${metrics.errors}`,
-      `kasitek_http_rate_limited_total ${metrics.rateLimited}`,
-      `kasitek_http_quota_rejected_total ${metrics.quotaRejected}`,
-      `kasitek_http_busy_total ${metrics.busy}`,
-      `kasitek_http_active_requests ${activeRequests}`,
-      `kasitek_http_duration_ms_sum ${metrics.durationMs}`,
-      `kasitek_sse_connections ${metrics.sseConnections}`,
-      `kasitek_tool_effect_claims_total ${toolEffectMetrics.claims}`,
-      `kasitek_tool_effect_replays_total ${toolEffectMetrics.replays}`,
-      `kasitek_tool_effect_stale_reclaims_total ${toolEffectMetrics.staleReclaims}`,
-      `kasitek_tool_effect_failures_total ${toolEffectMetrics.failures}`,
-      `kasitek_tool_effect_latency_ms_avg ${
-        toolEffectMetrics.latencySamples === 0
-          ? 0
-          : (toolEffectMetrics.latencyMsTotal / toolEffectMetrics.latencySamples).toFixed(2)
-      }`,
-      `kasitek_provider_requests_total ${providerMetrics.requests}`,
-      `kasitek_provider_failures_total ${providerMetrics.failures}`,
-      `kasitek_provider_retries_total ${providerMetrics.retries}`,
-      `kasitek_provider_timeouts_total ${providerMetrics.timeouts}`,
-      `kasitek_provider_circuit_opens_total ${providerMetrics.circuitOpens}`,
-      `kasitek_provider_fallbacks_total ${providerMetrics.fallbacks}`,
-      `kasitek_knowledge_jobs_pending ${knowledgePending?.count ?? "0"}`,
-      `kasitek_knowledge_jobs_dead ${knowledgeDead?.count ?? "0"}`,
-      `kasitek_knowledge_documents_failed ${knowledgeFailed?.count ?? "0"}`,
-      `kasitek_knowledge_oldest_pending_job_seconds ${knowledgeOldest?.age ?? "0"}`,
-      `kasitek_knowledge_searches_today ${knowledgeSearches?.count ?? "0"}`,
-      `kasitek_knowledge_no_evidence_today ${knowledgeNoEvidence?.count ?? "0"}`,
-      `kasitek_knowledge_search_latency_ms_avg ${knowledgeLatency?.avg ? Number(knowledgeLatency.avg).toFixed(2) : "0"}`,
-      `kasitek_knowledge_cache_entries ${knowledge.cacheStats().size}`,
-      `kasitek_knowledge_cache_hits ${knowledge.cacheStats().hits}`,
-      `kasitek_knowledge_cache_misses ${knowledge.cacheStats().misses}`,
-      ...mcpConnections.map((row) => `kasitek_mcp_connections{status="${row.status}"} ${row.count}`),
-      `kasitek_mcp_connections_total ${mcpConnections.reduce((sum, row) => sum + Number(row.count), 0)}`,
-      `kasitek_mcp_tool_calls_total ${mcpToolMetrics.calls}`,
-      `kasitek_mcp_tool_failures_total ${mcpToolMetrics.failures}`,
-      `kasitek_mcp_tool_latency_ms_avg ${
-        mcpToolMetrics.samples === 0
-          ? 0
-          : (mcpToolMetrics.latencyMs / mcpToolMetrics.samples).toFixed(2)
-      }`,
-    ];
+    const knowledgeStats = knowledge.cacheStats();
+    const lines = renderTenantPrometheusMetrics(health, {
+      processCounters: {
+        kasitek_http_requests_total: metrics.requests,
+        kasitek_http_errors_total: metrics.errors,
+        kasitek_http_rate_limited_total: metrics.rateLimited,
+        kasitek_http_quota_rejected_total: metrics.quotaRejected,
+        kasitek_http_busy_total: metrics.busy,
+        kasitek_http_active_requests: activeRequests,
+        kasitek_http_duration_ms_sum: metrics.durationMs,
+        kasitek_sse_connections: metrics.sseConnections,
+        kasitek_root_sessions: Number(sessionCounts?.root_sessions ?? 0),
+        kasitek_sessions: Number(sessionCounts?.sessions ?? 0),
+        kasitek_tool_effect_claims_total: toolEffectMetrics.claims,
+        kasitek_tool_effect_replays_total: toolEffectMetrics.replays,
+        kasitek_tool_effect_stale_reclaims_total: toolEffectMetrics.staleReclaims,
+        kasitek_tool_effect_failures_total: toolEffectMetrics.failures,
+        kasitek_provider_requests_total: providerMetrics.requests,
+        kasitek_provider_failures_total: providerMetrics.failures,
+        kasitek_provider_retries_total: providerMetrics.retries,
+        kasitek_provider_timeouts_total: providerMetrics.timeouts,
+        kasitek_provider_circuit_opens_total: providerMetrics.circuitOpens,
+        kasitek_provider_fallbacks_total: providerMetrics.fallbacks,
+        kasitek_knowledge_cache_entries: knowledgeStats.size,
+        kasitek_knowledge_cache_hits: knowledgeStats.hits,
+        kasitek_knowledge_cache_misses: knowledgeStats.misses,
+        kasitek_mcp_tool_calls_total: mcpToolMetrics.calls,
+        kasitek_mcp_tool_failures_total: mcpToolMetrics.failures,
+      },
+    });
     reply.type("text/plain; version=0.0.4");
-    return lines.join("\n") + "\n";
+    return lines;
   });
   app.get("/ready", async () => {
     await deps.db.one("select 1 as ok");
@@ -1784,6 +1834,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.addHook("preHandler", async (request, reply) => {
     if (request.url.startsWith("/v1/mcp/oauth/callback")) return;
     if (request.url.startsWith("/v1/client-portal/")) return;
+    // Federated login code exchange is the unauthenticated login step; all
+    // other enterprise identity routes require a principal API key.
+    if (/^\/v1\/enterprise\/identity-providers\/[^/]+\/exchange(?:\?|$)/.test(request.url)) return;
+    // Private connector hosts authenticate with short-lived connector session
+    // tokens (pcs_...), never tenant principal API keys.
+    if (request.url.startsWith("/v1/connector/")) return;
     if (!request.url.startsWith("/v1/")) return;
     await requireAuth(request, reply);
     if (!request.auth) return;
@@ -1808,6 +1864,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.header("retry-after", String(result.retryAfterSeconds));
       reply.code(429).send({
         error: { code: "RATE_LIMITED", message: "Too many requests", retryAfterSeconds: result.retryAfterSeconds },
+      });
+    }
+    if (
+      outboundEffectsDisabled(deps.config) &&
+      !["GET", "HEAD", "OPTIONS"].includes(request.method) &&
+      request.url.startsWith("/v1/")
+    ) {
+      return reply.code(503).send({
+        error: {
+          code: "OUTBOUND_EFFECTS_DISABLED",
+          message: "outbound effects are disabled for restore validation",
+        },
       });
     }
   });
@@ -1845,6 +1913,20 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       role: auth.role,
       memory: {
         enabled: deps.config.memory?.enabled === true,
+      },
+      operationsInsights: {
+        health: true,
+        metrics: true,
+        incidents: true,
+        budgets: auth.role === "admin",
+      },
+      privateConnectivity: {
+        enabled: deps.config.privateConnectivity?.enabled === true,
+        outboundOnly: true,
+      },
+      enterprise: {
+        identityFederation: deps.config.enterprise?.identityEnabled === true,
+        secretResolvers: deps.config.enterprise?.secretResolversEnabled === true,
       },
       execution: {
         mode: deps.config.executionMode,
@@ -4062,6 +4144,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/agent-drafts/:id/test-runs", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const correlation = requestCorrelation(request);
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as { mode?: unknown; content?: unknown; live?: unknown };
     const mode = body.mode === "live" ? "live" : body.mode === undefined || body.mode === "fixture" ? "fixture" : null;
@@ -4080,6 +4163,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         retryable: false,
       });
     }
+    await assertBudgetAvailable(scope);
     const draft = await deps.db.one<Record<string, unknown>>(
       `select * from agent_drafts where id = $1 and tenant_id = $2`,
       [id, scope.tenantId],
@@ -4213,9 +4297,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           `insert into runs(
              id, tenant_id, principal_id, session_id,
              agent_id, agent_version_id, status, input,
-             project_id, environment_id
+             project_id, environment_id, request_id, trace_id
            )
-           values ($1, $2, $3, $4, $5, $6, 'accepted', $7::jsonb, $8, $9)`,
+           values ($1, $2, $3, $4, $5, $6, 'accepted', $7::jsonb, $8, $9, $10, $11)`,
           [
             runId,
             scope.tenantId,
@@ -4226,6 +4310,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             JSON.stringify({ prompt: content, draftTestRunId: testRunId, draftId: id }),
             scope.projectId,
             scope.environmentId,
+            correlation.requestId,
+            correlation.traceId,
           ],
         );
         const prompt = await transcriptStore.appendUserPrompt(client, {
@@ -5700,7 +5786,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   const mockExecutor = new LocalRunExecutor({
     db: deps.db,
     config: deps.config,
-    modelFactory: createDeterministicModelFactory(),
+    modelFactory: deps.evaluationMockModelFactory ?? createDeterministicModelFactory(),
     knowledge,
     mcp,
     webSearch,
@@ -5893,8 +5979,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         agentRunIds.push(turnRunId);
         await deps.db.tx(async (client) => {
           await client.query(
-            `insert into runs(id, tenant_id, principal_id, session_id, agent_id, agent_version_id, status, input, project_id, environment_id)
-             values ($1, $2, $3, $4, $5, $6, 'accepted', $7::jsonb, $8, $9)`,
+            `insert into runs(id, tenant_id, principal_id, session_id, agent_id, agent_version_id, status, input, project_id, environment_id, request_id, trace_id)
+             values ($1, $2, $3, $4, $5, $6, 'accepted', $7::jsonb, $8, $9, $10, $11)`,
             [
               turnRunId,
               tenantId,
@@ -5910,6 +5996,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
               }),
               run.project_id ?? null,
               run.environment_id ?? null,
+              typeof run.request_id === "string" ? run.request_id : null,
+              typeof run.trace_id === "string" ? run.trace_id : null,
             ],
           );
           const prompt = await transcriptStore.appendUserPrompt(client, {
@@ -5936,21 +6024,32 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         totalTokens += Number(counters.totalTokens ?? 0) || 0;
         if (typeof turnRow?.output?.output === "string") finalOutput = turnRow.output.output;
       }
-      const messages = await deps.db.query<{ payload: Record<string, any> }>(
-        `select payload from session_messages where session_id = $1 order by sequence asc`,
+      const transcriptMessages = await deps.db.query<{ payload: Record<string, any> }>(
+        `select payload from session_transcript where session_id = $1 order by sequence asc`,
         [sessionId],
       );
+      const messages = transcriptMessages.length
+        ? transcriptMessages
+        : await deps.db.query<{ payload: Record<string, any> }>(
+            `select payload from session_messages where session_id = $1 order by sequence asc`,
+            [sessionId],
+          );
       const assistantTexts: string[] = [];
+      const toolCallsByCallId = new Map<string, (typeof toolCalls)[number]>();
       for (const message of messages) {
         const payload = message.payload ?? {};
         if (payload.role === "assistant") {
           if (typeof payload.content === "string" && payload.content) assistantTexts.push(payload.content);
           for (const call of payload.toolCalls ?? []) {
-            toolCalls.push({ name: String(call.name), arguments: call.arguments ?? {}, status: "ok" });
+            const entry = { name: String(call.name), arguments: call.arguments ?? {}, status: "ok" };
+            toolCalls.push(entry);
+            if (typeof call.callId === "string" && call.callId) toolCallsByCallId.set(call.callId, entry);
           }
         }
         if (payload.role === "tool") {
-          const existing = toolCalls.find((c) => c.name === payload.toolName && c.status === "ok");
+          const existing =
+            (typeof payload.callId === "string" ? toolCallsByCallId.get(payload.callId) : undefined) ??
+            toolCalls.find((c) => c.name === (payload.toolName ?? payload.name) && c.status === "ok");
           if (existing && payload.isError) existing.status = "error";
         }
       }
@@ -6276,6 +6375,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       repeat: preview!.repeat,
     });
     const candidate = preview!.candidate!;
+    await assertBudgetAvailable(scope, preview!.budget.limitUsd ?? 0);
     try {
       await checkEvaluationAdmission(deps.db, {
         scope: scopeForRun,
@@ -6342,6 +6442,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           hardLimit: preview!.budget.hardLimit,
         },
         principalId: auth.principalId,
+        requestId: request.id,
+        traceId: requestTraceId(request),
         trials,
       });
       createdRun = created.run;
@@ -6421,7 +6523,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       mode,
       previewDigest: preview!.previewDigest,
     });
-    void runEvaluationWorker(String(createdRun.id));
+    if (deps.config.evaluationWorkerInline !== false && !outboundEffectsDisabled(deps.config)) void runEvaluationWorker(String(createdRun.id));
     reply.code(202);
     return { run: serializeEvaluationRun(createdRun), deduplicated: false };
   });
@@ -6667,7 +6769,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     try {
       const run = await cancelEvaluationRun(deps.db, catalogScopeOf(scope), id);
       await audit(deps.db, auth, "evaluation_run.cancel", "evaluation_run", id, {});
-      void runEvaluationWorker(id);
+      if (deps.config.evaluationWorkerInline !== false && !outboundEffectsDisabled(deps.config)) void runEvaluationWorker(id);
       return { run: serializeEvaluationRun(run) };
     } catch (error) {
       return catalogError(error);
@@ -6732,6 +6834,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       datasetsByName,
       repeat: preview!.repeat,
     });
+    await assertBudgetAvailable(scope, preview!.budget.limitUsd ?? 0);
     try {
       await checkEvaluationAdmission(deps.db, {
         scope: catalogScopeOf(scope),
@@ -6793,6 +6896,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         hardLimit: preview!.budget.hardLimit,
       },
       principalId: auth.principalId,
+      requestId: request.id,
+      traceId: requestTraceId(request),
       trials,
     });
     if (created.deduplicated) {
@@ -6861,7 +6966,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       gate_policy_digest: repeatPolicyContext?.revision?.digest ?? null,
     };
     await audit(deps.db, auth, "evaluation_run.repeat", "evaluation_run", String(created.run.id), { repeatOfRunId: id });
-    void runEvaluationWorker(String(created.run.id));
+    if (deps.config.evaluationWorkerInline !== false && !outboundEffectsDisabled(deps.config)) void runEvaluationWorker(String(created.run.id));
     reply.code(201);
     return { run: serializeEvaluationRun(repeatCreated), deduplicated: false };
   });
@@ -7962,6 +8067,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/workflow-runs", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    await assertBudgetAvailable(scope);
     const body = (request.body ?? {}) as Record<string, unknown>;
     if (typeof body.workflowId !== "string" || !body.workflowId) {
       throw new ApiHttpError(400, "INVALID_WORKFLOW_RUN", "workflowId is required", {
@@ -7982,6 +8088,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           : {},
         principalId: auth.principalId,
         principalGrants: auth.grants,
+        requestId: request.id,
+        traceId: requestTraceId(request),
         config: deps.config,
       });
       await audit(deps.db, auth, "workflow_run.create", "workflow_run", String(run.id), {
@@ -8131,6 +8239,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/workflow-approvals/:id/decision", async (request) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    await assertBudgetAvailable(scope);
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as Record<string, unknown>;
     if (typeof body.approved !== "boolean") {
@@ -11222,19 +11331,70 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(403);
       return { error: { code: "FORBIDDEN", message: "admin role required" } };
     }
-    const body = request.body as { name?: string; provider?: string; reference?: string };
-    if (!body?.name || !body.provider || !body.reference) {
+    const body = request.body as {
+      name?: string;
+      provider?: string;
+      reference?: string;
+      resolverId?: string | null;
+      projectId?: string | null;
+      environmentId?: string | null;
+    };
+    if (!body?.name || !body.reference || (!body.provider && !body.resolverId)) {
       return { error: { code: "INVALID_SECRET_REF", message: "name, provider, and reference are required" } };
     }
-    if (!["env", "file", "vault"].includes(body.provider)) {
+    const resolverId = typeof body.resolverId === "string" && body.resolverId.trim() ? body.resolverId.trim() : null;
+    let provider = body.provider?.trim() ?? "";
+    if (resolverId) {
+      if (deps.config.enterprise?.secretResolversEnabled !== true) {
+        throw new ApiHttpError(403, "ENTERPRISE_SECRET_RESOLVERS_DISABLED", "secret resolver adapter is not enabled", {
+          retryable: false,
+        });
+      }
+      const resolver = await getSecretResolver(deps.db, auth.tenantId, resolverId).catch((error) => {
+        if (error instanceof SecretResolverError) {
+          throw new ApiHttpError(error.status ?? 400, error.code, error.message, { retryable: false });
+        }
+        throw error;
+      });
+      if (!resolver) throw new ApiHttpError(404, "SECRET_RESOLVER_NOT_FOUND", "secret resolver not found", { retryable: false });
+      if (!provider) provider = resolver.provider;
+      if (provider !== resolver.provider && provider !== "external") {
+        throw new ApiHttpError(400, "INVALID_SECRET_REF", "provider must match the selected resolver provider", {
+          fieldPath: "provider",
+          retryable: false,
+        });
+      }
+    } else if (!["env", "file", "vault"].includes(provider)) {
       return { error: { code: "UNSUPPORTED_SECRET_PROVIDER", message: "provider must be env, file, or vault" } };
+    }
+    const projectId = typeof body.projectId === "string" && body.projectId.trim() ? body.projectId.trim() : null;
+    const environmentId =
+      typeof body.environmentId === "string" && body.environmentId.trim() ? body.environmentId.trim() : null;
+    if (projectId || environmentId) {
+      const scope = await resolveScope(deps.db, auth, "tools:write", requestedScope(request));
+      if (
+        (projectId && projectId !== scope.projectId) ||
+        (environmentId && environmentId !== scope.environmentId)
+      ) {
+        throw new ApiHttpError(400, "INVALID_SECRET_REF", "secret reference scope must match the requested scope", {
+          retryable: false,
+        });
+      }
     }
     const id = randomUUID();
     await deps.db.query(
-      `insert into secret_refs(id, tenant_id, name, provider, reference) values ($1, $2, $3, $4, $5)`,
-      [id, auth.tenantId, body.name, body.provider, body.reference],
+      `insert into secret_refs(id, tenant_id, name, provider, reference, resolver_id, project_id, environment_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [id, auth.tenantId, body.name, provider, body.reference, resolverId, projectId, environmentId],
     );
-    return { id, name: body.name, provider: body.provider };
+    await audit(deps.db, auth, "secret_ref.create", "secret_ref", id, {
+      name: body.name,
+      provider,
+      resolverId,
+      projectId,
+      environmentId,
+    });
+    return { id, name: body.name, provider, reference: body.reference, resolverId, projectId, environmentId };
   });
 
   app.get("/v1/secret-refs", async (request, reply) => {
@@ -11245,7 +11405,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     return {
       secretRefs: await deps.db.query(
-        `select id, name, provider, reference, created_at from secret_refs where tenant_id = $1 order by name`,
+        `select id, name, provider, reference, resolver_id as "resolverId",
+                project_id as "projectId", environment_id as "environmentId", created_at
+         from secret_refs where tenant_id = $1 order by name`,
         [auth.tenantId],
       ),
     };
@@ -11253,6 +11415,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/sessions/:id/sessions", async (request, reply) => {
     const auth = request.auth!;
+    await assertBudgetAvailable({ tenantId: auth.tenantId });
     try {
       await checkQuota(deps.db, auth.tenantId, "sessions");
     } catch (error) {
@@ -11767,6 +11930,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { sessionId: id, status: loaded.handle.descriptor.status };
     }
     const runModel = normalizeModel(body.model) ?? session.model ?? undefined;
+    const correlation = requestCorrelation(request);
     const transcriptStore = new PgSessionTranscriptStore(deps.db, scope.tenantId);
     const idempotencyScope = `session:${id}`;
 
@@ -11777,6 +11941,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       );
       if (existing) return { runId: existing.run_id, idempotent: true };
     }
+    await assertBudgetAvailable(scope);
     try {
       await checkQuota(deps.db, scope.tenantId, "runs");
     } catch (error) {
@@ -11828,9 +11993,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         `insert into runs(
            id, tenant_id, principal_id, session_id,
            agent_id, agent_version_id, status, input, idempotency_key,
-           project_id, environment_id
+           project_id, environment_id, request_id, trace_id
          )
-         values ($1, $2, $3, $4, $5, $6, 'accepted', $7::jsonb, $8, $9, $10)`,
+         values ($1, $2, $3, $4, $5, $6, 'accepted', $7::jsonb, $8, $9, $10, $11, $12)`,
         [
           runId,
           scope.tenantId,
@@ -11848,6 +12013,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           body.idempotencyKey ?? null,
           scope.projectId,
           scope.environmentId,
+          correlation.requestId,
+          correlation.traceId,
         ],
       );
       const prompt = await transcriptStore.appendUserPrompt(client, {
@@ -12184,6 +12351,851 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
   });
 
+
+  // ---------------------------------------------------------------------------
+  // Plan 7 (AGT-52): outbound authenticated private connector pilot
+  // ---------------------------------------------------------------------------
+
+  const privateConnectorFeature = (): void => {
+    if (deps.config.privateConnectivity?.enabled !== true) {
+      throw new ApiHttpError(403, "PRIVATE_CONNECTIVITY_DISABLED", "private connectivity pilot is not enabled", {
+        retryable: false,
+      });
+    }
+  };
+  const privateConnectorError = (error: unknown): never => {
+    if (error instanceof PrivateConnectorError) {
+      throw new ApiHttpError(error.statusCode, error.code, error.message, {
+        retryable: false,
+        ...(error.details ? { details: error.details } : {}),
+      });
+    }
+    throw error;
+  };
+  const privateConnectorScopeOf = (scope: ResolvedScope): PrivateConnectorScope => ({
+    tenantId: scope.tenantId,
+    projectId: scope.projectId,
+    environmentId: scope.environmentId,
+    legacyDefault: legacyDefaultAllowed(scope),
+  });
+  const connectorHostBody = (request: FastifyRequest): Record<string, unknown> => {
+    const body = request.body && typeof request.body === "object" ? (request.body as Record<string, unknown>) : {};
+    return body;
+  };
+  const connectorHostToken = (request: FastifyRequest, body: Record<string, unknown>): string => {
+    const authorization = request.headers.authorization;
+    if (typeof authorization === "string" && authorization.startsWith("Bearer ")) {
+      return authorization.slice("Bearer ".length).trim();
+    }
+    return typeof body.sessionToken === "string" ? body.sessionToken : "";
+  };
+  const connectorHostAllowed = (): void => {
+    privateConnectorFeature();
+    if (outboundEffectsDisabled(deps.config)) {
+      throw new ApiHttpError(503, "OUTBOUND_EFFECTS_DISABLED", "outbound effects are disabled for restore validation", {
+        retryable: false,
+      });
+    }
+  };
+
+  app.get("/v1/private-connectors", async (request) => {
+    privateConnectorFeature();
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    requireAdmin(auth);
+    requireWorkspaceAdmin(auth, scope.tenantId);
+    return { connectors: await listPrivateConnectors(deps.db, privateConnectorScopeOf(scope)).catch(privateConnectorError) };
+  });
+
+  app.post("/v1/private-connectors", async (request, reply) => {
+    privateConnectorFeature();
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireAdmin(auth);
+    requireWorkspaceAdmin(auth, scope.tenantId);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const result = await createPrivateConnector(deps.db, {
+      scope: privateConnectorScopeOf(scope),
+      principalId: auth.principalId,
+      name: String(body.name ?? ""),
+      ...(body.hostLabel !== undefined ? { hostLabel: body.hostLabel as string | null } : {}),
+      ...(body.allowedServices !== undefined ? { allowedServices: body.allowedServices as string[] } : {}),
+      ...(body.capabilities !== undefined ? { capabilities: body.capabilities as never } : {}),
+    }).catch(privateConnectorError);
+    await audit(deps.db, auth, "private_connector.create", "private_connector", result.connector.id, {
+      name: result.connector.name,
+      capabilities: result.connector.capabilities.map((entry) => entry.capability),
+    });
+    reply.code(201);
+    return result;
+  });
+
+  app.get("/v1/private-connectors/:id", async (request) => {
+    privateConnectorFeature();
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    requireAdmin(auth);
+    requireWorkspaceAdmin(auth, scope.tenantId);
+    const { id } = request.params as { id: string };
+    const connector = await getPrivateConnector(deps.db, privateConnectorScopeOf(scope), id).catch(privateConnectorError);
+    return { connector };
+  });
+
+  app.patch("/v1/private-connectors/:id", async (request) => {
+    privateConnectorFeature();
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireAdmin(auth);
+    requireWorkspaceAdmin(auth, scope.tenantId);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const connector = await updatePrivateConnector(deps.db, {
+      scope: privateConnectorScopeOf(scope),
+      id,
+      principalId: auth.principalId,
+      expectedRevision: Number(body.expectedRevision),
+      ...(body.name !== undefined ? { name: body.name as string } : {}),
+      ...(body.hostLabel !== undefined ? { hostLabel: body.hostLabel as string | null } : {}),
+      ...(body.allowedServices !== undefined ? { allowedServices: body.allowedServices as string[] } : {}),
+      ...(body.capabilities !== undefined ? { capabilities: body.capabilities as never } : {}),
+    }).catch(privateConnectorError);
+    await audit(deps.db, auth, "private_connector.update", "private_connector", connector.id, {
+      revision: connector.revision,
+      capabilities: connector.capabilities.map((entry) => entry.capability),
+    });
+    return { connector };
+  });
+
+  app.post("/v1/private-connectors/:id/rotate-enrollment", async (request) => {
+    privateConnectorFeature();
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireAdmin(auth);
+    requireWorkspaceAdmin(auth, scope.tenantId);
+    const { id } = request.params as { id: string };
+    const result = await rotateConnectorEnrollment(deps.db, {
+      scope: privateConnectorScopeOf(scope),
+      id,
+      principalId: auth.principalId,
+    }).catch(privateConnectorError);
+    await audit(deps.db, auth, "private_connector.rotate_enrollment", "private_connector", id, {
+      revision: result.connector.revision,
+    });
+    return result;
+  });
+
+  for (const action of ["disconnect", "enable", "revoke"] as const) {
+    app.post(`/v1/private-connectors/:id/${action}`, async (request) => {
+      privateConnectorFeature();
+      const auth = request.auth!;
+      const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+      requireAdmin(auth);
+      requireWorkspaceAdmin(auth, scope.tenantId);
+      const { id } = request.params as { id: string };
+      const body = (request.body ?? {}) as Record<string, unknown>;
+      const connector = await setPrivateConnectorStatus(deps.db, {
+        scope: privateConnectorScopeOf(scope),
+        id,
+        principalId: auth.principalId,
+        action,
+        ...(typeof body.reason === "string" ? { reason: body.reason } : {}),
+      }).catch(privateConnectorError);
+      await audit(deps.db, auth, `private_connector.${action}`, "private_connector", id, {
+        status: connector.status,
+        revision: connector.revision,
+      });
+      return { connector };
+    });
+  }
+
+  app.post("/v1/private-connectors/:id/invoke", async (request) => {
+    privateConnectorFeature();
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireAdmin(auth);
+    requireWorkspaceAdmin(auth, scope.tenantId);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const output = await connectorInvoke(deps.db, {
+      scope: privateConnectorScopeOf(scope),
+      connectorId: id,
+      capability: String(body.capability ?? ""),
+      arguments: body.arguments ?? {},
+      ...(typeof body.toolName === "string" ? { toolName: body.toolName } : {}),
+      ...(typeof body.runId === "string" ? { runId: body.runId } : {}),
+      ...(typeof body.sessionId === "string" ? { sessionId: body.sessionId } : {}),
+      ...(typeof body.idempotencyKey === "string" ? { idempotencyKey: body.idempotencyKey } : {}),
+      ...(typeof body.timeoutMs === "number" ? { timeoutMs: body.timeoutMs } : {}),
+      ...(typeof body.pollIntervalMs === "number" ? { pollIntervalMs: body.pollIntervalMs } : {}),
+    }).catch(privateConnectorError);
+    return { output };
+  });
+
+  app.post("/v1/connector/exchange", async (request) => {
+    connectorHostAllowed();
+    const body = connectorHostBody(request);
+    return exchangeConnectorEnrollment(deps.db, {
+      connectorId: String(body.connectorId ?? ""),
+      enrollmentToken: String(body.enrollmentToken ?? ""),
+      ...(typeof body.ttlSeconds === "number" ? { ttlSeconds: body.ttlSeconds } : {}),
+    }).catch(privateConnectorError);
+  });
+
+  app.get("/v1/connector/session", async (request) => {
+    connectorHostAllowed();
+    const token = connectorHostToken(request, connectorHostBody(request));
+    if (!token) {
+      throw new ApiHttpError(401, "CONNECTOR_INVALID_TOKEN", "A connector session token is required", { retryable: false });
+    }
+    return authenticateConnectorSession(deps.db, token).catch(privateConnectorError);
+  });
+
+  app.post("/v1/connector/session/renew", async (request) => {
+    connectorHostAllowed();
+    const body = connectorHostBody(request);
+    return renewConnectorSession(deps.db, {
+      sessionToken: connectorHostToken(request, body),
+      ...(typeof body.ttlSeconds === "number" ? { ttlSeconds: body.ttlSeconds } : {}),
+    }).catch(privateConnectorError);
+  });
+
+  app.post("/v1/connector/heartbeat", async (request) => {
+    connectorHostAllowed();
+    const body = connectorHostBody(request);
+    return heartbeatConnector(deps.db, {
+      sessionToken: connectorHostToken(request, body),
+    }).catch(privateConnectorError);
+  });
+
+  app.post("/v1/connector/invocations/claim", async (request) => {
+    connectorHostAllowed();
+    const body = connectorHostBody(request);
+    const invocations = await claimConnectorInvocations(deps.db, {
+      sessionToken: connectorHostToken(request, body),
+      ...(typeof body.limit === "number" ? { limit: body.limit } : {}),
+      ...(typeof body.leaseSeconds === "number" ? { leaseSeconds: body.leaseSeconds } : {}),
+    }).catch(privateConnectorError);
+    return { invocations };
+  });
+
+  app.post("/v1/connector/invocations/:id/heartbeat", async (request) => {
+    connectorHostAllowed();
+    const body = connectorHostBody(request);
+    const { id } = request.params as { id: string };
+    return heartbeatConnectorInvocation(deps.db, {
+      sessionToken: connectorHostToken(request, body),
+      invocationId: id,
+      ...(typeof body.leaseSeconds === "number" ? { leaseSeconds: body.leaseSeconds } : {}),
+    }).catch(privateConnectorError);
+  });
+
+  app.post("/v1/connector/invocations/:id/complete", async (request) => {
+    connectorHostAllowed();
+    const body = connectorHostBody(request);
+    const { id } = request.params as { id: string };
+    return completeConnectorInvocation(deps.db, {
+      sessionToken: connectorHostToken(request, body),
+      invocationId: id,
+      ...(body.result !== undefined ? { result: body.result } : {}),
+      ...(body.error !== undefined ? { error: body.error } : {}),
+    }).catch(privateConnectorError);
+  });
+
+
+  // ---------------------------------------------------------------------------
+  // Plan 7 (AGT-53): optional enterprise identity and secret resolver adapters
+  // ---------------------------------------------------------------------------
+
+  const enterpriseIdentityFeature = (): void => {
+    if (deps.config.enterprise?.identityEnabled !== true) {
+      throw new ApiHttpError(403, "ENTERPRISE_IDENTITY_DISABLED", "enterprise identity federation is not enabled", {
+        retryable: false,
+      });
+    }
+  };
+  const enterpriseSecretFeature = (): void => {
+    if (deps.config.enterprise?.secretResolversEnabled !== true) {
+      throw new ApiHttpError(403, "ENTERPRISE_SECRET_RESOLVERS_DISABLED", "secret resolver adapter is not enabled", {
+        retryable: false,
+      });
+    }
+  };
+  const enterpriseError = (error: unknown): never => {
+    if (error instanceof EnterpriseError) {
+      throw new ApiHttpError(error.status, error.code, error.message, {
+        retryable: false,
+        ...(error.fieldPath ? { fieldPath: error.fieldPath } : {}),
+        ...(error.details !== undefined ? { details: error.details } : {}),
+      });
+    }
+    if (error instanceof SecretResolverError) {
+      throw new ApiHttpError(error.status ?? 400, error.code, error.message, { retryable: false });
+    }
+    throw error;
+  };
+
+  app.get("/v1/enterprise/identity-providers", async (request) => {
+    enterpriseIdentityFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    return { providers: await listIdentityProviders(deps.db, auth.tenantId).catch(enterpriseError) };
+  });
+
+  app.post("/v1/enterprise/identity-providers", async (request, reply) => {
+    enterpriseIdentityFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const provider = await createIdentityProvider(deps.db, {
+      tenantId: auth.tenantId,
+      principalId: auth.principalId,
+      name: String(body.name ?? ""),
+      ...(body.protocol !== undefined ? { protocol: body.protocol as "oidc" } : {}),
+      ...(body.issuer !== undefined ? { issuer: body.issuer as string | null } : {}),
+      tokenEndpoint: String(body.tokenEndpoint ?? ""),
+      userinfoEndpoint: String(body.userinfoEndpoint ?? ""),
+      ...(body.jwksUri !== undefined ? { jwksUri: body.jwksUri as string | null } : {}),
+      ...(body.authorizationEndpoint !== undefined
+        ? { authorizationEndpoint: body.authorizationEndpoint as string | null }
+        : {}),
+      clientId: String(body.clientId ?? ""),
+      ...(body.clientSecret !== undefined ? { clientSecret: body.clientSecret as string | null } : {}),
+      ...(Array.isArray(body.scopes) ? { scopes: body.scopes as string[] } : {}),
+      ...(typeof body.groupClaim === "string" ? { groupClaim: body.groupClaim } : {}),
+      ...(deps.config.secretsKey ? { secretsKey: deps.config.secretsKey } : {}),
+    }).catch(enterpriseError);
+    await audit(deps.db, auth, "identity_provider.create", "identity_provider", provider.id, {
+      name: provider.name,
+      revision: provider.revision,
+      hasClientSecret: provider.hasClientSecret,
+    });
+    reply.code(201);
+    return { provider };
+  });
+
+  app.get("/v1/enterprise/identity-providers/:id", async (request) => {
+    enterpriseIdentityFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    const provider = await getIdentityProvider(deps.db, auth.tenantId, id).catch(enterpriseError);
+    if (!provider) throw new ApiHttpError(404, "IDENTITY_PROVIDER_NOT_FOUND", "identity provider not found", { retryable: false });
+    return { provider };
+  });
+
+  app.patch("/v1/enterprise/identity-providers/:id", async (request) => {
+    enterpriseIdentityFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const patchSource =
+      body.patch && typeof body.patch === "object" && !Array.isArray(body.patch)
+        ? (body.patch as Record<string, unknown>)
+        : Object.fromEntries(Object.entries(body).filter(([key]) => key !== "expectedRevision"));
+    const allowedPatchKeys = [
+      "name",
+      "protocol",
+      "issuer",
+      "tokenEndpoint",
+      "userinfoEndpoint",
+      "jwksUri",
+      "authorizationEndpoint",
+      "clientId",
+      "clientSecret",
+      "scopes",
+      "groupClaim",
+    ];
+    const patch = Object.fromEntries(
+      Object.entries(patchSource).filter(([key, value]) => allowedPatchKeys.includes(key) && value !== undefined),
+    );
+    const provider = await updateIdentityProvider(deps.db, {
+      tenantId: auth.tenantId,
+      id,
+      expectedRevision: Number(body.expectedRevision),
+      principalId: auth.principalId,
+      ...(deps.config.secretsKey ? { secretsKey: deps.config.secretsKey } : {}),
+      patch,
+    }).catch(enterpriseError);
+    await audit(deps.db, auth, "identity_provider.update", "identity_provider", provider.id, {
+      revision: provider.revision,
+      hasClientSecret: provider.hasClientSecret,
+    });
+    return { provider };
+  });
+
+  app.post("/v1/enterprise/identity-providers/:id/status", async (request) => {
+    enterpriseIdentityFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const provider = await setIdentityProviderStatus(deps.db, {
+      tenantId: auth.tenantId,
+      id,
+      principalId: auth.principalId,
+      status: body.status === "disabled" ? "disabled" : "active",
+    }).catch(enterpriseError);
+    await audit(deps.db, auth, "identity_provider.status", "identity_provider", provider.id, {
+      status: provider.status,
+    });
+    return { provider };
+  });
+
+  app.get("/v1/enterprise/identity-providers/:id/revisions", async (request) => {
+    enterpriseIdentityFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    return {
+      revisions: await listIdentityProviderRevisions(deps.db, auth.tenantId, id).catch(enterpriseError),
+    };
+  });
+
+  app.post("/v1/enterprise/identity-providers/:id/rollback", async (request) => {
+    enterpriseIdentityFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const provider = await rollbackIdentityProvider(deps.db, {
+      tenantId: auth.tenantId,
+      providerId: id,
+      revision: Number(body.revision),
+      principalId: auth.principalId,
+    }).catch(enterpriseError);
+    await audit(deps.db, auth, "identity_provider.rollback", "identity_provider", provider.id, {
+      revision: Number(body.revision),
+      newRevision: provider.revision,
+    });
+    return { provider };
+  });
+
+  app.get("/v1/enterprise/identity-providers/:id/group-mappings", async (request) => {
+    enterpriseIdentityFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    return {
+      mappings: await listIdentityGroupMappings(deps.db, auth.tenantId, { providerId: id }).catch(enterpriseError),
+    };
+  });
+
+  app.post("/v1/enterprise/identity-providers/:id/group-mappings", async (request, reply) => {
+    enterpriseIdentityFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const mapping = await createIdentityGroupMapping(deps.db, {
+      tenantId: auth.tenantId,
+      providerId: id,
+      principalId: auth.principalId,
+      groupValue: String(body.groupValue ?? ""),
+      role: body.role === "admin" ? "admin" : "user",
+      grants: Array.isArray(body.grants) ? (body.grants as string[]) : [],
+      ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+    }).catch(enterpriseError);
+    await audit(deps.db, auth, "identity_group_mapping.create", "identity_group_mapping", mapping.id, {
+      providerId: id,
+      groupValue: mapping.groupValue,
+      role: mapping.role,
+      grants: mapping.grants,
+    });
+    reply.code(201);
+    return { mapping };
+  });
+
+  app.patch("/v1/enterprise/group-mappings/:id", async (request) => {
+    enterpriseIdentityFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const patchSource =
+      body.patch && typeof body.patch === "object" && !Array.isArray(body.patch)
+        ? (body.patch as Record<string, unknown>)
+        : Object.fromEntries(
+            Object.entries(body).filter(([key]) => !["expectedRevision", "expectedUpdatedAt"].includes(key)),
+          );
+    const allowedPatchKeys = ["groupValue", "role", "grants", "enabled"];
+    const patch = Object.fromEntries(
+      Object.entries(patchSource).filter(([key, value]) => allowedPatchKeys.includes(key) && value !== undefined),
+    );
+    const mapping = await updateIdentityGroupMapping(deps.db, {
+      tenantId: auth.tenantId,
+      id,
+      principalId: auth.principalId,
+      ...(body.expectedRevision !== undefined ? { expectedRevision: Number(body.expectedRevision) } : {}),
+      ...(typeof body.expectedUpdatedAt === "string" ? { expectedUpdatedAt: body.expectedUpdatedAt } : {}),
+      patch,
+    }).catch(enterpriseError);
+    await audit(deps.db, auth, "identity_group_mapping.update", "identity_group_mapping", mapping.id, {
+      providerId: mapping.providerId,
+      role: mapping.role,
+      grants: mapping.grants,
+      enabled: mapping.enabled,
+    });
+    return { mapping };
+  });
+
+  app.delete("/v1/enterprise/group-mappings/:id", async (request) => {
+    enterpriseIdentityFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    const result = await deleteIdentityGroupMapping(deps.db, {
+      tenantId: auth.tenantId,
+      id,
+      principalId: auth.principalId,
+    }).catch(enterpriseError);
+    await audit(deps.db, auth, "identity_group_mapping.delete", "identity_group_mapping", id, {
+      providerId: result.providerId,
+    });
+    return result;
+  });
+
+  app.post("/v1/enterprise/identity-providers/:id/exchange", async (request) => {
+    enterpriseIdentityFeature();
+    if (outboundEffectsDisabled(deps.config)) {
+      throw new ApiHttpError(503, "OUTBOUND_EFFECTS_DISABLED", "outbound effects are disabled for restore validation", {
+        retryable: false,
+      });
+    }
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const providerRow = await deps.db.one<{ tenant_id: string }>(
+      `select tenant_id from identity_providers where id = $1`,
+      [id],
+    );
+    if (!providerRow) {
+      throw new ApiHttpError(404, "IDENTITY_PROVIDER_NOT_FOUND", "identity provider not found", { retryable: false });
+    }
+    const result = await exchangeFederatedLogin(deps.db, {
+      tenantId: providerRow.tenant_id,
+      providerId: id,
+      code: String(body.code ?? ""),
+      ...(typeof body.redirectUri === "string" ? { redirectUri: body.redirectUri } : {}),
+      ...(deps.config.secretsKey ? { secretsKey: deps.config.secretsKey } : {}),
+    }).catch(enterpriseError);
+    await audit(
+      deps.db,
+      { tenantId: providerRow.tenant_id, principalId: result.principal.id },
+      "identity_provider.exchange",
+      "identity_provider",
+      id,
+      { role: result.role, grants: result.grants, subject: result.subject },
+    );
+    return result;
+  });
+
+  app.post("/v1/enterprise/identity-providers/:id/reconcile", async (request) => {
+    enterpriseIdentityFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const result = await reconcileFederatedPrincipal(deps.db, {
+      tenantId: auth.tenantId,
+      providerId: id,
+      subject: String(body.subject ?? ""),
+      groups: Array.isArray(body.groups) ? (body.groups as string[]) : [],
+    }).catch(enterpriseError);
+    await audit(deps.db, auth, "identity_provider.reconcile_principal", "identity_provider", id, {
+      subject: result.subject,
+      mapped: result.mapped,
+      role: result.role,
+      grants: result.grants,
+    });
+    return result;
+  });
+
+  app.get("/v1/secret-resolvers", async (request) => {
+    enterpriseSecretFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const projectId =
+      typeof query.projectId === "string" && query.projectId.trim() ? query.projectId.trim() : undefined;
+    const environmentId =
+      typeof query.environmentId === "string" && query.environmentId.trim()
+        ? query.environmentId.trim()
+        : undefined;
+    if (projectId || environmentId) {
+      const scope = await resolveScope(deps.db, auth, "tools:write", requestedScope(request));
+      if (
+        (projectId && projectId !== scope.projectId) ||
+        (environmentId && environmentId !== scope.environmentId)
+      ) {
+        throw new ApiHttpError(400, "INVALID_SECRET_RESOLVER_SCOPE", "resolver query scope must match the requested scope", {
+          retryable: false,
+        });
+      }
+    }
+    const resolvers = await listSecretResolvers(deps.db, auth.tenantId, {
+      ...(projectId !== undefined ? { projectId } : {}),
+      ...(environmentId !== undefined ? { environmentId } : {}),
+      ...(typeof query.status === "string" ? { status: query.status } : {}),
+    }).catch(enterpriseError);
+    return { resolvers };
+  });
+
+  app.post("/v1/secret-resolvers", async (request, reply) => {
+    enterpriseSecretFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const projectId = typeof body.projectId === "string" && body.projectId.trim() ? body.projectId.trim() : null;
+    const environmentId =
+      typeof body.environmentId === "string" && body.environmentId.trim() ? body.environmentId.trim() : null;
+    if (projectId || environmentId) {
+      const scope = await resolveScope(deps.db, auth, "tools:write", requestedScope(request));
+      if (
+        (projectId && projectId !== scope.projectId) ||
+        (environmentId && environmentId !== scope.environmentId)
+      ) {
+        throw new ApiHttpError(400, "INVALID_SECRET_RESOLVER_SCOPE", "resolver scope must match the requested scope", {
+          retryable: false,
+        });
+      }
+    }
+    const resolver = await createSecretResolver(deps.db, {
+      tenantId: auth.tenantId,
+      principalId: auth.principalId,
+      name: String(body.name ?? ""),
+      provider: body.provider === "vault" ? "vault" : "http",
+      baseUrl: String(body.baseUrl ?? ""),
+      ...(body.config !== undefined ? { config: body.config as Record<string, unknown> | null } : {}),
+      ...(body.authSecretRefId !== undefined ? { authSecretRefId: body.authSecretRefId as string | null } : {}),
+      projectId,
+      environmentId,
+    }).catch(enterpriseError);
+    await audit(deps.db, auth, "secret_resolver.create", "secret_resolver", resolver.id, {
+      name: resolver.name,
+      provider: resolver.provider,
+      revision: resolver.revision,
+    });
+    reply.code(201);
+    return { resolver };
+  });
+
+  app.get("/v1/secret-resolvers/:id", async (request) => {
+    enterpriseSecretFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    const resolver = await getSecretResolver(deps.db, auth.tenantId, id).catch(enterpriseError);
+    if (!resolver) throw new ApiHttpError(404, "SECRET_RESOLVER_NOT_FOUND", "secret resolver not found", { retryable: false });
+    return { resolver };
+  });
+
+  app.patch("/v1/secret-resolvers/:id", async (request) => {
+    enterpriseSecretFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const patchSource =
+      body.patch && typeof body.patch === "object" && !Array.isArray(body.patch)
+        ? (body.patch as Record<string, unknown>)
+        : Object.fromEntries(Object.entries(body).filter(([key]) => key !== "expectedRevision"));
+    const allowedPatchKeys = ["name", "provider", "baseUrl", "config", "authSecretRefId"];
+    const patch = Object.fromEntries(
+      Object.entries(patchSource).filter(([key, value]) => allowedPatchKeys.includes(key) && value !== undefined),
+    );
+    const resolver = await updateSecretResolver(deps.db, {
+      tenantId: auth.tenantId,
+      id,
+      expectedRevision: Number(body.expectedRevision),
+      principalId: auth.principalId,
+      patch,
+    }).catch(enterpriseError);
+    await audit(deps.db, auth, "secret_resolver.update", "secret_resolver", resolver.id, {
+      revision: resolver.revision,
+      provider: resolver.provider,
+    });
+    return { resolver };
+  });
+
+  app.post("/v1/secret-resolvers/:id/rotate", async (request) => {
+    enterpriseSecretFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const patchSource =
+      body.patch && typeof body.patch === "object" && !Array.isArray(body.patch)
+        ? (body.patch as Record<string, unknown>)
+        : Object.fromEntries(Object.entries(body).filter(([key]) => key !== "expectedRevision"));
+    const allowedPatchKeys = ["name", "provider", "baseUrl", "config", "authSecretRefId"];
+    const patch = Object.fromEntries(
+      Object.entries(patchSource).filter(([key, value]) => allowedPatchKeys.includes(key) && value !== undefined),
+    );
+    const resolver = await rotateSecretResolver(deps.db, {
+      tenantId: auth.tenantId,
+      id,
+      expectedRevision: Number(body.expectedRevision),
+      principalId: auth.principalId,
+      patch,
+    }).catch(enterpriseError);
+    await audit(deps.db, auth, "secret_resolver.rotate", "secret_resolver", resolver.id, {
+      revision: resolver.revision,
+      provider: resolver.provider,
+    });
+    return { resolver };
+  });
+
+  app.post("/v1/secret-resolvers/:id/test", async (request) => {
+    enterpriseSecretFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const result = await testSecretResolver(deps.db, {
+      tenantId: auth.tenantId,
+      id,
+      principalId: auth.principalId,
+      ...(typeof body.reference === "string" ? { reference: body.reference } : {}),
+    }).catch(enterpriseError);
+    await audit(deps.db, auth, "secret_resolver.test", "secret_resolver", id, {
+      ok: result.ok,
+      status: result.status,
+      latencyMs: result.latencyMs,
+    });
+    return result;
+  });
+
+  app.post("/v1/secret-resolvers/:id/status", async (request) => {
+    enterpriseSecretFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const resolver = await setSecretResolverStatus(deps.db, {
+      tenantId: auth.tenantId,
+      id,
+      status: body.status === "disabled" ? "disabled" : body.status === "revoked" ? "revoked" : "active",
+      principalId: auth.principalId,
+    }).catch(enterpriseError);
+    await audit(deps.db, auth, "secret_resolver.status", "secret_resolver", resolver.id, {
+      status: resolver.status,
+    });
+    return { resolver };
+  });
+
+  app.get("/v1/secret-resolvers/:id/revisions", async (request) => {
+    enterpriseSecretFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    return {
+      revisions: await listSecretResolverRevisions(deps.db, auth.tenantId, id).catch(enterpriseError),
+    };
+  });
+
+  app.post("/v1/secret-resolvers/:id/rollback", async (request) => {
+    enterpriseSecretFeature();
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const resolver = await rollbackSecretResolver(deps.db, {
+      tenantId: auth.tenantId,
+      resolverId: id,
+      revision: Number(body.revision),
+      principalId: auth.principalId,
+      ...(body.expectedRevision !== undefined ? { expectedRevision: Number(body.expectedRevision) } : {}),
+    }).catch(enterpriseError);
+    await audit(deps.db, auth, "secret_resolver.rollback", "secret_resolver", resolver.id, {
+      revision: Number(body.revision),
+      newRevision: resolver.revision,
+    });
+    return { resolver };
+  });
+
+
+  // ---------------------------------------------------------------------------
+  // Plan 7 (AGT-50): scoped operations health, incidents and Prometheus metrics
+  // ---------------------------------------------------------------------------
+
+  app.get("/v1/operations/health", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "projects:read", requestedScope(request));
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const windowSeconds =
+      typeof query.windowSeconds === "string" && Number.isFinite(Number(query.windowSeconds))
+        ? Number(query.windowSeconds)
+        : undefined;
+    return {
+      health: await getOperationsHealth(deps.db, operationsScopeOf(scope), {
+        ...(windowSeconds !== undefined ? { windowSeconds } : {}),
+        config: deps.config,
+      }),
+    };
+  });
+
+  app.get("/v1/operations/metrics", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "projects:read", requestedScope(request));
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const windowSeconds =
+      typeof query.windowSeconds === "string" && Number.isFinite(Number(query.windowSeconds))
+        ? Number(query.windowSeconds)
+        : undefined;
+    const metricsSnapshot = await getOperationsHealth(deps.db, operationsScopeOf(scope), {
+      ...(windowSeconds !== undefined ? { windowSeconds } : {}),
+      config: deps.config,
+    });
+    return { metrics: metricsSnapshot };
+  });
+
+  app.get("/v1/operations/incidents", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "projects:read", requestedScope(request));
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const operation = typeof query.operation === "string" && query.operation.trim() ? query.operation.trim() : undefined;
+    const incidentType =
+      typeof query.incidentType === "string" && query.incidentType.trim()
+        ? query.incidentType.trim()
+        : typeof query.type === "string" && query.type.trim()
+          ? query.type.trim()
+          : undefined;
+    const minAgeSeconds =
+      typeof query.minAgeSeconds === "string" && Number.isFinite(Number(query.minAgeSeconds))
+        ? Number(query.minAgeSeconds)
+        : undefined;
+    const limit =
+      typeof query.limit === "string" && Number.isFinite(Number(query.limit))
+        ? Number(query.limit)
+        : undefined;
+    return {
+      incidents: await listOperationalIncidents(
+        deps.db,
+        operationsScopeOf(scope),
+        {
+          ...(operation ? { operation } : {}),
+          ...(incidentType ? { incidentType } : {}),
+          ...(minAgeSeconds !== undefined ? { minAgeSeconds } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        },
+        { config: deps.config },
+      ),
+    };
+  });
+
+  app.get("/v1/operations/incidents/lookup", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "projects:read", requestedScope(request));
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const term =
+      typeof query.q === "string"
+        ? query.q
+        : typeof query.query === "string"
+          ? query.query
+          : "";
+    return lookupOperationalIncident(deps.db, operationsScopeOf(scope), term);
+  });
+
   app.get("/v1/system", async (request, reply) => {
     const auth = request.auth!;
     if (auth.role !== "admin") {
@@ -12204,6 +13216,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         ? { configured: true, tenantId: deps.config.engine.tenantId ?? null }
         : { configured: false },
       executionMode: deps.config.executionMode,
+      quarantine: {
+        outboundEffectsDisabled: outboundEffectsDisabled(deps.config),
+      },
     };
   });
 
@@ -12277,7 +13292,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       quota: await deps.db.one(
         `select max_agents, max_conversations, max_runs, max_sessions, max_tool_calls,
            max_knowledge_bases, max_knowledge_documents, max_knowledge_storage_bytes,
-           max_knowledge_queries_per_day, max_knowledge_embedding_cost_usd, updated_at
+           max_knowledge_queries_per_day, max_knowledge_embedding_cost_usd,
+           max_spend_usd, spend_window_days, updated_at
          from tenant_quotas where tenant_id = $1`,
         [auth.tenantId],
       ) ?? null,
@@ -12320,6 +13336,17 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         max_knowledge_storage_bytes: value("maxKnowledgeStorageBytes"),
         max_knowledge_queries_per_day: value("maxKnowledgeQueriesPerDay"),
         max_knowledge_embedding_cost_usd: cost("maxKnowledgeEmbeddingCostUsd"),
+        max_spend_usd: cost("maxSpendUsd"),
+        spend_window_days:
+          body.spendWindowDays === undefined || body.spendWindowDays === null
+            ? 30
+            : Number.isInteger(Number(body.spendWindowDays)) &&
+                Number(body.spendWindowDays) >= 1 &&
+                Number(body.spendWindowDays) <= 365
+              ? Number(body.spendWindowDays)
+              : (() => {
+                  throw new Error("spendWindowDays must be an integer between 1 and 365");
+                })(),
       };
     } catch (error) {
       reply.code(400);
@@ -12329,8 +13356,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       `insert into tenant_quotas(
          tenant_id, max_agents, max_conversations, max_runs, max_sessions, max_tool_calls,
          max_knowledge_bases, max_knowledge_documents, max_knowledge_storage_bytes,
-         max_knowledge_queries_per_day, max_knowledge_embedding_cost_usd
-       ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         max_knowledge_queries_per_day, max_knowledge_embedding_cost_usd,
+         max_spend_usd, spend_window_days
+       ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
        on conflict (tenant_id) do update
          set max_agents = excluded.max_agents,
              max_conversations = excluded.max_conversations,
@@ -12342,10 +13370,13 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
              max_knowledge_storage_bytes = excluded.max_knowledge_storage_bytes,
              max_knowledge_queries_per_day = excluded.max_knowledge_queries_per_day,
              max_knowledge_embedding_cost_usd = excluded.max_knowledge_embedding_cost_usd,
+             max_spend_usd = excluded.max_spend_usd,
+             spend_window_days = excluded.spend_window_days,
              updated_at = now()
        returning max_agents, max_conversations, max_runs, max_sessions, max_tool_calls,
          max_knowledge_bases, max_knowledge_documents, max_knowledge_storage_bytes,
-         max_knowledge_queries_per_day, max_knowledge_embedding_cost_usd, updated_at`,
+         max_knowledge_queries_per_day, max_knowledge_embedding_cost_usd,
+         max_spend_usd, spend_window_days, updated_at`,
       [
         auth.tenantId,
         limits.max_agents,
@@ -12358,6 +13389,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         limits.max_knowledge_storage_bytes,
         limits.max_knowledge_queries_per_day,
         limits.max_knowledge_embedding_cost_usd,
+        limits.max_spend_usd,
+        limits.spend_window_days,
       ],
     );
     await audit(deps.db, auth, "quota.update", "tenant_quota", auth.tenantId, limits);

@@ -1,0 +1,119 @@
+{
+  "schemaVersion": "1.0",
+  "generatedAt": "2026-12-16T20:15:00.000Z",
+  "catalogVersion": "2026-12-16.1",
+  "targets": {
+    "community-self-hosted": {
+      "hostingKind": "community-self-hosted",
+      "targetId": "community-local",
+      "deploymentKind": "community-self-hosted",
+      "status": "passed",
+      "reasonCode": "QUALIFIED",
+      "checks": [
+        {
+          "id": "console-mirror",
+          "status": "passed",
+          "detail": "console session adapter mirrors the created agent and operations health"
+        },
+        {
+          "id": "crash-fixture",
+          "status": "passed",
+          "detail": "idempotent retry returned the existing run with no duplicate provider write"
+        },
+        {
+          "id": "denial",
+          "status": "passed",
+          "detail": "supportWriteDenied=true builderWriteDenied=true crossTenantDenied=true"
+        },
+        {
+          "id": "first-run-time",
+          "status": "passed",
+          "detail": "first run completed with one verified job in 139ms"
+        },
+        {
+          "id": "grant-isolation",
+          "status": "passed",
+          "detail": "support and cross-tenant writes/reads/session isolation verified"
+        },
+        {
+          "id": "rollback-guard",
+          "status": "passed",
+          "detail": "rollback restored the initial deployment pointer after v2 activation"
+        },
+        {
+          "id": "second-agent-creation",
+          "status": "passed",
+          "detail": "second agent created and deployed in 9ms"
+        },
+        {
+          "id": "verified-domain-write",
+          "status": "passed",
+          "detail": "committedJobs=1 idempotencyKeys=1 providerReceipts=1"
+        }
+      ],
+      "metrics": {
+        "timeToFirstRunMs": 139,
+        "secondAgentCreationMs": 9,
+        "latency": {
+          "p50Ms": 5,
+          "p95Ms": 6,
+          "samples": 2
+        },
+        "cost": {
+          "runCostUsd": 0,
+          "usageCostUsd": 0,
+          "reservationSettledUsd": 0
+        },
+        "grantIsolation": {
+          "supportWriteDenied": true,
+          "supportProviderWrites": 0,
+          "crossTenantDenied": true,
+          "builderWriteDenied": true
+        },
+        "verifiedDomainWrites": {
+          "committedJobs": 1,
+          "idempotencyKeys": 1,
+          "providerReceipts": 1
+        }
+      },
+      "revisions": {
+        "agents": "0.1.0+plan7-qualify-pilot",
+        "console": "0.1.0+plan7-qualify-pilot",
+        "evals": "0.2.0+plan7-qualify-pilot"
+      },
+      "modeMatrix": {
+        "hostingKind": "community-self-hosted",
+        "executionModes": {
+          "inline": "tested"
+        },
+        "evaluationModes": {
+          "mock": "tested"
+        },
+        "uiEnabled": true,
+        "workerMode": "inline"
+      },
+      "blockers": []
+    },
+    "hosted": {
+      "hostingKind": "hosted",
+      "targetId": "hosted",
+      "deploymentKind": "hosted",
+      "status": "untested",
+      "reasonCode": "HOSTED_ACCESS_UNAVAILABLE",
+      "checks": [],
+      "blockers": [
+        "[hosted] HOSTED_ACCESS_UNAVAILABLE: no observation was supplied for required target \"hosted\""
+      ]
+    }
+  },
+  "rolloutGate": {
+    "allowed": false,
+    "parityClaim": "blocked",
+    "failingDeployments": [
+      "hosted"
+    ],
+    "blockers": [
+      "[hosted] HOSTED_ACCESS_UNAVAILABLE: no observation was supplied for required target \"hosted\""
+    ]
+  }
+}

@@ -124,6 +124,14 @@ export interface ServerConfig {
   approvalDecisionsPerMinute?: number;
   /** Optional deterministic source for run/message IDs and timestamps. */
   runSource?: RunSource;
+  /** Plan 7: restore/rehearsal quarantine flag (fail closed outbound effects). */
+  outboundEffectsDisabled?: boolean;
+  /** Plan 7: optional private connectivity connector pilot. */
+  privateConnectivity?: { enabled: boolean };
+  /** Plan 7: optional enterprise identity/secret-resolver adapters. */
+  enterprise?: { identityEnabled?: boolean; secretResolversEnabled?: boolean };
+  /** Plan 7: whether the API runs evaluation work inline (default true). */
+  evaluationWorkerInline?: boolean;
 }
 
 const envSchema = z.object({
@@ -149,6 +157,11 @@ const envSchema = z.object({
   MODEL_FALLBACK: z.string().min(1).optional(),
   ALLOWED_DATA_LOCATIONS: z.string().optional(),
   WORKSPACE_BUDGET_USD: z.coerce.number().positive().optional(),
+  OUTBOUND_EFFECTS_DISABLED: z.enum(["true", "false"]).optional(),
+  PRIVATE_CONNECTIVITY_ENABLED: z.enum(["true", "false"]).optional(),
+  ENTERPRISE_IDENTITY_ENABLED: z.enum(["true", "false"]).optional(),
+  ENTERPRISE_SECRET_RESOLVERS_ENABLED: z.enum(["true", "false"]).optional(),
+  EVALUATION_WORKER_INLINE: z.enum(["true", "false"]).optional(),
   MODEL_CIRCUIT_FAILURES: z.coerce.number().int().positive().default(5),
   MODEL_CIRCUIT_COOLDOWN_MS: z.coerce.number().int().positive().default(30_000),
   KASIAI_MODEL: z.string().min(1).optional(),
@@ -375,6 +388,15 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
     },
     registrationMode: parsed.REGISTRATION_MODE,
     ...(parsed.SECRETS_KEY ? { secretsKey: parsed.SECRETS_KEY } : {}),
+    outboundEffectsDisabled: parsed.OUTBOUND_EFFECTS_DISABLED === "true",
+    privateConnectivity: { enabled: parsed.PRIVATE_CONNECTIVITY_ENABLED === "true" },
+    enterprise: {
+      identityEnabled: parsed.ENTERPRISE_IDENTITY_ENABLED === "true",
+      secretResolversEnabled: parsed.ENTERPRISE_SECRET_RESOLVERS_ENABLED === "true",
+    },
+    ...(parsed.EVALUATION_WORKER_INLINE !== undefined
+      ? { evaluationWorkerInline: parsed.EVALUATION_WORKER_INLINE === "true" }
+      : {}),
     knowledge: {
       storage: {
         backend: parsed.KNOWLEDGE_STORAGE_BACKEND,

@@ -24,6 +24,11 @@ services:
       UI_SESSION_SECRET: dev-ui-session-secret-change-me-32chars
       SECRETS_KEY: ${SECRETS_KEY:-dev-secrets-key-change-me-32chars}
       UI_SECURE_COOKIES: "false"
+      UI_ENABLED: ${UI_ENABLED:-true}
+      OUTBOUND_EFFECTS_DISABLED: ${OUTBOUND_EFFECTS_DISABLED:-false}
+      PRIVATE_CONNECTIVITY_ENABLED: ${PRIVATE_CONNECTIVITY_ENABLED:-false}
+      ENTERPRISE_IDENTITY_ENABLED: ${ENTERPRISE_IDENTITY_ENABLED:-false}
+      ENTERPRISE_SECRET_RESOLVERS_ENABLED: ${ENTERPRISE_SECRET_RESOLVERS_ENABLED:-false}
       EXECUTION_MODE: ${EXECUTION_MODE:-queue}
       REGISTRATION_MODE: ${REGISTRATION_MODE:-setup}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:3100}
@@ -91,6 +96,7 @@ services:
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-openrouter/free}
       WORKER_ID: worker-1
+      OUTBOUND_EFFECTS_DISABLED: ${OUTBOUND_EFFECTS_DISABLED:-false}
       UI_SESSION_SECRET: dev-ui-session-secret-change-me-32chars
       UI_SECURE_COOKIES: "false"
       MIGRATE_ON_START: "false"
@@ -124,6 +130,7 @@ services:
       KNOWLEDGE_CITATION_MODE: ${KNOWLEDGE_CITATION_MODE:-document}
       WORKER_ID: knowledge-worker-1
       MIGRATE_ON_START: "false"
+      OUTBOUND_EFFECTS_DISABLED: ${OUTBOUND_EFFECTS_DISABLED:-false}
     volumes:
       - knowledgedata:/data/knowledge
     depends_on:

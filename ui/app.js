@@ -25,6 +25,13 @@ const state = {
   dialogConfig: {},
   saving: false,
   toastTimer: null,
+  operations: {
+    health: null,
+    incidents: [],
+    lookup: null,
+    lookupQuery: "",
+    error: null,
+  },
   authConfig: null,
   inviteToken: null,
   provider: null,
@@ -470,6 +477,15 @@ async function bootWorkspace() {
     });
     return;
   }
+  if (view === "operations") {
+    await showOperationsView({
+      updateLocation: false,
+      operation: params.get("opsOperation") || "",
+      incidentType: params.get("opsType") || "",
+      query: params.get("opsQ") || "",
+    });
+    return;
+  }
   if (view === "developers") {
     await showDevelopersView({ updateLocation: false });
     return;
@@ -872,11 +888,13 @@ function showHomeView({ updateLocation = true } = {}) {
   $("evaluationsView").hidden = true;
   $("workflowsView").hidden = true;
   $("inboxesView").hidden = true;
+  $("operationsView").hidden = true;
   $("developerView").hidden = true;
   $("openApplications")?.removeAttribute("aria-current");
   $("openEvaluations")?.removeAttribute("aria-current");
   $("openWorkflows")?.removeAttribute("aria-current");
   $("openInboxes")?.removeAttribute("aria-current");
+  $("openOperations")?.removeAttribute("aria-current");
   $("openDevelopers")?.removeAttribute("aria-current");
   $("openHome")?.setAttribute("aria-current", "page");
   $("homeView").hidden = false;
@@ -901,6 +919,7 @@ async function showApplicationsView({ updateLocation = true, applicationId = nul
   $("evaluationsView").hidden = true;
   $("workflowsView").hidden = true;
   $("inboxesView").hidden = true;
+  $("operationsView").hidden = true;
   $("developerView").hidden = true;
   $("agentHome").hidden = true;
   $("chatScroll").hidden = true;
@@ -911,6 +930,7 @@ async function showApplicationsView({ updateLocation = true, applicationId = nul
   $("openEvaluations")?.removeAttribute("aria-current");
   $("openWorkflows")?.removeAttribute("aria-current");
   $("openInboxes")?.removeAttribute("aria-current");
+  $("openOperations")?.removeAttribute("aria-current");
   $("openDevelopers")?.removeAttribute("aria-current");
   $("openApplications").setAttribute("aria-current", "page");
   const project = state.scope?.project;
@@ -1781,10 +1801,12 @@ function showAgentHome({ updateLocation = true } = {}) {
   $("evaluationsView").hidden = true;
   $("workflowsView").hidden = true;
   $("inboxesView").hidden = true;
+  $("operationsView").hidden = true;
   $("developerView").hidden = true;
   $("openEvaluations")?.removeAttribute("aria-current");
   $("openWorkflows")?.removeAttribute("aria-current");
   $("openInboxes")?.removeAttribute("aria-current");
+  $("openOperations")?.removeAttribute("aria-current");
   $("openDevelopers")?.removeAttribute("aria-current");
   $("agentHome").hidden = false;
   $("chatScroll").hidden = true;
@@ -1843,10 +1865,12 @@ async function selectConversation(conversationId, { updateLocation = true } = {}
   $("evaluationsView").hidden = true;
   $("workflowsView").hidden = true;
   $("inboxesView").hidden = true;
+  $("operationsView").hidden = true;
   $("developerView").hidden = true;
   $("openEvaluations")?.removeAttribute("aria-current");
   $("openWorkflows")?.removeAttribute("aria-current");
   $("openInboxes")?.removeAttribute("aria-current");
+  $("openOperations")?.removeAttribute("aria-current");
   $("openDevelopers")?.removeAttribute("aria-current");
   $("agentHome").hidden = true;
   $("chatScroll").hidden = false;
@@ -3113,12 +3137,26 @@ function updateUrl(conversationId, options = {}) {
     url.searchParams.delete("interaction");
     url.searchParams.delete("approval");
   }
+  if (view === "operations") {
+    url.searchParams.set("view", "operations");
+    if (options.operation) url.searchParams.set("opsOperation", options.operation);
+    else url.searchParams.delete("opsOperation");
+    if (options.incidentType) url.searchParams.set("opsType", options.incidentType);
+    else url.searchParams.delete("opsType");
+    if (options.query) url.searchParams.set("opsQ", options.query);
+    else url.searchParams.delete("opsQ");
+  } else {
+    url.searchParams.delete("opsOperation");
+    url.searchParams.delete("opsType");
+    url.searchParams.delete("opsQ");
+  }
   if (
     view === "home" ||
     view === "applications" ||
     view === "evaluations" ||
     view === "workflows" ||
     view === "inboxes" ||
+    view === "operations" ||
     view === "developers"
   ) {
     url.searchParams.set("view", view);
@@ -8449,12 +8487,12 @@ async function showEvaluationsView({
   const ev = evalState();
   state.view = "evaluations";
   stopWorkflowInspectorStream();
-  for (const id of ["homeView", "applicationsView", "workflowsView", "inboxesView", "developerView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
+  for (const id of ["homeView", "applicationsView", "workflowsView", "inboxesView", "operationsView", "developerView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
     const node = $(id);
     if (node) node.hidden = true;
   }
   $("evaluationsView").hidden = false;
-  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes", "openDevelopers"]) $(id)?.removeAttribute("aria-current");
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes", "openOperations", "openDevelopers"]) $(id)?.removeAttribute("aria-current");
   $("openEvaluations")?.setAttribute("aria-current", "page");
   const project = state.scope?.project;
   const environment = state.scope?.environment;
@@ -13251,12 +13289,12 @@ function showWorkflowsView({ updateLocation = true, workflowId = null, tab = nul
   state.view = "workflows";
   stopEvaluationStream();
   stopWorkflowInspectorStream();
-  for (const id of ["homeView", "applicationsView", "evaluationsView", "inboxesView", "developerView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
+  for (const id of ["homeView", "applicationsView", "evaluationsView", "inboxesView", "operationsView", "developerView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
     const node = $(id);
     if (node) node.hidden = true;
   }
   $("workflowsView").hidden = false;
-  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes", "openDevelopers"]) {
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes", "openOperations", "openDevelopers"]) {
     $(id)?.removeAttribute("aria-current");
   }
   $("openWorkflows")?.setAttribute("aria-current", "page");
@@ -14091,6 +14129,7 @@ function showInboxesView({
     "applicationsView",
     "evaluationsView",
     "workflowsView",
+    "operationsView",
     "developerView",
     "agentHome",
     "chatScroll",
@@ -14101,7 +14140,7 @@ function showInboxesView({
     if (node) node.hidden = true;
   }
   $("inboxesView").hidden = false;
-  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes", "openDevelopers"]) {
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes", "openOperations", "openDevelopers"]) {
     $(id)?.removeAttribute("aria-current");
   }
   $("openInboxes")?.setAttribute("aria-current", "page");
@@ -15346,6 +15385,231 @@ function developerErrorText(error) {
   }`;
 }
 
+function operationsMetricCard(label, value) {
+  const card = document.createElement("div");
+  card.className = "metric";
+  const valueNode = document.createElement("span");
+  valueNode.className = "metric-value";
+  valueNode.textContent = value === null || value === undefined ? "n/a" : String(value);
+  const labelNode = document.createElement("span");
+  labelNode.className = "metric-label";
+  labelNode.textContent = label;
+  card.append(valueNode, labelNode);
+  return card;
+}
+
+function operationsListRow(text) {
+  const row = document.createElement("div");
+  row.className = "eval-revision-item";
+  const span = document.createElement("span");
+  span.className = "meta";
+  span.textContent = text;
+  row.appendChild(span);
+  return row;
+}
+
+function operationsFilteredHref(operation, incidentType, timelineId = null) {
+  const url = new URL(location.href);
+  url.searchParams.delete("session");
+  url.searchParams.delete("agent");
+  if (timelineId) {
+    url.searchParams.set("view", "workflows");
+    url.searchParams.set("workflowTab", "inspector");
+    url.searchParams.set("runId", timelineId);
+    return url.pathname + url.search;
+  }
+  url.searchParams.set("view", "operations");
+  if (operation) url.searchParams.set("opsOperation", operation);
+  else url.searchParams.delete("opsOperation");
+  if (incidentType) url.searchParams.set("opsType", incidentType);
+  else url.searchParams.delete("opsType");
+  url.searchParams.delete("opsQ");
+  return url.pathname + url.search;
+}
+
+function renderOperations() {
+  const ops = state.operations;
+  const health = ops.health;
+  const scope = state.scope;
+  $("operationsScopeSummary").textContent =
+    scope.project && scope.environment
+      ? `${scope.project.name} / ${scope.environment.name}${scope.environment.isProduction ? " · Production" : ""}`
+      : "No environment selected";
+  const errorBox = $("operationsError");
+  if (ops.error) {
+    errorBox.hidden = false;
+    errorBox.textContent = `${ops.error.message || "Operations unavailable."}${ops.error.requestId ? ` Request ID: ${ops.error.requestId}` : ""}`;
+  } else {
+    errorBox.hidden = true;
+    errorBox.textContent = "";
+  }
+  const metrics = $("operationsMetrics");
+  metrics.replaceChildren();
+  if (health) {
+    $("operationsSummary").textContent = `Scoped to ${health.scope?.projectId ?? "default"} / ${health.scope?.environmentId ?? "default"} · window ${health.windowSeconds}s · generated ${health.generatedAt}`;
+    const budget = health.budget || {};
+    const budgetLabel = budget.limitUsd === null || budget.limitUsd === undefined
+      ? `$${Number(budget.spendUsd || 0).toFixed(2)} (no limit)`
+      : `$${Number(budget.spendUsd || 0).toFixed(2)} / $${Number(budget.limitUsd).toFixed(2)}${budget.exhausted ? " (exhausted)" : ""}`;
+    const cards = [
+      ["Queue pending", health.queues?.outbox?.pending ?? 0],
+      ["Oldest queued (s)", health.queues?.outbox?.oldestPendingSeconds ?? 0],
+      ["Dead jobs", health.queues?.outbox?.dead ?? 0],
+      ["Expired leases", health.leases?.expired ?? 0],
+      ["Pending approvals", health.approvals?.pending ?? 0],
+      ["Human wait pending", health.humanWait?.pending ?? 0],
+      ["Human wait oldest (s)", health.humanWait?.oldestSeconds ?? 0],
+      ["Unresolved effects", health.toolEffects?.unresolved ?? 0],
+      ["Provider p95 (ms)", health.providerLatency?.p95Ms ?? 0],
+      ["Live workers", health.workers?.liveWorkers ?? 0],
+      ["Stale workers", health.workers?.staleWorkers ?? 0],
+      ["Worker saturation", Number(health.workers?.saturation ?? 0).toFixed(2)],
+      ["Budget", budgetLabel],
+      ["Cancellations 24h", `${health.cancellations?.count24h ?? 0} (${Number(health.cancellations?.rate24h ?? 0).toFixed(2)})`],
+      ["Evaluation queued", health.evaluations?.queuedRuns ?? 0],
+      ["Workflow waiting", health.queues?.workflowRuns?.waiting ?? 0],
+    ];
+    for (const [label, value] of cards) metrics.appendChild(operationsMetricCard(label, value));
+  }
+  const waitBox = $("operationsHumanWait");
+  waitBox.textContent = health
+    ? `Pending ${health.humanWait?.pending ?? 0} · oldest ${health.humanWait?.oldestSeconds ?? 0}s · by kind ${JSON.stringify(health.humanWait?.byKind ?? {})}`
+    : "No health data.";
+  const workers = $("operationsWorkers");
+  workers.replaceChildren();
+  for (const group of health?.workers?.groups || []) {
+    workers.appendChild(operationsListRow(
+      `${group.kind} · ${group.mode} · live ${group.liveWorkers}/${group.workers} · active ${group.active}/${group.capacity} · stale ${group.staleWorkers} · saturation ${Number(group.saturation ?? 0).toFixed(2)}`,
+    ));
+  }
+  if (workers.childElementCount === 0) workers.appendChild(operationsListRow("No worker heartbeats received yet."));
+  const latency = $("operationsLatency");
+  latency.replaceChildren();
+  for (const [resultClass, entry] of Object.entries(health?.providerLatency?.byResultClass || {})) {
+    latency.appendChild(operationsListRow(
+      `${resultClass} · samples ${entry.samples} · avg ${Number(entry.avgMs ?? 0).toFixed(1)}ms · p95 ${Number(entry.p95Ms ?? 0).toFixed(1)}ms`,
+    ));
+  }
+  if (latency.childElementCount === 0) latency.appendChild(operationsListRow("No provider latency samples in this window."));
+  const incidentList = $("operationsIncidents");
+  incidentList.replaceChildren();
+  for (const incident of ops.incidents || []) {
+    const row = document.createElement("div");
+    row.className = "eval-revision-item";
+    row.dataset.incidentType = incident.type;
+    const text = document.createElement("span");
+    text.className = "meta";
+    const correlation = incident.correlation || {};
+    const correlationText = Object.entries(correlation)
+      .filter(([, value]) => value)
+      .map(([key, value]) => `${key}=${value}`)
+      .join(" · ");
+    text.textContent = `${incident.type} · ${incident.operation}/${incident.mode} · ${incident.status} · ${Number(incident.ageSeconds ?? 0).toFixed(1)}s · ${incident.resource?.kind}:${incident.resource?.id}${correlationText ? ` · ${correlationText}` : ""}`;
+    const links = document.createElement("span");
+    const filtered = document.createElement("a");
+    filtered.href = operationsFilteredHref(incident.operation, incident.type);
+    filtered.textContent = "Filtered operations view";
+    filtered.dataset.operationFilter = incident.operation;
+    filtered.dataset.typeFilter = incident.type;
+    links.appendChild(filtered);
+    if (incident.links?.timelineId) {
+      links.append(" · ");
+      const timeline = document.createElement("a");
+      timeline.href = operationsFilteredHref(null, null, incident.links.timelineId);
+      timeline.textContent = "Timeline";
+      links.appendChild(timeline);
+    }
+    row.append(text, links);
+    incidentList.appendChild(row);
+  }
+  if (incidentList.childElementCount === 0) incidentList.appendChild(operationsListRow("No active incidents in this scope."));
+  const lookupBox = $("operationsLookupResults");
+  lookupBox.replaceChildren();
+  if (ops.lookup) {
+    if (!ops.lookup.matches?.length) {
+      lookupBox.appendChild(operationsListRow(`No correlation matches for ${ops.lookup.query || "(empty query)"}.`));
+    }
+    for (const match of ops.lookup.matches || []) {
+      const row = document.createElement("div");
+      row.className = "eval-revision-item";
+      const text = document.createElement("span");
+      text.className = "meta";
+      const correlation = match.correlation || {};
+      text.textContent = `${match.type} · ${match.resource?.kind}:${match.id} · ${match.operation}/${match.mode}${match.status ? ` · ${match.status}` : ""} · ${Object.entries(correlation).filter(([, value]) => value).map(([key, value]) => `${key}=${value}`).join(" · ")}`;
+      const link = document.createElement("a");
+      link.href = operationsFilteredHref(match.operation, null, match.timelineId);
+      link.textContent = match.timelineId ? "Open timeline" : "Open operations filter";
+      row.append(text, link);
+      lookupBox.appendChild(row);
+    }
+  }
+}
+
+async function loadOperationsLookup(query) {
+  if (!query?.trim()) {
+    state.operations.lookup = null;
+    renderOperations();
+    return;
+  }
+  state.operations.lookup = await api("GET", `/v1/operations/incidents/lookup?q=${encodeURIComponent(query.trim())}`);
+  renderOperations();
+}
+
+async function showOperationsView({ updateLocation = true, operation = null, incidentType = null, query = null } = {}) {
+  state.view = "operations";
+  stopEvaluationStream();
+  stopWorkflowInspectorStream();
+  for (const id of ["homeView", "applicationsView", "evaluationsView", "workflowsView", "inboxesView", "developerView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
+    const node = $(id);
+    if (node) node.hidden = true;
+  }
+  $("operationsView").hidden = false;
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes", "openOperations", "openDevelopers"]) {
+    $(id)?.removeAttribute("aria-current");
+  }
+  $("openOperations")?.setAttribute("aria-current", "page");
+  if (operation !== null) $("operationsOperationFilter").value = operation;
+  if (incidentType !== null) $("operationsTypeFilter").value = incidentType;
+  if (query !== null) {
+    $("operationsLookupQuery").value = query;
+    state.operations.lookupQuery = query;
+  }
+  if (updateLocation) {
+    updateUrl(null, {
+      view: "operations",
+      operation: $("operationsOperationFilter").value.trim(),
+      incidentType: $("operationsTypeFilter").value.trim(),
+      query: state.operations.lookupQuery,
+    });
+  }
+  renderHeaderTitle();
+  const filters = new URLSearchParams();
+  const op = $("operationsOperationFilter").value.trim();
+  const type = $("operationsTypeFilter").value.trim();
+  if (op) filters.set("operation", op);
+  if (type) filters.set("incidentType", type);
+  const epoch = state.scopeEpoch;
+  try {
+    const incidentPath = filters.toString()
+      ? "/v1/operations/incidents?" + filters.toString()
+      : "/v1/operations/incidents";
+    const [healthPayload, incidentsPayload] = await Promise.all([
+      api("GET", "/v1/operations/health"),
+      api("GET", incidentPath),
+    ]);
+    if (epoch !== state.scopeEpoch) return;
+    state.operations.health = healthPayload.health;
+    state.operations.incidents = incidentsPayload.incidents || [];
+    state.operations.error = null;
+    if (state.operations.lookupQuery) await loadOperationsLookup(state.operations.lookupQuery);
+    renderOperations();
+  } catch (error) {
+    if (epoch !== state.scopeEpoch) return;
+    state.operations.error = { message: error.message, requestId: error.requestId };
+    renderOperations();
+  }
+}
+
 function showDevelopersView({ updateLocation = true } = {}) {
   state.view = "developers";
   stopEvaluationStream();
@@ -15356,6 +15620,7 @@ function showDevelopersView({ updateLocation = true } = {}) {
     "evaluationsView",
     "workflowsView",
     "inboxesView",
+    "operationsView",
     "agentHome",
     "chatScroll",
     "composerWrap",
@@ -15365,7 +15630,7 @@ function showDevelopersView({ updateLocation = true } = {}) {
     if (node) node.hidden = true;
   }
   $("developerView").hidden = false;
-  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes", "openDevelopers"]) {
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes", "openOperations", "openDevelopers"]) {
     $(id)?.removeAttribute("aria-current");
   }
   $("openDevelopers")?.setAttribute("aria-current", "page");
@@ -15992,6 +16257,22 @@ function bindEvents() {
   $("systemClose").addEventListener("click", closeSystem);
   $("openHome").addEventListener("click", () => showHomeView());
   $("openApplications").addEventListener("click", () => void showApplicationsView());
+  $("openOperations")?.addEventListener("click", () => void showOperationsView());
+  $("operationsRefresh")?.addEventListener("click", () => void showOperationsView({ updateLocation: false }));
+  $("operationsApplyFilter")?.addEventListener("click", () => {
+    void showOperationsView({
+      operation: $("operationsOperationFilter").value.trim(),
+      incidentType: $("operationsTypeFilter").value.trim(),
+      query: state.operations.lookupQuery,
+    });
+  });
+  $("operationsLookup")?.addEventListener("click", () => {
+    state.operations.lookupQuery = $("operationsLookupQuery").value.trim();
+    void loadOperationsLookup(state.operations.lookupQuery).catch((error) => {
+      state.operations.error = { message: error.message, requestId: error.requestId };
+      renderOperations();
+    });
+  });
   $("applicationsRefresh").addEventListener("click", () => void showApplicationsView());
   $("applicationValidate").addEventListener("click", () => void validateApplicationFromUI());
   $("applicationRegister").addEventListener("click", () => void registerApplicationFromUI());

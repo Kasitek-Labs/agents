@@ -1,6 +1,6 @@
 # Headless management parity matrix
 
-> Status: current as of 2026-12-16 (Plan 6) · Card: [AGT-01](../../../engineering/products/agents/platform/public-api.md#agt-01), [AGT-02](../../../engineering/products/agents/platform/public-api.md#agt-02)
+> Status: current as of 2026-12-16 (Plan 7) · Card: [AGT-01](../../../engineering/products/agents/platform/public-api.md#agt-01), [AGT-02](../../../engineering/products/agents/platform/public-api.md#agt-02)
 
 This matrix records every route registered by `apps/api/src/app.ts` against the published contract in [`docs/openapi.json`](../openapi.json), and inventories the console's browser adapters. It is enforced by [`test/headless-parity.test.ts`](../../test/headless-parity.test.ts) and the reviewed exception list in [`headless-parity-baseline.json`](headless-parity-baseline.json).
 
@@ -16,8 +16,8 @@ This matrix records every route registered by `apps/api/src/app.ts` against the 
 
 | Measure | Count |
 |---|---:|
-| Unique registered method/path pairs (GET/POST/PUT/PATCH/DELETE) | 371 |
-| Documented OpenAPI operations | 350 |
+| Unique registered method/path pairs (GET/POST/PUT/PATCH/DELETE) | 413 |
+| Documented OpenAPI operations | 392 |
 | Reviewed non-public exceptions | 21 |
 | Registered public operations missing from OpenAPI | 0 |
 | Documented operations missing from the live router | 0 |
@@ -43,7 +43,7 @@ These were the eleven candidates identified in the planning baseline. Each exist
 
 ## Reviewed non-public routes
 
-The reviewed baseline is [`headless-parity-baseline.json`](headless-parity-baseline.json). It contains 19 method/path pairs in three categories:
+The reviewed baseline is [`headless-parity-baseline.json`](headless-parity-baseline.json). It contains 21 method/path pairs in three categories:
 
 | Disposition | Count | Routes |
 |---|---:|---|
@@ -58,7 +58,7 @@ Owners: `internal` → `agents-ops`; `transport` → `agents-oauth`; `browser-ad
 * The console calls public `/v1` operations through the same-origin `/ui/api/*` proxy (cookie session + CSRF). The proxy does not add authority; the underlying `/v1` operation remains the contract.
 * The console's live timelines use browser SSE adapters `/ui/run-events/stream` and `/ui/activity/stream`. Their public equivalents are `GET /v1/runs/{id}/events/stream`, `GET /v1/sessions/{id}/events/stream` and `GET /v1/activity/stream` / `GET /v1/sessions/{id}/activity`.
 * `GET /ui` and `/ui/session` were already documented in OpenAPI and are not exceptions.
-* All 73 unique console `api()` calls map to documented public operations through the `/v1` contract.
+* All unique console `api()` calls map to documented public operations through the `/v1` contract, including the Plan 7 Operations view (`/v1/operations/health`, `/v1/operations/incidents`, `/v1/operations/incidents/lookup`).
 
 ## Fixture verification
 
@@ -76,6 +76,17 @@ The scoped shell adds and documents these public operations; the parity inventor
 * `GET|POST /v1/environments`, `GET|PATCH /v1/environments/{id}`
 * `GET|POST /v1/operator-grants`, `POST /v1/operator-grants/{id}/revoke`
 * `GET|POST /v1/template-references`, `GET /v1/template-references/{id}`, `POST /v1/template-references/{id}/revoke`
+
+## Plan 7 operations and pilot surfaces
+
+Documented in `docs/openapi.source.json` and the generated SDK operation list:
+
+* Operations: `GET /v1/operations/health`, `GET /v1/operations/metrics`, `GET /v1/operations/incidents`, `GET /v1/operations/incidents/lookup`
+* Private connectivity: `/v1/private-connectors*` admin/lifecycle/invoke routes and `/v1/connector/*` host protocol routes (`exchange`, `session`, `session/renew`, `heartbeat`, `invocations/claim`, `invocations/{id}/heartbeat`, `invocations/{id}/complete`)
+* Enterprise identity: `/v1/enterprise/identity-providers*` provider/revision/status/rollback/group-mapping/exchange/reconcile routes
+* Secret resolvers: `/v1/secret-resolvers*` resolver/revision/rotate/test/status/rollback routes; `/v1/secret-refs` accepts optional resolver/scope fields
+
+The reviewed baseline stays at 21 non-public routes (`GET /metrics` remains an internal Prometheus scrape adapter, now scoped and tenant-labelled). The federated code exchange route is the only unauthenticated `/v1` enterprise path; it is documented in OpenAPI and guarded by the enterprise identity feature flag plus provider/revision/mapping checks.
 
 ## Changing the baseline
 

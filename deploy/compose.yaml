@@ -24,6 +24,16 @@ services:
       timeout: 5s
       retries: 10
 
+  migrate:
+    image: ghcr.io/kasitek-labs/agents:${KASITEK_AGENTS_VERSION:-latest}
+    restart: "no"
+    command: ["node", "dist/apps/api/src/migrate-main.js"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-kasitek_agents}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   api:
     image: ghcr.io/kasitek-labs/agents:${KASITEK_AGENTS_VERSION:-latest}
     restart: unless-stopped
@@ -35,6 +45,11 @@ services:
       UI_SECURE_COOKIES: ${UI_SECURE_COOKIES:-false}
       EXECUTION_MODE: ${EXECUTION_MODE:-queue}
       REGISTRATION_MODE: ${REGISTRATION_MODE:-setup}
+      UI_ENABLED: ${UI_ENABLED:-true}
+      OUTBOUND_EFFECTS_DISABLED: ${OUTBOUND_EFFECTS_DISABLED:-false}
+      PRIVATE_CONNECTIVITY_ENABLED: ${PRIVATE_CONNECTIVITY_ENABLED:-false}
+      ENTERPRISE_IDENTITY_ENABLED: ${ENTERPRISE_IDENTITY_ENABLED:-false}
+      ENTERPRISE_SECRET_RESOLVERS_ENABLED: ${ENTERPRISE_SECRET_RESOLVERS_ENABLED:-false}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:3100}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
@@ -57,6 +72,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3100/health >/dev/null 2>&1 || exit 1"]
       interval: 10s
@@ -84,6 +101,7 @@ services:
       ENGINE_TENANT_ID: ${ENGINE_TENANT_ID:-tenant-default}
       ENGINE_WORKER_SECRET: ${ENGINE_WORKER_SECRET:-}
       ENGINE_WORKER_CONCURRENCY: ${ENGINE_WORKER_CONCURRENCY:-4}
+      OUTBOUND_EFFECTS_DISABLED: ${OUTBOUND_EFFECTS_DISABLED:-false}
       WORKER_ID: worker-1
       MIGRATE_ON_START: "false"
       KNOWLEDGE_STORAGE_DIR: /data/knowledge
@@ -97,6 +115,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   knowledge-worker:
     image: ghcr.io/kasitek-labs/agents:${KASITEK_AGENTS_VERSION:-latest}
@@ -113,11 +133,14 @@ services:
       KNOWLEDGE_EMBEDDING_API_KEY: ${KNOWLEDGE_EMBEDDING_API_KEY:-}
       WORKER_ID: knowledge-worker-1
       MIGRATE_ON_START: "false"
+      OUTBOUND_EFFECTS_DISABLED: ${OUTBOUND_EFFECTS_DISABLED:-false}
     volumes:
       - knowledgedata:/data/knowledge
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   engine:
     profiles: ["engine"]

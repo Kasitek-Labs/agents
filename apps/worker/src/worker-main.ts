@@ -9,6 +9,7 @@ import { createKnowledgeService } from "../../../packages/core/src/knowledge/ind
 import { createMcpConnectionService } from "../../../packages/core/src/mcp/index.js";
 import { WebhookDispatcher } from "../../../packages/core/src/webhooks.js";
 import { reconcileEvaluationWorker } from "../../../packages/core/src/evaluations/worker.js";
+import { heartbeatWorker, markWorkerStopped } from "../../../packages/core/src/operations.js";
 
 const config = configFromEnv();
 const db = createDatabase(config.databaseUrl, config.dbPoolMax ?? 10);
@@ -30,11 +31,13 @@ const executor = new LocalRunExecutor({
   generateSessionTitles: true,
   webSearch,
 });
+const outboundDisabled = config.outboundEffectsDisabled === true;
 const worker = new LocalWorker(
   db,
   executor,
   config.workerId,
   workerTracer,
+  outboundDisabled,
 );
 const webhookDispatcher = new WebhookDispatcher(
   db,
@@ -55,19 +58,49 @@ async function startEvaluationReconciler(signal: AbortSignal, intervalMs = 30_00
     });
   }
 }
+async function startWorkerHeartbeat(signal: AbortSignal, intervalMs = 10_000): Promise<void> {
+  const beat = async () => {
+    await heartbeatWorker(db, {
+      workerId: config.workerId,
+      workerKind: "agent-worker",
+      mode: outboundDisabled ? "quarantined" : config.executionMode,
+      capacity: 1,
+      active: worker.isBusy() ? 1 : 0,
+      state: outboundDisabled ? "stopped" : "running",
+    }).catch(() => undefined);
+  };
+  await beat();
+  while (!signal.aborted) {
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, intervalMs);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    if (signal.aborted) break;
+    await beat();
+  }
+}
 const controller = new AbortController();
 process.on("SIGINT", () => controller.abort());
 process.on("SIGTERM", () => controller.abort());
 console.log(`agent-server worker ${config.workerId} started`);
 const knowledgeStart =
-  process.env.KNOWLEDGE_WORKER_INLINE === "false"
+  outboundDisabled || process.env.KNOWLEDGE_WORKER_INLINE === "false"
     ? Promise.resolve()
     : knowledge.start(controller.signal);
+if (outboundDisabled) {
+  console.log(`agent-server worker ${config.workerId} quarantined (OUTBOUND_EFFECTS_DISABLED=true)`);
+}
 await Promise.all([
   worker.start(controller.signal),
-  webhookDispatcher.start(controller.signal),
-  startEvaluationReconciler(controller.signal),
+  startWorkerHeartbeat(controller.signal),
+  outboundDisabled ? Promise.resolve() : webhookDispatcher.start(controller.signal),
+  outboundDisabled ? Promise.resolve() : startEvaluationReconciler(controller.signal),
   knowledgeStart,
 ]);
 await worker.stop();
+await markWorkerStopped(db, config.workerId).catch(() => undefined);
 await db.pool.end();

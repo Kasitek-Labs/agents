@@ -9,6 +9,7 @@ import { LocalWorker } from "../../worker/src/worker.js";
 import { tracerFromEnv } from "../../../packages/core/src/telemetry.js";
 import { createKnowledgeService } from "../../../packages/core/src/knowledge/index.js";
 import { createMcpConnectionService } from "../../../packages/core/src/mcp/index.js";
+import { heartbeatWorker, markWorkerStopped } from "../../../packages/core/src/operations.js";
 
 const config = configFromEnv();
 const db = createDatabase(config.databaseUrl, config.dbPoolMax ?? 10);
@@ -46,6 +47,7 @@ const app = buildApp({
 });
 
 const controller = new AbortController();
+const outboundDisabled = config.outboundEffectsDisabled === true;
 const worker = new LocalWorker(
   db,
   new LocalRunExecutor({
@@ -58,17 +60,35 @@ const worker = new LocalWorker(
   }),
   config.workerId,
   tracer,
+  outboundDisabled,
 );
-if (config.executionMode === "queue" && process.env.WORKER_INLINE !== "false") {
+const inlineQueueWorker = config.executionMode === "queue" && process.env.WORKER_INLINE !== "false";
+if (inlineQueueWorker) {
   void worker.start(controller.signal);
 }
-if (process.env.KNOWLEDGE_WORKER_INLINE !== "false") {
+if (!outboundDisabled && process.env.KNOWLEDGE_WORKER_INLINE !== "false") {
   void knowledge.start(controller.signal);
+}
+async function heartbeatApiWorker(): Promise<void> {
+  const beat = async () => {
+    await heartbeatWorker(db, {
+      workerId: `${config.workerId}-api`,
+      workerKind: "api-worker",
+      mode: outboundDisabled ? "quarantined" : config.executionMode,
+      capacity: 1,
+      active: inlineQueueWorker && worker.isBusy() ? 1 : 0,
+      state: outboundDisabled ? "stopped" : "running",
+    }).catch(() => undefined);
+  };
+  await beat();
+  const timer = setInterval(() => void beat(), 10_000);
+  (timer as unknown as { unref?: () => void }).unref?.();
 }
 
 const close = async () => {
   controller.abort();
   await worker.stop();
+  await markWorkerStopped(db, `${config.workerId}-api`).catch(() => undefined);
   await app.close();
   await db.pool.end();
   process.exit(0);
@@ -76,5 +96,6 @@ const close = async () => {
 process.on("SIGINT", close);
 process.on("SIGTERM", close);
 
+await heartbeatApiWorker();
 await app.listen({ port: config.port, host: "0.0.0.0" });
 console.log(`agent-server api listening on :${config.port}`);
