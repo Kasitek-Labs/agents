@@ -2,7 +2,7 @@
 
 - Date: 2026-12-16
 - Owner: Agents platform / Evals delivery
-- Status: implementation complete; runtime #69, execution #110, and evals #124 merged to main on 2026-12-16; agents #118 awaiting green CI after the browser-stream close fix.
+- Status: implementation complete; all four PRs merged to main on 2026-12-16 (runtime #69 `bf4fdee`, execution #110 `4e4188a`, evals #124 `3ee739c`, agents #118 `ca8c41a` after CI-green fix `ff7153f`).
 
 ## Repository state
 
@@ -13,13 +13,14 @@
 | Execution | `feat/c5-durable-workflows` | `06a9720`, `7376725` | Real-engine wait/signal conformance, producer response contract, Gate G5 journal replay |
 | Evals | `feat/c5-durable-workflows` | `a13f462` | Field-service journey suite, synthetic test host and deterministic evidence artifact |
 
-All four feature branches were pushed to `origin` and PRs opened against `main`: [runtime #69](https://github.com/Kasitek-Labs/runtime/pull/69), [execution #110](https://github.com/Kasitek-Labs/execution/pull/110), [evals #124](https://github.com/Kasitek-Labs/evals/pull/124), [agents #118](https://github.com/Kasitek-Labs/agents/pull/118). `engineering` was left untouched (its untracked `next-development-cycle.md` was preserved). Uncommitted work: none in the four feature repos.
+All four feature branches were pushed to `origin`, PRs opened against `main`, and merged on 2026-12-16: [runtime #69](https://github.com/Kasitek-Labs/runtime/pull/69), [execution #110](https://github.com/Kasitek-Labs/execution/pull/110), [evals #124](https://github.com/Kasitek-Labs/evals/pull/124), [agents #118](https://github.com/Kasitek-Labs/agents/pull/118). `engineering` was left untouched (its untracked `next-development-cycle.md` was preserved). Uncommitted work: none in the four feature repos.
 
 ## Completed and verified
 
 ### C8 · Customer evaluations (AGT-61–70)
 - Catalog/revisions, portable import/export, preview blockers/isolation digest, bounded mock/sandbox runs, SSE progress + trace gate, paired comparisons, scope-safe promotion and console authoring/monitoring/comparison.
-- Full agents regression after C8/C9: `DATABASE_URL=postgresql://postgres@127.0.0.1:55439/kasitek_agent_server_test pnpm test` — 98 test files / 516 tests passed; agents SDK `pnpm build && pnpm test` — 18/18 passed.
+- Full agents regression after C8/C9: `DATABASE_URL=postgresql://postgres@127.0.0.1:55439/kasitek_agent_server_test pnpm test` — 98 test files / 516 tests passed; agents SDK `pnpm build && pnpm test` — 19/19 passed (including the browser-stream close regression).
+- Post-merge verification on main (2026-12-16): agents `DATABASE_URL=postgresql://postgres@127.0.0.1:55439/kasitek_agent_server_test ENGINE_BINARY_REQUIRED=true pnpm test` — 98 files / 516 tests passed with the compiled execution engine; agents SDK build+test 19/19; runtime `pnpm test` — 25 files / 183 tests passed; execution SDK `pnpm test` — 5/5 against compiled engine server; evals `pnpm verify` — 62 passed | 1 skipped (63 files), 365 passed | 2 skipped tests, plus boundaries, typecheck, engine-consumer and validate smoke/templates/regression.
 - Commands (agents repo, throwaway Postgres on `127.0.0.1:55439`):
   - `DATABASE_URL=postgresql://postgres@127.0.0.1:55439/kasitek_agent_server_test pnpm exec vitest run test/evaluations-console-ui.test.ts test/evaluation-catalog.test.ts test/evaluation-import-export.test.ts test/evaluation-preview.test.ts test/evaluation-runs.test.ts test/evaluation-progress.test.ts test/evaluation-experiments.test.ts` — all pass.
   - `pnpm lint && pnpm typecheck` — clean.
@@ -54,13 +55,13 @@ All four feature branches were pushed to `origin` and PRs opened against `main`:
 - Workflow waits remain backed by the PostgreSQL run/wait/outbox ledger under `executionMode=engine`; the Execution engine journal is used for agent runs, not workflow transitions. Workflow worker leases (`0057`) now prevent multi-instance duplicate processing, and tool effects within workflow steps are replay-safe.
 - Memory lane remains a non-goal of Plan 5; `memory` repo still only contains its initial placeholder commit. The Gate G5 forgotten-preference behavior is verified at the Runtime/Execution boundary with a test memory adapter; MEM-10/11 implementation is deferred to the memory wave.
 - Field-service suite contains intentionally failing injected cases and is kept out of `validate:*` CLI scripts (which require all reference solutions to pass) to preserve its negative-case evidence.
-- Runtime #69, execution #110 and evals #124 are merged to main; agents #118 is open awaiting CI on the browser-stream close fix. Release notes should be attached to the wave-exit tracking issue.
+- All four PRs are merged to main; merged verification suites pass. Release notes should still be attached to the wave-exit tracking issue.
 
 ## Next action
 
-Review and merge PRs in dependency order: runtime #69, execution #110, evals #124, agents #118, then run the merged CI/smoke checks (agents `pnpm test` with Postgres + engine binary, runtime `pnpm test`, execution SDK `pnpm test`, evals `pnpm verify`). If CI differs, start with the failing test's command from the list above; no live services or manual infrastructure are required beyond Postgres and the compiled execution server.
+All Plan 5 PRs are merged and post-merge verification is green. Follow-up work is limited to attaching release notes to the wave-exit tracking issue and separately approved deferred items (memory-enabled MEM lane, separate evaluations worker deployment, workflow waits in the engine journal if desired).
 
 ## Acceptance
 
-- Reviewed head locally on 2026-12-16: Agents `feat/c5-evaluate-execute` (work commits through `9fa760a` + docs), Runtime `54be69d`, Execution `7376725`, Evals `a13f462`.
-- Unresolved limitations: unpushed branches/PRs pending operator action; memory-enabled variant and background webhook dispatcher daemon deferred as noted. All deterministic automated checks listed above pass.
+- Merged main heads on 2026-12-16: Agents `ca8c41a` (PR #118), Runtime `bf4fdee` (PR #69), Execution `4e4188a` (PR #110), Evals `3ee739c` (PR #124).
+- Unresolved limitations: memory-enabled variant deferred; evaluations runs use an in-process bounded worker; webhook replay performs one synchronous delivery attempt (continuous dispatch runs via worker-hosted `WebhookDispatcher`); workflow waits remain in PostgreSQL with worker leases. All deterministic automated checks listed above pass.
