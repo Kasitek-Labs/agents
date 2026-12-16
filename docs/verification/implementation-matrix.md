@@ -29,6 +29,12 @@
 | Backup/restore | `scripts/backup-restore-check.sh` |
 | Chaos | `docs/verification/chaos.md`, `scripts/chaos-db-down.sh` |
 | Live model | OpenRouter smoke through Compose engine mode |
+| Customer evaluations | `test/evaluation-catalog.test.ts`, `test/evaluation-import-export.test.ts`, `test/evaluation-preview.test.ts`, `test/evaluation-runs.test.ts`, `test/evaluation-progress.test.ts`, `test/evaluation-experiments.test.ts`, `test/evaluations-console-ui.test.ts`; scoped catalog/revisions, portable import/export, preview blockers, bounded mock/sandbox runs, SSE progress + trace gate, comparisons/baselines, console author/monitor/compare |
+| Durable workflows | `test/workflows.test.ts`, `test/workflow-runs.test.ts`, `test/workflow-approvals.test.ts`, `test/workflow-triggers.test.ts`, `test/workflows-console-ui.test.ts`; graph validation/simulation, durable waits/outbox reconciliation, digest-bound approvals/consent, uncertain tool-effect reconciliation, schedule/event triggers, authoring/trigger console |
+| Run timelines and inboxes | `test/run-inspector-ui.test.ts`, `test/inboxes-console-ui.test.ts`; redacted session/workflow timelines, request-ID lookup, stream resume, export redaction, permitted recovery controls, input/approval queues with races/expiry/confidential projection |
+| Outbound webhooks | `test/webhooks-delivery.test.ts`, `test/developers-console-ui.test.ts`; signed exact-body deliveries, stable event IDs across retries, filtered events, key rotation, retry budgets, inactive stop, audited replay without business tool re-execution |
+| Runtime typed steps and waits | runtime `test/typed-step.test.ts` (bounded typed extraction, handoff limits/grants, approval suspension); execution SDK `test/signal-wait-conformance.test.mjs`, `test/gate-g5-recovery.test.mjs` (real engine wait resume + journal replay forgetting preference); evals `packages/core/test/field-service-journey.test.ts` |
+
 
 Run with:
 

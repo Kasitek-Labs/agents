@@ -1,0 +1,57 @@
+# Plan 5 — Evaluate & execute — release notes and wave handoff
+
+- Date: 2026-12-16
+- Owner: Agents platform / Evals delivery
+- Status: implementation complete on local feature branches; branches intentionally unpushed and PRs not opened per operator instruction.
+
+## Repository state
+
+| Repo | Branch | Work commits (local) | Notes |
+|---|---|---|---|
+| Agents | `feat/c5-evaluate-execute` | C8/C9 commits through `9fa760a` (evaluations `e338ba3`, `3e2fc0c`; workflows `9078047`, `d895f40`, `54b21bf`, `083ea44`, `58e4e92`; console `631cb00`, `9cddbb1`, `62cafa9`, `9fa760a`; plus this docs commit) | Migrations 0047–0056; OpenAPI 316 ops / 336 registered method-path pairs |
+| Runtime | `feat/c5-durable-workflows` | `54be69d` | Bounded typed agent steps with handoff grant/limit preservation |
+| Execution | `feat/c5-durable-workflows` | `06a9720`, `7376725` | Real-engine wait/signal conformance, producer response contract, Gate G5 journal replay |
+| Evals | `feat/c5-durable-workflows` | `a13f462` | Field-service journey suite, synthetic test host and deterministic evidence artifact |
+
+No remote was updated; `engineering` was left untouched (its untracked `next-development-cycle.md` was preserved). Uncommitted work: none in the four feature repos.
+
+## Completed and verified
+
+### C8 · Customer evaluations (AGT-61–70)
+- Catalog/revisions, portable import/export, preview blockers/isolation digest, bounded mock/sandbox runs, SSE progress + trace gate, paired comparisons, scope-safe promotion and console authoring/monitoring/comparison.
+- Commands (agents repo, throwaway Postgres on `127.0.0.1:55439`):
+  - `DATABASE_URL=postgresql://postgres@127.0.0.1:55439/kasitek_agent_server_test pnpm exec vitest run test/evaluations-console-ui.test.ts test/evaluation-catalog.test.ts test/evaluation-import-export.test.ts test/evaluation-preview.test.ts test/evaluation-runs.test.ts test/evaluation-progress.test.ts test/evaluation-experiments.test.ts` — all pass.
+  - `pnpm lint && pnpm typecheck` — clean.
+
+### C9 · Durable workflows, approvals & recovery (AGT-32–39, 46–48, 60)
+- Workflow contract/validator/simulator and resolver refs; durable run ledger with wait/outbox reconciliation; digest-bound approvals with supervisor/portal review, separation of duty, change/opt-out invalidation and execution-time rechecks; uncertain tool-effect reconciliation ledger with audited operator resolution; versioned schedule/event triggers with pause/stop/concurrency/missed-run controls; Workflows console; input/approval inboxes; redacted run inspector with resumable stream and controlled reconciliation; signed outbound webhooks with filtered events, rotation, retry budgets, inactive stop and audited replay; Developers console.
+- Cross-repo evidence:
+  - Agents: `test/workflows.test.ts`, `test/workflow-runs.test.ts`, `test/workflow-approvals.test.ts`, `test/workflow-triggers.test.ts`, `test/tool-effects.test.ts`, `test/engine-api-e2e.test.ts`, `test/workflows-console-ui.test.ts`, `test/inboxes-console-ui.test.ts`, `test/run-inspector-ui.test.ts`, `test/webhooks-delivery.test.ts`, `test/developers-console-ui.test.ts`, parity/OpenAPI/migration tests pass; lint/typecheck clean.
+  - Runtime: `pnpm test` (25 files / 183 tests, including `test/typed-step.test.ts` 7 tests) passes; `tsc` clean.
+  - Execution SDK: `cd sdk/typescript && pnpm test` — 5/5 pass against compiled `kasitek-execution-server`, including `signal-wait-conformance` and `gate-g5-recovery`.
+  - Evals: `pnpm verify` — 62 test files / 365 tests pass, boundaries/typecheck/engine-consumer/smoke/templates/regression validations pass; `packages/core/test/field-service-journey.test.ts` publishes deterministic `suites/field-service/evidence.json` (11 cases, 7 pass / 4 intentionally failing injected cases).
+
+### Gate G5 · Recovery proof
+- Provider deduplication after worker death between provider success and ledger receipt: `test/engine-api-e2e.test.ts` (mock provider creates one job; replacement replays same provider idempotency key and returns original receipt; manual-reconciliation unknown effect blocks blind replay until audited operator resolution).
+- Uncertain write reconciliation through console: `test/run-inspector-ui.test.ts` (manual HTTP receiver commits job then times out; workflow run failed `EFFECT_RECONCILIATION_REQUIRED`, effect `unknown`; request-ID lookup, operator reconciles with receipt through inspector; mock job hits/count stay 1; replay/retry never creates second job).
+- Replaying a committed step cannot recreate a forgotten preference: `execution/sdk/typescript/test/gate-g5-recovery.test.mjs` (real engine + runtime durable adapter; preference tool step commits, worker crashes, preference deleted while down, resume replays journal output without re-executing tool; preference stays deleted).
+- Field-service journey grading: Evals `suites/field-service/field-service.yaml` + test host `packages/core/test/field-service-journey.test.ts` (positive, denied, stale-price, change-request, opt-out, revoked permission, fabricated/missing evidence).
+
+## Decisions and remaining risks
+
+- Durable-wait workflow graphs require an engine connection (`executionMode=engine` plus engine URL); inline/queue modes reject them with `409 WORKFLOW_DURABILITY_REQUIRED` by design. Trigger activation performs the same mode preflight.
+- Mock evaluation runs use the deterministic adapter and intentionally create zero deployments; sandbox runs create isolated unactivated manifests and clean them up.
+- Webhook signing secrets are returned once at create/rotate; DB stores them encrypted via `secretsKeyFor(config)`. Endpoint URLs targeting localhost/private addresses require explicit `allowedHosts`.
+- Delivery dispatch is exposed as a controlled outbox tick (`POST /v1/webhook-deliveries/dispatch` with optional `now`) and lease-based worker function; no always-on background daemon was added to the API process, matching the deterministic-tick pattern used for workflow triggers.
+- Memory lane remains a non-goal of Plan 5; `memory` repo still only contains its initial placeholder commit. The Gate G5 forgotten-preference behavior is verified at the Runtime/Execution boundary with a test memory adapter; MEM-10/11 implementation is deferred to the memory wave.
+- Field-service suite contains intentionally failing injected cases and is kept out of `validate:*` CLI scripts (which require all reference solutions to pass) to preserve its negative-case evidence.
+- All work is local-only per instruction: branches must still be pushed and PRs opened/merged, and release notes need to be attached to the wave-exit tracking issue.
+
+## Next action
+
+Push the four feature branches, open PRs linking to AGT issues with the evidence above, merge in dependency order (`runtime`, `execution`, `evals`, `agents`), then run the merged smoke/CI checks (including `pnpm test` in agents with Postgres/engine binary, runtime `pnpm test`, execution SDK `pnpm test`, evals `pnpm verify`). If merged CI differs, start with the failing test's command from the list above; no live services or manual infrastructure are required beyond Postgres and the compiled execution server.
+
+## Acceptance
+
+- Reviewed head locally on 2026-12-16: Agents `feat/c5-evaluate-execute` (work commits through `9fa760a` + docs), Runtime `54be69d`, Execution `7376725`, Evals `a13f462`.
+- Unresolved limitations: unpushed branches/PRs pending operator action; memory-enabled variant and background webhook dispatcher daemon deferred as noted. All deterministic automated checks listed above pass.

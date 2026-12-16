@@ -33,3 +33,26 @@ The workspace has a default provider. Each agent can override it with
 can save all three and switch without re-entry. Search
 results are normalized before they reach the model; page content is wrapped as
 untrusted reference material.
+
+## Workflows, evaluations, inboxes and outbound webhooks
+
+- `packages/core/src/workflows` owns the declarative workflow contract, immutable
+  revisions, fixture simulator, durable run ledger with waits/outbox, action
+  approvals/consent, versioned triggers and tool-effect rechecks. Runs pin a
+  published revision and fail closed when the execution mode lacks durable
+  waits (`WORKFLOW_DURABILITY_REQUIRED`).
+- `packages/core/src/evaluations` owns the scoped catalog, preview/compiler,
+  bounded run/trial worker, progress events, comparisons and baselines. Mock
+  runs execute the deterministic adapter without creating deployments.
+- `packages/core/src/run-timeline.ts` joins session trees, run events,
+  workflow waits/approvals, tool effects and provider receipts into a redacted
+  timeline with request-ID lookup, controlled reconciliation permissions and a
+  resumable stream. Hidden tool outputs and hidden transcript rows are omitted
+  from timelines and exports.
+- `packages/core/src/webhooks.ts` registers scoped signed endpoints with event
+  filters, an HMAC signing key rotation window, bounded retry budgets and an
+  outbox delivery ledger. Replay resends a stored event only and never invokes
+  the underlying business tool.
+- The console exposes Workflows (author/simulate/triggers/inspector), Inboxes
+  (inputs vs approvals), Developers (webhooks/deliveries/replay) and
+  Evaluations views using the same public API through the cookie-session BFF.
