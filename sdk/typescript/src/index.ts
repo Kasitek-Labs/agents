@@ -67,6 +67,34 @@ export interface InteractionReceipt {
   respondedAt: string | null;
 }
 
+export interface EvaluationCatalogResource {
+  id: string;
+  tenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  name: string;
+  archivedAt: string | null;
+  latestRevision: number | null;
+  latestDigest: string | null;
+  latestStatus: string | null;
+  createdByPrincipalId: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface EvaluationCatalogRevision {
+  id: string;
+  resourceId: string;
+  revision: number;
+  status: string;
+  payload: unknown;
+  digest: string;
+  dependencies: Record<string, unknown>;
+  createdByPrincipalId: string | null;
+  createdAt: string | null;
+  publishedAt: string | null;
+}
+
 export interface Session {
   id: string;
   sessionId?: string;
@@ -1857,6 +1885,222 @@ export class AgentServerClient {
     return this.request<{ expired: number }>("POST", "/v1/interactions/expire", input, {
       headers: this.scopeHeaders(scope),
     });
+  }
+
+  createEvaluationSuite(input: { name: string; payload: unknown }, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource; revision: EvaluationCatalogRevision }>(
+      "POST",
+      "/v1/evaluations/suites",
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  listEvaluationSuites(scope: ScopeOptions = {}) {
+    return this.request<{ resources: EvaluationCatalogResource[] }>(
+      "GET",
+      "/v1/evaluations/suites",
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getEvaluationSuite(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource; revisions: EvaluationCatalogRevision[] }>(
+      "GET",
+      `/v1/evaluations/suites/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getEvaluationSuiteRevision(id: string, revision: number, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "GET",
+      `/v1/evaluations/suites/${encodeURIComponent(id)}/revisions/${revision}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  updateEvaluationSuiteDraft(id: string, input: { payload: unknown; expectedRevision: number }, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "PUT",
+      `/v1/evaluations/suites/${encodeURIComponent(id)}/draft`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  validateEvaluationSuite(id: string, input: { payload?: unknown } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ valid: boolean; issues: Array<{ path: string; code: string; message: string }>; digest: string }>(
+      "POST",
+      `/v1/evaluations/suites/${encodeURIComponent(id)}/validate`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  publishEvaluationSuite(id: string, input: { expectedRevision: number }, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "POST",
+      `/v1/evaluations/suites/${encodeURIComponent(id)}/publish`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  archiveEvaluationSuite(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource }>(
+      "POST",
+      `/v1/evaluations/suites/${encodeURIComponent(id)}/archive`,
+      {},
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  createEvaluationDataset(input: { name: string; payload: unknown }, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource; revision: EvaluationCatalogRevision }>(
+      "POST",
+      "/v1/evaluations/datasets",
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  listEvaluationDatasets(scope: ScopeOptions = {}) {
+    return this.request<{ resources: EvaluationCatalogResource[] }>(
+      "GET",
+      "/v1/evaluations/datasets",
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getEvaluationDataset(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource; revisions: EvaluationCatalogRevision[] }>(
+      "GET",
+      `/v1/evaluations/datasets/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getEvaluationDatasetRevision(id: string, revision: number, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "GET",
+      `/v1/evaluations/datasets/${encodeURIComponent(id)}/revisions/${revision}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  updateEvaluationDatasetDraft(id: string, input: { payload: unknown; expectedRevision: number }, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "PUT",
+      `/v1/evaluations/datasets/${encodeURIComponent(id)}/draft`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  validateEvaluationDataset(id: string, input: { payload?: unknown } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ valid: boolean; issues: Array<{ path: string; code: string; message: string }>; digest: string }>(
+      "POST",
+      `/v1/evaluations/datasets/${encodeURIComponent(id)}/validate`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  publishEvaluationDataset(id: string, input: { expectedRevision: number }, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "POST",
+      `/v1/evaluations/datasets/${encodeURIComponent(id)}/publish`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  archiveEvaluationDataset(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource }>(
+      "POST",
+      `/v1/evaluations/datasets/${encodeURIComponent(id)}/archive`,
+      {},
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  createEvaluationGrader(input: { name: string; payload: unknown }, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource; revision: EvaluationCatalogRevision }>(
+      "POST",
+      "/v1/evaluations/graders",
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  listEvaluationGraders(scope: ScopeOptions = {}) {
+    return this.request<{ resources: EvaluationCatalogResource[] }>(
+      "GET",
+      "/v1/evaluations/graders",
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getEvaluationGrader(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource; revisions: EvaluationCatalogRevision[] }>(
+      "GET",
+      `/v1/evaluations/graders/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getEvaluationGraderRevision(id: string, revision: number, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "GET",
+      `/v1/evaluations/graders/${encodeURIComponent(id)}/revisions/${revision}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  updateEvaluationGraderDraft(id: string, input: { payload: unknown; expectedRevision: number }, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "PUT",
+      `/v1/evaluations/graders/${encodeURIComponent(id)}/draft`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  validateEvaluationGrader(id: string, input: { payload?: unknown } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ valid: boolean; issues: Array<{ path: string; code: string; message: string }>; digest: string }>(
+      "POST",
+      `/v1/evaluations/graders/${encodeURIComponent(id)}/validate`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  publishEvaluationGrader(id: string, input: { expectedRevision: number }, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "POST",
+      `/v1/evaluations/graders/${encodeURIComponent(id)}/publish`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  archiveEvaluationGrader(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource }>(
+      "POST",
+      `/v1/evaluations/graders/${encodeURIComponent(id)}/archive`,
+      {},
+      { headers: this.scopeHeaders(scope) },
+    );
   }
 
   createEmbeddedSession(

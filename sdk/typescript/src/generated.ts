@@ -1115,6 +1115,126 @@ export const openapiOperations = [
     "method": "GET",
     "path": "/v1/api-keys/{hash}/preview",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/suites",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/suites",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/suites/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/suites/{id}/revisions/{revision}",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/evaluations/suites/{id}/draft",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/suites/{id}/validate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/suites/{id}/publish",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/suites/{id}/archive",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/datasets",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/datasets",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/datasets/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/datasets/{id}/revisions/{revision}",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/evaluations/datasets/{id}/draft",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/datasets/{id}/validate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/datasets/{id}/publish",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/datasets/{id}/archive",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/graders",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/graders",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/graders/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/graders/{id}/revisions/{revision}",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/evaluations/graders/{id}/draft",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/graders/{id}/validate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/graders/{id}/publish",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/graders/{id}/archive",
+    "description": null
   }
 ] as const;
 

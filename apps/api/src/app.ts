@@ -43,6 +43,21 @@ import {
   validateFrontendRegistration,
 } from "../../../packages/core/src/frontend-tools.js";
 import {
+  archiveCatalogResource,
+  CatalogError,
+  createCatalogResource,
+  evaluationPayloadDigest,
+  getCatalogResource,
+  getCatalogRevision,
+  listCatalogResources,
+  publishCatalogRevision,
+  updateCatalogDraft,
+  validateDatasetPayload,
+  validateGraderPayload,
+  validateSuitePayload,
+  type EvaluationResourceKind,
+} from "../../../packages/core/src/evaluations/catalog.js";
+import {
   cancelInteraction,
   createInteraction,
   expireOverdueInteractions,
@@ -4967,6 +4982,236 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { expired };
   });
 
+
+  // ---------------------------------------------------------------------------
+  // Scoped evaluation catalog (AGT-61): suites, datasets and graders with
+  // immutable published revisions and optimistic draft edits.
+  // ---------------------------------------------------------------------------
+
+  const catalogScopeOf = (scope: Awaited<ReturnType<typeof resolveScope>>) => ({
+    tenantId: scope.tenantId,
+    projectId: scope.projectId,
+    environmentId: scope.environmentId,
+    legacyDefault: legacyDefaultAllowed(scope),
+  });
+
+  const catalogError = (error: unknown): never => {
+    if (error instanceof CatalogError) {
+      throw new ApiHttpError(error.status, error.code, error.message, {
+        fieldPath: error.fieldPath,
+        retryable: false,
+        details: error.details,
+      });
+    }
+    throw error;
+  };
+
+  const serializeCatalogRevision = (kind: EvaluationResourceKind, row: Record<string, unknown>) => ({
+    id: row.id,
+    resourceId: row[`${kind}_id`],
+    revision: Number(row.revision),
+    status: row.status,
+    payload: row.payload,
+    digest: row.digest,
+    dependencies: row.dependencies ?? {},
+    createdByPrincipalId: row.created_by_principal_id ?? null,
+    createdAt: isoOrNull(row.created_at),
+    publishedAt: isoOrNull(row.published_at),
+  });
+
+  const serializeCatalogResource = (row: Record<string, unknown>) => ({
+    id: row.id,
+    tenantId: row.tenant_id,
+    projectId: row.project_id ?? null,
+    environmentId: row.environment_id ?? null,
+    name: row.name,
+    archivedAt: isoOrNull(row.archived_at),
+    latestRevision: row.latest_revision !== null && row.latest_revision !== undefined ? Number(row.latest_revision) : null,
+    latestDigest: row.latest_digest ?? null,
+    latestStatus: row.latest_status ?? null,
+    createdByPrincipalId: row.created_by_principal_id ?? null,
+    createdAt: isoOrNull(row.created_at),
+    updatedAt: isoOrNull(row.updated_at),
+  });
+
+  const registerCatalogRoutes = (
+    kind: EvaluationResourceKind,
+    basePath: string,
+    validate: (payload: unknown) => Array<{ path: string; code: string; message: string }>,
+  ) => {
+    app.post(basePath, async (request, reply) => {
+      const auth = request.auth!;
+      const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+      const body = (request.body ?? {}) as { name?: unknown; payload?: unknown };
+      const issues = validate(body.payload);
+      if (issues.length > 0) {
+        throw new ApiHttpError(400, "INVALID_PAYLOAD", "payload failed validation", {
+          retryable: false,
+          details: { issues },
+        });
+      }
+      try {
+        const { resource, revision } = await createCatalogResource(deps.db, {
+          kind,
+          scope: catalogScopeOf(scope),
+          name: typeof body.name === "string" ? body.name : "",
+          payload: body.payload,
+          principalId: auth.principalId,
+        });
+        await audit(deps.db, auth, `evaluation_${kind}.create`, `evaluation_${kind}`, String(resource.id), {
+          name: resource.name,
+          revision: revision.revision,
+        });
+        reply.code(201);
+        return {
+          resource: serializeCatalogResource({ ...resource, latest_revision: revision.revision, latest_digest: revision.digest, latest_status: revision.status }),
+          revision: serializeCatalogRevision(kind, revision as unknown as Record<string, unknown>),
+        };
+      } catch (error) {
+        return catalogError(error);
+      }
+    });
+
+    app.get(basePath, async (request) => {
+      const auth = request.auth!;
+      const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+      const rows = await listCatalogResources(deps.db, kind, catalogScopeOf(scope));
+      return { resources: rows.map(serializeCatalogResource) };
+    });
+
+    app.get(`${basePath}/:id`, async (request) => {
+      const auth = request.auth!;
+      const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+      const { id } = request.params as { id: string };
+      try {
+        const { resource, revisions } = await getCatalogResource(deps.db, kind, catalogScopeOf(scope), id);
+        return {
+          resource: serializeCatalogResource(resource),
+          revisions: revisions.map((row) => serializeCatalogRevision(kind, row as unknown as Record<string, unknown>)),
+        };
+      } catch (error) {
+        return catalogError(error);
+      }
+    });
+
+    app.get(`${basePath}/:id/revisions/:revision`, async (request) => {
+      const auth = request.auth!;
+      const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+      const { id, revision } = request.params as { id: string; revision: string };
+      try {
+        const result = await getCatalogRevision(deps.db, kind, catalogScopeOf(scope), id, Number(revision));
+        return { revision: serializeCatalogRevision(kind, result.revision as unknown as Record<string, unknown>) };
+      } catch (error) {
+        return catalogError(error);
+      }
+    });
+
+    app.put(`${basePath}/:id/draft`, async (request) => {
+      const auth = request.auth!;
+      const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+      const { id } = request.params as { id: string };
+      const body = (request.body ?? {}) as { payload?: unknown; expectedRevision?: unknown };
+      if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+        throw new ApiHttpError(400, "REVISION_REQUIRED", "expectedRevision is required", {
+          fieldPath: "expectedRevision",
+          retryable: false,
+        });
+      }
+      const issues = validate(body.payload);
+      if (issues.length > 0) {
+        throw new ApiHttpError(400, "INVALID_PAYLOAD", "payload failed validation", {
+          retryable: false,
+          details: { issues },
+        });
+      }
+      try {
+        const revision = await updateCatalogDraft(deps.db, {
+          kind,
+          scope: catalogScopeOf(scope),
+          resourceId: id,
+          payload: body.payload,
+          expectedRevision: body.expectedRevision,
+          principalId: auth.principalId,
+        });
+        await audit(deps.db, auth, `evaluation_${kind}.update_draft`, `evaluation_${kind}`, id, {
+          revision: revision.revision,
+        });
+        return { revision: serializeCatalogRevision(kind, revision as unknown as Record<string, unknown>) };
+      } catch (error) {
+        return catalogError(error);
+      }
+    });
+
+    app.post(`${basePath}/:id/validate`, async (request) => {
+      const auth = request.auth!;
+      const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+      const { id } = request.params as { id: string };
+      const body = (request.body ?? {}) as { payload?: unknown };
+      let payload = body.payload;
+      if (payload === undefined) {
+        try {
+          payload = (await getCatalogRevision(deps.db, kind, catalogScopeOf(scope), id)).revision.payload;
+        } catch (error) {
+          return catalogError(error);
+        }
+      }
+      const issues = validate(payload);
+      return {
+        valid: issues.length === 0,
+        issues,
+        digest: evaluationPayloadDigest(payload),
+      };
+    });
+
+    app.post(`${basePath}/:id/publish`, async (request) => {
+      const auth = request.auth!;
+      const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+      const { id } = request.params as { id: string };
+      const body = (request.body ?? {}) as { expectedRevision?: unknown };
+      if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+        throw new ApiHttpError(400, "REVISION_REQUIRED", "expectedRevision is required", {
+          fieldPath: "expectedRevision",
+          retryable: false,
+        });
+      }
+      try {
+        const revision = await publishCatalogRevision(deps.db, {
+          kind,
+          scope: catalogScopeOf(scope),
+          resourceId: id,
+          expectedRevision: body.expectedRevision,
+        });
+        await audit(deps.db, auth, `evaluation_${kind}.publish`, `evaluation_${kind}`, id, {
+          revision: revision.revision,
+          digest: revision.digest,
+        });
+        return { revision: serializeCatalogRevision(kind, revision as unknown as Record<string, unknown>) };
+      } catch (error) {
+        return catalogError(error);
+      }
+    });
+
+    app.post(`${basePath}/:id/archive`, async (request) => {
+      const auth = request.auth!;
+      const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+      const { id } = request.params as { id: string };
+      try {
+        const resource = await archiveCatalogResource(deps.db, {
+          kind,
+          scope: catalogScopeOf(scope),
+          resourceId: id,
+        });
+        await audit(deps.db, auth, `evaluation_${kind}.archive`, `evaluation_${kind}`, id, {});
+        return { resource: serializeCatalogResource(resource) };
+      } catch (error) {
+        return catalogError(error);
+      }
+    });
+  };
+
+  registerCatalogRoutes("suite", "/v1/evaluations/suites", validateSuitePayload);
+  registerCatalogRoutes("dataset", "/v1/evaluations/datasets", validateDatasetPayload);
+  registerCatalogRoutes("grader", "/v1/evaluations/graders", validateGraderPayload);
 
   app.post("/v1/agents/:id/activate", async (request, reply) => {
     const auth = request.auth!;
