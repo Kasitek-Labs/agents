@@ -78,6 +78,21 @@ import {
 } from "../../../packages/core/src/workflows/store.js";
 import type { WorkflowFixture } from "../../../packages/core/src/workflows/contract.js";
 import {
+  WEBHOOK_EVENT_TYPES,
+  WebhookError,
+  activateWebhookEndpoint,
+  createWebhookEndpoint,
+  deactivateWebhookEndpoint,
+  dispatchWebhookDeliveries,
+  getWebhookDelivery,
+  getWebhookEndpoint,
+  listWebhookDeliveries,
+  listWebhookEndpoints,
+  replayWebhookDelivery,
+  rotateWebhookEndpointKey,
+  sendWebhookTestDelivery,
+} from "../../../packages/core/src/webhooks.js";
+import {
   TimelineNotFoundError,
   buildRunTimeline,
   exportRunTimeline,
@@ -7385,6 +7400,251 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return result;
     } catch (error) {
       return workflowError(error);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Signed outbound webhooks and audited replay (AGT-60)
+  // ---------------------------------------------------------------------------
+
+  const webhookScopeOf = (scope: Awaited<ReturnType<typeof resolveScope>>) => ({
+    tenantId: scope.tenantId,
+    projectId: scope.projectId,
+    environmentId: scope.environmentId,
+    legacyDefault: legacyDefaultAllowed(scope),
+  });
+
+  const webhookError = (error: unknown): never => {
+    if (error instanceof WebhookError) {
+      throw new ApiHttpError(error.status, error.code, error.message, {
+        retryable: false,
+        details: error.details,
+        ...(error.fieldPath ? { fieldPath: error.fieldPath } : {}),
+      });
+    }
+    throw error;
+  };
+
+  const requireWebhookManager = (auth: {
+    role: "admin" | "user";
+    grants?: readonly string[];
+  }) => {
+    if (auth.role !== "admin" && !grantsSatisfy(auth.grants ?? [], ["webhooks:manage"])) {
+      throw new ApiHttpError(403, "FORBIDDEN", "webhook management requires admin or webhooks:manage grant", {
+        retryable: false,
+      });
+    }
+  };
+
+  app.post("/v1/webhook-endpoints", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWebhookManager(auth);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const result = await createWebhookEndpoint(deps.db, secretsKeyFor(deps.config), {
+        scope: webhookScopeOf(scope),
+        name: typeof body.name === "string" ? body.name : "",
+        description: typeof body.description === "string" ? body.description : undefined,
+        url: typeof body.url === "string" ? body.url : "",
+        allowedHosts: body.allowedHosts,
+        eventFilters: body.eventFilters,
+        maxAttempts: body.maxAttempts,
+        timeoutMs: body.timeoutMs,
+        retryBackoffMs: body.retryBackoffMs,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "webhook_endpoint.create", "webhook_endpoint", String(result.endpoint.id), {
+        name: body.name,
+        eventFilters: body.eventFilters ?? [],
+        signingKeyId: result.signingKeyId,
+      });
+      reply.code(201);
+      return result;
+    } catch (error) {
+      return webhookError(error);
+    }
+  });
+
+  app.get("/v1/webhook-endpoints", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const endpoints = await listWebhookEndpoints(deps.db, webhookScopeOf(scope));
+    return { endpoints, eventTypes: WEBHOOK_EVENT_TYPES };
+  });
+
+  app.get("/v1/webhook-endpoints/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const endpoint = await getWebhookEndpoint(deps.db, webhookScopeOf(scope), id);
+      return { endpoint, eventTypes: WEBHOOK_EVENT_TYPES };
+    } catch (error) {
+      return webhookError(error);
+    }
+  });
+
+  app.post("/v1/webhook-endpoints/:id/test", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWebhookManager(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const now = typeof body.now === "string" ? new Date(body.now) : new Date();
+    try {
+      const result = await sendWebhookTestDelivery(
+        deps.db,
+        secretsKeyFor(deps.config),
+        webhookScopeOf(scope),
+        id,
+        { principalId: auth.principalId, ...(Number.isNaN(now.getTime()) ? {} : { now }) },
+      );
+      await audit(deps.db, auth, "webhook_endpoint.test", "webhook_endpoint", id, {
+        eventId: result.event.id,
+      });
+      return result;
+    } catch (error) {
+      return webhookError(error);
+    }
+  });
+
+  app.post("/v1/webhook-endpoints/:id/rotate-key", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWebhookManager(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const result = await rotateWebhookEndpointKey(
+        deps.db,
+        secretsKeyFor(deps.config),
+        webhookScopeOf(scope),
+        id,
+        typeof body.graceSeconds === "number" ? { graceSeconds: body.graceSeconds } : {},
+      );
+      await audit(deps.db, auth, "webhook_endpoint.rotate_key", "webhook_endpoint", id, {
+        signingKeyId: result.signingKeyId,
+      });
+      return result;
+    } catch (error) {
+      return webhookError(error);
+    }
+  });
+
+  app.post("/v1/webhook-endpoints/:id/deactivate", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWebhookManager(auth);
+    const { id } = request.params as { id: string };
+    try {
+      const endpoint = await deactivateWebhookEndpoint(deps.db, webhookScopeOf(scope), id);
+      await audit(deps.db, auth, "webhook_endpoint.deactivate", "webhook_endpoint", id, {});
+      return { endpoint };
+    } catch (error) {
+      return webhookError(error);
+    }
+  });
+
+  app.post("/v1/webhook-endpoints/:id/activate", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWebhookManager(auth);
+    const { id } = request.params as { id: string };
+    try {
+      const endpoint = await activateWebhookEndpoint(deps.db, webhookScopeOf(scope), id);
+      await audit(deps.db, auth, "webhook_endpoint.activate", "webhook_endpoint", id, {});
+      return { endpoint };
+    } catch (error) {
+      return webhookError(error);
+    }
+  });
+
+  app.post("/v1/webhook-deliveries/dispatch", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWebhookManager(auth);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    let now = new Date();
+    if (body.now !== undefined) {
+      const parsed = typeof body.now === "string" ? new Date(body.now) : new Date(NaN);
+      if (Number.isNaN(parsed.getTime())) {
+        throw new ApiHttpError(400, "INVALID_CLOCK", "now must be an ISO timestamp", {
+          fieldPath: "now",
+          retryable: false,
+        });
+      }
+      now = parsed;
+    }
+    const result = await dispatchWebhookDeliveries(deps.db, secretsKeyFor(deps.config), {
+      tenantId: scope.tenantId,
+      projectId: scope.projectId,
+      environmentId: scope.environmentId,
+      legacyDefault: legacyDefaultAllowed(scope),
+      now,
+      limit: typeof body.limit === "number" ? body.limit : undefined,
+      owner: `api:${deps.config.workerId}`,
+    });
+    return result;
+  });
+
+  app.get("/v1/webhook-deliveries", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const deliveries = await listWebhookDeliveries(deps.db, webhookScopeOf(scope), {
+      endpointId: typeof query.endpointId === "string" ? query.endpointId : undefined,
+      status: typeof query.status === "string" ? query.status : undefined,
+      limit: typeof query.limit === "string" ? Number(query.limit) : undefined,
+    });
+    return { deliveries };
+  });
+
+  app.get("/v1/webhook-deliveries/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const delivery = await getWebhookDelivery(deps.db, webhookScopeOf(scope), id);
+      return { delivery };
+    } catch (error) {
+      return webhookError(error);
+    }
+  });
+
+  app.post("/v1/webhook-deliveries/:id/replay", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWebhookManager(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    let now = new Date();
+    if (body.now !== undefined) {
+      const parsed = typeof body.now === "string" ? new Date(body.now) : new Date(NaN);
+      if (Number.isNaN(parsed.getTime())) {
+        throw new ApiHttpError(400, "INVALID_CLOCK", "now must be an ISO timestamp", {
+          fieldPath: "now",
+          retryable: false,
+        });
+      }
+      now = parsed;
+    }
+    try {
+      const result = await replayWebhookDelivery(
+        deps.db,
+        secretsKeyFor(deps.config),
+        webhookScopeOf(scope),
+        id,
+        { principalId: auth.principalId, now },
+      );
+      await audit(deps.db, auth, "webhook_delivery.replay", "webhook_delivery", id, {
+        eventId: result.delivery.eventId,
+        attempts: result.delivery.attempts,
+        replayCount: result.delivery.replayCount,
+      });
+      return result;
+    } catch (error) {
+      return webhookError(error);
     }
   });
 

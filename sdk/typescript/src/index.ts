@@ -2897,6 +2897,123 @@ export class AgentServerClient {
     }
   }
 
+  createWebhookEndpoint(input: {
+    name: string;
+    url: string;
+    description?: string;
+    allowedHosts?: string[];
+    eventFilters?: string[];
+    maxAttempts?: number;
+    timeoutMs?: number;
+    retryBackoffMs?: number;
+  }, scope: ScopeOptions = {}) {
+    return this.request<{
+      endpoint: Record<string, unknown>;
+      signingSecret: string;
+      signingKeyId: string;
+    }>("POST", "/v1/webhook-endpoints", input, { headers: this.scopeHeaders(scope) });
+  }
+
+  listWebhookEndpoints(scope: ScopeOptions = {}) {
+    return this.request<{ endpoints: Array<Record<string, unknown>>; eventTypes: string[] }>(
+      "GET",
+      "/v1/webhook-endpoints",
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getWebhookEndpoint(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ endpoint: Record<string, unknown>; eventTypes: string[] }>(
+      "GET",
+      `/v1/webhook-endpoints/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  testWebhookEndpoint(id: string, input: { now?: string } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ event: Record<string, unknown>; delivery: Record<string, unknown> }>(
+      "POST",
+      `/v1/webhook-endpoints/${encodeURIComponent(id)}/test`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  rotateWebhookEndpointKey(id: string, input: { graceSeconds?: number } = {}, scope: ScopeOptions = {}) {
+    return this.request<{
+      endpoint: Record<string, unknown>;
+      signingSecret: string;
+      signingKeyId: string;
+    }>("POST", `/v1/webhook-endpoints/${encodeURIComponent(id)}/rotate-key`, input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  deactivateWebhookEndpoint(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ endpoint: Record<string, unknown> }>(
+      "POST",
+      `/v1/webhook-endpoints/${encodeURIComponent(id)}/deactivate`,
+      {},
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  activateWebhookEndpoint(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ endpoint: Record<string, unknown> }>(
+      "POST",
+      `/v1/webhook-endpoints/${encodeURIComponent(id)}/activate`,
+      {},
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  listWebhookDeliveries(
+    options: ScopeOptions & { endpointId?: string; status?: string; limit?: number } = {},
+  ) {
+    const query = new URLSearchParams();
+    if (options.endpointId) query.set("endpointId", options.endpointId);
+    if (options.status) query.set("status", options.status);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ deliveries: Array<Record<string, unknown>> }>(
+      "GET",
+      `/v1/webhook-deliveries${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getWebhookDelivery(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ delivery: Record<string, unknown> }>(
+      "GET",
+      `/v1/webhook-deliveries/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  dispatchWebhookDeliveries(input: { now?: string; limit?: number } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ now: string; processed: Array<Record<string, unknown>> }>(
+      "POST",
+      "/v1/webhook-deliveries/dispatch",
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  replayWebhookDelivery(id: string, input: { now?: string } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ delivery: Record<string, unknown>; replayed: boolean }>(
+      "POST",
+      `/v1/webhook-deliveries/${encodeURIComponent(id)}/replay`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
   previewEvaluation(
     input: {
       suiteId: string;

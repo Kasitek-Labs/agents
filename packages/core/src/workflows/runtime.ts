@@ -15,6 +15,7 @@ import {
   type WorkflowStep,
 } from "./contract.js";
 import { WorkflowError, type WorkflowScope } from "./store.js";
+import { emitWebhookEvent } from "../webhooks.js";
 import {
   buildWorkflowActionApprovalRecord,
   currentPrincipalGrants,
@@ -569,6 +570,23 @@ async function doRunWorkflowWorker(ctx: WorkflowWorkerContext, runId: string): P
              where id = $1`,
             [runId, JSON.stringify(state), JSON.stringify(result.output), step.id],
           );
+          await emitWebhookEvent(client, {
+            scope: {
+              tenantId: run.tenant_id,
+              projectId: run.project_id,
+              environmentId: run.environment_id,
+              legacyDefault: run.project_id === null && run.environment_id === null,
+            },
+            type: "workflow.run.completed",
+            payload: {
+              workflowRunId: run.id,
+              workflowId: run.workflow_id,
+              workflowRevision: Number(run.workflow_revision),
+              status: "completed",
+              finalStep: step.id,
+              orchestrationMode: run.orchestration_mode,
+            },
+          });
           await finalizeOutbox(client, runId);
         });
         return;
@@ -649,11 +667,21 @@ async function failWorkflowRun(db: Database, runId: string, error: unknown): Pro
   const details = error instanceof WorkflowError ? error.details : undefined;
   const errorJson = { code, message, ...(details ? { details } : {}) };
   await db.tx(async (client) => {
-    const current = await client.query<{ status: string }>(
-      `select status from workflow_runs where id = $1 for update`,
+    const current = await client.query<{
+      status: string;
+      tenant_id: string;
+      project_id: string | null;
+      environment_id: string | null;
+      workflow_id: string;
+      workflow_revision: number;
+      orchestration_mode: string;
+    }>(
+      `select status, tenant_id, project_id, environment_id, workflow_id, workflow_revision, orchestration_mode
+       from workflow_runs where id = $1 for update`,
       [runId],
     );
     if (!current.rows[0] || ["completed", "cancelled", "failed"].includes(current.rows[0].status)) return;
+    const runInfo = current.rows[0];
     await client.query(
       `update workflow_runs
        set status = 'failed', error = $2::jsonb, current_wait_id = null, completed_at = now(), updated_at = now()
@@ -675,6 +703,23 @@ async function failWorkflowRun(db: Database, runId: string, error: unknown): Pro
        where run_id = $1 and status = 'pending'`,
       [runId],
     );
+    await emitWebhookEvent(client, {
+      scope: {
+        tenantId: runInfo.tenant_id,
+        projectId: runInfo.project_id,
+        environmentId: runInfo.environment_id,
+        legacyDefault: runInfo.project_id === null && runInfo.environment_id === null,
+      },
+      type: "workflow.run.failed",
+      payload: {
+        workflowRunId: runId,
+        workflowId: runInfo.workflow_id,
+        workflowRevision: Number(runInfo.workflow_revision),
+        status: "failed",
+        code,
+        orchestrationMode: runInfo.orchestration_mode,
+      },
+    });
   });
 }
 
@@ -1400,6 +1445,22 @@ export async function cancelWorkflowRun(
        where run_id = $1 and status = 'pending'`,
       [runId],
     );
+    await emitWebhookEvent(client, {
+      scope: {
+        tenantId: run.tenant_id,
+        projectId: run.project_id,
+        environmentId: run.environment_id,
+        legacyDefault: run.project_id === null && run.environment_id === null,
+      },
+      type: "workflow.run.cancelled",
+      payload: {
+        workflowRunId: run.id,
+        workflowId: run.workflow_id,
+        workflowRevision: Number(run.workflow_revision),
+        status: "cancelled",
+        orchestrationMode: run.orchestration_mode,
+      },
+    });
     return updated.rows[0]!;
   });
   const wait = await loadLatestWait(db, row);

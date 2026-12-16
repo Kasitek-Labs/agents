@@ -1525,6 +1525,61 @@ export const openapiOperations = [
     "method": "GET",
     "path": "/v1/run-timelines/{id}/stream",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhook-endpoints",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/webhook-endpoints",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/webhook-endpoints/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhook-endpoints/{id}/test",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhook-endpoints/{id}/rotate-key",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhook-endpoints/{id}/deactivate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhook-endpoints/{id}/activate",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/webhook-deliveries",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhook-deliveries/dispatch",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/webhook-deliveries/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhook-deliveries/{id}/replay",
+    "description": null
   }
 ] as const;
 

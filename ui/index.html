@@ -112,6 +112,9 @@
             <span>Inboxes</span>
             <span id="openInboxesBadge" class="approvals-badge" hidden>0</span>
           </button>
+          <button id="openDevelopers" class="home-nav" type="button">
+            <span>Developers</span>
+          </button>
           <div class="nav-label">Agents</div>
           <div id="agentsList" class="agent-list"></div>
         </section>
@@ -403,6 +406,58 @@
             <div id="evalBaselineHistory" class="eval-revision-list"></div>
           </section>
         </div>
+      </section>
+
+      <section id="developerView" class="home-view" aria-labelledby="developersTitle" hidden>
+        <div class="home-head">
+          <div>
+            <h2 id="developersTitle">Developers</h2>
+            <p class="home-sub">Signed outbound webhook endpoints, signing keys, delivery inspection and audited replay. API keys and audit live in Settings → Governance.</p>
+          </div>
+          <button id="developersRefresh" class="btn secondary" type="button">Refresh</button>
+        </div>
+        <div id="developersError" class="home-card home-error" role="alert" hidden></div>
+        <div id="devStatus" class="invite-status" role="status" aria-live="polite" tabindex="-1"></div>
+
+        <section class="home-card" aria-labelledby="whRegisterTitle">
+          <h3 id="whRegisterTitle">Register webhook endpoint</h3>
+          <div class="eval-form-grid">
+            <label class="field"><span>Name</span><input id="whName" autocomplete="off" placeholder="field-app-events" /></label>
+            <label class="field"><span>HTTPS URL</span><input id="whUrl" autocomplete="off" placeholder="https://app.example.test/webhooks/kasitek" /></label>
+            <label class="field"><span>Allowed hosts (comma-separated; required for localhost/private receivers)</span><input id="whAllowedHosts" autocomplete="off" placeholder="127.0.0.1" /></label>
+            <label class="field"><span>Event filters (comma-separated; supports workflow.* or *)</span><input id="whEventFilters" autocomplete="off" placeholder="workflow.run.completed, workflow.run.failed, workflow.approval.decided" /></label>
+            <label class="field"><span>Max attempts (retry budget)</span><input id="whMaxAttempts" type="number" min="1" max="10" value="3" /></label>
+            <label class="field"><span>Timeout (ms)</span><input id="whTimeoutMs" type="number" min="100" max="30000" value="5000" /></label>
+            <label class="field"><span>Retry backoff (ms)</span><input id="whRetryBackoffMs" type="number" min="10" max="3600000" value="1000" /></label>
+            <label class="field"><span>Description</span><input id="whDescription" autocomplete="off" placeholder="Optional note" /></label>
+          </div>
+          <div class="button-row">
+            <button id="whCreate" class="btn primary" type="button">Register endpoint</button>
+          </div>
+          <div id="whSecretPanel" class="home-card inspector-secret" hidden>
+            <strong>Signing secret — shown once. Copy it now; it is not stored in this browser.</strong>
+            <div class="meta">Key ID: <code id="whNewKeyId"></code></div>
+            <pre id="whNewSecret" class="draft-compare"></pre>
+            <button id="whSecretDismiss" class="btn secondary" type="button">Dismiss secret</button>
+          </div>
+          <p class="meta">Verification: <code>x-kasitek-signature: sha256=HMAC_SHA256(secret, exact_request_body)</code>; headers also include <code>x-kasitek-event-id</code>, <code>x-kasitek-signature-key</code> and <code>x-kasitek-attempt</code>.</p>
+        </section>
+
+        <section class="home-card" aria-labelledby="whEndpointsTitle">
+          <h3 id="whEndpointsTitle">Endpoints</h3>
+          <div id="whEndpointList" class="inbox-list"></div>
+        </section>
+
+        <section class="home-card" aria-labelledby="whDeliveriesTitle">
+          <h3 id="whDeliveriesTitle">Deliveries &amp; replay</h3>
+          <div class="eval-form-grid">
+            <label class="field"><span>Dispatch clock (ISO, optional)</span><input id="whDispatchNow" autocomplete="off" placeholder="2026-01-05T12:00:00Z" /></label>
+          </div>
+          <div class="button-row">
+            <button id="whDispatch" class="btn secondary" type="button">Dispatch due deliveries</button>
+          </div>
+          <div id="whDeliveryList" class="inbox-list"></div>
+        </section>
       </section>
 
       <section id="inboxesView" class="home-view" aria-labelledby="inboxesTitle" hidden>

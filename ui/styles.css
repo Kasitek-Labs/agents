@@ -3194,3 +3194,10 @@ body { font-size: 14px; }
 @media (max-width: 640px) {
   .inspector-timeline { max-height: none; }
 }
+
+.inspector-secret { border-color: rgba(31,107,61,.35); background: rgba(31,107,61,.05); margin-top: 10px; }
+.wh-delivery-attempts { font-size: 12px; color: var(--muted); display: grid; gap: 2px; }
+.wh-event-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  #developerView .button-row .btn { min-height: 44px; }
+}

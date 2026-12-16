@@ -90,6 +90,7 @@ const state = {
   workflows: null,
   inboxes: null,
   inspector: null,
+  developers: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -467,6 +468,10 @@ async function bootWorkspace() {
     });
     return;
   }
+  if (view === "developers") {
+    await showDevelopersView({ updateLocation: false });
+    return;
+  }
   if (view === "settings") {
     openSystem(params.get("tab") || undefined);
     return;
@@ -712,6 +717,8 @@ function clearScopeState() {
   stopWorkflowInspectorStream();
   state.inspector = null;
   resetInspectorView();
+  state.developers = null;
+  resetDevelopersView();
   state.applications = [];
   state.selectedApplication = null;
   state.discovery = null;
@@ -860,10 +867,12 @@ function showHomeView({ updateLocation = true } = {}) {
   $("evaluationsView").hidden = true;
   $("workflowsView").hidden = true;
   $("inboxesView").hidden = true;
+  $("developerView").hidden = true;
   $("openApplications")?.removeAttribute("aria-current");
   $("openEvaluations")?.removeAttribute("aria-current");
   $("openWorkflows")?.removeAttribute("aria-current");
   $("openInboxes")?.removeAttribute("aria-current");
+  $("openDevelopers")?.removeAttribute("aria-current");
   $("openHome")?.setAttribute("aria-current", "page");
   $("homeView").hidden = false;
   $("agentHome").hidden = true;
@@ -887,6 +896,7 @@ async function showApplicationsView({ updateLocation = true, applicationId = nul
   $("evaluationsView").hidden = true;
   $("workflowsView").hidden = true;
   $("inboxesView").hidden = true;
+  $("developerView").hidden = true;
   $("agentHome").hidden = true;
   $("chatScroll").hidden = true;
   $("composerWrap").hidden = true;
@@ -896,6 +906,7 @@ async function showApplicationsView({ updateLocation = true, applicationId = nul
   $("openEvaluations")?.removeAttribute("aria-current");
   $("openWorkflows")?.removeAttribute("aria-current");
   $("openInboxes")?.removeAttribute("aria-current");
+  $("openDevelopers")?.removeAttribute("aria-current");
   $("openApplications").setAttribute("aria-current", "page");
   const project = state.scope?.project;
   const environment = state.scope?.environment;
@@ -1765,9 +1776,11 @@ function showAgentHome({ updateLocation = true } = {}) {
   $("evaluationsView").hidden = true;
   $("workflowsView").hidden = true;
   $("inboxesView").hidden = true;
+  $("developerView").hidden = true;
   $("openEvaluations")?.removeAttribute("aria-current");
   $("openWorkflows")?.removeAttribute("aria-current");
   $("openInboxes")?.removeAttribute("aria-current");
+  $("openDevelopers")?.removeAttribute("aria-current");
   $("agentHome").hidden = false;
   $("chatScroll").hidden = true;
   $("composerWrap").hidden = true;
@@ -1825,9 +1838,11 @@ async function selectConversation(conversationId, { updateLocation = true } = {}
   $("evaluationsView").hidden = true;
   $("workflowsView").hidden = true;
   $("inboxesView").hidden = true;
+  $("developerView").hidden = true;
   $("openEvaluations")?.removeAttribute("aria-current");
   $("openWorkflows")?.removeAttribute("aria-current");
   $("openInboxes")?.removeAttribute("aria-current");
+  $("openDevelopers")?.removeAttribute("aria-current");
   $("agentHome").hidden = true;
   $("chatScroll").hidden = false;
   $("composerWrap").hidden = false;
@@ -3045,7 +3060,7 @@ function updateUrl(conversationId, options = {}) {
   else url.searchParams.delete("project");
   if (state.scope.environmentId) url.searchParams.set("env", state.scope.environmentId);
   else url.searchParams.delete("env");
-  const agentId = view === "evaluations" || view === "workflows" || view === "inboxes" ? null : state.agent?.id;
+  const agentId = ["evaluations", "workflows", "inboxes", "developers"].includes(view) ? null : state.agent?.id;
   if (agentId) url.searchParams.set("agent", agentId);
   else url.searchParams.delete("agent");
   if (conversationId) url.searchParams.set("session", conversationId);
@@ -3098,7 +3113,8 @@ function updateUrl(conversationId, options = {}) {
     view === "applications" ||
     view === "evaluations" ||
     view === "workflows" ||
-    view === "inboxes"
+    view === "inboxes" ||
+    view === "developers"
   ) {
     url.searchParams.set("view", view);
   } else {
@@ -8420,12 +8436,12 @@ async function showEvaluationsView({
   const ev = evalState();
   state.view = "evaluations";
   stopWorkflowInspectorStream();
-  for (const id of ["homeView", "applicationsView", "workflowsView", "inboxesView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
+  for (const id of ["homeView", "applicationsView", "workflowsView", "inboxesView", "developerView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
     const node = $(id);
     if (node) node.hidden = true;
   }
   $("evaluationsView").hidden = false;
-  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes"]) $(id)?.removeAttribute("aria-current");
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes", "openDevelopers"]) $(id)?.removeAttribute("aria-current");
   $("openEvaluations")?.setAttribute("aria-current", "page");
   const project = state.scope?.project;
   const environment = state.scope?.environment;
@@ -10078,12 +10094,12 @@ function showWorkflowsView({ updateLocation = true, workflowId = null, tab = nul
   state.view = "workflows";
   stopEvaluationStream();
   stopWorkflowInspectorStream();
-  for (const id of ["homeView", "applicationsView", "evaluationsView", "inboxesView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
+  for (const id of ["homeView", "applicationsView", "evaluationsView", "inboxesView", "developerView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
     const node = $(id);
     if (node) node.hidden = true;
   }
   $("workflowsView").hidden = false;
-  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes"]) {
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes", "openDevelopers"]) {
     $(id)?.removeAttribute("aria-current");
   }
   $("openWorkflows")?.setAttribute("aria-current", "page");
@@ -10918,6 +10934,7 @@ function showInboxesView({
     "applicationsView",
     "evaluationsView",
     "workflowsView",
+    "developerView",
     "agentHome",
     "chatScroll",
     "composerWrap",
@@ -10927,7 +10944,7 @@ function showInboxesView({
     if (node) node.hidden = true;
   }
   $("inboxesView").hidden = false;
-  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes"]) {
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes", "openDevelopers"]) {
     $(id)?.removeAttribute("aria-current");
   }
   $("openInboxes")?.setAttribute("aria-current", "page");
@@ -12063,6 +12080,411 @@ function bindInspectorConsoleEvents() {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Developers UI (AGT-60): webhook endpoint registration, signing key
+// rotation (secret revealed once), test delivery, filtered event metadata,
+// retry-budget visibility, delivery attempts, controlled dispatch and
+// audited replay. Replay resends stored events only; it never invokes the
+// underlying business tool.
+// ---------------------------------------------------------------------------
+
+function developerState() {
+  if (!state.developers) {
+    state.developers = {
+      endpoints: [],
+      eventTypes: [],
+      deliveries: [],
+      busy: new Set(),
+      secretVisible: false,
+    };
+  }
+  return state.developers;
+}
+
+function clearDeveloperSecret() {
+  const panel = $("whSecretPanel");
+  if (panel) panel.hidden = true;
+  for (const id of ["whNewSecret", "whNewKeyId"]) {
+    const node = $(id);
+    if (node) node.textContent = "";
+  }
+  if (state.developers) state.developers.secretVisible = false;
+}
+
+function resetDevelopersView() {
+  for (const id of ["whEndpointList", "whDeliveryList"]) $(id)?.replaceChildren();
+  const status = $("devStatus");
+  if (status) status.textContent = "";
+  const error = $("developersError");
+  if (error) {
+    error.hidden = true;
+    error.textContent = "";
+  }
+  clearDeveloperSecret();
+}
+
+function showDeveloperSecret(secret, keyId) {
+  const stateRef = developerState();
+  stateRef.secretVisible = true;
+  $("whSecretPanel").hidden = false;
+  $("whNewKeyId").textContent = String(keyId || "");
+  $("whNewSecret").textContent = String(secret || "");
+  $("whNewSecret").dataset.signingSecret = "true";
+}
+
+function setDeveloperError(message) {
+  const node = $("developersError");
+  if (!node) return;
+  if (!message) {
+    node.hidden = true;
+    node.textContent = "";
+    return;
+  }
+  node.hidden = false;
+  node.textContent = message;
+}
+
+function developerErrorText(error) {
+  return `${error.code ? `${error.code}: ` : ""}${error.message || "Developer request failed."}${
+    error.requestId ? ` Request ID: ${error.requestId}` : ""
+  }`;
+}
+
+function showDevelopersView({ updateLocation = true } = {}) {
+  state.view = "developers";
+  stopEvaluationStream();
+  stopWorkflowInspectorStream();
+  for (const id of [
+    "homeView",
+    "applicationsView",
+    "evaluationsView",
+    "workflowsView",
+    "inboxesView",
+    "agentHome",
+    "chatScroll",
+    "composerWrap",
+    "inlineApprovals",
+  ]) {
+    const node = $(id);
+    if (node) node.hidden = true;
+  }
+  $("developerView").hidden = false;
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes", "openDevelopers"]) {
+    $(id)?.removeAttribute("aria-current");
+  }
+  $("openDevelopers")?.setAttribute("aria-current", "page");
+  renderHeaderTitle();
+  if (updateLocation) updateUrl(null, { view: "developers" });
+  return loadDevelopers();
+}
+
+async function loadDevelopers() {
+  const epoch = state.scopeEpoch;
+  const dev = developerState();
+  try {
+    const [endpointsPayload, deliveriesPayload] = await Promise.all([
+      api("GET", "/v1/webhook-endpoints"),
+      api("GET", "/v1/webhook-deliveries?limit=50"),
+    ]);
+    if (epoch !== state.scopeEpoch) return;
+    dev.endpoints = endpointsPayload.endpoints || [];
+    dev.eventTypes = endpointsPayload.eventTypes || [];
+    dev.deliveries = deliveriesPayload.deliveries || [];
+    setDeveloperError("");
+    renderDevelopers();
+  } catch (error) {
+    if (epoch !== state.scopeEpoch) return;
+    setDeveloperError(developerErrorText(error));
+  }
+}
+
+function renderDevelopers() {
+  const dev = developerState();
+  const eventHint = $("whEventFilters");
+  if (eventHint && !eventHint.value && dev.eventTypes.length > 0) {
+    eventHint.placeholder = dev.eventTypes.filter((type) => type !== "webhook.test").join(", ");
+  }
+  renderWebhookEndpoints();
+  renderWebhookDeliveries();
+}
+
+function renderWebhookEndpoints() {
+  const dev = developerState();
+  const host = $("whEndpointList");
+  if (!host) return;
+  host.replaceChildren();
+  if (dev.endpoints.length === 0) {
+    host.appendChild(evalEl("p", "inbox-empty", "No webhook endpoints registered in this scope."));
+    return;
+  }
+  for (const endpoint of dev.endpoints) {
+    const card = document.createElement("article");
+    card.className = "inbox-card";
+    card.dataset.webhookEndpointId = String(endpoint.id);
+    card.dataset.webhookStatus = String(endpoint.status);
+    const head = evalEl("div", "inbox-card-head");
+    head.append(
+      evalEl("div", "inbox-card-title", String(endpoint.name)),
+      evalEl("span", "inbox-pill", String(endpoint.status)),
+    );
+    card.appendChild(head);
+    const meta = evalEl("dl", "inbox-meta-grid");
+    appendInboxMeta(meta, "URL", endpoint.url);
+    appendInboxMeta(meta, "Event filters", (endpoint.eventFilters || []).join(", ") || "none (no events)");
+    appendInboxMeta(
+      meta,
+      "Retry budget",
+      `${endpoint.maxAttempts} attempt(s) · timeout ${endpoint.timeoutMs}ms · backoff ${endpoint.retryBackoffMs}ms`,
+    );
+    appendInboxMeta(meta, "Active signing key", endpoint.activeKeyId);
+    appendInboxMeta(
+      meta,
+      "Previous key",
+      endpoint.previousKeyId ? `${endpoint.previousKeyId} (grace until ${endpoint.previousKeyExpiresAt})` : "none",
+    );
+    appendInboxMeta(meta, "Last test", endpoint.lastTestedAt || "never");
+    if (endpoint.description) appendInboxMeta(meta, "Description", endpoint.description);
+    card.appendChild(meta);
+
+    const actions = evalEl("div", "inbox-actions");
+    const test = document.createElement("button");
+    test.type = "button";
+    test.className = "btn secondary";
+    test.dataset.whAction = "test";
+    test.textContent = "Send test delivery";
+    test.addEventListener("click", () => void webhookEndpointAction(endpoint.id, "test", card));
+    actions.appendChild(test);
+
+    const rotate = document.createElement("button");
+    rotate.type = "button";
+    rotate.className = "btn secondary";
+    rotate.dataset.whAction = "rotate";
+    rotate.textContent = "Rotate signing key";
+    rotate.addEventListener("click", () => void webhookEndpointAction(endpoint.id, "rotate", card));
+    actions.appendChild(rotate);
+
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "btn secondary";
+    toggle.dataset.whAction = endpoint.status === "active" ? "deactivate" : "activate";
+    toggle.textContent = endpoint.status === "active" ? "Deactivate" : "Activate";
+    toggle.addEventListener("click", () =>
+      void webhookEndpointAction(endpoint.id, endpoint.status === "active" ? "deactivate" : "activate", card),
+    );
+    actions.appendChild(toggle);
+    card.appendChild(actions);
+    host.appendChild(card);
+  }
+}
+
+async function webhookEndpointAction(endpointId, action, card) {
+  const dev = developerState();
+  if (dev.busy.has(endpointId)) return;
+  dev.busy.add(endpointId);
+  setDeveloperError("");
+  const controls = [...card.querySelectorAll("button")];
+  for (const node of controls) node.disabled = true;
+  try {
+    if (action === "test") {
+      const dispatchNow = $("whDispatchNow")?.value.trim();
+      const payload = await api(
+        "POST",
+        `/v1/webhook-endpoints/${encodeURIComponent(endpointId)}/test`,
+        dispatchNow ? { now: dispatchNow } : {},
+      );
+      const delivery = payload.delivery;
+      $("devStatus").textContent =
+        `Test delivery ${delivery.status}: event ${payload.event.id} · attempts ${delivery.attempts}/${delivery.maxAttempts}` +
+        `${delivery.nextAttemptAt && delivery.status === "retrying" ? ` · next attempt ${delivery.nextAttemptAt}` : ""}` +
+        `${delivery.lastError ? ` · ${delivery.lastError}` : ""}`;
+    } else if (action === "rotate") {
+      const payload = await api(
+        "POST",
+        `/v1/webhook-endpoints/${encodeURIComponent(endpointId)}/rotate-key`,
+        {},
+      );
+      showDeveloperSecret(payload.signingSecret, payload.signingKeyId);
+      $("devStatus").textContent =
+        `Rotated signing key to ${payload.signingKeyId}. Copy the new secret now; the previous key remains only for grace metadata.`;
+    } else if (action === "deactivate") {
+      await api("POST", `/v1/webhook-endpoints/${encodeURIComponent(endpointId)}/deactivate`, {});
+      clearDeveloperSecret();
+      $("devStatus").textContent = "Endpoint deactivated; pending and retrying deliveries were cancelled.";
+    } else {
+      await api("POST", `/v1/webhook-endpoints/${encodeURIComponent(endpointId)}/activate`, {});
+      $("devStatus").textContent = "Endpoint activated; new matching events will be delivered.";
+    }
+    await loadDevelopers();
+  } catch (error) {
+    setDeveloperError(developerErrorText(error));
+    for (const node of controls) node.disabled = false;
+  } finally {
+    dev.busy.delete(endpointId);
+  }
+}
+
+function parseNumberOrUndefined(value) {
+  if (value === undefined || value === null || String(value).trim() === "") return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+async function createWebhookEndpointFromUi() {
+  setDeveloperError("");
+  const name = $("whName").value.trim();
+  const url = $("whUrl").value.trim();
+  const allowedHosts = $("whAllowedHosts")
+    .value.split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  const eventFilters = $("whEventFilters")
+    .value.split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (!name || !url) {
+    setDeveloperError("Endpoint name and URL are required.");
+    return;
+  }
+  try {
+    const payload = await api("POST", "/v1/webhook-endpoints", {
+      name,
+      url,
+      ...(allowedHosts.length > 0 ? { allowedHosts } : {}),
+      eventFilters,
+      maxAttempts: parseNumberOrUndefined($("whMaxAttempts").value),
+      timeoutMs: parseNumberOrUndefined($("whTimeoutMs").value),
+      retryBackoffMs: parseNumberOrUndefined($("whRetryBackoffMs").value),
+      ...(($("whDescription")?.value || "").trim()
+        ? { description: $("whDescription").value.trim() }
+        : {}),
+    });
+    showDeveloperSecret(payload.signingSecret, payload.signingKeyId);
+    $("devStatus").textContent = `Webhook endpoint registered: ${payload.endpoint.name} · signing key ${payload.signingKeyId}.`;
+    await loadDevelopers();
+  } catch (error) {
+    setDeveloperError(developerErrorText(error));
+  }
+}
+
+async function dispatchWebhooksFromUi() {
+  setDeveloperError("");
+  const now = $("whDispatchNow")?.value.trim();
+  try {
+    const payload = await api(
+      "POST",
+      "/v1/webhook-deliveries/dispatch",
+      now ? { now } : {},
+    );
+    $("devStatus").textContent = `Dispatched ${payload.processed?.length || 0} due delivery attempt(s) at ${payload.now}.`;
+    await loadDevelopers();
+  } catch (error) {
+    setDeveloperError(developerErrorText(error));
+  }
+}
+
+function renderWebhookDeliveries() {
+  const dev = developerState();
+  const host = $("whDeliveryList");
+  if (!host) return;
+  host.replaceChildren();
+  if (dev.deliveries.length === 0) {
+    host.appendChild(evalEl("p", "inbox-empty", "No webhook deliveries yet."));
+    return;
+  }
+  for (const delivery of dev.deliveries) {
+    const card = document.createElement("article");
+    card.className = "inbox-card wh-delivery";
+    card.dataset.webhookDeliveryId = String(delivery.id);
+    card.dataset.eventId = String(delivery.eventId || "");
+    card.dataset.deliveryStatus = String(delivery.status || "");
+    const head = evalEl("div", "inbox-card-head");
+    head.append(
+      evalEl("div", "inbox-card-title", `${delivery.eventType || "event"} · ${delivery.endpointName || delivery.endpointId}`),
+      evalEl("span", "inbox-pill", String(delivery.status || "")),
+    );
+    card.appendChild(head);
+
+    const meta = evalEl("dl", "inbox-meta-grid");
+    appendInboxMeta(meta, "Event ID", delivery.eventId);
+    appendInboxMeta(meta, "Attempts", `${delivery.attempts}/${delivery.maxAttempts} · replays ${delivery.replayCount}`);
+    appendInboxMeta(meta, "Last attempt", delivery.lastAttemptAt || "never");
+    appendInboxMeta(
+      meta,
+      "Last result",
+      `${delivery.lastStatusCode !== null && delivery.lastStatusCode !== undefined ? `HTTP ${delivery.lastStatusCode}` : "no response"}${
+        delivery.lastError ? ` · ${delivery.lastError}` : ""
+      }`,
+    );
+    appendInboxMeta(meta, "Next attempt", delivery.nextAttemptAt);
+    appendInboxMeta(meta, "Delivered", delivery.deliveredAt || "—");
+    card.appendChild(meta);
+
+    if (Array.isArray(delivery.attemptLog) && delivery.attemptLog.length > 0) {
+      const log = evalEl("div", "wh-delivery-attempts");
+      for (const attempt of delivery.attemptLog) {
+        log.appendChild(
+          evalEl(
+            "span",
+            "",
+            `round ${attempt.replayRound} attempt ${attempt.attempt}: ${
+              attempt.statusCode ? `HTTP ${attempt.statusCode}` : "no acknowledgement"
+            }${attempt.error ? ` · ${attempt.error}` : ""}${attempt.signatureKeyId ? ` · key ${attempt.signatureKeyId}` : ""}`,
+          ),
+        );
+      }
+      card.appendChild(log);
+    }
+
+    const actions = evalEl("div", "inbox-actions");
+    const replay = document.createElement("button");
+    replay.type = "button";
+    replay.className = "btn secondary";
+    replay.dataset.whReplay = delivery.id;
+    replay.textContent = "Replay notification";
+    replay.disabled = delivery.status === "delivering";
+    replay.addEventListener("click", () => void replayWebhookDeliveryFromUi(delivery, replay));
+    actions.appendChild(replay);
+    card.appendChild(actions);
+    host.appendChild(card);
+  }
+}
+
+async function replayWebhookDeliveryFromUi(delivery, button) {
+  const dev = developerState();
+  const busyKey = `replay:${delivery.id}`;
+  if (dev.busy.has(busyKey)) return;
+  dev.busy.add(busyKey);
+  setDeveloperError("");
+  button.disabled = true;
+  const original = button.textContent;
+  button.textContent = "Replaying…";
+  try {
+    const now = $("whDispatchNow")?.value.trim();
+    const payload = await api(
+      "POST",
+      `/v1/webhook-deliveries/${encodeURIComponent(delivery.id)}/replay`,
+      now ? { now } : {},
+    );
+    $("devStatus").textContent =
+      `Replayed event ${payload.delivery.eventId}: ${payload.delivery.status} · attempts ${payload.delivery.attempts}/${payload.delivery.maxAttempts} · replay ${payload.delivery.replayCount}. This resent the stored notification only.`;
+    await loadDevelopers();
+  } catch (error) {
+    setDeveloperError(developerErrorText(error));
+    button.disabled = false;
+    button.textContent = original;
+  } finally {
+    dev.busy.delete(busyKey);
+  }
+}
+
+function bindDeveloperConsoleEvents() {
+  $("openDevelopers")?.addEventListener("click", () => void showDevelopersView());
+  $("developersRefresh")?.addEventListener("click", () => void loadDevelopers());
+  $("whCreate")?.addEventListener("click", () => void createWebhookEndpointFromUi());
+  $("whSecretDismiss")?.addEventListener("click", () => clearDeveloperSecret());
+  $("whDispatch")?.addEventListener("click", () => void dispatchWebhooksFromUi());
+}
+
 function bindEvaluationEvents() {
   $("openEvaluations")?.addEventListener("click", () => void showEvaluationsView());
   $("evaluationsRefresh")?.addEventListener("click", () => void loadEvaluations());
@@ -12566,6 +12988,7 @@ function bindEvents() {
   bindWorkflowConsoleEvents();
   bindInboxConsoleEvents();
   bindInspectorConsoleEvents();
+  bindDeveloperConsoleEvents();
 }
 
 bindEvents();

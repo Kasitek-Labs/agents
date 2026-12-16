@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { Database } from "../../../db/src/db.js";
 import { canonicalManifestJson } from "../applications.js";
 import { redactSecrets } from "../security.js";
+import { emitWebhookEvent } from "../webhooks.js";
 import { WorkflowError, type WorkflowScope } from "./store.js";
 import type { WorkflowDefinition, WorkflowStep } from "./contract.js";
 
@@ -658,6 +659,26 @@ export async function decideWorkflowApproval(
       ],
     );
     const row = updated.rows[0]!;
+    await emitWebhookEvent(client, {
+      scope: {
+        tenantId: approval.tenant_id,
+        projectId: approval.project_id,
+        environmentId: approval.environment_id,
+        legacyDefault: approval.project_id === null && approval.environment_id === null,
+      },
+      type: "workflow.approval.decided",
+      payload: {
+        approvalId: approval.id,
+        runId: approval.run_id,
+        workflowId: approval.workflow_id,
+        workflowRevision: Number(approval.workflow_revision),
+        stepId: approval.step_id,
+        operation: approval.operation,
+        approved: input.approved,
+        responderKind: input.responder.kind,
+        actionDigest: approval.action_digest,
+      },
+    });
     return {
       ok: true,
       approval: serializeWorkflowApproval(row, { includePortal: false }),
@@ -769,6 +790,23 @@ export async function requestWorkflowChange(
         previousDigest: approval.action_digest,
         currentDigest,
       });
+      await emitWebhookEvent(client, {
+        scope: {
+          tenantId: run.tenant_id,
+          projectId: run.project_id,
+          environmentId: run.environment_id,
+          legacyDefault: run.project_id === null && run.environment_id === null,
+        },
+        type: "workflow.approval.invalidated",
+        payload: {
+          approvalId: approval.id,
+          runId: run.id,
+          workflowId: approval.workflow_id,
+          stepId: approval.step_id,
+          operation: approval.operation,
+          reason: "action_changed",
+        },
+      });
     }
     const updated = await client.query<ApprovalRunRow>(
       `update workflow_runs set state = $2::jsonb, updated_at = now() where id = $1 returning *`,
@@ -839,6 +877,23 @@ export async function updateWorkflowConsent(
           await invalidateWaitForApproval(client, run.id, approval.wait_id, "opted_out");
         }
         invalidated.push(approval.id);
+        await emitWebhookEvent(client, {
+          scope: {
+            tenantId: run.tenant_id,
+            projectId: run.project_id,
+            environmentId: run.environment_id,
+            legacyDefault: run.project_id === null && run.environment_id === null,
+          },
+          type: "workflow.approval.invalidated",
+          payload: {
+            approvalId: approval.id,
+            runId: run.id,
+            workflowId: approval.workflow_id,
+            stepId: approval.step_id,
+            operation: approval.operation,
+            reason: "opted_out",
+          },
+        });
       }
     }
     return {
