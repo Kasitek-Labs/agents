@@ -2813,6 +2813,90 @@ export class AgentServerClient {
     );
   }
 
+  lookupRunTimeline(requestId: string, options: ScopeOptions = {}) {
+    const query = new URLSearchParams({ requestId });
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{
+      requestId: string;
+      matches: Array<Record<string, unknown>>;
+      resolved: string | null;
+    }>("GET", `/v1/run-timelines/lookup?${query}`, undefined, {
+      headers: this.scopeHeaders(options),
+    });
+  }
+
+  getRunTimeline(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ timeline: Record<string, unknown> }>(
+      "GET",
+      `/v1/run-timelines/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  exportRunTimeline(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ export: Record<string, unknown> }>(
+      "GET",
+      `/v1/run-timelines/${encodeURIComponent(id)}/export`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  async *streamRunTimeline(
+    id: string,
+    options: { lastEventId?: string; after?: string; signal?: AbortSignal } = {},
+  ): AsyncGenerator<{ id: string; type: string; data: Record<string, unknown> }> {
+    const query = options.after ? `?after=${encodeURIComponent(options.after)}` : "";
+    const response = await this.fetchImpl(
+      `${this.baseUrl}/v1/run-timelines/${encodeURIComponent(id)}/stream${query}`,
+      {
+        headers: {
+          authorization: await this.authorization(),
+          accept: "text/event-stream",
+          ...(options.lastEventId ? { "last-event-id": options.lastEventId } : {}),
+        },
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
+    );
+    if (!response.ok || !response.body) {
+      throw new Error(`run timeline stream failed: HTTP ${response.status}`);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += decoder.decode(chunk.value, { stream: true });
+      let index = buffer.indexOf("\n\n");
+      while (index >= 0) {
+        const block = buffer.slice(0, index);
+        buffer = buffer.slice(index + 2);
+        let id = "";
+        let type = "message";
+        const dataLines: string[] = [];
+        for (const line of block.split("\n")) {
+          if (line.startsWith("id:")) id = line.slice(3).trim();
+          else if (line.startsWith("event:")) type = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+        }
+        if (dataLines.length > 0) {
+          let data: Record<string, unknown>;
+          try {
+            data = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+          } catch {
+            data = { raw: dataLines.join("\n") };
+          }
+          if (type === "timeline") yield { id, type, data };
+        }
+        index = buffer.indexOf("\n\n");
+      }
+    }
+  }
+
   previewEvaluation(
     input: {
       suiteId: string;

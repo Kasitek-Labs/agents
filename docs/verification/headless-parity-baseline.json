@@ -52,6 +52,13 @@
     },
     {
       "method": "GET",
+      "path": "/ui/run-timelines/{id}/stream",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Cookie-session SSE adapter for the run inspector timeline stream; public equivalent is GET /v1/run-timelines/{id}/stream."
+    },
+    {
+      "method": "GET",
       "path": "/ui/app.js",
       "disposition": "browser-adapter",
       "owner": "agents-console",

@@ -78,6 +78,14 @@ import {
 } from "../../../packages/core/src/workflows/store.js";
 import type { WorkflowFixture } from "../../../packages/core/src/workflows/contract.js";
 import {
+  TimelineNotFoundError,
+  buildRunTimeline,
+  exportRunTimeline,
+  lookupRunTimeline,
+  timelineEntriesAfterCursor,
+  type TimelineEntry,
+} from "../../../packages/core/src/run-timeline.js";
+import {
   activateWorkflowTriggerVersion,
   createWorkflowTrigger,
   createWorkflowTriggerVersion,
@@ -1488,6 +1496,32 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const timer = setInterval(() => { void send().catch(() => close()); }, 250);
     const heartbeat = setInterval(() => { if (!closed) reply.raw.write(": ping\n\n"); }, 15000);
     request.raw.on("close", () => close());
+  });
+
+  app.get("/ui/run-timelines/:id/stream", async (request, reply) => {
+    const token = parseCookies(request.headers.cookie)[sessionCookieName()];
+    const session = token ? await uiSessions.verify(token) : undefined;
+    if (!session) {
+      reply.code(401);
+      return { error: { code: "UNAUTHORIZED", message: "No active UI session" } };
+    }
+    const { id } = request.params as { id: string };
+    const scope = await resolveScope(
+      deps.db,
+      {
+        tenantId: session.tenantId,
+        principalId: session.principalId,
+        role: session.role,
+        grants: session.grants,
+      },
+      "runs:read",
+      requestedScope(request),
+    );
+    return streamRunTimelineSse(request, reply, scope, {
+      principalId: session.principalId,
+      role: session.role,
+      grants: session.grants,
+    }, id);
   });
 
   app.delete("/ui/session", async (request, reply) => {
@@ -7352,6 +7386,161 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     } catch (error) {
       return workflowError(error);
     }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Redacted run timelines and controlled reconciliation (AGT-48)
+  // ---------------------------------------------------------------------------
+
+  const timelineScopeOf = (scope: Awaited<ReturnType<typeof resolveScope>>) => ({
+    tenantId: scope.tenantId,
+    projectId: scope.projectId,
+    environmentId: scope.environmentId,
+    legacyDefault: legacyDefaultAllowed(scope),
+  });
+
+  const timelineViewerOf = (auth: {
+    principalId: string;
+    role: "admin" | "user";
+    grants?: readonly string[];
+  }) => ({
+    principalId: auth.principalId,
+    role: auth.role,
+    grants: auth.grants ?? [],
+  });
+
+  const timelineError = (error: unknown): never => {
+    if (error instanceof TimelineNotFoundError) {
+      throw new ApiHttpError(404, "NOT_FOUND", error.message, { retryable: false });
+    }
+    throw error;
+  };
+
+  const streamRunTimelineSse = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    scope: Awaited<ReturnType<typeof resolveScope>>,
+    viewer: ReturnType<typeof timelineViewerOf>,
+    id: string,
+  ) => {
+    let initial: Record<string, unknown>;
+    try {
+      initial = await buildRunTimeline(deps.db, timelineScopeOf(scope), viewer, id);
+    } catch (error) {
+      return timelineError(error);
+    }
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    reply.raw.write("retry: 1000\n\n");
+    metrics.sseConnections += 1;
+    let closed = false;
+    const sent = new Set<string>();
+    const query = request.query as { after?: string };
+    const cursor =
+      typeof request.headers["last-event-id"] === "string" && request.headers["last-event-id"]
+        ? request.headers["last-event-id"]
+        : typeof query.after === "string" && query.after
+          ? query.after
+          : null;
+    const initialEntries = (Array.isArray(initial.entries) ? initial.entries : []) as TimelineEntry[];
+    if (cursor) {
+      const cursorIndex = initialEntries.findIndex((entry) => entry.id === cursor);
+      if (cursorIndex >= 0) {
+        for (const entry of initialEntries.slice(0, cursorIndex + 1)) sent.add(entry.id);
+      }
+    }
+    const emit = (entry: TimelineEntry) => {
+      if (closed || sent.has(entry.id)) return;
+      sent.add(entry.id);
+      const safeId = String(entry.id).replace(/[\r\n]/g, "");
+      reply.raw.write(`id: ${safeId}\nevent: timeline\ndata: ${JSON.stringify(entry)}\n\n`);
+    };
+    for (const entry of timelineEntriesAfterCursor(initialEntries, cursor)) emit(entry);
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
+      clearInterval(timer);
+      clearInterval(heartbeat);
+      if (!reply.raw.writableEnded) reply.raw.end();
+    };
+    const send = async () => {
+      if (closed) return;
+      try {
+        const timeline = await buildRunTimeline(deps.db, timelineScopeOf(scope), viewer, id);
+        const entries = (Array.isArray(timeline.entries) ? timeline.entries : []) as TimelineEntry[];
+        for (const entry of entries) emit(entry);
+      } catch {
+        close();
+      }
+    };
+    const timer = setInterval(() => { void send(); }, 300);
+    const heartbeat = setInterval(() => { if (!closed) reply.raw.write(": ping\n\n"); }, 15000);
+    request.raw.on("close", () => close());
+    return reply;
+  };
+
+  app.get("/v1/run-timelines/lookup", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const requestId = typeof query.requestId === "string" ? query.requestId.trim() : "";
+    if (!requestId) {
+      throw new ApiHttpError(400, "REQUEST_ID_REQUIRED", "requestId is required", {
+        fieldPath: "requestId",
+        retryable: false,
+      });
+    }
+    return lookupRunTimeline(deps.db, timelineScopeOf(scope), requestId);
+  });
+
+  app.get("/v1/run-timelines/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const timeline = await buildRunTimeline(
+        deps.db,
+        timelineScopeOf(scope),
+        timelineViewerOf(auth),
+        id,
+      );
+      return { timeline };
+    } catch (error) {
+      return timelineError(error);
+    }
+  });
+
+  app.get("/v1/run-timelines/:id/export", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const exported = await exportRunTimeline(
+        deps.db,
+        timelineScopeOf(scope),
+        timelineViewerOf(auth),
+        id,
+      );
+      await audit(deps.db, auth, "run_timeline.export", "run_timeline", id, {
+        format: "redacted-run-timeline-v1",
+      });
+      reply.header("content-disposition", `attachment; filename="run-timeline-${id}.json"`);
+      return exported;
+    } catch (error) {
+      return timelineError(error);
+    }
+  });
+
+  app.get("/v1/run-timelines/:id/stream", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    return streamRunTimelineSse(request, reply, scope, timelineViewerOf(auth), id);
   });
 
   app.post("/v1/agents/:id/activate", async (request, reply) => {

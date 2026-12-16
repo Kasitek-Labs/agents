@@ -536,7 +536,27 @@
         <div data-workflow-panel="inspector" hidden>
           <section class="home-card" aria-labelledby="inspectorTitle">
             <h3 id="inspectorTitle">Run timeline &amp; reconciliation</h3>
-            <div id="inspectorPlaceholder" class="meta">Run inspector is available on run detail views.</div>
+            <p class="meta">Locate a run or stalled effect by request ID (workflow run, agent run, session or effect key). Exports are redacted and omit hidden tool output.</p>
+            <div class="eval-form-grid">
+              <label class="field"><span>Run or request ID</span>
+                <input id="inspectorRunId" autocomplete="off" placeholder="workflow run id, agent run id, session id or tool effect key" />
+              </label>
+            </div>
+            <div class="button-row">
+              <button id="inspectorLookup" class="btn primary" type="button">Inspect</button>
+              <button id="inspectorRefresh" class="btn secondary" type="button">Refresh</button>
+              <button id="inspectorExport" class="btn secondary" type="button">Export redacted JSON</button>
+            </div>
+            <div id="inspectorStatus" class="invite-status" role="status" aria-live="polite" tabindex="-1"></div>
+            <div id="inspectorError" class="home-error" role="alert" hidden></div>
+            <div id="inspectorSummary" class="meta"></div>
+            <div id="inspectorActions" class="button-row"></div>
+            <div id="inspectorFailures" class="eval-revision-list" role="list" aria-label="Run failures"></div>
+            <h4>Timeline</h4>
+            <div id="inspectorTimeline" class="eval-revision-list inspector-timeline" role="list" aria-label="Run timeline"></div>
+            <h4>Tool effects, receipts and reconciliation</h4>
+            <div id="inspectorEffects" class="inbox-list" aria-label="Tool effects"></div>
+            <pre id="inspectorExportOutput" class="draft-compare" hidden></pre>
           </section>
         </div>
       </section>

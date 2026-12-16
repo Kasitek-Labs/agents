@@ -1505,6 +1505,26 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/workflow-trigger-events/{eventName}",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/run-timelines/lookup",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/run-timelines/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/run-timelines/{id}/export",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/run-timelines/{id}/stream",
+    "description": null
   }
 ] as const;
 

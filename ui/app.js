@@ -89,6 +89,7 @@ const state = {
   evaluations: null,
   workflows: null,
   inboxes: null,
+  inspector: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -440,6 +441,7 @@ async function bootWorkspace() {
       updateLocation: false,
       workflowId: params.get("workflowId"),
       tab: params.get("workflowTab") || "author",
+      runId: params.get("runId"),
     });
     return;
   }
@@ -707,6 +709,9 @@ function clearScopeState() {
   resetWorkflowsView();
   state.inboxes = null;
   resetInboxesView();
+  stopWorkflowInspectorStream();
+  state.inspector = null;
+  resetInspectorView();
   state.applications = [];
   state.selectedApplication = null;
   state.discovery = null;
@@ -850,6 +855,7 @@ function renderHome() {
 function showHomeView({ updateLocation = true } = {}) {
   state.view = "home";
   stopEvaluationStream();
+  stopWorkflowInspectorStream();
   $("applicationsView").hidden = true;
   $("evaluationsView").hidden = true;
   $("workflowsView").hidden = true;
@@ -876,6 +882,7 @@ function isConsoleAdmin() {
 async function showApplicationsView({ updateLocation = true, applicationId = null, connectionId = null } = {}) {
   state.view = "applications";
   stopEvaluationStream();
+  stopWorkflowInspectorStream();
   $("homeView").hidden = true;
   $("evaluationsView").hidden = true;
   $("workflowsView").hidden = true;
@@ -1752,6 +1759,7 @@ function showAgentHome({ updateLocation = true } = {}) {
   renderChatModel();
   state.view = "agent";
   stopEvaluationStream();
+  stopWorkflowInspectorStream();
   $("homeView").hidden = true;
   $("applicationsView").hidden = true;
   $("evaluationsView").hidden = true;
@@ -1811,6 +1819,7 @@ async function selectConversation(conversationId, { updateLocation = true } = {}
   }
   state.view = "chat";
   stopEvaluationStream();
+  stopWorkflowInspectorStream();
   $("homeView").hidden = true;
   $("applicationsView").hidden = true;
   $("evaluationsView").hidden = true;
@@ -3064,9 +3073,12 @@ function updateUrl(conversationId, options = {}) {
     else url.searchParams.delete("workflowId");
     if (options.workflowTab) url.searchParams.set("workflowTab", options.workflowTab);
     else url.searchParams.delete("workflowTab");
+    if (options.runId) url.searchParams.set("runId", options.runId);
+    else url.searchParams.delete("runId");
   } else {
     url.searchParams.delete("workflowId");
     url.searchParams.delete("workflowTab");
+    url.searchParams.delete("runId");
   }
   if (view === "inboxes") {
     url.searchParams.set("view", "inboxes");
@@ -8407,6 +8419,7 @@ async function showEvaluationsView({
 } = {}) {
   const ev = evalState();
   state.view = "evaluations";
+  stopWorkflowInspectorStream();
   for (const id of ["homeView", "applicationsView", "workflowsView", "inboxesView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
     const node = $(id);
     if (node) node.hidden = true;
@@ -10041,9 +10054,7 @@ function showWorkflowTab(tab) {
   for (const panel of document.querySelectorAll("[data-workflow-panel]")) {
     panel.hidden = panel.dataset.workflowPanel !== tab;
   }
-  if (tab === "inspector" && typeof window.renderWorkflowInspector === "function") {
-    window.renderWorkflowInspector();
-  }
+  if (tab === "inspector") renderWorkflowInspector();
 }
 
 function renderWorkflowModeInfo() {
@@ -10062,10 +10073,11 @@ function renderWorkflowModeInfo() {
       : "");
 }
 
-function showWorkflowsView({ updateLocation = true, workflowId = null, tab = null } = {}) {
+function showWorkflowsView({ updateLocation = true, workflowId = null, tab = null, runId = null } = {}) {
   const wf = wfState();
   state.view = "workflows";
   stopEvaluationStream();
+  stopWorkflowInspectorStream();
   for (const id of ["homeView", "applicationsView", "evaluationsView", "inboxesView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
     const node = $(id);
     if (node) node.hidden = true;
@@ -10078,10 +10090,22 @@ function showWorkflowsView({ updateLocation = true, workflowId = null, tab = nul
   if (tab) showWorkflowTab(tab);
   if (workflowId) wf.selectedId = workflowId;
   if (updateLocation) {
-    updateUrl(null, { view: "workflows", workflowId: workflowId ?? wf.selectedId, workflowTab: tab || activeWorkflowTab() });
+    updateUrl(null, {
+      view: "workflows",
+      workflowId: workflowId ?? wf.selectedId,
+      workflowTab: tab || activeWorkflowTab(),
+      runId,
+    });
   }
   renderHeaderTitle();
-  return loadWorkflowConsole({ workflowId: workflowId ?? wf.selectedId });
+  return loadWorkflowConsole({ workflowId: workflowId ?? wf.selectedId }).then(async () => {
+    if (runId) {
+      if ($("inspectorRunId")) $("inspectorRunId").value = runId;
+      await inspectRunTimeline(runId);
+    } else if ((tab || activeWorkflowTab()) === "inspector") {
+      renderWorkflowInspector();
+    }
+  });
 }
 
 function activeWorkflowTab() {
@@ -10888,6 +10912,7 @@ function showInboxesView({
   const inbox = inboxState();
   state.view = "inboxes";
   stopEvaluationStream();
+  stopWorkflowInspectorStream();
   for (const id of [
     "homeView",
     "applicationsView",
@@ -11451,6 +11476,593 @@ function bindInboxConsoleEvents() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Run inspector (AGT-48): redacted run detail/timeline, failure lookup by
+// request ID, permitted recovery actions (cancel / reconcile uncertain tool
+// effects), redacted exports and a resumable live stream whose entries are
+// merged by stable group so reconnects and snapshots never duplicate rows.
+// ---------------------------------------------------------------------------
+
+let workflowInspectorStream = null;
+
+function inspectorState() {
+  if (!state.inspector) {
+    state.inspector = {
+      requestId: null,
+      timelineId: null,
+      timeline: null,
+      entriesByGroup: new Map(),
+      entries: [],
+      exportData: null,
+      busy: new Set(),
+      connected: false,
+    };
+  }
+  return state.inspector;
+}
+
+function stopWorkflowInspectorStream() {
+  if (workflowInspectorStream) {
+    try {
+      workflowInspectorStream.close();
+    } catch {
+      // ignore close errors
+    }
+    workflowInspectorStream = null;
+  }
+  if (state.inspector) state.inspector.connected = false;
+}
+
+function resetInspectorView() {
+  stopWorkflowInspectorStream();
+  for (const id of ["inspectorTimeline", "inspectorEffects", "inspectorFailures", "inspectorActions"]) {
+    $(id)?.replaceChildren();
+  }
+  const summary = $("inspectorSummary");
+  if (summary) summary.textContent = "";
+  const status = $("inspectorStatus");
+  if (status) status.textContent = "";
+  const error = $("inspectorError");
+  if (error) {
+    error.hidden = true;
+    error.textContent = "";
+  }
+  const output = $("inspectorExportOutput");
+  if (output) {
+    output.hidden = true;
+    output.textContent = "";
+  }
+  const input = $("inspectorRunId");
+  if (input) input.value = "";
+}
+
+function inspectorErrorMessage(error) {
+  return `${error.code ? `${error.code}: ` : ""}${error.message || "Inspector request failed."}${
+    error.requestId ? ` Request ID: ${error.requestId}` : ""
+  }`;
+}
+
+function setInspectorError(message) {
+  const node = $("inspectorError");
+  if (!node) return;
+  if (!message) {
+    node.hidden = true;
+    node.textContent = "";
+    return;
+  }
+  node.hidden = false;
+  node.textContent = message;
+}
+
+function mergeInspectorEntries(entries) {
+  const insp = inspectorState();
+  for (const entry of entries || []) {
+    if (!entry || typeof entry !== "object" || !entry.group) continue;
+    insp.entriesByGroup.set(entry.group, entry);
+  }
+  insp.entries = [...insp.entriesByGroup.values()].sort((a, b) => {
+    const ta = Date.parse(a.timestamp || "") || 0;
+    const tb = Date.parse(b.timestamp || "") || 0;
+    if (ta !== tb) return ta - tb;
+    return String(a.id).localeCompare(String(b.id));
+  });
+}
+
+function mergeInspectorStreamEntry(entry) {
+  const insp = inspectorState();
+  if (!entry || !entry.group) return;
+  const existing = insp.entriesByGroup.get(entry.group);
+  if (existing && existing.id === entry.id) return;
+  insp.entriesByGroup.set(entry.group, entry);
+  insp.entries = [...insp.entriesByGroup.values()].sort((a, b) => {
+    const ta = Date.parse(a.timestamp || "") || 0;
+    const tb = Date.parse(b.timestamp || "") || 0;
+    if (ta !== tb) return ta - tb;
+    return String(a.id).localeCompare(String(b.id));
+  });
+  if (entry.kind === "effect" && entry.data && insp.timeline) {
+    const effects = Array.isArray(insp.timeline.effects) ? insp.timeline.effects : [];
+    const index = effects.findIndex(
+      (effect) => effect.scope === entry.data.scope && effect.key === entry.data.key,
+    );
+    if (index >= 0) effects[index] = entry.data;
+    else effects.push(entry.data);
+    insp.timeline.effects = effects;
+    renderInspectorEffects();
+  }
+  if (entry.kind === "workflow.run" && entry.data && insp.timeline?.kind === "workflow") {
+    insp.timeline.workflowRun = entry.data;
+    renderInspectorSummary();
+  } else if (entry.kind === "run" && entry.data && insp.timeline?.kind !== "workflow") {
+    insp.timeline.run = entry.data;
+    renderInspectorSummary();
+  }
+  renderInspectorTimeline();
+}
+
+function renderInspectorSummary() {
+  const insp = inspectorState();
+  const summaryHost = $("inspectorSummary");
+  const actionsHost = $("inspectorActions");
+  const failuresHost = $("inspectorFailures");
+  if (!summaryHost || !actionsHost || !failuresHost) return;
+  actionsHost.replaceChildren();
+  failuresHost.replaceChildren();
+  const timeline = insp.timeline;
+  if (!timeline) {
+    summaryHost.textContent = "Enter a run or request ID to inspect the redacted timeline.";
+    return;
+  }
+  const info = timeline.kind === "workflow" ? timeline.workflowRun : timeline.run;
+  const status = info?.status ?? (timeline.runs?.length ? timeline.runs[timeline.runs.length - 1].status : "—");
+  const cost = timeline.cost || {};
+  const timing = timeline.timing || {};
+  const parts = [
+    `${timeline.kind} timeline`,
+    `id ${timeline.id}`,
+    `status ${status}`,
+    `cost $${Number(cost.totalUsd || 0).toFixed(4)}`,
+    `${Number(cost.toolCalls || 0)} tool effect(s)`,
+    `${Number(cost.tokens?.total || 0)} token(s)`,
+    timing.durationMs !== null && timing.durationMs !== undefined ? `duration ${timing.durationMs}ms` : null,
+    `${(timeline.sessions || []).length} session(s)`,
+    `${(timeline.waits || []).length} wait(s)`,
+    `${(timeline.approvals || []).length} approval(s)`,
+    `${(timeline.effects || []).length} effect(s)`,
+    `${(timeline.failures || []).length} failure(s)`,
+    `${Number(timeline.redactions?.hiddenTranscriptEntries || 0)} hidden transcript row(s) omitted`,
+    `reconcile ${timeline.permissions?.canReconcile ? "permitted" : "read-only"}`,
+  ].filter(Boolean);
+  summaryHost.textContent = parts.join(" · ");
+  for (const failure of timeline.failures || []) {
+    const row = evalEl("div", "inspector-entry failed");
+    row.setAttribute("role", "listitem");
+    row.dataset.failureCode = String(failure.code || "");
+    row.appendChild(
+      evalEl(
+        "div",
+        "inspector-entry-summary",
+        `${failure.source || "failure"} · ${failure.code || "FAILED"}: ${failure.message || ""}`,
+      ),
+    );
+    if (failure.effectKey) {
+      row.appendChild(evalEl("div", "meta", `effect ${failure.scope || ""}/${failure.effectKey}`));
+    }
+    failuresHost.appendChild(row);
+  }
+  if (timeline.permissions?.canCancel) {
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "btn secondary";
+    cancel.id = "inspectorCancelRun";
+    cancel.textContent = timeline.kind === "workflow" ? "Cancel workflow run" : "Cancel run";
+    cancel.addEventListener("click", () => void cancelInspectorRun());
+    actionsHost.appendChild(cancel);
+  }
+  if (timeline.permissions?.canReconcile) {
+    actionsHost.appendChild(
+      evalEl(
+        "span",
+        "meta",
+        `${Number(timeline.permissions.reconcileEffects || 0)} effect(s) can be reconciled with your tools:reconcile grant.`,
+      ),
+    );
+  }
+}
+
+function renderInspectorTimeline() {
+  const insp = inspectorState();
+  const host = $("inspectorTimeline");
+  if (!host) return;
+  host.replaceChildren();
+  if (!insp.timeline) return;
+  const entries = insp.entries.slice(-500);
+  if (entries.length === 0) {
+    host.appendChild(evalEl("p", "meta", "No timeline entries recorded."));
+    return;
+  }
+  for (const entry of entries) {
+    const row = document.createElement("div");
+    const failed =
+      String(entry.kind || "").includes("failure") ||
+      String(entry.title || "").toLowerCase().includes("failed") ||
+      (entry.kind === "effect" && entry.data && ["unknown", "failed"].includes(String(entry.data.status)));
+    row.className = `inspector-entry${failed ? " failed" : ""}`;
+    row.setAttribute("role", "listitem");
+    row.dataset.entryId = String(entry.id || "");
+    row.dataset.entryGroup = String(entry.group || "");
+    row.dataset.entryKind = String(entry.kind || "");
+    const head = evalEl("div", "inspector-entry-head");
+    const time = document.createElement("time");
+    time.dateTime = String(entry.timestamp || "");
+    time.textContent = entry.timestamp ? new Date(entry.timestamp).toLocaleString() : "—";
+    head.append(
+      evalEl("span", "inspector-entry-kind", String(entry.kind || "entry")),
+      evalEl("strong", "", String(entry.title || "Timeline entry")),
+      time,
+    );
+    row.appendChild(head);
+    if (entry.summary) row.appendChild(evalEl("div", "inspector-entry-summary", String(entry.summary)));
+    if (entry.data !== undefined) {
+      const details = document.createElement("details");
+      details.appendChild(evalEl("summary", "", "Details"));
+      const pre = document.createElement("pre");
+      pre.textContent = JSON.stringify(entry.data, null, 2);
+      details.appendChild(pre);
+      row.appendChild(details);
+    }
+    host.appendChild(row);
+  }
+}
+
+function inspectorJsonBlock(label, value) {
+  const details = document.createElement("details");
+  details.appendChild(evalEl("summary", "", label));
+  const pre = evalEl("pre", "inspector-effect-pre", JSON.stringify(value ?? null, null, 2));
+  details.appendChild(pre);
+  return details;
+}
+
+function renderInspectorEffects() {
+  const insp = inspectorState();
+  const host = $("inspectorEffects");
+  if (!host) return;
+  host.replaceChildren();
+  if (!insp.timeline) return;
+  const effects = Array.isArray(insp.timeline.effects) ? insp.timeline.effects : [];
+  if (effects.length === 0) {
+    host.appendChild(evalEl("p", "meta", "No tool effects recorded for this run."));
+    return;
+  }
+  for (const effect of effects) {
+    const status = String(effect.status || "unknown");
+    const card = document.createElement("article");
+    card.className = "inbox-card";
+    card.dataset.effectScope = String(effect.scope || "");
+    card.dataset.effectKey = String(effect.key || "");
+    card.dataset.effectStatus = status;
+    const head = evalEl("div", "inbox-card-head");
+    head.append(
+      evalEl("div", "inbox-card-title", `${effect.scope || "tool"} · ${status}`),
+      evalEl("span", "inbox-pill", status),
+    );
+    card.appendChild(head);
+
+    const meta = evalEl("dl", "inbox-meta-grid");
+    appendInboxMeta(meta, "Effect key", effect.key);
+    appendInboxMeta(meta, "Provider key", effect.providerKey);
+    appendInboxMeta(meta, "Contract", effect.contract);
+    appendInboxMeta(meta, "Attempts", effect.attempts);
+    appendInboxMeta(meta, "Reconciliation", effect.reconciliationState);
+    appendInboxMeta(meta, "Resolved by", effect.resolvedBy ? `${effect.resolvedBy}${effect.resolvedAt ? ` at ${effect.resolvedAt}` : ""}` : null);
+    appendInboxMeta(meta, "Resolution note", effect.resolutionNote);
+    card.appendChild(meta);
+
+    if (effect.receipt !== null && effect.receipt !== undefined && typeof effect.receipt === "object" && Object.keys(effect.receipt).length > 0) {
+      card.appendChild(inspectorJsonBlock("Provider receipt", effect.receipt));
+    }
+    if (effect.output !== null && effect.output !== undefined && typeof effect.output === "object" && Object.keys(effect.output).length > 0) {
+      card.appendChild(inspectorJsonBlock("Stored output", effect.output));
+    }
+    if (effect.input !== null && effect.input !== undefined && typeof effect.input === "object" && Object.keys(effect.input).length > 0) {
+      card.appendChild(inspectorJsonBlock("Input", effect.input));
+    }
+    if (effect.error) card.appendChild(inspectorJsonBlock("Failure", effect.error));
+
+    const recovery = effect.recovery || {};
+    if (recovery.note) {
+      card.appendChild(evalEl("p", "meta", String(recovery.note)));
+    }
+    if (recovery.reconcile) {
+      const recoveryWrap = evalEl("div", "inspector-recovery");
+      const busyKey = `${effect.scope}\u0000${effect.key}`;
+      let outputArea = null;
+      if (status === "unknown") {
+        const label = document.createElement("label");
+        label.className = "field";
+        const span = document.createElement("span");
+        span.textContent = "Provider receipt JSON (confirm completed)";
+        outputArea = document.createElement("textarea");
+        outputArea.rows = 3;
+        outputArea.className = "code";
+        outputArea.spellcheck = false;
+        outputArea.dataset.effectOutput = "";
+        outputArea.value = JSON.stringify(effect.receipt ?? effect.output ?? {}, null, 2);
+        label.append(span, outputArea);
+        recoveryWrap.appendChild(label);
+      }
+      const actions = evalEl("div", "inbox-actions");
+      if (recovery.confirmCompleted) {
+        const confirm = document.createElement("button");
+        confirm.type = "button";
+        confirm.className = "btn primary";
+        confirm.dataset.effectResolve = "completed";
+        confirm.textContent = "Confirm completed with receipt";
+        confirm.addEventListener("click", () =>
+          void resolveInspectorEffect(effect, "completed", outputArea, card),
+        );
+        actions.appendChild(confirm);
+      }
+      if (recovery.markFailed) {
+        const markFailed = document.createElement("button");
+        markFailed.type = "button";
+        markFailed.className = "btn secondary";
+        markFailed.dataset.effectResolve = "failed";
+        markFailed.textContent = "Mark failed (allows retry)";
+        markFailed.addEventListener("click", () =>
+          void resolveInspectorEffect(effect, "failed", outputArea, card),
+        );
+        actions.appendChild(markFailed);
+      }
+      if (recovery.retry) {
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "btn secondary";
+        retry.dataset.effectResolve = "retry";
+        retry.textContent = "Approve reconciliation retry";
+        retry.addEventListener("click", () =>
+          void resolveInspectorEffect(effect, "retry", outputArea, card),
+        );
+        actions.appendChild(retry);
+      }
+      if (insp.busy.has(busyKey)) {
+        for (const node of recoveryWrap.querySelectorAll("button, textarea")) node.disabled = true;
+      }
+      recoveryWrap.appendChild(actions);
+      card.appendChild(recoveryWrap);
+    } else if (["unknown", "failed"].includes(status)) {
+      card.appendChild(
+        evalEl("p", "meta", "Recovery requires an admin or tools:reconcile grant; no recovery action is offered."),
+      );
+    }
+    host.appendChild(card);
+  }
+}
+
+function renderWorkflowInspector() {
+  const insp = inspectorState();
+  renderInspectorSummary();
+  if (!insp.timeline) {
+    const timelineHost = $("inspectorTimeline");
+    if (timelineHost) timelineHost.replaceChildren();
+    renderInspectorEffects();
+    return;
+  }
+  renderInspectorTimeline();
+  renderInspectorEffects();
+}
+
+async function refreshInspectorTimeline() {
+  const insp = inspectorState();
+  if (!insp.timelineId) return;
+  try {
+    const payload = await api("GET", `/v1/run-timelines/${encodeURIComponent(insp.timelineId)}`);
+    insp.timeline = payload.timeline;
+    insp.entriesByGroup = new Map((payload.timeline.entries || []).map((entry) => [entry.group, entry]));
+    insp.entries = [];
+    mergeInspectorEntries(payload.timeline.entries || []);
+    setInspectorError("");
+    renderWorkflowInspector();
+  } catch (error) {
+    setInspectorError(inspectorErrorMessage(error));
+  }
+}
+
+function startWorkflowInspectorStream(timelineId) {
+  stopWorkflowInspectorStream();
+  if (typeof window.EventSource !== "function") return;
+  const insp = inspectorState();
+  const params = new URLSearchParams();
+  if (insp.entries.length > 0) {
+    params.set("after", String(insp.entries[insp.entries.length - 1].id));
+  }
+  if (state.scope?.projectId) params.set("projectId", state.scope.projectId);
+  if (state.scope?.environmentId) params.set("environmentId", state.scope.environmentId);
+  const query = params.toString();
+  const source = new window.EventSource(
+    `/ui/run-timelines/${encodeURIComponent(timelineId)}/stream${query ? `?${query}` : ""}`,
+  );
+  workflowInspectorStream = source;
+  insp.connected = true;
+  source.addEventListener("timeline", (message) => {
+    try {
+      mergeInspectorStreamEntry(JSON.parse(message.data));
+    } catch {
+      // ignore malformed timeline frames
+    }
+  });
+  source.addEventListener("error", () => {
+    if (state.inspector === insp) insp.connected = false;
+  });
+  source.addEventListener("open", () => {
+    if (state.inspector === insp) insp.connected = true;
+  });
+}
+
+async function inspectRunTimeline(rawRequestId) {
+  const term = String(rawRequestId ?? $("inspectorRunId")?.value ?? "").trim();
+  if (!term) {
+    $("inspectorStatus").textContent = "Enter a run or request ID to inspect.";
+    $("inspectorRunId")?.focus();
+    return;
+  }
+  stopWorkflowInspectorStream();
+  const insp = inspectorState();
+  setInspectorError("");
+  $("inspectorStatus").textContent = "Locating run timeline…";
+  const exportOutput = $("inspectorExportOutput");
+  if (exportOutput) {
+    exportOutput.hidden = true;
+    exportOutput.textContent = "";
+  }
+  try {
+    const lookup = await api(
+      "GET",
+      `/v1/run-timelines/lookup?requestId=${encodeURIComponent(term)}`,
+    );
+    if (!Array.isArray(lookup.matches) || lookup.matches.length === 0) {
+      insp.timeline = null;
+      insp.timelineId = null;
+      insp.requestId = null;
+      insp.entriesByGroup = new Map();
+      insp.entries = [];
+      renderWorkflowInspector();
+      $("inspectorStatus").textContent =
+        "No run or stalled effect found for this request ID in the active scope.";
+      return;
+    }
+    const match = lookup.matches[0];
+    const timelineId = String(match.timelineId);
+    const payload = await api("GET", `/v1/run-timelines/${encodeURIComponent(timelineId)}`);
+    insp.requestId = term;
+    insp.timelineId = timelineId;
+    insp.timeline = payload.timeline;
+    insp.entriesByGroup = new Map(
+      (payload.timeline.entries || []).map((entry) => [entry.group, entry]),
+    );
+    insp.entries = [];
+    mergeInspectorEntries(payload.timeline.entries || []);
+    if ($("inspectorRunId")) $("inspectorRunId").value = term;
+    renderWorkflowInspector();
+    const matchNote =
+      match.type === "tool_effect"
+        ? ` via effect ${match.effect?.scope || ""}/${match.effect?.key || ""} (${match.effect?.status || "unknown"})`
+        : "";
+    $("inspectorStatus").textContent =
+      `Loaded ${payload.timeline.kind} timeline ${timelineId}${matchNote} · ${insp.entries.length} timeline entr${insp.entries.length === 1 ? "y" : "ies"} · ${(payload.timeline.effects || []).length} effect(s).`;
+    startWorkflowInspectorStream(timelineId);
+    updateUrl(null, {
+      view: "workflows",
+      workflowId: wfState().selectedId,
+      workflowTab: "inspector",
+      runId: timelineId,
+    });
+  } catch (error) {
+    setInspectorError(inspectorErrorMessage(error));
+    $("inspectorStatus").textContent = "Run timeline lookup failed.";
+  }
+}
+
+async function resolveInspectorEffect(effect, resolution, outputArea, card) {
+  const insp = inspectorState();
+  const busyKey = `${effect.scope}\u0000${effect.key}`;
+  if (insp.busy.has(busyKey)) return;
+  setInspectorError("");
+  let output;
+  if (resolution === "completed") {
+    const raw = outputArea?.value ?? "{}";
+    try {
+      output = JSON.parse(raw);
+    } catch {
+      setInspectorError("Provider receipt must be valid JSON.");
+      return;
+    }
+    if (!output || typeof output !== "object" || Array.isArray(output)) {
+      setInspectorError("Provider receipt must be a JSON object.");
+      return;
+    }
+  }
+  insp.busy.add(busyKey);
+  for (const node of card.querySelectorAll("button, textarea, input")) node.disabled = true;
+  const active = card.querySelector(`[data-effect-resolve="${resolution}"]`);
+  const originalText = active?.textContent;
+  if (active) active.textContent = resolution === "completed" ? "Confirming…" : "Recording…";
+  try {
+    await api(
+      "POST",
+      `/v1/tool-effects/${encodeURIComponent(effect.scope)}/${encodeURIComponent(effect.key)}/resolve`,
+      {
+        resolution,
+        ...(resolution === "completed" ? { output } : {}),
+        note: "Resolved in the run inspector",
+      },
+    );
+    insp.busy.delete(busyKey);
+    $("inspectorStatus").textContent =
+      `Effect ${effect.scope}/${effect.key} resolved as ${resolution}. Reloading redacted timeline…`;
+    await refreshInspectorTimeline();
+  } catch (error) {
+    insp.busy.delete(busyKey);
+    for (const node of card.querySelectorAll("button, textarea, input")) node.disabled = false;
+    if (active && originalText) active.textContent = originalText;
+    setInspectorError(inspectorErrorMessage(error));
+  }
+}
+
+async function cancelInspectorRun() {
+  const insp = inspectorState();
+  if (!insp.timeline) return;
+  try {
+    const path =
+      insp.timeline.kind === "workflow"
+        ? `/v1/workflow-runs/${encodeURIComponent(insp.timelineId)}/cancel`
+        : `/v1/runs/${encodeURIComponent(insp.timelineId)}/cancel`;
+    await api("POST", path, { reason: "Cancelled from run inspector" });
+    $("inspectorStatus").textContent = "Cancellation recorded; refreshing timeline…";
+    await refreshInspectorTimeline();
+  } catch (error) {
+    setInspectorError(inspectorErrorMessage(error));
+  }
+}
+
+async function exportInspectorTimeline() {
+  const insp = inspectorState();
+  if (!insp.timelineId) {
+    $("inspectorStatus").textContent = "Inspect a run first before exporting.";
+    return;
+  }
+  setInspectorError("");
+  try {
+    const payload = await api(
+      "GET",
+      `/v1/run-timelines/${encodeURIComponent(insp.timelineId)}/export`,
+    );
+    insp.exportData = payload.export;
+    const output = $("inspectorExportOutput");
+    output.textContent = JSON.stringify(payload.export, null, 2);
+    output.hidden = false;
+    $("inspectorStatus").textContent =
+      "Redacted export generated; hidden tool output and hidden transcript rows are omitted.";
+  } catch (error) {
+    setInspectorError(inspectorErrorMessage(error));
+  }
+}
+
+function bindInspectorConsoleEvents() {
+  $("inspectorLookup")?.addEventListener("click", () => void inspectRunTimeline());
+  $("inspectorRefresh")?.addEventListener("click", () => {
+    const insp = inspectorState();
+    if (insp.timelineId) void refreshInspectorTimeline();
+  });
+  $("inspectorExport")?.addEventListener("click", () => void exportInspectorTimeline());
+  $("inspectorRunId")?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void inspectRunTimeline();
+    }
+  });
+}
+
 function bindEvaluationEvents() {
   $("openEvaluations")?.addEventListener("click", () => void showEvaluationsView());
   $("evaluationsRefresh")?.addEventListener("click", () => void loadEvaluations());
@@ -11953,6 +12565,7 @@ function bindEvents() {
   bindEvaluationEvents();
   bindWorkflowConsoleEvents();
   bindInboxConsoleEvents();
+  bindInspectorConsoleEvents();
 }
 
 bindEvents();

@@ -3179,3 +3179,18 @@ body { font-size: 14px; }
   .inbox-actions .btn { width: 100%; min-height: 44px; }
   .inbox-form .field input, .inbox-form .field select, .inbox-form .field textarea { min-height: 44px; }
 }
+
+.inspector-timeline { max-height: 520px; overflow: auto; }
+.inspector-entry { border: 1px solid rgba(0,0,0,.1); border-radius: 8px; padding: 8px 10px; display: grid; gap: 4px; }
+.inspector-entry.failed { border-color: rgba(185,28,28,.35); background: rgba(185,28,28,.04); }
+.inspector-entry-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.inspector-entry-kind { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.inspector-entry time { font-size: 11px; color: var(--muted); }
+.inspector-entry-summary { font-size: 13px; overflow-wrap: anywhere; }
+.inspector-entry details { font-size: 12px; }
+.inspector-entry pre { margin: 6px 0 0; max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; background: rgba(0,0,0,.04); padding: 8px; border-radius: 6px; }
+.inspector-effect-pre { margin: 0; max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; background: rgba(0,0,0,.04); padding: 8px; border-radius: 6px; }
+.inspector-recovery { display: grid; gap: 8px; }
+@media (max-width: 640px) {
+  .inspector-timeline { max-height: none; }
+}
