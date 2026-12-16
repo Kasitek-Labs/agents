@@ -27,6 +27,7 @@ import { PgAgentSessionStore, PgSessionRouteStore } from "./session-store.js";
 import {
   buildAgentDefinition,
   createSessionPort,
+  type AgentKnowledgeOptions,
   type ModelFactory,
   type SystemHealthPort,
 } from "./runtime.js";
@@ -74,6 +75,7 @@ import {
 import type { ApprovalPolicy as RuntimeApprovalPolicy, ToolDefinition as RuntimeToolDefinition } from "@kasitek/runtime";
 import { PgSessionTranscriptStore } from "./session-transcript.js";
 import type { WebSearchServicePort } from "./web-search/contracts.js";
+import { isToolSandboxSafe } from "./evaluations/isolation.js";
 
 interface ExecutorOptions {
   db: Database;
@@ -100,6 +102,33 @@ interface LoadedAgent {
   agentId: string;
   versionId: string;
   config: AgentVersionConfig;
+}
+
+/**
+ * AGT-73: detect an evaluation run turn that must execute under sandbox
+ * isolation. Explicit input.evaluationIsolation is authoritative; otherwise a
+ * run carrying evaluationRunId plus an eval mode/trial marker is isolated.
+ */
+export function evaluationIsolationRequested(
+  input: Record<string, unknown> | null | undefined,
+): boolean {
+  if (!input || typeof input !== "object") return false;
+  if (input.evaluationIsolation === true) return true;
+  if (input.evaluationIsolation === false) return false;
+  const evaluationRunId =
+    typeof input.evaluationRunId === "string" ? input.evaluationRunId.trim() : "";
+  if (!evaluationRunId) return false;
+  const marker = input.evaluationMode ?? input.evalMode ?? input.mode ?? input.isolationMode;
+  if (typeof marker === "string" && marker.trim().length > 0) return true;
+  return typeof input.evaluationTrialId === "string" && input.evaluationTrialId.trim().length > 0;
+}
+
+function filterLoadedToolsForIsolation(loaded: LoadedTools): LoadedTools {
+  return {
+    always: loaded.always.filter((tool) => isToolSandboxSafe(tool)),
+    catalog: loaded.catalog.filter((tool) => isToolSandboxSafe(tool)),
+    close: loaded.close,
+  };
 }
 
 async function loadLatestAgent(db: Database, tenantId: string, agentId: string): Promise<LoadedAgent | undefined> {
@@ -236,7 +265,12 @@ async function resolveManagedHttpTool(
   return { ...tool, url, allowedHosts, ...(authToken ? { authToken } : {}) };
 }
 
-async function toolFromRow(db: Database, tenantId: string, row: ToolRow): Promise<ToolConfig> {
+async function toolFromRow(
+  db: Database,
+  tenantId: string,
+  row: ToolRow,
+  options: { sandboxIsolation?: boolean } = {},
+): Promise<ToolConfig | undefined> {
   const extra = row.config as {
     description?: string;
     url?: string;
@@ -262,7 +296,7 @@ async function toolFromRow(db: Database, tenantId: string, row: ToolRow): Promis
     annotations?: ToolConfig["annotations"];
   };
   const policy = (row.policy ?? {}) as { requiresApproval?: boolean; timeoutMs?: number };
-  return {
+  const base: ToolConfig = {
     name: row.name,
     description: extra.description ?? `Call the ${row.name} tool with the provided arguments.`,
     inputSchema: row.schema,
@@ -282,8 +316,8 @@ async function toolFromRow(db: Database, tenantId: string, row: ToolRow): Promis
         ? { requiresApproval: policy.requiresApproval }
         : {}),
     ...(extra.timeoutMs !== undefined ? { timeoutMs: extra.timeoutMs } : policy.timeoutMs !== undefined ? { timeoutMs: policy.timeoutMs } : {}),
-    ...(extra.secretRef ? { secretRef: extra.secretRef, authToken: await resolveSecret(db, tenantId, extra.secretRef) } : {}),
-    ...(extra.signingSecretRef ? { signingSecretRef: extra.signingSecretRef, signingSecret: await resolveSecret(db, tenantId, extra.signingSecretRef) } : {}),
+    ...(extra.secretRef ? { secretRef: extra.secretRef } : {}),
+    ...(extra.signingSecretRef ? { signingSecretRef: extra.signingSecretRef } : {}),
     ...(extra.retry ? { retry: extra.retry } : {}),
     ...(extra.costPerCallUsd !== undefined ? { costPerCallUsd: extra.costPerCallUsd } : {}),
     ...(extra.frontend ? { frontend: true } : {}),
@@ -296,6 +330,24 @@ async function toolFromRow(db: Database, tenantId: string, row: ToolRow): Promis
     ...(extra.allowedHosts ? { allowedHosts: extra.allowedHosts } : {}),
     ...(row.kind === "mcp" ? { mcp: extra.mcp } : {}),
   };
+  // Sandbox isolation refuses unsafe tools before any credential resolution.
+  if (options.sandboxIsolation && !isToolSandboxSafe(base)) return undefined;
+  const resolvedSecrets: Partial<ToolConfig> = {};
+  if (extra.secretRef) {
+    (resolvedSecrets as { authToken?: string }).authToken = await resolveSecret(
+      db,
+      tenantId,
+      extra.secretRef,
+    );
+  }
+  if (extra.signingSecretRef) {
+    (resolvedSecrets as { signingSecret?: string }).signingSecret = await resolveSecret(
+      db,
+      tenantId,
+      extra.signingSecretRef,
+    );
+  }
+  return { ...base, ...resolvedSecrets };
 }
 
 export interface LoadedTools {
@@ -322,19 +374,29 @@ export async function loadTools(
   config: AgentVersionConfig,
   agentVersionId?: string,
   mcp?: McpConnectionService,
+  options: { sandboxIsolation?: boolean } = {},
 ): Promise<LoadedTools> {
+  const sandboxIsolation = options.sandboxIsolation === true;
   const alwaysByName = new Map<string, ToolConfig>();
   const catalogByName = new Map<string, ToolConfig>();
   const closers: Array<() => Promise<void>> = [];
   const add = async (rawTool: ToolConfig): Promise<void> => {
+    // Sandbox evaluation runs never resolve managed HTTP connections, MCP
+    // transports or credentials for tools outside the local-safe allowlist.
+    if (sandboxIsolation && !isToolSandboxSafe(rawTool)) return;
     const tool = await resolveManagedHttpTool(db, tenantId, rawTool);
-    const resolved = mcp ? await mcp.resolveToolConfig(tenantId, tool) : { close: async () => undefined };
+    const resolved =
+      mcp && !sandboxIsolation
+        ? await mcp.resolveToolConfig(tenantId, tool)
+        : { close: async () => undefined };
     try {
       const loaded = await mcpTools(tool, undefined, resolved.transport);
       for (const resolvedTool of loaded.always) {
+        if (sandboxIsolation && !isToolSandboxSafe(resolvedTool)) continue;
         alwaysByName.set(resolvedTool.name, resolvedTool);
       }
       for (const resolvedTool of loaded.catalog) {
+        if (sandboxIsolation && !isToolSandboxSafe(resolvedTool)) continue;
         if (!alwaysByName.has(resolvedTool.name)) {
           catalogByName.set(resolvedTool.name, resolvedTool);
         }
@@ -384,8 +446,8 @@ export async function loadTools(
       [agentVersionId, tenantId],
     );
     for (const row of bound) {
-      const tool = await toolFromRow(db, tenantId, row);
-      await add(tool);
+      const tool = await toolFromRow(db, tenantId, row, { sandboxIsolation });
+      if (tool) await add(tool);
     }
     if (bound.length > 0) {
       return finish();
@@ -403,8 +465,8 @@ export async function loadTools(
     [tenantId, config.toolIds],
   );
   for (const row of rows) {
-    const tool = await toolFromRow(db, tenantId, row);
-    await add(tool);
+    const tool = await toolFromRow(db, tenantId, row, { sandboxIsolation });
+    if (tool) await add(tool);
   }
   return finish();
 }
@@ -907,6 +969,9 @@ export class LocalRunExecutor implements RunExecutor {
     const run = await db.one<RunRow>(`select * from runs where id = $1`, [runId]);
     if (!run) throw new Error(`Unknown run ${runId}`);
     if (["completed", "failed", "cancelled", "handoff"].includes(run.status)) return;
+    // AGT-73: sandbox evaluation turns run with local-only tools, no
+    // knowledge/retrieval, no memory writes and no outbound notifications.
+    const evaluationIsolated = evaluationIsolationRequested(run.input);
     const claim = options.claim;
     if (claim && !(await this.claimValid(claim))) throw new RunClaimLostError(runId);
 
@@ -1052,15 +1117,21 @@ export class LocalRunExecutor implements RunExecutor {
         version.config,
         run.agent_version_id,
         this.options.mcp,
+        { sandboxIsolation: evaluationIsolated },
       );
       toolClosers.push(loadedTools.close);
-      const tools = loadedTools.always;
+      const effectiveTools = evaluationIsolated
+        ? filterLoadedToolsForIsolation(loadedTools)
+        : loadedTools;
+      const tools = effectiveTools.always;
       const effectStore = new PgToolEffectStore(db, run.tenant_id, { owner: run.id });
-      const mainKnowledge = await this.knowledgeFor(
-        run.tenant_id,
-        run.agent_version_id,
-        version.config,
-      );
+      const mainKnowledge: AgentKnowledgeResolution = evaluationIsolated
+        ? {}
+        : await this.knowledgeFor(
+            run.tenant_id,
+            run.agent_version_id,
+            version.config,
+          );
       const targetConfigs = new Map<string, LoadedAgent>();
       for (const delegate of version.config.delegates ?? []) {
         const target = await loadLatestAgent(db, run.tenant_id, delegate.agentId);
@@ -1093,21 +1164,45 @@ export class LocalRunExecutor implements RunExecutor {
         config: this.options.config,
         ...(this.options.mcp ? { mcp: this.options.mcp } : {}),
       });
+      const knowledgeOptionsFor = (
+        knowledge: AgentKnowledgeResolution,
+      ): AgentKnowledgeOptions => ({
+        onExternalCost: (record) => externalCosts.push(record),
+        ...(evaluationIsolated
+          ? {}
+          : {
+              ...(knowledge.port ? { knowledge: knowledge.port } : {}),
+              ...(knowledge.retrieval ? { retrieval: knowledge.retrieval } : {}),
+              ...(knowledge.citationMode ? { citationMode: knowledge.citationMode } : {}),
+              systemHealth,
+              invokeFrontendTool: this.frontendToolInvoker(run),
+              requestInteraction: this.interactionRequester(run),
+              ...(this.options.webSearch
+                ? { webSearch: this.options.webSearch, tenantId: run.tenant_id }
+                : {}),
+            }),
+      });
       const targetDefinitions: Record<string, AgentDefinition> = {};
       for (const [agentId, target] of targetConfigs) {
-        const targetTools = await loadTools(
+        const loadedTargetTools = await loadTools(
           db,
           run.tenant_id,
           target.config,
           target.versionId,
           this.options.mcp,
+          { sandboxIsolation: evaluationIsolated },
         );
-        toolClosers.push(targetTools.close);
-        const targetKnowledge = await this.knowledgeFor(
-          run.tenant_id,
-          target.versionId,
-          target.config,
-        );
+        toolClosers.push(loadedTargetTools.close);
+        const targetTools = evaluationIsolated
+          ? filterLoadedToolsForIsolation(loadedTargetTools)
+          : loadedTargetTools;
+        const targetKnowledge: AgentKnowledgeResolution = evaluationIsolated
+          ? {}
+          : await this.knowledgeFor(
+              run.tenant_id,
+              target.versionId,
+              target.config,
+            );
         const targetPolicy = await resolveApprovalPolicy(db, run.tenant_id, {
           agentId,
           ...(run.session_id ? { sessionId: run.session_id } : {}),
@@ -1124,18 +1219,7 @@ export class LocalRunExecutor implements RunExecutor {
           [],
           undefined,
           effectStore,
-          {
-            ...(targetKnowledge.port ? { knowledge: targetKnowledge.port } : {}),
-            ...(targetKnowledge.retrieval ? { retrieval: targetKnowledge.retrieval } : {}),
-            ...(targetKnowledge.citationMode ? { citationMode: targetKnowledge.citationMode } : {}),
-            systemHealth,
-            onExternalCost: (record) => externalCosts.push(record),
-            invokeFrontendTool: this.frontendToolInvoker(run),
-            requestInteraction: this.interactionRequester(run),
-            ...(this.options.webSearch
-              ? { webSearch: this.options.webSearch, tenantId: run.tenant_id }
-              : {}),
-          },
+          knowledgeOptionsFor(targetKnowledge),
           targetTools.catalog,
           createRuntimeContextPolicy(targetModel, target.config, controller.signal),
           ),
@@ -1203,6 +1287,7 @@ export class LocalRunExecutor implements RunExecutor {
         }
         let activityEvent = event;
         if (
+          !evaluationIsolated &&
           event.type === "run.completed" &&
           event.citations &&
           this.options.knowledge
@@ -1215,13 +1300,15 @@ export class LocalRunExecutor implements RunExecutor {
             ) as unknown as typeof event.citations,
           };
         }
-        void this.options.knowledge?.recordActivity(activityEvent, {
-          tenantId: run.tenant_id,
-          sessionId: activitySessionId ?? run.session_id!,
-          agentId: activityAgentId,
-          ...(activityParentRunId ? { parentRunId: activityParentRunId } : {}),
-          ...(claim ? { attempt: claim.attempt } : {}),
-        });
+        if (!evaluationIsolated) {
+          void this.options.knowledge?.recordActivity(activityEvent, {
+            tenantId: run.tenant_id,
+            sessionId: activitySessionId ?? run.session_id!,
+            agentId: activityAgentId,
+            ...(activityParentRunId ? { parentRunId: activityParentRunId } : {}),
+            ...(claim ? { attempt: claim.attempt } : {}),
+          });
+        }
         pendingEvents.push(this.projectRunStatus(runId, run.tenant_id, event, claim));
         if (event.type.startsWith("session.")) {
           this.options.logger?.info(
@@ -1235,6 +1322,7 @@ export class LocalRunExecutor implements RunExecutor {
         }
         let publicEvent = toPublicRunEvent(event);
         if (
+          !evaluationIsolated &&
           publicEvent &&
           publicEvent.type === "run.completed" &&
           publicEvent.citations &&
@@ -1256,7 +1344,10 @@ export class LocalRunExecutor implements RunExecutor {
         }
       };
       const sessionPort =
-        executionAdapter && this.options.config.executionMode === "engine" && this.options.config.engine
+        !evaluationIsolated &&
+        executionAdapter &&
+        this.options.config.executionMode === "engine" &&
+        this.options.config.engine
           ? new EngineSessionPort(this.options.db, createEngineClient(this.options.config), {
               tenantId: run.tenant_id,
               rootSessionId: session.root_session_id ?? session.session_id,
@@ -1271,8 +1362,8 @@ export class LocalRunExecutor implements RunExecutor {
               grants,
               ...(version.config.sessionPolicy ? { policy: version.config.sessionPolicy } : {}),
               onEvent,
-              ...(executionAdapter ? { executionAdapter } : {}),
-              ...(mainKnowledge.port ? { knowledge: mainKnowledge.port } : {}),
+              ...(executionAdapter && !evaluationIsolated ? { executionAdapter } : {}),
+              ...(mainKnowledge.port && !evaluationIsolated ? { knowledge: mainKnowledge.port } : {}),
             });
 
       const runPolicy = await resolveApprovalPolicy(db, run.tenant_id, {
@@ -1290,19 +1381,8 @@ export class LocalRunExecutor implements RunExecutor {
         version.config.delegates ?? [],
         sessionPort,
         effectStore,
-        {
-          ...(mainKnowledge.port ? { knowledge: mainKnowledge.port } : {}),
-          ...(mainKnowledge.retrieval ? { retrieval: mainKnowledge.retrieval } : {}),
-          ...(mainKnowledge.citationMode ? { citationMode: mainKnowledge.citationMode } : {}),
-          systemHealth,
-            onExternalCost: (record) => externalCosts.push(record),
-            invokeFrontendTool: this.frontendToolInvoker(run),
-            requestInteraction: this.interactionRequester(run),
-          ...(this.options.webSearch
-            ? { webSearch: this.options.webSearch, tenantId: run.tenant_id }
-            : {}),
-        },
-        loadedTools.catalog,
+        knowledgeOptionsFor(mainKnowledge),
+        effectiveTools.catalog,
         createRuntimeContextPolicy(model, version.config, controller.signal),
         ),
         claim,
@@ -1314,7 +1394,9 @@ export class LocalRunExecutor implements RunExecutor {
 
       const runtime = createAgentRuntime({
         model,
-        executionAdapter: executionAdapter ?? createLocalExecutionAdapter(),
+        executionAdapter: evaluationIsolated
+          ? createLocalExecutionAdapter()
+          : executionAdapter ?? createLocalExecutionAdapter(),
         approvalStore: new PgApprovalStore(db, run.tenant_id),
         approvalReviewer: this.accessAwareReviewer(run, accessControls, agent.approvalPolicy ?? runPolicy, grants),
         ...(this.options.runSource ? { source: this.options.runSource } : {}),
@@ -1356,7 +1438,7 @@ export class LocalRunExecutor implements RunExecutor {
           identity: { tenantId: run.tenant_id, principalId: run.principal_id, grants },
           signal: controller.signal,
           onEvent,
-          ...(mainKnowledge.port ? { knowledge: mainKnowledge.port } : {}),
+          ...(mainKnowledge.port && !evaluationIsolated ? { knowledge: mainKnowledge.port } : {}),
         },
       );
       span?.setAttribute("run.status", outcome.status);
@@ -1368,7 +1450,10 @@ export class LocalRunExecutor implements RunExecutor {
         throw new WorkerCrashError(outcome.error.message);
       }
       const sanitizedOutcome =
-        outcome.status === "Completed" && outcome.citations && this.options.knowledge
+        !evaluationIsolated &&
+        outcome.status === "Completed" &&
+        outcome.citations &&
+        this.options.knowledge
           ? {
               ...outcome,
               citations: this.options.knowledge.sanitizeRuntimeCitations(
@@ -1386,7 +1471,9 @@ export class LocalRunExecutor implements RunExecutor {
         sourcePackageRef: deploymentSourcePackageRef,
       }));
       await this.commitTranscript(run, transcriptStore, sanitizedOutcome);
-      await this.maybeGenerateSessionTitle(run, version.config, sanitizedOutcome);
+      if (!evaluationIsolated) {
+        await this.maybeGenerateSessionTitle(run, version.config, sanitizedOutcome);
+      }
       if (run.session_id) {
         await this.commitSessionTurn(run, sessionStore, outcome);
       }
@@ -1468,13 +1555,18 @@ export class LocalRunExecutor implements RunExecutor {
         capabilities: undefined,
       };
     }
+    const resumeIsolated = evaluationIsolationRequested(run.input);
     const loadedTools = await loadTools(
       db,
       run.tenant_id,
       version.config,
       run.agent_version_id,
       this.options.mcp,
+      { sandboxIsolation: resumeIsolated },
     );
+    const effectiveResumeTools = resumeIsolated
+      ? filterLoadedToolsForIsolation(loadedTools)
+      : loadedTools;
     try {
       // AGT-09: reauthorize at resume with live grants/policy/controls. A
       // revocation while waiting prevents the next operation; the wrapped
@@ -1516,11 +1608,13 @@ export class LocalRunExecutor implements RunExecutor {
           ))?.source_package_ref ?? null
         : null;
       const model = await this.options.modelFactory(version.config, run.tenant_id);
-      const resumeKnowledge = await this.knowledgeFor(
-        run.tenant_id,
-        run.agent_version_id,
-        version.config,
-      );
+      const resumeKnowledge: AgentKnowledgeResolution = resumeIsolated
+        ? {}
+        : await this.knowledgeFor(
+            run.tenant_id,
+            run.agent_version_id,
+            version.config,
+          );
       const resumePolicy = await resolveApprovalPolicy(db, run.tenant_id, {
         agentId: run.agent_id,
         ...(run.session_id ? { sessionId: run.session_id } : {}),
@@ -1532,22 +1626,26 @@ export class LocalRunExecutor implements RunExecutor {
         buildAgentDefinition(
         run.agent_id,
         withApprovalPolicy(version.config, resumePolicy),
-        loadedTools.always,
+        effectiveResumeTools.always,
         [],
         undefined,
         new PgToolEffectStore(db, run.tenant_id, { owner: run.id }),
         {
-          ...(resumeKnowledge.port ? { knowledge: resumeKnowledge.port } : {}),
-          ...(resumeKnowledge.retrieval ? { retrieval: resumeKnowledge.retrieval } : {}),
-          ...(resumeKnowledge.citationMode ? { citationMode: resumeKnowledge.citationMode } : {}),
           onExternalCost: (record) => resumeExternalCosts.push(record),
-          invokeFrontendTool: this.frontendToolInvoker(run),
-          requestInteraction: this.interactionRequester(run),
-          ...(this.options.webSearch
-            ? { webSearch: this.options.webSearch, tenantId: run.tenant_id }
-            : {}),
+          ...(resumeIsolated
+            ? {}
+            : {
+                ...(resumeKnowledge.port ? { knowledge: resumeKnowledge.port } : {}),
+                ...(resumeKnowledge.retrieval ? { retrieval: resumeKnowledge.retrieval } : {}),
+                ...(resumeKnowledge.citationMode ? { citationMode: resumeKnowledge.citationMode } : {}),
+                invokeFrontendTool: this.frontendToolInvoker(run),
+                requestInteraction: this.interactionRequester(run),
+                ...(this.options.webSearch
+                  ? { webSearch: this.options.webSearch, tenantId: run.tenant_id }
+                  : {}),
+              }),
         },
-        loadedTools.catalog,
+        effectiveResumeTools.catalog,
         createRuntimeContextPolicy(model, version.config),
         ),
         undefined,
@@ -1570,14 +1668,17 @@ export class LocalRunExecutor implements RunExecutor {
         {
         identity: { tenantId: run.tenant_id, principalId: run.principal_id, grants: resumeGrants },
         approvalDecision: decision,
-        ...(resumeKnowledge.port ? { knowledge: resumeKnowledge.port } : {}),
+        ...(resumeKnowledge.port && !resumeIsolated ? { knowledge: resumeKnowledge.port } : {}),
         onEvent: (event) => {
           void this.appendEvent(run, event.type, event as unknown as Record<string, unknown>);
         },
       },
       );
       const sanitizedOutcome =
-        outcome.status === "Completed" && outcome.citations && this.options.knowledge
+        !resumeIsolated &&
+        outcome.status === "Completed" &&
+        outcome.citations &&
+        this.options.knowledge
           ? {
               ...outcome,
               citations: this.options.knowledge.sanitizeRuntimeCitations(
@@ -1596,7 +1697,9 @@ export class LocalRunExecutor implements RunExecutor {
       }));
       const resumeTranscript = new PgSessionTranscriptStore(db, run.tenant_id);
       await this.commitTranscript(run, resumeTranscript, sanitizedOutcome);
-      await this.maybeGenerateSessionTitle(run, version.config, sanitizedOutcome);
+      if (!resumeIsolated) {
+        await this.maybeGenerateSessionTitle(run, version.config, sanitizedOutcome);
+      }
       if (run.session_id) {
         await this.commitSessionTurn(
           run,
@@ -2058,7 +2161,11 @@ export class LocalRunExecutor implements RunExecutor {
       }
       return true;
     });
-    if (committed && outcome.status === "Waiting") {
+    if (
+      committed &&
+      outcome.status === "Waiting" &&
+      !evaluationIsolationRequested(run.input)
+    ) {
       for (const request of pendingApprovals) {
         void notifyApprovalRequested(this.options.config, {
           tenantId: run.tenant_id,

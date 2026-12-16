@@ -281,3 +281,11 @@ Brave uses LLM Context when the plan includes `llm_context`; otherwise it falls
 back to Web Search. If searches fail, check the provider key, daily quota,
 and the provider’s status page. Cache entries are tenant-scoped and expire
 automatically; no manual purge is normally needed.
+
+## Evaluation governance and worker operations (Plan 6)
+
+- **Capture evidence:** `POST /v1/evaluations/captures` stores a sanitized transform before persistence; `POST /v1/evaluations/captures/:id/withdraw` purges sanitized content and invalidates dependent suite evidence/runs. Reviewers with `evaluations:review` approve controls via `POST .../review`; destination suite drafts are never auto-published.
+- **Deployment gates:** versioned gate policies are authored under `/v1/evaluations/gate-policies`, published with revision CAS, and bound to a scope or agent with `/bind`. Activation and rollback re-evaluate persisted evidence at commit time and record redacted explanations under `evaluation_gate_decisions`; `GET /v1/evaluations/gate-eligibility?agentId=&versionId=` previews the decision. Ungated projects report `not_required`, never a pass.
+- **Judge connections:** optional calibrated judges live under `/v1/evaluations/judge-connections`; API keys are write-only. Changing provider, model, base URL, permissions or budget invalidates prior calibrations. A disabled or unqualified judge never passes a mandatory rubric.
+- **Evaluation worker health:** `GET /v1/evaluations/worker/health` exposes queue depth, active/stale leases, cleanup pending/failed, reservations and limits. `PUT /v1/evaluations/worker/limits` updates per-tenant limits or pauses admissions while keeping evidence readable. The worker process periodically runs `reconcileEvaluationWorker` to reclaim expired leases, settle reservations and clean up sandbox deployments.
+- **Disable-and-drain procedure:** pause admissions with `PUT /v1/evaluations/worker/limits { "paused": true }` or `POST /v1/evaluations/worker/drain`; drain clears in-flight tenant leases and resets running trials to pending without altering terminal runs or retained evidence. Run `POST /v1/evaluations/worker/reconcile` until `cleanupPending`, `cleanupFailed`, `staleLeases` and active reservations settle; quarantined cleanups (for example pointer-active deployments) require operator review before resuming admissions.

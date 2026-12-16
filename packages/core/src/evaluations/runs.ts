@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Database } from "../../../db/src/db.js";
 import { canonicalManifestJson } from "../applications.js";
+import { redactSecrets } from "../security.js";
 import { CatalogError, type CatalogScope } from "./catalog.js";
+import { extractReplayObservations, type ReplayObservation } from "./isolation.js";
 
 /**
  * Customer evaluation run ledger (AGT-64) and Agents-local grading.
@@ -252,6 +254,77 @@ export function evaluationRunPayloadHash(payload: unknown): string {
   return createHash("sha256").update(canonicalManifestJson(payload)).digest("hex");
 }
 
+function sanitizeText(value: string, max: number): string {
+  return redactSecrets(value).slice(0, max);
+}
+
+function sanitizeJsonValue(value: unknown, depth = 0): unknown {
+  if (depth > 6) return undefined;
+  if (typeof value === "string") return sanitizeText(value, 4_000);
+  if (typeof value === "number" || typeof value === "boolean" || value === null) return value;
+  if (Array.isArray(value)) {
+    return value
+      .slice(0, 100)
+      .map((entry) => sanitizeJsonValue(entry, depth + 1))
+      .filter((entry) => entry !== undefined);
+  }
+  if (value && typeof value === "object") {
+    const output: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>).slice(0, 200)) {
+      const sanitized = sanitizeJsonValue(entry, depth + 1);
+      if (sanitized !== undefined) output[key] = sanitized;
+    }
+    return output;
+  }
+  return undefined;
+}
+
+function sanitizeToolCalls(value: unknown): unknown {
+  if (!Array.isArray(value)) return sanitizeJsonValue(value);
+  return value.slice(0, 500).map((call) => {
+    if (!call || typeof call !== "object" || Array.isArray(call)) {
+      return sanitizeJsonValue(call);
+    }
+    const record = call as Record<string, unknown>;
+    const sanitized = sanitizeJsonValue(record) as Record<string, unknown>;
+    if (typeof record.name === "string") sanitized.name = sanitizeText(record.name, 200);
+    if (record.status !== undefined) sanitized.status = sanitizeText(String(record.status), 40);
+    return sanitized;
+  });
+}
+
+function sanitizeExecutionSummary(summary: unknown): Record<string, unknown> {
+  const record = asRecord(summary);
+  const safe: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (key === "finalOutput") {
+      safe[key] = typeof value === "string" ? sanitizeText(value, 16_000) : sanitizeJsonValue(value);
+    } else if (key === "assistantTranscript") {
+      safe[key] = typeof value === "string" ? sanitizeText(value, 64_000) : sanitizeJsonValue(value);
+    } else if (key === "toolCalls") {
+      safe[key] = sanitizeToolCalls(value);
+    } else if (key === "outcomeState" || key === "replayObservations" || key === "replay_observations") {
+      safe[key] = sanitizeJsonValue(value);
+    } else if (typeof value === "string") {
+      safe[key] = sanitizeText(value, 16_000);
+    } else if (typeof value === "number" || typeof value === "boolean" || value === null) {
+      safe[key] = value;
+    } else {
+      safe[key] = sanitizeJsonValue(value);
+    }
+  }
+  return safe;
+}
+
+/**
+ * Extract a sanitized replay observation from a persisted execution summary
+ * (or trial row). Returns undefined when required observation fields are
+ * absent or incomplete so replay fails closed.
+ */
+export function evaluationTrialReplayObservations(summary: unknown): ReplayObservation | undefined {
+  return extractReplayObservations(summary);
+}
+
 const RUN_SCOPE_SQL = (start: number) =>
   `(tenant_id = $${start} and ((project_id = $${start + 1} and environment_id = $${start + 2}) or ($${start + 3}::boolean and project_id is null and environment_id is null)))`;
 
@@ -263,11 +336,13 @@ export async function createEvaluationRun(
     suiteRevision: number;
     suiteDigest: string;
     candidate: Record<string, unknown>;
-    mode: "mock" | "sandbox";
+    mode: "mock" | "sandbox" | "replay";
     previewDigest: string | null;
     payloadHash: string;
     idempotencyKey: string | null;
     repeatOfRunId: string | null;
+    replayOfRunId?: string | null;
+    evaluationIsolation?: boolean;
     sandboxDeploymentId: string | null;
     repeatCount: number;
     maxConcurrent: number;
@@ -289,13 +364,16 @@ export async function createEvaluationRun(
     }
   }
   const runId = randomUUID();
+  const evaluationIsolation =
+    input.evaluationIsolation ?? (input.mode === "sandbox" || input.mode === "replay");
   return db.tx(async (client) => {
     const inserted = await client.query<Record<string, unknown>>(
       `insert into evaluation_runs(
          id, tenant_id, project_id, environment_id, suite_id, suite_revision, suite_digest,
          candidate, mode, status, preview_digest, payload_hash, idempotency_key, repeat_of_run_id,
+         replay_of_run_id, evaluation_isolation,
          sandbox_deployment_id, repeat_count, max_concurrent, budget, total_trials, created_by_principal_id
-       ) values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,'queued',$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19)
+       ) values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,'queued',$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20,$21)
        returning *`,
       [
         runId,
@@ -311,6 +389,8 @@ export async function createEvaluationRun(
         input.payloadHash,
         input.idempotencyKey,
         input.repeatOfRunId,
+        input.replayOfRunId ?? null,
+        evaluationIsolation,
         input.sandboxDeploymentId,
         input.repeatCount,
         input.maxConcurrent,
@@ -412,16 +492,54 @@ export async function finalizeEvaluationTrial(
     passed: boolean | null;
     grades: unknown;
     executionSummary: unknown;
+    replayObservations?: unknown;
     error: string | null;
     agentSessionId: string | null;
     agentRunIds: string[];
     costUsd: number;
   },
 ): Promise<void> {
+  const safeSummary = sanitizeExecutionSummary(input.executionSummary);
+  let replayObservation: ReplayObservation | undefined;
+  if (input.replayObservations !== undefined && input.replayObservations !== null) {
+    replayObservation = extractReplayObservations({
+      replayObservations: input.replayObservations,
+    });
+  }
+  if (!replayObservation) {
+    replayObservation = evaluationTrialReplayObservations(safeSummary);
+  }
+  if (replayObservation) {
+    if (typeof safeSummary.finalOutput !== "string") {
+      safeSummary.finalOutput = replayObservation.finalOutput;
+    }
+    if (typeof safeSummary.assistantTranscript !== "string") {
+      safeSummary.assistantTranscript = replayObservation.assistantTranscript;
+    }
+    if (!Array.isArray(safeSummary.toolCalls)) {
+      safeSummary.toolCalls = replayObservation.toolCalls;
+    }
+    if (
+      !safeSummary.outcomeState ||
+      typeof safeSummary.outcomeState !== "object" ||
+      Array.isArray(safeSummary.outcomeState)
+    ) {
+      safeSummary.outcomeState = replayObservation.outcomeState;
+    }
+    if (
+      safeSummary.metrics === undefined &&
+      replayObservation.metrics &&
+      Object.keys(replayObservation.metrics).length > 0
+    ) {
+      safeSummary.metrics = replayObservation.metrics;
+    }
+  }
+  const replayObservationsJson = replayObservation ? JSON.stringify(replayObservation) : null;
   await db.tx(async (client) => {
     await client.query(
       `update evaluation_trials
        set status = $2, score = $3, passed = $4, grades = $5::jsonb, execution_summary = $6::jsonb,
+           replay_observations = coalesce($10::jsonb, replay_observations),
            error = $7, agent_session_id = $8, agent_run_ids = $9::jsonb, completed_at = now(), updated_at = now()
        where id = $1`,
       [
@@ -430,10 +548,11 @@ export async function finalizeEvaluationTrial(
         input.score,
         input.passed,
         JSON.stringify(input.grades ?? []),
-        JSON.stringify(input.executionSummary ?? {}),
+        JSON.stringify(safeSummary),
         input.error,
         input.agentSessionId,
         JSON.stringify(input.agentRunIds),
+        replayObservationsJson,
       ],
     );
     const counts = await client.query<{ run_id: string; completed: number; failed: number; cancelled: number; cost: string }>(

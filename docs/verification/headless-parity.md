@@ -1,6 +1,6 @@
 # Headless management parity matrix
 
-> Status: current as of 2026-12-15 · Card: [AGT-01](../../../engineering/products/agents/platform/public-api.md#agt-01), [AGT-02](../../../engineering/products/agents/platform/public-api.md#agt-02)
+> Status: current as of 2026-12-16 (Plan 6) · Card: [AGT-01](../../../engineering/products/agents/platform/public-api.md#agt-01), [AGT-02](../../../engineering/products/agents/platform/public-api.md#agt-02)
 
 This matrix records every route registered by `apps/api/src/app.ts` against the published contract in [`docs/openapi.json`](../openapi.json), and inventories the console's browser adapters. It is enforced by [`test/headless-parity.test.ts`](../../test/headless-parity.test.ts) and the reviewed exception list in [`headless-parity-baseline.json`](headless-parity-baseline.json).
 
@@ -16,9 +16,9 @@ This matrix records every route registered by `apps/api/src/app.ts` against the 
 
 | Measure | Count |
 |---|---:|
-| Unique registered method/path pairs (GET/POST/PUT/PATCH/DELETE) | 336 |
-| Documented OpenAPI operations | 316 |
-| Reviewed non-public exceptions | 19 |
+| Unique registered method/path pairs (GET/POST/PUT/PATCH/DELETE) | 371 |
+| Documented OpenAPI operations | 350 |
+| Reviewed non-public exceptions | 21 |
 | Registered public operations missing from OpenAPI | 0 |
 | Documented operations missing from the live router | 0 |
 | Console `api()` calls that do not map to a documented operation | 0 |

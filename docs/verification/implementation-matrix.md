@@ -35,6 +35,9 @@
 | Outbound webhooks | `test/webhooks-delivery.test.ts`, `test/developers-console-ui.test.ts`; signed exact-body deliveries, stable event IDs across retries, filtered events, key rotation, retry budgets, inactive stop, audited replay without business tool re-execution |
 | Runtime typed steps and waits | runtime `test/typed-step.test.ts` (bounded typed extraction, handoff limits/grants, approval suspension); execution SDK `test/signal-wait-conformance.test.mjs`, `test/gate-g5-recovery.test.mjs` (real engine wait resume + journal replay forgetting preference); evals `packages/core/test/field-service-journey.test.ts` |
 
+| Evaluation capture and governance (Plan 6) | `test/plan6-capture-core.test.ts`, `test/plan6-api.test.ts`, `test/plan6-gates-api.test.ts`, `test/plan6-console-ui.test.ts`; sanitized capture transform/masking/control verification/destination draft + explicit publish/withdrawal invalidation, gate policy revisions/bindings/mappings/eligibility explanation, decision-time activation block, optional calibrated judge connections/redaction/budget/fail-closed rubric grading, replay/sandbox isolation, worker limits/pause/reconcile/drain |
+| Plan 6 replay/sandbox and worker core | `test/plan6-isolation-core.test.ts` (replay observation availability, pure regrade, sandbox memory blockers/tool allowlist); `test/plan6-worker-core.test.ts` (admission limits, cost reservations, worker leases/epochs, cleanup quarantine, queue health); `test/plan6-judges-core.test.ts` (judge config digest/calibration/resolve/invoke/apply) |
+
 
 Run with:
 

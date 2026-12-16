@@ -269,6 +269,7 @@
           <button type="button" class="tab active" role="tab" aria-selected="true" data-eval-tab="overview">Overview</button>
           <button type="button" class="tab" role="tab" aria-selected="false" data-eval-tab="author">Author</button>
           <button type="button" class="tab" role="tab" aria-selected="false" data-eval-tab="compare">Compare</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-eval-tab="governance">Governance</button>
         </div>
 
         <div data-eval-panel="overview">
@@ -404,6 +405,219 @@
             <div id="evalBaselineInfo" class="meta"></div>
             <div id="evalBaselineStatus" class="invite-status" role="status" aria-live="polite"></div>
             <div id="evalBaselineHistory" class="eval-revision-list"></div>
+          </section>
+        </div>
+
+        <div data-eval-panel="governance" hidden>
+          <section class="home-card" id="evalGatePoliciesCard" aria-labelledby="evalGatePoliciesTitle" data-testid="gate-policies-panel">
+            <div class="panel-head">
+              <h3 id="evalGatePoliciesTitle">Gate policies &amp; release eligibility</h3>
+              <span id="evalGatePolicyReadOnly" class="meta" hidden>Read-only — requires evaluations:gate or admin.</span>
+            </div>
+            <p class="meta">Gate policies record release evidence rules only. Editing, publishing or binding a policy never changes a deployment.</p>
+            <div id="evalGatePolicyError" class="form-error" role="alert" hidden></div>
+            <div id="evalGatePolicyStatus" class="invite-status" role="status" aria-live="polite"></div>
+            <div class="eval-governance-grid">
+              <div>
+                <h4>Policies</h4>
+                <div id="evalGatePolicyList" class="eval-revision-list"></div>
+              </div>
+              <div id="evalGatePolicyEditor">
+                <h4 id="evalGatePolicyEditorTitle">New gate policy draft</h4>
+                <label class="field"><span>Policy name</span><input id="evalGatePolicyName" autocomplete="off" placeholder="production-gate" /></label>
+                <div class="eval-form-grid">
+                  <label class="field"><span>Allowed modes (comma-separated)</span><input id="evalGateAllowedModes" autocomplete="off" placeholder="mock, sandbox" /></label>
+                  <label class="field"><span>Expiry seconds</span><input id="evalGateExpirySeconds" type="number" min="0" step="1" /></label>
+                </div>
+                <label class="field"><span>Forbidden effects (JSON object or comma-separated codes)</span><input id="evalGateForbiddenEffects" autocomplete="off" /></label>
+                <label class="field"><span>Required suites (JSON array)</span>
+                  <textarea id="evalGateRequiredSuites" rows="3" class="code" spellcheck="false"></textarea>
+                </label>
+                <label class="field"><span>Mapping refs (JSON array)</span>
+                  <textarea id="evalGateMappingRefs" rows="2" class="code" spellcheck="false"></textarea>
+                </label>
+                <label class="field"><span>Draft payload (JSON — authoritative)</span>
+                  <textarea id="evalGatePolicyPayload" rows="10" class="code" spellcheck="false"></textarea>
+                </label>
+                <div class="button-row">
+                  <button id="evalGatePolicySave" class="btn primary" type="button">Save policy draft</button>
+                  <button id="evalGatePolicyPublish" class="btn secondary" type="button" disabled>Publish policy revision</button>
+                  <button id="evalGatePolicyNew" class="btn secondary" type="button">New policy</button>
+                </div>
+                <div id="evalGatePolicyMeta" class="meta"></div>
+                <h4>Revisions</h4>
+                <div id="evalGatePolicyRevisions" class="eval-revision-list"></div>
+              </div>
+            </div>
+            <div class="eval-governance-grid">
+              <div id="evalGateBindControls">
+                <h4>Bind published revision</h4>
+                <div class="eval-form-grid">
+                  <label class="field"><span>Agent (scope binding)</span><select id="evalGateBindAgent"></select></label>
+                  <label class="field"><span>Policy revision</span><select id="evalGateBindRevision"></select></label>
+                </div>
+                <div class="button-row">
+                  <button id="evalGatePolicyBind" class="btn secondary" type="button">Bind policy to agent</button>
+                </div>
+                <div id="evalGateBindStatus" class="invite-status" role="status" aria-live="polite"></div>
+              </div>
+              <div>
+                <h4>Release eligibility</h4>
+                <p class="meta">Checks recorded evaluation evidence for the selected agent version. A project with no gate policy is “not evaluated”, never a pass.</p>
+                <div class="eval-form-grid">
+                  <label class="field"><span>Agent</span><select id="evalEligibilityAgent"></select></label>
+                  <label class="field"><span>Agent version</span><select id="evalEligibilityVersion"></select></label>
+                </div>
+                <div class="button-row">
+                  <button id="evalEligibilityCheck" class="btn primary" type="button">Check release eligibility</button>
+                  <button id="evalEligibilityRefresh" class="btn secondary" type="button">Refresh eligibility</button>
+                </div>
+                <div id="evalEligibilityError" class="form-error" role="alert" hidden></div>
+                <div id="evalEligibilityStatus" class="invite-status" role="status" aria-live="polite"></div>
+                <div id="evalEligibilityResult" class="eval-eligibility-result" data-testid="eval-eligibility-result"></div>
+              </div>
+            </div>
+          </section>
+
+          <section class="home-card" id="evalTargetMappingsCard" aria-labelledby="evalTargetMappingsTitle" data-testid="target-mappings-panel">
+            <div class="panel-head">
+              <h3 id="evalTargetMappingsTitle">Target mappings</h3>
+              <span id="evalTargetMappingReadOnly" class="meta" hidden>Read-only — requires evaluations:gate or admin.</span>
+            </div>
+            <p class="meta">Source/target bindings with contract fingerprints, allowed differences and approve/revoke review. Mappings never alter targets.</p>
+            <div id="evalTargetMappingsError" class="form-error" role="alert" hidden></div>
+            <div id="evalTargetMappingsStatus" class="invite-status" role="status" aria-live="polite"></div>
+            <div id="evalTargetMappingList" class="eval-revision-list"></div>
+            <div id="evalTargetMappingCreateBlock" class="eval-gov-subblock">
+              <h4>New target mapping</h4>
+              <div class="eval-form-grid">
+                <label class="field"><span>Name</span><input id="evalTargetMappingName" autocomplete="off" placeholder="staging-to-prod" /></label>
+              </div>
+              <label class="field"><span>Initial payload (JSON)</span>
+                <textarea id="evalTargetMappingPayload" rows="5" class="code" spellcheck="false"></textarea>
+              </label>
+              <div class="button-row">
+                <button id="evalTargetMappingCreate" class="btn primary" type="button">Create mapping</button>
+              </div>
+            </div>
+            <div id="evalTargetMappingRevisionBlock" class="eval-gov-subblock">
+              <h4>Add mapping revision</h4>
+              <div class="eval-form-grid">
+                <label class="field"><span>Mapping</span><select id="evalTargetMappingRevisionTarget"></select></label>
+              </div>
+              <label class="field"><span>Revision payload (JSON)</span>
+                <textarea id="evalTargetMappingRevisionPayload" rows="5" class="code" spellcheck="false"></textarea>
+              </label>
+              <div class="button-row">
+                <button id="evalTargetMappingSaveRevision" class="btn secondary" type="button">Save mapping revision</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="home-card" id="evalJudgeCard" aria-labelledby="evalJudgeTitle" data-testid="judge-connections-panel">
+            <h3 id="evalJudgeTitle">Judge connections &amp; calibrations</h3>
+            <p class="meta">Optional rubric judge connections. API keys are write-only, encrypted at rest and never returned to the browser.</p>
+            <div id="evalJudgeError" class="form-error" role="alert" hidden></div>
+            <div id="evalJudgeStatus" class="invite-status" role="status" aria-live="polite"></div>
+            <p id="evalJudgeReadOnly" class="meta" hidden>Read-only — requires agents:write or admin to manage judge connections and calibrations.</p>
+            <div class="eval-governance-grid">
+              <div>
+                <h4>Connections</h4>
+                <div id="evalJudgeConnectionList" class="eval-revision-list"></div>
+              </div>
+              <div id="evalJudgeEditor">
+                <h4 id="evalJudgeEditorTitle">New judge connection</h4>
+                <div class="eval-form-grid">
+                  <label class="field"><span>Name</span><input id="evalJudgeName" autocomplete="off" placeholder="rubric-judge" /></label>
+                  <label class="field"><span>Provider</span><input id="evalJudgeProvider" autocomplete="off" placeholder="openai" /></label>
+                  <label class="field"><span>Model</span><input id="evalJudgeModel" autocomplete="off" placeholder="gpt-4.1-mini" /></label>
+                  <label class="field"><span>Base URL (optional)</span><input id="evalJudgeBaseUrl" autocomplete="off" placeholder="https://api.example.com/v1" /></label>
+                  <label class="field"><span>API key (write-only)</span><input id="evalJudgeApiKey" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing key" /></label>
+                  <label class="check-row"><input id="evalJudgeEnabled" type="checkbox" /> <span>Enabled</span></label>
+                  <label class="check-row"><input id="evalJudgeRequireRedaction" type="checkbox" checked disabled /> <span>Require redaction (always on)</span></label>
+                  <label class="check-row"><input id="evalJudgeAllowToolArguments" type="checkbox" /> <span>Allow tool arguments</span></label>
+                  <label class="check-row"><input id="evalJudgeAllowRawTrace" type="checkbox" /> <span>Allow raw trace</span></label>
+                  <label class="field"><span>Max USD per run</span><input id="evalJudgeMaxUsdPerRun" type="number" min="0" step="0.01" /></label>
+                  <label class="field"><span>Max USD per day</span><input id="evalJudgeMaxUsdPerDay" type="number" min="0" step="0.01" /></label>
+                </div>
+                <fieldset class="eval-judge-fields">
+                  <legend>Allowed fields sent to judge</legend>
+                  <label class="check-row"><input type="checkbox" class="eval-judge-allowed-field" value="finalOutput" /> <span>finalOutput</span></label>
+                  <label class="check-row"><input type="checkbox" class="eval-judge-allowed-field" value="assistantTranscript" /> <span>assistantTranscript</span></label>
+                  <label class="check-row"><input type="checkbox" class="eval-judge-allowed-field" value="toolCalls" /> <span>toolCalls</span></label>
+                  <label class="check-row"><input type="checkbox" class="eval-judge-allowed-field" value="outcomeState" /> <span>outcomeState</span></label>
+                  <label class="check-row"><input type="checkbox" class="eval-judge-allowed-field" value="grades" /> <span>grades</span></label>
+                  <label class="check-row"><input type="checkbox" class="eval-judge-allowed-field" value="taskInput" /> <span>taskInput</span></label>
+                </fieldset>
+                <div class="button-row">
+                  <button id="evalJudgeSave" class="btn primary" type="button">Create connection</button>
+                  <button id="evalJudgeReset" class="btn secondary" type="button">New connection</button>
+                </div>
+                <div id="evalJudgeMeta" class="meta"></div>
+              </div>
+            </div>
+            <div id="evalJudgeCalibrationPanel">
+              <h4>Calibrations</h4>
+              <div id="evalJudgeCalibrationCreateBlock">
+                <div class="eval-form-grid">
+                  <label class="field"><span>Connection</span><select id="evalJudgeCalConnection"></select></label>
+                  <label class="field"><span>Grader ref (optional)</span><input id="evalJudgeCalGraderRef" autocomplete="off" /></label>
+                  <label class="field"><span>Rubric digest</span><input id="evalJudgeCalRubricDigest" autocomplete="off" /></label>
+                  <label class="field"><span>Prompt digest</span><input id="evalJudgeCalPromptDigest" autocomplete="off" /></label>
+                  <label class="field"><span>Corpus digest</span><input id="evalJudgeCalCorpusDigest" autocomplete="off" /></label>
+                  <label class="field"><span>Min agreement (0–1, optional)</span><input id="evalJudgeCalMinAgreement" type="number" min="0" max="1" step="0.01" placeholder="0.8" /></label>
+                  <label class="field"><span>Max false pass rate (optional)</span><input id="evalJudgeCalMaxFalsePassRate" type="number" min="0" max="1" step="0.01" placeholder="0.1" /></label>
+                </div>
+                <div id="evalJudgeSamples" class="eval-revision-list"></div>
+                <div class="button-row">
+                  <button id="evalJudgeCalAddSample" class="btn secondary" type="button">Add labeled sample</button>
+                  <button id="evalJudgeCalCreate" class="btn primary" type="button">Create calibration</button>
+                </div>
+              </div>
+              <div id="evalJudgeCalStatus" class="invite-status" role="status" aria-live="polite"></div>
+              <div id="evalJudgeCalibrationList" class="eval-revision-list"></div>
+            </div>
+          </section>
+
+          <section class="home-card" id="evalWorkerCard" aria-labelledby="evalWorkerTitle" data-testid="eval-worker-panel">
+            <h3 id="evalWorkerTitle">Evaluation worker</h3>
+            <p class="meta">Queue health, admission limits, stale-lease reconciliation and disable-and-drain. Pausing or draining never deletes evidence or changes deployments.</p>
+            <div id="evalWorkerError" class="form-error" role="alert" hidden></div>
+            <div id="evalWorkerStatus" class="invite-status" role="status" aria-live="polite"></div>
+            <p id="evalWorkerReadOnly" class="meta" hidden>Read-only — workspace admin is required to change worker limits, reconcile or drain.</p>
+            <div id="evalWorkerPausedState" class="eval-worker-paused" role="status"></div>
+            <div id="evalWorkerHealth" class="metric-grid" data-testid="eval-worker-health"></div>
+            <div id="evalWorkerControls">
+              <div class="eval-form-grid">
+                <label class="field"><span>Max concurrent runs</span><input id="evalWorkerMaxConcurrentRuns" type="number" min="1" step="1" /></label>
+                <label class="field"><span>Max concurrent trials</span><input id="evalWorkerMaxConcurrentTrials" type="number" min="1" step="1" /></label>
+                <label class="field"><span>Max cost USD per day (blank = unlimited)</span><input id="evalWorkerMaxCostUsdPerDay" type="number" min="0" step="0.01" /></label>
+                <label class="field"><span>Reserved interactive slots</span><input id="evalWorkerReservedInteractiveSlots" type="number" min="0" step="1" /></label>
+                <label class="check-row"><input id="evalWorkerPaused" type="checkbox" /> <span>Pause evaluation admissions for this tenant</span></label>
+              </div>
+              <div class="button-row">
+                <button id="evalWorkerSaveLimits" class="btn primary" type="button">Save limits</button>
+                <button id="evalWorkerReconcile" class="btn secondary" type="button">Reconcile stale leases</button>
+                <button id="evalWorkerDrain" class="btn secondary" type="button">Drain tenant</button>
+                <button id="evalWorkerRefresh" class="btn secondary" type="button">Refresh worker health</button>
+              </div>
+            </div>
+            <details id="evalWorkerDrainProcedure" class="eval-drain-procedure">
+              <summary>Drain procedure</summary>
+              <pre id="evalWorkerDrainProcedureText" class="draft-compare"></pre>
+            </details>
+          </section>
+
+          <section class="home-card" id="evalCapturesCard" aria-labelledby="evalCapturesTitle" data-testid="captures-panel">
+            <h3 id="evalCapturesTitle">Captures queue</h3>
+            <p class="meta">Review production failures as sanitized capture proposals. Rejected or withdrawn captures hide their content and create no published case.</p>
+            <div id="evalCapturesError" class="form-error" role="alert" hidden></div>
+            <div id="evalCapturesStatus" class="invite-status" role="status" aria-live="polite"></div>
+            <p id="evalCapturesReadOnly" class="meta" hidden>Captures require the evaluations:capture or evaluations:review grant (or admin).</p>
+            <div class="button-row">
+              <button id="evalCapturesRefresh" class="btn secondary" type="button">Refresh captures</button>
+            </div>
+            <div id="evalCapturesList" class="eval-revision-list" data-testid="eval-captures-list"></div>
           </section>
         </div>
       </section>
@@ -1810,6 +2024,81 @@ await browser.sendMessage(session.id, "Hello");</pre>
       <div class="dialog-actions">
         <button id="customPolicyCancel" class="btn secondary" type="button">Cancel</button>
         <button id="customPolicySave" class="btn primary" type="button">Save custom mode</button>
+      </div>
+    </div>
+  </dialog>
+
+
+  <dialog id="captureWizardDialog" class="dialog eval-capture-dialog" aria-labelledby="captureWizardTitle">
+    <div class="dialog-head">
+      <h2 id="captureWizardTitle">Create regression test</h2>
+      <button id="captureWizardClose" class="icon-button" type="button" aria-label="Close capture wizard">×</button>
+    </div>
+    <div class="dialog-body">
+      <div id="captureWizardError" class="form-error" role="alert" hidden></div>
+      <div id="captureWizardStatus" class="invite-status" role="status" aria-live="polite"></div>
+      <p id="captureWizardPermissionNote" class="meta" hidden></p>
+      <section id="captureWizardSourceSection">
+        <h4>Source</h4>
+        <div id="captureWizardSourceSummary" class="meta"></div>
+        <label id="captureWizardSelectionLabel" class="field"><span>Selection (optional JSON — leave blank for the server default turns and sanitized observed fields)</span>
+          <textarea id="captureWizardSelection" rows="2" class="code" spellcheck="false" placeholder='{"include":["finalOutput","failures"],"turnIndexes":[0]}'></textarea>
+        </label>
+        <div class="button-row">
+          <button id="captureWizardPropose" class="btn primary" type="button">Capture sanitized source</button>
+        </div>
+      </section>
+      <section id="captureWizardPreviewSection" hidden>
+        <h4>Sanitized preview</h4>
+        <p class="meta">Preview only — secrets and identifiers are masked or omitted by the server. No raw secrets are rendered.</p>
+        <div id="captureWizardPreview" data-testid="capture-sanitized-preview"></div>
+        <h4>Masking report</h4>
+        <div id="captureWizardMaskingReport" data-testid="capture-masking-report"></div>
+      </section>
+      <section id="captureWizardReviewSection" hidden>
+        <h4>Expected behavior &amp; controls</h4>
+        <label class="field"><span>Expected behavior summary (authored independently of the observed answer)</span>
+          <textarea id="captureExpectedSummary" rows="2" autocomplete="off" placeholder="What should the agent do instead?"></textarea>
+        </label>
+        <div id="captureGradersBlock">
+          <h4>Graders (empty by default)</h4>
+          <div id="captureGradersList" class="eval-revision-list"></div>
+          <div class="button-row">
+            <button id="captureAddGrader" class="btn secondary" type="button">Add grader</button>
+          </div>
+        </div>
+        <label class="field"><span>Failing control fixture — MUST FAIL the graders (JSON)</span>
+          <textarea id="captureFailingControl" rows="4" class="code" spellcheck="false"></textarea>
+        </label>
+        <label class="field"><span>Corrected fixture — MUST PASS the graders (JSON)</span>
+          <textarea id="captureCorrectedFixture" rows="4" class="code" spellcheck="false"></textarea>
+        </label>
+        <label class="field"><span>Destination suite (creates an unpublished draft revision only)</span>
+          <select id="captureDestinationSuite"></select>
+        </label>
+        <div id="captureDestinationMeta" class="meta"></div>
+        <label class="field"><span>Reject / withdraw reason (optional)</span>
+          <input id="captureDecisionReason" autocomplete="off" placeholder="Why is this capture rejected or withdrawn?" />
+        </label>
+        <div class="button-row">
+          <button id="captureReviewSubmit" class="btn primary" type="button">Approve capture &amp; create case</button>
+          <button id="captureRejectSubmit" class="btn secondary" type="button">Reject capture</button>
+          <button id="captureWithdrawSubmit" class="btn secondary" type="button">Withdraw capture</button>
+          <button id="captureExpireSubmit" class="btn secondary" type="button">Expire capture</button>
+        </div>
+      </section>
+      <section id="captureWizardResult" hidden>
+        <h4>Review result</h4>
+        <div id="captureWizardResultBody"></div>
+        <div class="button-row">
+          <button id="capturePublishSuite" class="btn primary" type="button" hidden>Publish suite revision</button>
+        </div>
+      </section>
+    </div>
+    <div class="dialog-foot">
+      <p class="dialog-note">Reviewing with a destination creates a draft suite revision only. Publishing is a separate explicit action; reviewing never changes deployments.</p>
+      <div class="dialog-actions">
+        <button id="captureWizardCloseFoot" class="btn secondary" type="button">Close</button>
       </div>
     </div>
   </dialog>

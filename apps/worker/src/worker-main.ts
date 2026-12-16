@@ -8,6 +8,7 @@ import { tracerFromEnv } from "../../../packages/core/src/telemetry.js";
 import { createKnowledgeService } from "../../../packages/core/src/knowledge/index.js";
 import { createMcpConnectionService } from "../../../packages/core/src/mcp/index.js";
 import { WebhookDispatcher } from "../../../packages/core/src/webhooks.js";
+import { reconcileEvaluationWorker } from "../../../packages/core/src/evaluations/worker.js";
 
 const config = configFromEnv();
 const db = createDatabase(config.databaseUrl, config.dbPoolMax ?? 10);
@@ -40,6 +41,20 @@ const webhookDispatcher = new WebhookDispatcher(
   secretsKeyFor(config),
   `${config.workerId}-webhooks`,
 );
+async function startEvaluationReconciler(signal: AbortSignal, intervalMs = 30_000): Promise<void> {
+  while (!signal.aborted) {
+    await reconcileEvaluationWorker(db, { owner: `${config.workerId}-evaluations` }).catch(() => undefined);
+    if (signal.aborted) break;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, intervalMs);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+}
 const controller = new AbortController();
 process.on("SIGINT", () => controller.abort());
 process.on("SIGTERM", () => controller.abort());
@@ -51,6 +66,7 @@ const knowledgeStart =
 await Promise.all([
   worker.start(controller.signal),
   webhookDispatcher.start(controller.signal),
+  startEvaluationReconciler(controller.signal),
   knowledgeStart,
 ]);
 await worker.stop();
