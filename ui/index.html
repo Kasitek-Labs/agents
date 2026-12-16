@@ -102,6 +102,9 @@
           <button id="openApplications" class="home-nav" type="button">
             <span>Applications</span>
           </button>
+          <button id="openEvaluations" class="home-nav" type="button">
+            <span>Evaluations</span>
+          </button>
           <div class="nav-label">Agents</div>
           <div id="agentsList" class="agent-list"></div>
         </section>
@@ -239,6 +242,158 @@
               <button id="discoveryAcceptAll" class="btn secondary" type="button" hidden>Accept all</button>
               <button id="discoveryReject" class="btn secondary" type="button" hidden>Reject pending</button>
             </div>
+          </section>
+        </div>
+      </section>
+
+      <section id="evaluationsView" class="home-view" aria-labelledby="evaluationsTitle" hidden>
+        <div class="home-head">
+          <div>
+            <h2 id="evaluationsTitle">Evaluations</h2>
+            <p id="evaluationsScopeSummary" class="home-sub"></p>
+          </div>
+          <button id="evaluationsRefresh" class="btn secondary" type="button">Refresh</button>
+        </div>
+        <div id="evaluationsError" class="home-card home-error" role="alert" hidden></div>
+        <div class="tabs eval-tabs" role="tablist" aria-label="Evaluation sections">
+          <button type="button" class="tab active" role="tab" aria-selected="true" data-eval-tab="overview">Overview</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-eval-tab="author">Author</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-eval-tab="compare">Compare</button>
+        </div>
+
+        <div data-eval-panel="overview">
+          <section class="home-card" aria-labelledby="evalOverviewTitle">
+            <h3 id="evalOverviewTitle">Workspace overview</h3>
+            <div id="evalAgentTabs" class="eval-agent-tabs" role="tablist" aria-label="Filter by agent"></div>
+            <div id="evalOverviewList" class="eval-overview-list"></div>
+            <div id="evalEmptyState" class="empty-state" hidden>
+              <h4>No evaluation runs yet</h4>
+              <p>Start with a mock quickstart. It creates a starter suite and runs a deterministic mock evaluation without changing any deployment.</p>
+              <button id="evalQuickstart" class="btn primary" type="button">Start mock quickstart</button>
+              <div id="evalQuickstartStatus" class="invite-status" role="status" aria-live="polite"></div>
+            </div>
+            <div id="evalOverviewEmptyForAgent" class="meta" hidden></div>
+          </section>
+
+          <section class="home-card" id="evalRunCard" aria-labelledby="evalRunTitle">
+            <div class="panel-head">
+              <h3 id="evalRunTitle">Run</h3>
+              <span id="evalRunStatusBadge" class="meta"></span>
+            </div>
+            <p id="evalRunSummary" class="meta">No run selected. Start a mock run below or open a run from the overview.</p>
+            <div id="evalRunProgress" class="eval-run-progress" role="status" aria-live="polite"></div>
+            <div class="button-row" id="evalRunActions" hidden>
+              <button id="evalRunCancel" class="btn secondary" type="button">Cancel run</button>
+              <button id="evalRunRepeat" class="btn secondary" type="button">Repeat run</button>
+            </div>
+            <div id="evalRunSummaryStats" class="metric-grid"></div>
+            <div id="evalRunTrials" class="eval-trial-list"></div>
+            <div id="evalTraceGate" class="meta"></div>
+            <div id="evalTrialDetail" class="trial-detail" hidden></div>
+          </section>
+
+          <section class="home-card" aria-labelledby="evalStartTitle">
+            <h3 id="evalStartTitle">New evaluation run</h3>
+            <div class="eval-form-grid">
+              <label class="field"><span>Suite</span><select id="evalStartSuite"></select></label>
+              <label class="field"><span>Candidate agent</span><select id="evalStartAgent"></select></label>
+              <label class="field"><span>Mode</span>
+                <select id="evalStartMode">
+                  <option value="mock">Mock (deterministic, no model calls)</option>
+                  <option value="sandbox">Sandbox (isolated test deployment)</option>
+                </select>
+              </label>
+              <label class="field"><span>Repeat</span><input id="evalStartRepeat" type="number" min="1" max="100" value="1" /></label>
+            </div>
+            <div class="button-row">
+              <button id="evalPreviewButton" class="btn secondary" type="button">Preview plan</button>
+              <button id="evalStartButton" class="btn primary" type="button" disabled>Start run</button>
+            </div>
+            <div id="evalStartStatus" class="invite-status" role="status" aria-live="polite"></div>
+            <pre id="evalPreviewOutput" class="draft-compare" hidden></pre>
+          </section>
+        </div>
+
+        <div data-eval-panel="author" hidden>
+          <section class="home-card" aria-labelledby="evalAuthorTitle">
+            <h3 id="evalAuthorTitle">Author suites, datasets and graders</h3>
+            <div class="eval-form-grid">
+              <label class="field"><span>Kind</span>
+                <select id="evalAuthorKind">
+                  <option value="suite">Suite</option>
+                  <option value="dataset">Dataset</option>
+                  <option value="grader">Grader</option>
+                </select>
+              </label>
+              <label class="field"><span>Existing</span><select id="evalAuthorSelect"></select></label>
+            </div>
+            <div class="button-row">
+              <button id="evalAuthorLoad" class="btn secondary" type="button">Load draft</button>
+              <button id="evalAuthorNew" class="btn secondary" type="button">New draft</button>
+            </div>
+            <div id="evalAuthorMeta" class="meta"></div>
+            <label class="field"><span>Name</span><input id="evalAuthorName" autocomplete="off" placeholder="field-exceptions" /></label>
+            <div id="evalAuthorForm"></div>
+            <label class="field"><span>YAML (JSON-compatible document — edits sync with the form)</span>
+              <textarea id="evalAuthorPayload" rows="12" class="code" spellcheck="false"></textarea>
+            </label>
+            <div class="button-row">
+              <button id="evalAuthorSync" class="btn secondary" type="button">Sync YAML into form</button>
+              <button id="evalAuthorValidate" class="btn secondary" type="button">Validate</button>
+              <button id="evalAuthorSave" class="btn primary" type="button">Save draft</button>
+              <button id="evalAuthorPublish" class="btn primary" type="button" disabled>Publish</button>
+            </div>
+            <div id="evalAuthorStatus" class="invite-status" role="status" aria-live="polite"></div>
+            <pre id="evalAuthorOutput" class="draft-compare" hidden></pre>
+            <h4>Revision history</h4>
+            <div id="evalAuthorHistory" class="eval-revision-list"></div>
+          </section>
+        </div>
+
+        <div data-eval-panel="compare" hidden>
+          <section class="home-card" aria-labelledby="evalCompareTitle">
+            <h3 id="evalCompareTitle">Compare runs</h3>
+            <div class="eval-form-grid">
+              <label class="field"><span>Baseline run</span><select id="evalCompareBaseline"></select></label>
+              <label class="field"><span>Candidate run</span><select id="evalCompareCandidate"></select></label>
+              <label class="field"><span>Intended variable</span>
+                <select id="evalCompareVariable">
+                  <option value="unspecified">unspecified</option>
+                  <option value="model">model</option>
+                  <option value="prompt">prompt</option>
+                  <option value="target">target</option>
+                  <option value="dataset">dataset</option>
+                  <option value="grader">grader</option>
+                </select>
+              </label>
+            </div>
+            <div class="button-row">
+              <button id="evalCompareButton" class="btn primary" type="button">Compare</button>
+            </div>
+            <div id="evalCompareStatus" class="invite-status" role="status" aria-live="polite"></div>
+            <div id="evalCompareSummary" class="metric-grid"></div>
+            <div id="evalCompareBadges" class="eval-badge-explanations"></div>
+            <h4>Matched cases</h4>
+            <div id="evalCompareTable" class="table-wrap"></div>
+            <h4>Configuration differences</h4>
+            <pre id="evalCompareConfig" class="draft-compare" hidden></pre>
+            <div id="evalCompareMismatch" class="trial-detail" hidden></div>
+          </section>
+
+          <section class="home-card" aria-labelledby="evalBaselineTitle">
+            <h3 id="evalBaselineTitle">Baseline review</h3>
+            <div class="eval-form-grid">
+              <label class="field"><span>Suite scope</span><select id="evalBaselineSuite"></select></label>
+              <label class="field"><span>Run to promote</span><select id="evalBaselineRun"></select></label>
+            </div>
+            <label class="field"><span>Label</span><input id="evalBaselineLabel" autocomplete="off" placeholder="baseline r1" /></label>
+            <div class="button-row">
+              <button id="evalBaselineRefresh" class="btn secondary" type="button">Load baseline history</button>
+              <button id="evalBaselinePromote" class="btn primary" type="button" disabled>Promote baseline</button>
+            </div>
+            <div id="evalBaselineInfo" class="meta"></div>
+            <div id="evalBaselineStatus" class="invite-status" role="status" aria-live="polite"></div>
+            <div id="evalBaselineHistory" class="eval-revision-list"></div>
           </section>
         </div>
       </section>

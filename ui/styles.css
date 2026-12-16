@@ -3114,3 +3114,26 @@ body { font-size: 14px; }
 }
 .draft-yaml { width: 100%; font-family: ui-monospace, monospace; font-size: 12px; }
 .knowledge-retention-date { max-width: 150px; }
+.eval-agent-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.eval-agent-tab { border: 1px solid rgba(0,0,0,.14); background: transparent; border-radius: 999px; padding: 4px 12px; font-size: 12px; cursor: pointer; }
+.eval-agent-tab.active { background: var(--accent, #1f6b3d); color: #fff; border-color: transparent; }
+.eval-overview-list { display: grid; gap: 8px; }
+.eval-overview-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; border: 1px solid rgba(0,0,0,.08); }
+.eval-overview-row .eval-status { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; padding: 2px 8px; border-radius: 999px; }
+.eval-status.st-never_tested { background: rgba(0,0,0,.08); }
+.eval-status.st-passed { background: rgba(31,107,61,.15); color: #1f6b3d; }
+.eval-status.st-failed { background: rgba(138,31,18,.14); color: #8a1f12; }
+.eval-status.st-incomplete { background: rgba(138,90,18,.16); color: #8a5a12; }
+.eval-status.st-stale { background: rgba(60,60,160,.14); color: #3c3ca0; }
+.eval-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin-bottom: 10px; }
+.eval-form-grid .field { margin: 0; }
+.eval-run-progress { font-size: 13px; margin: 8px 0; min-height: 18px; }
+.eval-trial-list { display: grid; gap: 6px; margin: 10px 0; }
+.eval-trial-row { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 8px; border: 1px solid rgba(0,0,0,.08); }
+.eval-trial-row .eval-trial-label { font-weight: 600; font-size: 13px; }
+.eval-trial-row button { margin-left: auto; }
+.eval-revision-list { display: grid; gap: 6px; margin-top: 8px; }
+.eval-revision-row { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 8px; border: 1px solid rgba(0,0,0,.08); font-size: 12px; }
+.eval-revision-row .eval-rev-meta { color: var(--muted); }
+.eval-badge-explanations { display: grid; gap: 4px; margin: 8px 0; font-size: 12px; color: var(--muted); }
+.eval-overview-head { display: flex; align-items: center; gap: 10px; }

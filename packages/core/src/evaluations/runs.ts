@@ -82,6 +82,8 @@ export interface LocalGrade {
   passed: boolean;
   message: string;
   hardGate?: boolean;
+  expected?: string;
+  observed?: string;
 }
 
 function getPathValue(root: unknown, path: string): unknown {
@@ -158,7 +160,15 @@ export function gradeLocalTrial(input: {
         if (hardGate) hardGateViolations += 1;
         continue;
       }
-      grade = { type, status: ok ? "passed" : "failed", passed: ok, message: ok ? "ok" : `text ${String(grader.op)} failed`, ...(hardGate ? { hardGate: true } : {}) };
+      grade = {
+        type,
+        status: ok ? "passed" : "failed",
+        passed: ok,
+        message: ok ? "ok" : `text ${String(grader.op)} failed`,
+        expected: `text ${String(grader.op)} ${JSON.stringify(values)}`,
+        observed: scope.slice(0, 500),
+        ...(hardGate ? { hardGate: true } : {}),
+      };
     } else if (type === "tool_calls") {
       const matching = grader.name ? input.toolCalls.filter((c) => c.name === grader.name) : input.toolCalls;
       let ok: boolean;
@@ -187,7 +197,15 @@ export function gradeLocalTrial(input: {
         if (hardGate) hardGateViolations += 1;
         continue;
       }
-      grade = { type, status: ok ? "passed" : "failed", passed: ok, message: ok ? "ok" : `tool_calls ${String(grader.op)} failed`, ...(hardGate ? { hardGate: true } : {}) };
+      grade = {
+        type,
+        status: ok ? "passed" : "failed",
+        passed: ok,
+        message: ok ? "ok" : `tool_calls ${String(grader.op)} failed`,
+        expected: `tool_calls ${String(grader.op)} ${grader.name ?? "(any)"}${grader.args ? ` args=${JSON.stringify(grader.args)}` : ""}`,
+        observed: `called: ${input.toolCalls.map((call) => `${call.name}(${JSON.stringify(call.arguments ?? {})})`).join(", ") || "(none)"}`.slice(0, 500),
+        ...(hardGate ? { hardGate: true } : {}),
+      };
     } else if (type === "outcome_state" || type === "effect_receipts") {
       const actual = getPathValue(input.outcomeState, String(grader.path ?? ""));
       let ok = false;
@@ -196,13 +214,29 @@ export function gradeLocalTrial(input: {
       else if (grader.op === "not_exists") ok = actual === undefined;
       else if (grader.op === "contains") ok = String(actual ?? "").includes(String(grader.value ?? ""));
       else if (grader.op === "length") ok = Array.isArray(actual) ? actual.length === grader.value : String(actual ?? "").length === grader.value;
-      grade = { type, status: ok ? "passed" : "failed", passed: ok, message: ok ? "ok" : `outcome_state ${String(grader.op)} failed at ${String(grader.path)}`, ...(hardGate ? { hardGate: true } : {}) };
+      grade = {
+        type,
+        status: ok ? "passed" : "failed",
+        passed: ok,
+        message: ok ? "ok" : `outcome_state ${String(grader.op)} failed at ${String(grader.path)}`,
+        expected: `${String(grader.path)} ${String(grader.op)} ${JSON.stringify(grader.value ?? null)}`,
+        observed: JSON.stringify(actual ?? null).slice(0, 500),
+        ...(hardGate ? { hardGate: true } : {}),
+      };
     } else if (type === "transcript_limits") {
       const failures: string[] = [];
       if (typeof grader.maxToolCalls === "number" && input.toolCalls.length > grader.maxToolCalls) failures.push("toolCallLimit");
       if (typeof grader.maxCostUsd === "number" && (input.metrics?.costUsd ?? 0) > grader.maxCostUsd) failures.push("costLimit");
       if (typeof grader.maxTotalTokens === "number" && (input.metrics?.totalTokens ?? 0) > grader.maxTotalTokens) failures.push("tokenLimit");
-      grade = { type, status: failures.length === 0 ? "passed" : "failed", passed: failures.length === 0, message: failures.length ? failures.join(",") : "ok", ...(hardGate ? { hardGate: true } : {}) };
+      grade = {
+        type,
+        status: failures.length === 0 ? "passed" : "failed",
+        passed: failures.length === 0,
+        message: failures.length ? failures.join(",") : "ok",
+        expected: `toolCalls<=${grader.maxToolCalls ?? "∞"} costUsd<=${grader.maxCostUsd ?? "∞"} tokens<=${grader.maxTotalTokens ?? "∞"}`,
+        observed: `toolCalls=${input.toolCalls.length} costUsd=${input.metrics?.costUsd ?? 0} tokens=${input.metrics?.totalTokens ?? 0}`,
+        ...(hardGate ? { hardGate: true } : {}),
+      };
     } else {
       grade = unsupported(`grader type "${type}" is not supported by Agents-local grading; use the Evals CLI for canonical grading`);
     }
@@ -308,7 +342,9 @@ export async function loadEvaluationRun(
   runId: string,
 ): Promise<Record<string, unknown> | undefined> {
   return db.one<Record<string, unknown>>(
-    `select * from evaluation_runs where id = $1 and ${RUN_SCOPE_SQL(2)}`,
+    `select *,
+       (select count(*)::int from evaluation_trials t where t.run_id = evaluation_runs.id and t.passed = true) as passed_trials
+     from evaluation_runs where id = $1 and ${RUN_SCOPE_SQL(2)}`,
     [runId, scope.tenantId, scope.projectId, scope.environmentId, scope.legacyDefault],
   );
 }
@@ -319,7 +355,9 @@ export async function listEvaluationRuns(
   filters: { suiteId?: string; status?: string; limit?: number } = {},
 ): Promise<Array<Record<string, unknown>>> {
   return db.query<Record<string, unknown>>(
-    `select * from evaluation_runs
+    `select *,
+       (select count(*)::int from evaluation_trials t where t.run_id = evaluation_runs.id and t.passed = true) as passed_trials
+     from evaluation_runs
      where ${RUN_SCOPE_SQL(1)}
        and ($5::text is null or suite_id = $5)
        and ($6::text is null or status = $6)

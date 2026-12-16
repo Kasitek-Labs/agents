@@ -61,6 +61,7 @@ import {
   validateSuitePayload,
   type EvaluationResourceKind,
   type EvaluationImportRemapping,
+  validateSuitePublication,
 } from "../../../packages/core/src/evaluations/catalog.js";
 import { previewEvaluation } from "../../../packages/core/src/evaluations/preview.js";
 import {
@@ -962,13 +963,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   const uiSecureCookies = deps.config.ui?.secureCookies ?? false;
   const sessionPayload = (
     session: { csrfToken: string; expiresAt: Date },
-    auth: { tenantId: string; principalId: string; role: "admin" | "user" },
+    auth: { tenantId: string; principalId: string; role: "admin" | "user"; grants?: readonly string[] },
     account?: { email: string; display_name: string | null },
   ) => ({
     authenticated: true,
     tenantId: auth.tenantId,
     principalId: auth.principalId,
     role: auth.role,
+    grants: auth.grants ?? [],
     ...(account ? { email: account.email, displayName: account.display_name } : {}),
     csrfToken: session.csrfToken,
     expiresAt: session.expiresAt.toISOString(),
@@ -1372,6 +1374,67 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { error: { code: "INVALID_RUN", message: "runId is required" } };
     }
     return streamEvents(request, reply, deps.db, session.tenantId, "run_id", query.runId, metrics);
+  });
+
+  app.get("/ui/evaluations/runs/:id/events/stream", async (request, reply) => {
+    const token = parseCookies(request.headers.cookie)[sessionCookieName()];
+    const session = token ? await uiSessions.verify(token) : undefined;
+    if (!session) {
+      reply.code(401);
+      return { error: { code: "UNAUTHORIZED", message: "No active UI session" } };
+    }
+    const { id } = request.params as { id: string };
+    const projectHeader = request.headers["x-project-id"];
+    const environmentHeader = request.headers["x-environment-id"];
+    const projectId = typeof projectHeader === "string" && projectHeader ? projectHeader : null;
+    const environmentId = typeof environmentHeader === "string" && environmentHeader ? environmentHeader : null;
+    const run = await deps.db.one<{ id: string }>(
+      `select id from evaluation_runs
+       where id = $1 and tenant_id = $2
+         and ($3::text is null or project_id = $3)
+         and ($4::text is null or environment_id = $4)`,
+      [id, session.tenantId, projectId, environmentId],
+    );
+    if (!run) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "evaluation run not found" } };
+    }
+    const query = request.query as { cursor?: string };
+    let lastId = Number(request.headers["last-event-id"] ?? query.cursor ?? 0);
+    if (!Number.isFinite(lastId) || lastId < 0) lastId = 0;
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    reply.raw.write(`retry: 1000\n\n`);
+    metrics.sseConnections += 1;
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
+      clearInterval(timer);
+      clearInterval(heartbeat);
+      reply.raw.end();
+    };
+    const send = async () => {
+      if (closed) return;
+      const events = await deps.db.query<{ id: string; type: string; data: unknown; created_at: Date }>(
+        `select id, type, data, created_at from evaluation_run_events
+         where tenant_id = $1 and run_id = $2 and id > $3 order by id asc limit 100`,
+        [session.tenantId, id, lastId],
+      );
+      for (const event of events) {
+        lastId = Number(event.id);
+        reply.raw.write(`id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      }
+    };
+    void send().catch(() => close());
+    const timer = setInterval(() => { void send().catch(() => close()); }, 250);
+    const heartbeat = setInterval(() => { if (!closed) reply.raw.write(": ping\n\n"); }, 15000);
+    request.raw.on("close", () => close());
   });
 
   app.delete("/ui/session", async (request, reply) => {
@@ -5217,6 +5280,16 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         });
       }
       try {
+        if (kind === "suite") {
+          const latest = await getCatalogRevision(deps.db, "suite", catalogScopeOf(scope), id, body.expectedRevision);
+          const blockers = await validateSuitePublication(deps.db, catalogScopeOf(scope), latest.revision.payload);
+          if (blockers.length > 0) {
+            throw new ApiHttpError(400, "PUBLISH_BLOCKED", "suite references or graders must be resolved before publishing", {
+              retryable: false,
+              details: { blockers },
+            });
+          }
+        }
         const revision = await publishCatalogRevision(deps.db, {
           kind,
           scope: catalogScopeOf(scope),
@@ -5392,6 +5465,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     budget: row.budget ?? {},
     totalTrials: Number(row.total_trials),
     completedTrials: Number(row.completed_trials),
+    passedTrials: Number(row.passed_trials ?? 0),
     failedTrials: Number(row.failed_trials),
     cancelledTrials: Number(row.cancelled_trials),
     costUsd: Number(row.cost_usd ?? 0),
@@ -5471,7 +5545,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       const transcriptStore = new PgSessionTranscriptStore(deps.db, tenantId);
       await transcriptStore.createRootSession({
         sessionId,
-        deploymentId: String(run.sandbox_deployment_id),
+        deploymentId: run.sandbox_deployment_id ? String(run.sandbox_deployment_id) : null,
         activeAgentId: agentId,
         model: null,
         title: `Evaluation ${String(run.id).slice(0, 8)}:${spec.trialId}`,
@@ -5684,6 +5758,15 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         details: { blockers: [{ path: "/target", code: "TARGET_REQUIRED", message: "execution requires target agent/version" }] },
       });
     }
+    if (typeof body.previewExpiresAt === "string") {
+      const expiresMs = Date.parse(body.previewExpiresAt);
+      if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+        throw new ApiHttpError(409, "PREVIEW_EXPIRED", "the preview has expired; review the plan again before starting a run", {
+          retryable: true,
+          details: { previewExpiresAt: body.previewExpiresAt },
+        });
+      }
+    }
     if (typeof body.previewDigest === "string" && body.previewDigest !== preview!.previewDigest) {
       throw new ApiHttpError(409, "STALE_PREVIEW", "preview digest no longer matches current bindings; re-preview before admission", {
         retryable: true,
@@ -5728,28 +5811,32 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       repeat: preview!.repeat,
     });
     const candidate = preview!.candidate!;
-    const sandboxDeploymentId = randomUUID();
-    await deps.db.tx(async (client) => {
-      await client.query(
-        `insert into deployments(id, tenant_id, agent_id, version_id, name, project_id, environment_id)
-         values ($1, $2, $3, $4, $5, $6, $7)`,
-        [
-          sandboxDeploymentId,
-          scope.tenantId,
-          candidate.agentId,
-          candidate.versionId,
-          `eval-${sandboxDeploymentId.slice(0, 8)}`,
-          scope.projectId,
-          scope.environmentId,
-        ],
-      );
-      await client.query(
-        `insert into ownership_links(resource_type, resource_id, owning_tenant_id, project_id, environment_id, created_by_tenant_id, created_by_principal_id)
-         values ('deployment', $1, $2, $3, $4, $5, $6)
-         on conflict (resource_type, resource_id) do nothing`,
-        [sandboxDeploymentId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
-      );
-    });
+    // Mock runs execute the deterministic adapter without touching deployment
+    // state; only sandbox runs create an isolated, unactivated test deployment.
+    const sandboxDeploymentId = mode === "sandbox" ? randomUUID() : null;
+    if (sandboxDeploymentId) {
+      await deps.db.tx(async (client) => {
+        await client.query(
+          `insert into deployments(id, tenant_id, agent_id, version_id, name, project_id, environment_id)
+           values ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            sandboxDeploymentId,
+            scope.tenantId,
+            candidate.agentId,
+            candidate.versionId,
+            `eval-${sandboxDeploymentId.slice(0, 8)}`,
+            scope.projectId,
+            scope.environmentId,
+          ],
+        );
+        await client.query(
+          `insert into ownership_links(resource_type, resource_id, owning_tenant_id, project_id, environment_id, created_by_tenant_id, created_by_principal_id)
+           values ('deployment', $1, $2, $3, $4, $5, $6)
+           on conflict (resource_type, resource_id) do nothing`,
+          [sandboxDeploymentId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
+        );
+      });
+    }
     let createdRun: Record<string, unknown>;
     let deduplicated: boolean;
     try {
@@ -5784,11 +5871,15 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       createdRun = created.run;
       deduplicated = created.deduplicated;
     } catch (error) {
-      await deps.db.query(`delete from deployments where id = $1`, [sandboxDeploymentId]).catch(() => undefined);
+      if (sandboxDeploymentId) {
+        await deps.db.query(`delete from deployments where id = $1`, [sandboxDeploymentId]).catch(() => undefined);
+      }
       return catalogError(error);
     }
     if (deduplicated) {
-      await deps.db.query(`delete from deployments where id = $1`, [sandboxDeploymentId]).catch(() => undefined);
+      if (sandboxDeploymentId) {
+        await deps.db.query(`delete from deployments where id = $1`, [sandboxDeploymentId]).catch(() => undefined);
+      }
       reply.code(200);
       return { run: serializeEvaluationRun(createdRun), deduplicated: true };
     }
@@ -6101,28 +6192,30 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       datasetsByName,
       repeat: preview!.repeat,
     });
-    const sandboxDeploymentId = randomUUID();
-    await deps.db.tx(async (client) => {
-      await client.query(
-        `insert into deployments(id, tenant_id, agent_id, version_id, name, project_id, environment_id)
-         values ($1, $2, $3, $4, $5, $6, $7)`,
-        [
-          sandboxDeploymentId,
-          scope.tenantId,
-          preview!.candidate!.agentId,
-          preview!.candidate!.versionId,
-          `eval-${sandboxDeploymentId.slice(0, 8)}`,
-          scope.projectId,
-          scope.environmentId,
-        ],
-      );
-      await client.query(
-        `insert into ownership_links(resource_type, resource_id, owning_tenant_id, project_id, environment_id, created_by_tenant_id, created_by_principal_id)
-         values ('deployment', $1, $2, $3, $4, $5, $6)
-         on conflict (resource_type, resource_id) do nothing`,
-        [sandboxDeploymentId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
-      );
-    });
+    const sandboxDeploymentId = original.mode === "sandbox" ? randomUUID() : null;
+    if (sandboxDeploymentId) {
+      await deps.db.tx(async (client) => {
+        await client.query(
+          `insert into deployments(id, tenant_id, agent_id, version_id, name, project_id, environment_id)
+           values ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            sandboxDeploymentId,
+            scope.tenantId,
+            preview!.candidate!.agentId,
+            preview!.candidate!.versionId,
+            `eval-${sandboxDeploymentId.slice(0, 8)}`,
+            scope.projectId,
+            scope.environmentId,
+          ],
+        );
+        await client.query(
+          `insert into ownership_links(resource_type, resource_id, owning_tenant_id, project_id, environment_id, created_by_tenant_id, created_by_principal_id)
+           values ('deployment', $1, $2, $3, $4, $5, $6)
+           on conflict (resource_type, resource_id) do nothing`,
+          [sandboxDeploymentId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
+        );
+      });
+    }
     const created = await createEvaluationRun(deps.db, {
       scope: catalogScopeOf(scope),
       suiteId: String(original.suite_id),
@@ -6152,7 +6245,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       trials,
     });
     if (created.deduplicated) {
-      await deps.db.query(`delete from deployments where id = $1`, [sandboxDeploymentId]).catch(() => undefined);
+      if (sandboxDeploymentId) {
+        await deps.db.query(`delete from deployments where id = $1`, [sandboxDeploymentId]).catch(() => undefined);
+      }
       reply.code(200);
       return { run: serializeEvaluationRun(created.run), deduplicated: true };
     }

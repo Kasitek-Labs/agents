@@ -69,7 +69,7 @@ export interface SessionRunContext {
 
 export interface CreateRootSessionInput {
   sessionId?: string;
-  deploymentId: string;
+  deploymentId: string | null;
   activeAgentId: string;
   parentAgentId?: string;
   model?: string | null;

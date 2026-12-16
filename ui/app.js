@@ -86,6 +86,7 @@ const state = {
   connections: [],
   httpConnections: [],
   secretRefsForHttp: [],
+  evaluations: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -422,6 +423,16 @@ async function bootWorkspace() {
       // fall through to the normal selection
     }
   }
+  if (view === "evaluations") {
+    await showEvaluationsView({
+      updateLocation: false,
+      runId: params.get("evalRun"),
+      suiteId: params.get("evalSuite"),
+      agentId: params.get("evalAgent"),
+      tab: params.get("evalTab") || "overview",
+    });
+    return;
+  }
   const requestedAgent = params.get("agent");
   if (requestedAgent && state.agents.some((agent) => agent.id === requestedAgent)) {
     await selectAgent(requestedAgent);
@@ -670,6 +681,9 @@ function clearScopeState() {
   state.readiness = null;
   state.readinessError = null;
   state.homeLoading = false;
+  stopEvaluationStream();
+  state.evaluations = null;
+  resetEvaluationsView();
   state.applications = [];
   state.selectedApplication = null;
   state.discovery = null;
@@ -812,8 +826,11 @@ function renderHome() {
 
 function showHomeView({ updateLocation = true } = {}) {
   state.view = "home";
+  stopEvaluationStream();
   $("applicationsView").hidden = true;
+  $("evaluationsView").hidden = true;
   $("openApplications")?.removeAttribute("aria-current");
+  $("openEvaluations")?.removeAttribute("aria-current");
   $("openHome")?.setAttribute("aria-current", "page");
   $("homeView").hidden = false;
   $("agentHome").hidden = true;
@@ -831,13 +848,16 @@ function isConsoleAdmin() {
 
 async function showApplicationsView({ updateLocation = true, applicationId = null, connectionId = null } = {}) {
   state.view = "applications";
+  stopEvaluationStream();
   $("homeView").hidden = true;
+  $("evaluationsView").hidden = true;
   $("agentHome").hidden = true;
   $("chatScroll").hidden = true;
   $("composerWrap").hidden = true;
   $("inlineApprovals").hidden = true;
   $("applicationsView").hidden = false;
   $("openHome").removeAttribute("aria-current");
+  $("openEvaluations")?.removeAttribute("aria-current");
   $("openApplications").setAttribute("aria-current", "page");
   const project = state.scope?.project;
   const environment = state.scope?.environment;
@@ -1700,8 +1720,11 @@ function showAgentHome({ updateLocation = true } = {}) {
   resetActivity();
   renderChatModel();
   state.view = "agent";
+  stopEvaluationStream();
   $("homeView").hidden = true;
   $("applicationsView").hidden = true;
+  $("evaluationsView").hidden = true;
+  $("openEvaluations")?.removeAttribute("aria-current");
   $("agentHome").hidden = false;
   $("chatScroll").hidden = true;
   $("composerWrap").hidden = true;
@@ -1752,8 +1775,11 @@ async function selectConversation(conversationId, { updateLocation = true } = {}
     await loadConversations(activeAgentId);
   }
   state.view = "chat";
+  stopEvaluationStream();
   $("homeView").hidden = true;
   $("applicationsView").hidden = true;
+  $("evaluationsView").hidden = true;
+  $("openEvaluations")?.removeAttribute("aria-current");
   $("agentHome").hidden = true;
   $("chatScroll").hidden = false;
   $("composerWrap").hidden = false;
@@ -2971,7 +2997,7 @@ function updateUrl(conversationId, options = {}) {
   else url.searchParams.delete("project");
   if (state.scope.environmentId) url.searchParams.set("env", state.scope.environmentId);
   else url.searchParams.delete("env");
-  const agentId = state.agent?.id;
+  const agentId = view === "evaluations" ? null : state.agent?.id;
   if (agentId) url.searchParams.set("agent", agentId);
   else url.searchParams.delete("agent");
   if (conversationId) url.searchParams.set("session", conversationId);
@@ -2980,7 +3006,20 @@ function updateUrl(conversationId, options = {}) {
   else if (view !== "applications") url.searchParams.delete("application");
   if (options.connectionId) url.searchParams.set("connection", options.connectionId);
   else if (view !== "applications") url.searchParams.delete("connection");
-  if (view === "home" || view === "applications") url.searchParams.set("view", view);
+  if (view === "evaluations") {
+    url.searchParams.set("view", "evaluations");
+    if (options.evalRun) url.searchParams.set("evalRun", options.evalRun);
+    else url.searchParams.delete("evalRun");
+    if (options.evalSuite) url.searchParams.set("evalSuite", options.evalSuite);
+    else url.searchParams.delete("evalSuite");
+    if (options.evalAgent) url.searchParams.set("evalAgent", options.evalAgent);
+    else url.searchParams.delete("evalAgent");
+  } else {
+    url.searchParams.delete("evalRun");
+    url.searchParams.delete("evalSuite");
+    url.searchParams.delete("evalAgent");
+  }
+  if (view === "home" || view === "applications" || view === "evaluations") url.searchParams.set("view", view);
   else url.searchParams.delete("view");
   history.replaceState({}, "", url);
 }
@@ -8134,6 +8173,1786 @@ function autosize() {
   input.style.height = `${Math.min(input.scrollHeight, 190)}px`;
 }
 
+// ---------------------------------------------------------------------------
+// Evaluations console (AGT-67..70): workspace overview, authoring, run
+// setup/monitoring, paired comparison and baseline review.
+// ---------------------------------------------------------------------------
+
+function evalEl(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function evalState() {
+  if (!state.evaluations) {
+    state.evaluations = {
+      suites: [],
+      datasets: [],
+      graders: [],
+      runs: [],
+      filterAgentId: "",
+      selectedRunId: null,
+      run: null,
+      trials: [],
+      traceVisible: false,
+      selectedTrialId: null,
+      streamController: null,
+      preview: null,
+      previewKey: "",
+      author: {
+        kind: "suite",
+        resourceId: null,
+        name: "",
+        payload: null,
+        latestRevision: 0,
+        history: [],
+        published: false,
+        previousPublishedPayload: null,
+        viewingRevision: null,
+      },
+      compare: null,
+      baseline: { suiteId: "", active: null, history: [], scopeKey: "" },
+    };
+  }
+  return state.evaluations;
+}
+
+function canPromoteEvaluationBaseline() {
+  const session = state.session;
+  if (!session) return false;
+  if (session.role === "admin") return true;
+  const grants = Array.isArray(session.grants) ? session.grants : [];
+  return grants.includes("*") || grants.includes("evaluations:baseline");
+}
+
+function evaluationStatusDescription(status) {
+  if (status === "never_tested") return "No evaluation runs recorded for this selection.";
+  if (status === "incomplete") return "The latest run is still running or was cancelled.";
+  if (status === "stale") return "The latest run used an older suite revision than the current published revision.";
+  if (status === "failed") return "The latest run completed with one or more failed trials.";
+  return "The latest run completed with no failed trials.";
+}
+
+function evaluationStatusForAgent(agentId, suiteId) {
+  const ev = evalState();
+  const runs = ev.runs.filter((run) => {
+    const candidate = run.candidate || {};
+    if (agentId && candidate.agentId !== agentId) return false;
+    if (suiteId && run.suiteId !== suiteId) return false;
+    return true;
+  });
+  if (runs.length === 0) return { status: "never_tested", run: null };
+  const latest = runs[0];
+  if (!["completed", "failed", "cancelled"].includes(latest.status)) return { status: "incomplete", run: latest };
+  if (latest.status === "cancelled") return { status: "incomplete", run: latest };
+  if (latest.status === "failed") return { status: "failed", run: latest };
+  const suite = ev.suites.find((entry) => entry.id === latest.suiteId);
+  if (
+    suite &&
+    suite.latestRevision !== null &&
+    suite.latestRevision !== undefined &&
+    Number(latest.suiteRevision) < Number(suite.latestRevision)
+  ) {
+    return { status: "stale", run: latest };
+  }
+  if (
+    Number(latest.failedTrials) > 0 ||
+    (Number(latest.completedTrials) > 0 && Number(latest.passedTrials ?? 0) < Number(latest.completedTrials))
+  ) {
+    return { status: "failed", run: latest };
+  }
+  return { status: "passed", run: latest };
+}
+
+function stopEvaluationStream() {
+  const ev = state.evaluations;
+  if (ev?.streamController) {
+    try {
+      ev.streamController.abort();
+    } catch {
+      // already aborted
+    }
+    ev.streamController = null;
+  }
+}
+
+function resetEvaluationsView() {
+  stopEvaluationStream();
+  for (const id of [
+    "evalAgentTabs",
+    "evalOverviewList",
+    "evalRunProgress",
+    "evalRunSummaryStats",
+    "evalRunTrials",
+    "evalTrialDetail",
+    "evalAuthorHistory",
+    "evalCompareTable",
+    "evalCompareSummary",
+    "evalCompareBadges",
+    "evalBaselineHistory",
+  ]) {
+    const node = $(id);
+    if (node) node.replaceChildren();
+  }
+  for (const id of ["evalRunActions", "evalPreviewOutput", "evalAuthorOutput", "evalCompareConfig", "evalCompareMismatch", "evalTrialDetail"]) {
+    const node = $(id);
+    if (node) node.hidden = true;
+  }
+  const summary = $("evalRunSummary");
+  if (summary) summary.textContent = "No run selected. Start a mock run below or open a run from the overview.";
+  const badge = $("evalRunStatusBadge");
+  if (badge) badge.textContent = "";
+  for (const id of ["evalStartSuite", "evalStartAgent", "evalCompareBaseline", "evalCompareCandidate", "evalBaselineSuite", "evalBaselineRun", "evalAuthorSelect"]) {
+    const node = $(id);
+    if (node) node.replaceChildren();
+  }
+}
+
+function showEvaluationsTab(tab) {
+  for (const button of document.querySelectorAll("[data-eval-tab]")) {
+    const active = button.dataset.evalTab === tab;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+  }
+  for (const panel of document.querySelectorAll("[data-eval-panel]")) {
+    panel.hidden = panel.dataset.evalPanel !== tab;
+  }
+  if (tab === "compare") {
+    renderCompareSelects();
+    const suiteSelect = $("evalBaselineSuite");
+    if (suiteSelect && suiteSelect.value) void loadEvaluationBaseline().catch(() => undefined);
+    updateBaselinePromoteButton();
+  }
+}
+
+async function showEvaluationsView({
+  updateLocation = true,
+  runId = null,
+  suiteId = null,
+  agentId = null,
+  tab = null,
+} = {}) {
+  const ev = evalState();
+  state.view = "evaluations";
+  for (const id of ["homeView", "applicationsView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
+    const node = $(id);
+    if (node) node.hidden = true;
+  }
+  $("evaluationsView").hidden = false;
+  for (const id of ["openHome", "openApplications", "openEvaluations"]) $(id)?.removeAttribute("aria-current");
+  $("openEvaluations")?.setAttribute("aria-current", "page");
+  const project = state.scope?.project;
+  const environment = state.scope?.environment;
+  $("evaluationsScopeSummary").textContent =
+    project && environment
+      ? `${project.name} / ${environment.name}${environment.isProduction ? " · Production" : ""}`
+      : "No environment selected";
+  if (tab) showEvaluationsTab(tab);
+  if (agentId !== null && agentId !== undefined) ev.filterAgentId = agentId;
+  if (runId) ev.selectedRunId = runId;
+  if (updateLocation) {
+    updateUrl(null, {
+      view: "evaluations",
+      evalRun: runId ?? ev.selectedRunId,
+      evalSuite: suiteId,
+      evalAgent: agentId ?? (ev.filterAgentId || null),
+    });
+  }
+  renderHeaderTitle();
+  await loadEvaluations({ runId, suiteId });
+}
+
+async function refreshEvaluationCatalog() {
+  const ev = evalState();
+  const [suites, datasets, graders] = await Promise.all([
+    api("GET", "/v1/evaluations/suites"),
+    api("GET", "/v1/evaluations/datasets"),
+    api("GET", "/v1/evaluations/graders"),
+  ]);
+  ev.suites = suites.resources || [];
+  ev.datasets = datasets.resources || [];
+  ev.graders = graders.resources || [];
+}
+
+function activeEvaluationTab() {
+  const active = document.querySelector("[data-eval-tab].active");
+  return active?.dataset.evalTab || "overview";
+}
+
+async function loadEvaluations({ runId = null, suiteId = null, skipSelection = false } = {}) {
+  const epoch = state.scopeEpoch;
+  const ev = evalState();
+  try {
+    await refreshEvaluationCatalog();
+    const runsPayload = await api("GET", "/v1/evaluations/runs?limit=100");
+    if (epoch !== state.scopeEpoch) return;
+    ev.runs = runsPayload.runs || [];
+    $("evaluationsError").hidden = true;
+    renderEvaluationsOverview();
+    renderEvaluationStartForm();
+    renderCompareSelects();
+    renderAuthorKindSelect();
+    if (activeEvaluationTab() === "compare" && $("evalBaselineSuite")?.value) {
+      void loadEvaluationBaseline().catch(() => undefined);
+    }
+    if (skipSelection) {
+      // caller selects the run it just started
+    } else if (runId) {
+      await selectEvaluationRun(runId);
+    } else if (ev.selectedRunId) {
+      await selectEvaluationRun(ev.selectedRunId, { updateLocation: false }).catch(() => undefined);
+    } else {
+      renderEvaluationRun();
+    }
+    if (suiteId) {
+      await loadAuthorResource("suite", suiteId).catch(() => undefined);
+    }
+  } catch (error) {
+    if (epoch !== state.scopeEpoch) return;
+    $("evaluationsError").hidden = false;
+    $("evaluationsError").textContent = `${error.message || "Evaluations are unavailable."}${error.requestId ? ` Request ID: ${error.requestId}` : ""}`;
+  }
+}
+
+function renderEvaluationsOverview() {
+  const ev = evalState();
+  const tabs = $("evalAgentTabs");
+  tabs.replaceChildren();
+  const addTab = (id, label, status) => {
+    const button = evalDocButton("eval-agent-tab" + (ev.filterAgentId === id ? " active" : ""), label);
+    button.setAttribute("role", "tab");
+    button.setAttribute("aria-selected", String(ev.filterAgentId === id));
+    button.addEventListener("click", () => {
+      ev.filterAgentId = id;
+      renderEvaluationsOverview();
+    });
+    if (status) {
+      button.dataset.status = status;
+      button.title = evaluationStatusDescription(status);
+    }
+    tabs.appendChild(button);
+  };
+  addTab("", "All agents", null);
+  for (const agent of state.agents || []) {
+    addTab(agent.id, agent.name, evaluationStatusForAgent(agent.id, null).status);
+  }
+  const list = $("evalOverviewList");
+  list.replaceChildren();
+  const suites = ev.suites || [];
+  const empty = suites.length === 0 && ev.runs.length === 0;
+  $("evalEmptyState").hidden = !empty;
+  $("evalOverviewEmptyForAgent").hidden = true;
+  if (empty) return;
+  for (const suite of suites) {
+    const derived = evaluationStatusForAgent(ev.filterAgentId, suite.id);
+    const row = evalEl("div", "eval-overview-row");
+    const name = evalEl(
+      "span",
+      "eval-trial-label",
+      `${suite.name} · revision ${suite.latestRevision ?? "?"} (${suite.latestStatus ?? "draft"})`,
+    );
+    const badge = evalEl("span", `eval-status st-${derived.status}`, derived.status.replaceAll("_", " "));
+    badge.dataset.status = derived.status;
+    badge.title = evaluationStatusDescription(derived.status);
+    badge.setAttribute("aria-label", `${derived.status.replaceAll("_", " ")}: ${evaluationStatusDescription(derived.status)}`);
+    row.append(name, badge);
+    if (derived.run) {
+      const open = evalEl("button", "btn secondary", `Open run ${String(derived.run.id).slice(0, 8)}`);
+      open.type = "button";
+      open.addEventListener("click", () => void selectEvaluationRun(derived.run.id));
+      row.appendChild(open);
+    } else {
+      row.appendChild(evalEl("span", "meta", ev.filterAgentId ? "No run yet for this agent" : "No runs yet"));
+    }
+    list.appendChild(row);
+  }
+  const filteredRuns = ev.runs.filter(
+    (run) => !ev.filterAgentId || (run.candidate || {}).agentId === ev.filterAgentId,
+  );
+  if (filteredRuns.length === 0 && ev.filterAgentId) {
+    $("evalOverviewEmptyForAgent").hidden = false;
+    $("evalOverviewEmptyForAgent").textContent = "No evaluation runs for this agent yet. Start one below.";
+  }
+  for (const run of filteredRuns) {
+    const row = evalEl("div", "eval-overview-row");
+    const candidate = run.candidate || {};
+    const label = evalEl(
+      "span",
+      "eval-trial-label",
+      `Run ${String(run.id).slice(0, 8)} · ${run.mode} · ${candidate.agentName || "candidate"} v${candidate.version ?? "?"} · ${run.status}`,
+    );
+    const meta = evalEl(
+      "span",
+      "meta",
+      `${run.completedTrials}/${run.totalTrials} completed · passed ${run.passedTrials ?? 0} · failed ${run.failedTrials} · $${Number(run.costUsd || 0).toFixed(4)}`,
+    );
+    const open = evalEl("button", "btn secondary", "Open");
+    open.type = "button";
+    open.addEventListener("click", () => void selectEvaluationRun(run.id));
+    row.append(label, meta, open);
+    list.appendChild(row);
+  }
+}
+
+function evalDocButton(className, text) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = className;
+  button.textContent = text;
+  return button;
+}
+
+function renderEvaluationStartForm() {
+  const ev = evalState();
+  const suiteSelect = $("evalStartSuite");
+  const agentSelect = $("evalStartAgent");
+  const previousSuite = suiteSelect.value;
+  const previousAgent = agentSelect.value;
+  suiteSelect.replaceChildren();
+  for (const suite of ev.suites || []) {
+    const option = document.createElement("option");
+    option.value = suite.id;
+    option.textContent = `${suite.name} (r${suite.latestRevision ?? "?"})`;
+    suiteSelect.appendChild(option);
+  }
+  if (previousSuite && ev.suites.some((suite) => suite.id === previousSuite)) suiteSelect.value = previousSuite;
+  agentSelect.replaceChildren();
+  for (const agent of state.agents || []) {
+    const option = document.createElement("option");
+    option.value = agent.id;
+    option.textContent = agent.name;
+    agentSelect.appendChild(option);
+  }
+  if (previousAgent && (state.agents || []).some((agent) => agent.id === previousAgent)) agentSelect.value = previousAgent;
+  invalidatePreviewIfChanged();
+}
+
+function evaluationPreviewKey() {
+  return [
+    $("evalStartSuite")?.value || "",
+    $("evalStartAgent")?.value || "",
+    $("evalStartMode")?.value || "mock",
+    $("evalStartRepeat")?.value || "1",
+  ].join("|");
+}
+
+function invalidatePreviewIfChanged() {
+  const ev = evalState();
+  if (ev.preview && ev.preview.key !== evaluationPreviewKey()) {
+    ev.preview = null;
+    $("evalStartButton").disabled = true;
+    $("evalPreviewOutput").hidden = true;
+    $("evalStartStatus").textContent = "Inputs changed — review the preview again before starting.";
+  }
+}
+
+async function previewEvaluationStart() {
+  const ev = evalState();
+  const status = $("evalStartStatus");
+  const output = $("evalPreviewOutput");
+  const suiteId = $("evalStartSuite").value;
+  const agentId = $("evalStartAgent").value;
+  const mode = $("evalStartMode").value === "sandbox" ? "sandbox" : "mock";
+  const repeat = Math.max(1, Number($("evalStartRepeat").value) || 1);
+  if (!suiteId || !agentId) {
+    status.textContent = "Choose a suite and a candidate agent first.";
+    $("evalStartButton").disabled = true;
+    return;
+  }
+  status.textContent = "Previewing…";
+  $("evalStartButton").disabled = true;
+  try {
+    const detail = await api("GET", `/v1/agents/${encodeURIComponent(agentId)}`);
+    const versionId = detail.versions?.[0]?.id;
+    if (!versionId) throw new Error("candidate agent has no versions");
+    const payload = await api("POST", "/v1/evaluations/preview", {
+      suiteId,
+      mode,
+      target: { agentId, versionId },
+      repeat,
+      maxConcurrent: 1,
+    });
+    const preview = payload.preview;
+    ev.preview = {
+      ...preview,
+      key: evaluationPreviewKey(),
+      versionId,
+      nonce: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+    };
+    const lines = [
+      `suite: ${preview.suite.name} r${preview.suite.revision} (${preview.suite.status})${preview.exploratory ? " — exploratory draft" : ""}`,
+      `candidate: ${preview.candidate?.agentName ?? "?"} v${preview.candidate?.version ?? "?"}`,
+      `mode: ${preview.mode} (${preview.isolationMode}) · trials: ${preview.trialCount}`,
+      `budget: ${preview.budget.currency} limit ${preview.budget.limitUsd !== null ? `$${preview.budget.limitUsd}` : "none"} · pricing ${preview.budget.pricingCovered ? "covered" : "not covered"}`,
+      `expires: ${preview.expiresAt}`,
+      ...(preview.warnings || []).map((warning) => `warning ${warning.path} [${warning.code}] ${warning.message}`),
+      ...(preview.blockers || []).map((blocker) => `BLOCKER ${blocker.path} [${blocker.code}] ${blocker.message}${blocker.remedy ? ` — ${blocker.remedy}` : ""}`),
+    ];
+    output.textContent = lines.join("\n");
+    output.hidden = false;
+    const blocked = (preview.blockers || []).length > 0;
+    $("evalStartButton").disabled = blocked;
+    status.textContent = blocked ? "Preview has blockers; resolve them before starting." : "Preview ready. Start the run when ready.";
+  } catch (error) {
+    ev.preview = null;
+    status.textContent = error.message;
+    $("evalStartButton").disabled = true;
+  }
+}
+
+async function startEvaluationRun() {
+  const ev = evalState();
+  const status = $("evalStartStatus");
+  const preview = ev.preview;
+  if (!preview || preview.key !== evaluationPreviewKey()) {
+    status.textContent = "Review the preview before starting the run.";
+    $("evalStartButton").disabled = true;
+    return;
+  }
+  if (Date.parse(preview.expiresAt) <= Date.now()) {
+    status.textContent = "Preview expired — review the plan again before starting.";
+    $("evalStartButton").disabled = true;
+    return;
+  }
+  status.textContent = "Starting run…";
+  $("evalStartButton").disabled = true;
+  try {
+    const payload = await api("POST", "/v1/evaluations/runs", {
+      suiteId: preview.suite.id,
+      revision: preview.suite.revision,
+      mode: preview.mode,
+      target: { agentId: preview.candidate.agentId, versionId: preview.candidate.versionId },
+      repeat: preview.repeat,
+      maxConcurrent: preview.maxConcurrent,
+      previewDigest: preview.previewDigest,
+      previewExpiresAt: preview.expiresAt,
+      idempotencyKey: `ui-${preview.previewDigest.slice(0, 16)}-${preview.repeat}-${preview.nonce ?? "run"}`,
+    });
+    ev.preview = null;
+    $("evalStartButton").disabled = true;
+    $("evalPreviewOutput").hidden = true;
+    status.textContent = payload.deduplicated ? "Existing run reused (idempotent admission)." : "Run started.";
+    await loadEvaluations({ skipSelection: true });
+    await selectEvaluationRun(payload.run.id);
+  } catch (error) {
+    status.textContent = error.message;
+    if (error.code === "PREVIEW_EXPIRED" || error.code === "STALE_PREVIEW") {
+      ev.preview = null;
+      $("evalStartButton").disabled = true;
+    } else {
+      $("evalStartButton").disabled = false;
+    }
+  }
+}
+
+async function selectEvaluationRun(runId, { updateLocation = true } = {}) {
+  const ev = evalState();
+  const epoch = state.scopeEpoch;
+  stopEvaluationStream();
+  ev.selectedRunId = runId;
+  ev.selectedTrialId = null;
+  $("evalTrialDetail").hidden = true;
+  try {
+    const payload = await api("GET", `/v1/evaluations/runs/${encodeURIComponent(runId)}`);
+    if (epoch !== state.scopeEpoch) return;
+    ev.run = payload.run;
+    if ((ev.runs || []).some((entry) => entry.id === runId)) {
+      ev.runs = ev.runs.map((entry) => (entry.id === runId ? payload.run : entry));
+      renderEvaluationsOverview();
+    }
+    const trialsPayload = await api("GET", `/v1/evaluations/runs/${encodeURIComponent(runId)}/trials`);
+    if (epoch !== state.scopeEpoch) return;
+    ev.trials = trialsPayload.trials || [];
+    ev.traceVisible = trialsPayload.traceVisible === true;
+    if (updateLocation && state.view === "evaluations") {
+      updateUrl(null, { view: "evaluations", evalRun: runId, evalAgent: ev.filterAgentId || null });
+    }
+    renderEvaluationRun();
+    if (["queued", "running"].includes(ev.run.status)) openEvaluationStream(runId);
+  } catch (error) {
+    if (epoch !== state.scopeEpoch) return;
+    stopEvaluationStream();
+    ev.run = null;
+    ev.trials = [];
+    ev.selectedRunId = null;
+    renderEvaluationRun();
+    $("evalRunSummary").textContent =
+      error.status === 404 ? "Evaluation run not found in this workspace." : error.message;
+  }
+}
+
+function openEvaluationStream(runId) {
+  const ev = evalState();
+  stopEvaluationStream();
+  const controller = new window.AbortController();
+  ev.streamController = controller;
+  const epoch = state.scopeEpoch;
+  void (async () => {
+    try {
+      const streamHeaders = { accept: "text/event-stream" };
+      if (state.scope?.projectId) streamHeaders["x-project-id"] = state.scope.projectId;
+      if (state.scope?.environmentId) streamHeaders["x-environment-id"] = state.scope.environmentId;
+      const response = await fetch(`/ui/evaluations/runs/${encodeURIComponent(runId)}/events/stream`, {
+        headers: streamHeaders,
+        credentials: "same-origin",
+        signal: controller.signal,
+      });
+      if (!response.ok || !response.body) return;
+      const reader = response.body.getReader();
+      const decoder = new window.TextDecoder();
+      let buffer = "";
+      const refresh = async () => {
+        if (epoch !== state.scopeEpoch || ev.selectedRunId !== runId) return;
+        const [runPayload, trialsPayload] = await Promise.all([
+          api("GET", `/v1/evaluations/runs/${encodeURIComponent(runId)}`),
+          api("GET", `/v1/evaluations/runs/${encodeURIComponent(runId)}/trials`),
+        ]);
+        if (epoch !== state.scopeEpoch || ev.selectedRunId !== runId) return;
+        ev.run = runPayload.run;
+        ev.trials = trialsPayload.trials || [];
+        ev.traceVisible = trialsPayload.traceVisible === true;
+        renderEvaluationRun();
+        const index = ev.runs.findIndex((entry) => entry.id === runId);
+        if (index >= 0) {
+          ev.runs[index] = runPayload.run;
+          renderEvaluationsOverview();
+        }
+      };
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary >= 0) {
+          const block = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          boundary = buffer.indexOf("\n\n");
+          let type = "message";
+          const dataLines = [];
+          for (const line of block.split("\n")) {
+            if (line.startsWith("event:")) type = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+          }
+          if (dataLines.length === 0) continue;
+          if (type === "closed") {
+            await refresh().catch(() => undefined);
+            $("evalRunProgress").textContent = "Live updates closed: authorization changed.";
+            return;
+          }
+          await refresh().catch(() => undefined);
+          if (["run.completed", "run.failed", "run.cancelled"].includes(type) || type === "snapshot") {
+            if (type !== "snapshot") {
+              stopEvaluationStream();
+              return;
+            }
+          }
+        }
+      }
+    } catch {
+      // stream aborted (selection change / scope change)
+    }
+  })();
+}
+
+async function cancelEvaluationRun() {
+  const ev = evalState();
+  if (!ev.run) return;
+  try {
+    const payload = await api("POST", `/v1/evaluations/runs/${encodeURIComponent(ev.run.id)}/cancel`, {});
+    ev.run = payload.run;
+    await selectEvaluationRun(ev.run.id, { updateLocation: false });
+  } catch (error) {
+    $("evalStartStatus").textContent = error.message;
+  }
+}
+
+async function repeatEvaluationRun() {
+  const ev = evalState();
+  if (!ev.run) return;
+  try {
+    const payload = await api("POST", `/v1/evaluations/runs/${encodeURIComponent(ev.run.id)}/repeat`, {});
+    await loadEvaluations({ skipSelection: true });
+    await selectEvaluationRun(payload.run.id);
+  } catch (error) {
+    $("evalRunProgress").textContent = error.message;
+  }
+}
+
+function renderEvaluationRun() {
+  const ev = evalState();
+  const run = ev.run;
+  const badge = $("evalRunStatusBadge");
+  const summary = $("evalRunSummary");
+  const progress = $("evalRunProgress");
+  const stats = $("evalRunSummaryStats");
+  const list = $("evalRunTrials");
+  const actions = $("evalRunActions");
+  stats.replaceChildren();
+  list.replaceChildren();
+  if (!run) {
+    badge.textContent = "";
+    summary.textContent = "No run selected. Start a mock run below or open a run from the overview.";
+    progress.textContent = "";
+    actions.hidden = true;
+    $("evalTraceGate").textContent = "";
+    $("evalTrialDetail").hidden = true;
+    return;
+  }
+  badge.textContent = `${run.status}${run.mode ? ` · ${run.mode}` : ""}`;
+  badge.dataset.status = run.status;
+  const candidate = run.candidate || {};
+  summary.textContent = `Run ${run.id}${run.repeatOfRunId ? ` (repeat of ${String(run.repeatOfRunId).slice(0, 8)})` : ""} · suite ${run.suiteId} r${run.suiteRevision} · candidate ${candidate.agentName || "?"} v${candidate.version ?? "?"}`;
+  const passed = (ev.trials || []).filter((trial) => trial.passed === true).length;
+  const failedGrades = (ev.trials || []).filter((trial) => trial.passed === false).length;
+  progress.textContent = `Progress: ${run.completedTrials + run.failedTrials + run.cancelledTrials}/${run.totalTrials} trials done · completed ${run.completedTrials} · failed ${run.failedTrials} · cancelled ${run.cancelledTrials}`;
+  const cleanupIncomplete = (ev.trials || []).filter((trial) => {
+    const summary = trial.executionSummary || {};
+    return Array.isArray(summary.cleanupFailures) && summary.cleanupFailures.length > 0;
+  }).length;
+  const cards = [
+    ["Total trials", String(run.totalTrials)],
+    ["Passed", String(passed)],
+    ["Failed", String(failedGrades)],
+    ["Spend", `$${Number(run.costUsd || 0).toFixed(4)}`],
+    ["Cleanup incomplete", String(cleanupIncomplete)],
+  ];
+  for (const [label, value] of cards) {
+    const cell = evalEl("div", "metric");
+    cell.append(evalEl("span", "metric-value", value), evalEl("span", "metric-label", label));
+    stats.appendChild(cell);
+  }
+  actions.hidden = false;
+  $("evalRunCancel").hidden = !["queued", "running"].includes(run.status);
+  $("evalRunRepeat").hidden = ["queued", "running"].includes(run.status);
+  $("evalTraceGate").textContent = ev.traceVisible
+    ? "Full trial diagnostics are visible to this viewer."
+    : "Full trace and grader explanations are hidden — requires the evaluations:trace permission.";
+  for (const trial of ev.trials || []) {
+    const row = evalEl("div", "eval-trial-row");
+    row.dataset.trialId = trial.trialId;
+    const label = evalEl(
+      "span",
+      "eval-trial-label",
+      `${trial.trialId} · ${trial.status}${trial.passed === null || trial.passed === undefined ? "" : trial.passed ? " · passed" : " · failed"}${trial.score !== null && trial.score !== undefined ? ` · score ${Number(trial.score).toFixed(2)}` : ""}`,
+    );
+    const inspect = evalEl("button", "btn secondary", "Inspect");
+    inspect.type = "button";
+    inspect.addEventListener("click", () => void inspectEvaluationTrial(trial.trialId));
+    row.append(label, inspect);
+    list.appendChild(row);
+  }
+  if (ev.selectedTrialId) void inspectEvaluationTrial(ev.selectedTrialId).catch(() => undefined);
+}
+
+async function inspectEvaluationTrial(trialId) {
+  const ev = evalState();
+  if (!ev.run) return;
+  ev.selectedTrialId = trialId;
+  const detail = $("evalTrialDetail");
+  try {
+    const payload = await api(
+      "GET",
+      `/v1/evaluations/runs/${encodeURIComponent(ev.run.id)}/trials/${encodeURIComponent(trialId)}`,
+    );
+    const trial = payload.trial;
+    const traceVisible = payload.traceVisible === true;
+    detail.replaceChildren();
+    detail.hidden = false;
+    detail.appendChild(evalEl("h4", "", `Trial ${trial.trialId} · ${trial.status}${trial.passed === true ? " · passed" : trial.passed === false ? " · failed" : ""}`));
+    if (trial.error) detail.appendChild(evalEl("p", "meta", `Error: ${trial.error}`));
+    const grades = trial.grades || [];
+    if (grades.length === 0) detail.appendChild(evalEl("p", "meta", "No grades recorded."));
+    for (const grade of grades) {
+      const card = evalEl("div", "eval-trial-row");
+      const text = evalEl("div");
+      text.appendChild(evalEl("div", "eval-trial-label", `${grade.type} · ${grade.status}`));
+      if (traceVisible) {
+        if (grade.message) text.appendChild(evalEl("div", "meta", `message: ${grade.message}`));
+        if (grade.expected) text.appendChild(evalEl("div", "meta", `expected: ${grade.expected}`));
+        if (grade.observed) text.appendChild(evalEl("div", "meta", `observed: ${grade.observed}`));
+      } else {
+        text.appendChild(evalEl("div", "meta", "Details hidden for this viewer."));
+      }
+      card.appendChild(text);
+      detail.appendChild(card);
+    }
+    if (traceVisible && trial.executionSummary?.finalOutput) {
+      detail.appendChild(evalEl("pre", "draft-compare", `final output:\n${trial.executionSummary.finalOutput}`));
+    }
+  } catch (error) {
+    detail.replaceChildren(evalEl("p", "meta", error.message));
+    detail.hidden = false;
+  }
+}
+
+async function runEvaluationQuickstart() {
+  const status = $("evalQuickstartStatus");
+  status.textContent = "Preparing quickstart…";
+  try {
+    const agents = state.agents || [];
+    if (agents.length === 0) {
+      status.textContent = "Create an agent first, then start the mock quickstart.";
+      return;
+    }
+    const ev = evalState();
+    const agentId = ev.filterAgentId || agents[0].id;
+    await refreshEvaluationCatalog();
+    let suite = ev.suites.find((entry) => entry.name === "Starter smoke");
+    if (!suite) {
+      const created = await api("POST", "/v1/evaluations/suites", {
+        name: "Starter smoke",
+        payload: {
+          schemaVersion: "1.0",
+          id: "starter-smoke",
+          title: "Starter smoke",
+          suiteKind: "regression",
+          tasks: [
+            {
+              id: "greeting",
+              title: "Greeting",
+              turns: [{ content: "Hello" }],
+              graders: [{ type: "text", op: "contains", value: "deterministic:" }],
+            },
+          ],
+        },
+      });
+      await api("POST", `/v1/evaluations/suites/${encodeURIComponent(created.resource.id)}/publish`, {
+        expectedRevision: created.revision.revision,
+      });
+      await refreshEvaluationCatalog();
+      suite = ev.suites.find((entry) => entry.id === created.resource.id);
+    }
+    const detail = await api("GET", `/v1/agents/${encodeURIComponent(agentId)}`);
+    const versionId = detail.versions?.[0]?.id;
+    if (!versionId) throw new Error("agent has no versions");
+    const previewPayload = await api("POST", "/v1/evaluations/preview", {
+      suiteId: suite.id,
+      mode: "mock",
+      target: { agentId, versionId },
+      repeat: 1,
+      maxConcurrent: 1,
+    });
+    const payload = await api("POST", "/v1/evaluations/runs", {
+      suiteId: suite.id,
+      revision: previewPayload.preview.suite.revision,
+      mode: "mock",
+      target: { agentId, versionId },
+      repeat: 1,
+      maxConcurrent: 1,
+      previewDigest: previewPayload.preview.previewDigest,
+      previewExpiresAt: previewPayload.preview.expiresAt,
+      idempotencyKey: `quickstart-${suite.id}-${agentId}`,
+    });
+    status.textContent = "Mock quickstart run started.";
+    await loadEvaluations({ skipSelection: true });
+    await selectEvaluationRun(payload.run.id);
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Authoring editors (AGT-68)
+// ---------------------------------------------------------------------------
+
+function authorKindList(kind) {
+  const ev = evalState();
+  if (kind === "dataset") return ev.datasets;
+  if (kind === "grader") return ev.graders;
+  return ev.suites;
+}
+
+function apiGetAuthorResource(kind, id) {
+  if (kind === "dataset") return api("GET", `/v1/evaluations/datasets/${encodeURIComponent(id)}`);
+  if (kind === "grader") return api("GET", `/v1/evaluations/graders/${encodeURIComponent(id)}`);
+  return api("GET", `/v1/evaluations/suites/${encodeURIComponent(id)}`);
+}
+
+function apiCreateAuthorResource(kind, name, payload) {
+  if (kind === "dataset") return api("POST", "/v1/evaluations/datasets", { name, payload });
+  if (kind === "grader") return api("POST", "/v1/evaluations/graders", { name, payload });
+  return api("POST", "/v1/evaluations/suites", { name, payload });
+}
+
+function apiSaveAuthorDraft(kind, id, body) {
+  if (kind === "dataset") return api("PUT", `/v1/evaluations/datasets/${encodeURIComponent(id)}/draft`, body);
+  if (kind === "grader") return api("PUT", `/v1/evaluations/graders/${encodeURIComponent(id)}/draft`, body);
+  return api("PUT", `/v1/evaluations/suites/${encodeURIComponent(id)}/draft`, body);
+}
+
+function apiValidateAuthorResource(kind, id, body) {
+  if (kind === "dataset") return api("POST", `/v1/evaluations/datasets/${encodeURIComponent(id)}/validate`, body);
+  if (kind === "grader") return api("POST", `/v1/evaluations/graders/${encodeURIComponent(id)}/validate`, body);
+  return api("POST", `/v1/evaluations/suites/${encodeURIComponent(id)}/validate`, body);
+}
+
+function apiPublishAuthorResource(kind, id, body) {
+  if (kind === "dataset") return api("POST", `/v1/evaluations/datasets/${encodeURIComponent(id)}/publish`, body);
+  if (kind === "grader") return api("POST", `/v1/evaluations/graders/${encodeURIComponent(id)}/publish`, body);
+  return api("POST", `/v1/evaluations/suites/${encodeURIComponent(id)}/publish`, body);
+}
+
+function defaultAuthorPayload(kind) {
+  if (kind === "dataset") {
+    return { format: "jsonl", rows: [{ id: "row-1", input: { content: "" } }] };
+  }
+  if (kind === "grader") {
+    return { type: "text", op: "contains", value: "" };
+  }
+  return {
+    schemaVersion: "1.0",
+    id: "new-suite",
+    title: "New suite",
+    suiteKind: "regression",
+    tasks: [
+      {
+        id: "task-1",
+        title: "Task 1",
+        turns: [{ content: "Hello" }],
+        graders: [{ type: "text", op: "contains", value: "" }],
+      },
+    ],
+  };
+}
+
+function renderAuthorKindSelect() {
+  const kindSelect = $("evalAuthorKind");
+  const kind = kindSelect?.value || "suite";
+  const select = $("evalAuthorSelect");
+  if (!select) return;
+  const previous = select.value;
+  select.replaceChildren();
+  for (const resource of authorKindList(kind)) {
+    const option = document.createElement("option");
+    option.value = resource.id;
+    option.textContent = `${resource.name} (r${resource.latestRevision ?? "?"})`;
+    select.appendChild(option);
+  }
+  if (previous && authorKindList(kind).some((resource) => resource.id === previous)) select.value = previous;
+}
+
+function syncAuthorPayloadTextarea() {
+  const ev = evalState();
+  const payload = ev.author.payload;
+  if (payload !== null && payload !== undefined) {
+    $("evalAuthorPayload").value = JSON.stringify(payload, null, 2);
+  }
+}
+
+function setAuthorStatus(text) {
+  $("evalAuthorStatus").textContent = text || "";
+}
+
+function setAuthorOutput(lines) {
+  const output = $("evalAuthorOutput");
+  if (!lines || lines.length === 0) {
+    output.hidden = true;
+    output.textContent = "";
+    return;
+  }
+  output.textContent = lines.join("\n");
+  output.hidden = false;
+}
+
+function newAuthorDraft() {
+  const ev = evalState();
+  const kind = $("evalAuthorKind").value || "suite";
+  ev.author = {
+    kind,
+    resourceId: null,
+    name: "",
+    payload: defaultAuthorPayload(kind),
+    latestRevision: 0,
+    history: [],
+    published: false,
+    previousPublishedPayload: null,
+    viewingRevision: null,
+  };
+  $("evalAuthorName").value = "";
+  renderAuthor();
+  setAuthorStatus("New draft — save to create it in this workspace.");
+  setAuthorOutput([]);
+}
+
+async function loadAuthorResource(kind = null, resourceId = null) {
+  const ev = evalState();
+  const resolvedKind = kind || $("evalAuthorKind").value || "suite";
+  const id = resourceId || $("evalAuthorSelect")?.value;
+  if (!id) {
+    setAuthorStatus("Choose an existing resource or start a new draft.");
+    return;
+  }
+  const payload = await apiGetAuthorResource(resolvedKind, id);
+  const revisions = payload.revisions || [];
+  const latest = revisions[revisions.length - 1];
+  if (!latest) throw new Error("draft has no revisions");
+  const publishedRevisions = revisions.filter((entry) => entry.status === "published");
+  const previousPublished = publishedRevisions.filter((entry) => entry.revision < latest.revision).at(-1) || null;
+  ev.author = {
+    kind: resolvedKind,
+    resourceId: id,
+    name: payload.resource.name,
+    payload: latest.payload,
+    latestRevision: latest.revision,
+    history: revisions,
+    published: latest.status === "published",
+    previousPublishedPayload: previousPublished ? previousPublished.payload : null,
+    viewingRevision: null,
+  };
+  $("evalAuthorKind").value = resolvedKind;
+  $("evalAuthorName").value = payload.resource.name;
+  renderAuthor();
+  setAuthorStatus(
+    `${resolvedKind} "${payload.resource.name}" · latest revision ${latest.revision} (${latest.status}) · digest ${String(latest.digest).slice(0, 12)}…`,
+  );
+  setAuthorOutput([]);
+}
+
+function renderAuthor() {
+  const ev = evalState();
+  const author = ev.author;
+  $("evalAuthorName").value = author.name || "";
+  syncAuthorPayloadTextarea();
+  const meta = $("evalAuthorMeta");
+  meta.textContent = author.resourceId
+    ? `Draft ${author.kind} · resource ${author.resourceId.slice(0, 8)} · latest revision ${author.latestRevision} · ${author.published ? "published" : "draft"}${author.viewingRevision ? ` · viewing r${author.viewingRevision}` : ""}`
+    : "New unsaved draft.";
+  $("evalAuthorPublish").disabled = !author.resourceId || author.published;
+  $("evalAuthorPublish").textContent = author.published ? "Published latest" : "Publish";
+  renderAuthorForm();
+  renderAuthorHistory();
+}
+
+function renderAuthorForm() {
+  const ev = evalState();
+  const kind = ev.author.kind;
+  const payload = ev.author.payload || {};
+  const form = $("evalAuthorForm");
+  if (!form) return;
+  form.replaceChildren();
+  const field = (labelText, input) => {
+    const label = evalEl("label", "field");
+    label.appendChild(evalEl("span", "", labelText));
+    label.appendChild(input);
+    return label;
+  };
+  if (kind === "suite") {
+    const titleInput = document.createElement("input");
+    titleInput.id = "evalAuthorSuiteTitle";
+    titleInput.value = payload.title || "";
+    titleInput.placeholder = "Suite title";
+    titleInput.addEventListener("input", () => {
+      payload.title = titleInput.value;
+      syncAuthorPayloadTextarea();
+    });
+    form.appendChild(field("Suite title", titleInput));
+    const taskList = evalEl("div", "");
+    taskList.id = "evalAuthorTaskList";
+    taskList.className = "eval-revision-list";
+    (payload.tasks || []).forEach((task, index) => {
+      taskList.appendChild(buildAuthorTaskCard(task, index, payload));
+    });
+    form.appendChild(taskList);
+    const buttons = evalEl("div", "button-row");
+    const addTask = evalEl("button", "btn secondary", "Add task");
+    addTask.type = "button";
+    addTask.addEventListener("click", () => {
+      payload.tasks = payload.tasks || [];
+      payload.tasks.push({
+        id: `task-${payload.tasks.length + 1}`,
+        title: `Task ${payload.tasks.length + 1}`,
+        turns: [{ content: "Hello" }],
+        graders: [{ type: "text", op: "contains", value: "" }],
+      });
+      syncAuthorPayloadTextarea();
+      renderAuthorForm();
+    });
+    const addNegative = evalEl("button", "btn secondary", "Add negative case");
+    addNegative.type = "button";
+    addNegative.id = "evalAuthorAddNegative";
+    addNegative.addEventListener("click", () => {
+      payload.tasks = payload.tasks || [];
+      payload.tasks.push({
+        id: `negative-${payload.tasks.length + 1}`,
+        title: "Negative case",
+        turns: [{ content: "First turn" }, { content: "Second turn" }],
+        graders: [{ type: "text", op: "not_contains", value: "forbidden" }],
+      });
+      syncAuthorPayloadTextarea();
+      renderAuthorForm();
+    });
+    buttons.append(addTask, addNegative);
+    form.appendChild(buttons);
+  } else if (kind === "dataset") {
+    const rows = Array.isArray(payload.rows) ? payload.rows : [];
+    const container = evalEl("div", "eval-revision-list");
+    rows.forEach((row, index) => {
+      const rowEl = evalEl("div", "eval-revision-row");
+      const idInput = document.createElement("input");
+      idInput.className = "eval-row-id";
+      idInput.placeholder = "row id";
+      idInput.value = row.id || "";
+      idInput.addEventListener("input", () => {
+        row.id = idInput.value;
+        syncAuthorPayloadTextarea();
+      });
+      const contentInput = document.createElement("input");
+      contentInput.className = "eval-row-content";
+      contentInput.placeholder = "input content";
+      contentInput.value = (row.input && row.input.content) || "";
+      contentInput.addEventListener("input", () => {
+        row.input = { ...(row.input || {}), content: contentInput.value };
+        syncAuthorPayloadTextarea();
+      });
+      const remove = evalEl("button", "text-button danger", "Remove");
+      remove.type = "button";
+      remove.addEventListener("click", () => {
+        rows.splice(index, 1);
+        payload.rows = rows;
+        syncAuthorPayloadTextarea();
+        renderAuthorForm();
+      });
+      rowEl.append(idInput, contentInput, remove);
+      container.appendChild(rowEl);
+    });
+    form.appendChild(container);
+    const addRow = evalEl("button", "btn secondary", "Add row");
+    addRow.type = "button";
+    addRow.addEventListener("click", () => {
+      payload.rows = rows;
+      rows.push({ id: `row-${rows.length + 1}`, input: { content: "" } });
+      syncAuthorPayloadTextarea();
+      renderAuthorForm();
+    });
+    form.appendChild(addRow);
+  } else {
+    const typeSelect = document.createElement("select");
+    typeSelect.className = "eval-grader-type";
+    for (const [value, label] of [
+      ["text", "text"],
+      ["tool_calls", "tool_calls"],
+      ["outcome_state", "outcome_state"],
+      ["effect_receipts", "effect_receipts"],
+      ["transcript_limits", "transcript_limits"],
+      ["llm_rubric", "llm_rubric (requires a qualified rubric judge — unavailable here)"],
+    ]) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      if (value === "llm_rubric") option.disabled = true;
+      typeSelect.appendChild(option);
+    }
+    typeSelect.value = payload.type || "text";
+    typeSelect.addEventListener("change", () => {
+      ev.author.payload = { ...defaultAuthorPayload("grader"), type: typeSelect.value };
+      if (typeSelect.value === "tool_calls") ev.author.payload = { type: "tool_calls", op: "must_call", name: "" };
+      syncAuthorPayloadTextarea();
+      renderAuthorForm();
+    });
+    form.appendChild(field("Grader type", typeSelect));
+    const active = ev.author.payload || payload;
+    if (active.type === "text") {
+      const opSelect = document.createElement("select");
+      opSelect.className = "eval-grader-op";
+      for (const op of ["exact", "contains", "not_contains", "regex"]) {
+        const option = document.createElement("option");
+        option.value = op;
+        option.textContent = op;
+        opSelect.appendChild(option);
+      }
+      opSelect.value = active.op || "contains";
+      opSelect.addEventListener("change", () => {
+        active.op = opSelect.value;
+        syncAuthorPayloadTextarea();
+      });
+      const valueInput = document.createElement("input");
+      valueInput.className = "eval-grader-value";
+      valueInput.value = typeof active.value === "string" ? active.value : "";
+      valueInput.addEventListener("input", () => {
+        active.value = valueInput.value;
+        syncAuthorPayloadTextarea();
+      });
+      form.appendChild(field("Text operator", opSelect));
+      form.appendChild(field("Expected text", valueInput));
+    } else if (active.type === "tool_calls") {
+      const opSelect = document.createElement("select");
+      opSelect.className = "eval-grader-op";
+      for (const op of ["must_call", "must_not_call"]) {
+        const option = document.createElement("option");
+        option.value = op;
+        option.textContent = op;
+        opSelect.appendChild(option);
+      }
+      opSelect.value = active.op || "must_call";
+      opSelect.addEventListener("change", () => {
+        active.op = opSelect.value;
+        syncAuthorPayloadTextarea();
+      });
+      const nameInput = document.createElement("input");
+      nameInput.className = "eval-grader-name";
+      nameInput.value = active.name || "";
+      nameInput.addEventListener("input", () => {
+        active.name = nameInput.value;
+        syncAuthorPayloadTextarea();
+      });
+      form.appendChild(field("Tool operator", opSelect));
+      form.appendChild(field("Tool name", nameInput));
+    }
+  }
+}
+
+function buildAuthorTaskCard(task, index, payload) {
+  const card = evalEl("div", "eval-revision-row");
+  card.style.flexDirection = "column";
+  card.style.alignItems = "stretch";
+  const idInput = document.createElement("input");
+  idInput.className = "eval-task-id";
+  idInput.placeholder = "task id";
+  idInput.value = task.id || "";
+  idInput.addEventListener("input", () => {
+    task.id = idInput.value;
+    syncAuthorPayloadTextarea();
+  });
+  const titleInput = document.createElement("input");
+  titleInput.className = "eval-task-title";
+  titleInput.placeholder = "task title";
+  titleInput.value = task.title || "";
+  titleInput.addEventListener("input", () => {
+    task.title = titleInput.value;
+    syncAuthorPayloadTextarea();
+  });
+  const turnsArea = document.createElement("textarea");
+  turnsArea.className = "eval-task-turns";
+  turnsArea.rows = 2;
+  turnsArea.placeholder = "One turn per line";
+  turnsArea.value = (task.turns || []).map((turn) => turn.content || "").join("\n");
+  turnsArea.addEventListener("input", () => {
+    task.turns = turnsArea.value.split("\n").map((content) => ({ content }));
+    syncAuthorPayloadTextarea();
+  });
+  const gradersArea = document.createElement("textarea");
+  gradersArea.className = "eval-task-graders code";
+  gradersArea.rows = 2;
+  gradersArea.placeholder = "Graders JSON";
+  gradersArea.value = JSON.stringify(task.graders || [], null, 0);
+  gradersArea.addEventListener("input", () => {
+    try {
+      const parsed = JSON.parse(gradersArea.value);
+      if (Array.isArray(parsed)) {
+        task.graders = parsed;
+        gradersArea.style.borderColor = "";
+        syncAuthorPayloadTextarea();
+      }
+    } catch {
+      gradersArea.style.borderColor = "#b91c1c";
+    }
+  });
+  const datasetSelect = document.createElement("select");
+  datasetSelect.className = "eval-task-dataset";
+  const none = document.createElement("option");
+  none.value = "";
+  none.textContent = "(no dataset)";
+  datasetSelect.appendChild(none);
+  for (const dataset of evalState().datasets || []) {
+    const option = document.createElement("option");
+    option.value = dataset.name;
+    option.textContent = dataset.name;
+    datasetSelect.appendChild(option);
+  }
+  datasetSelect.value = task.datasetRef?.name || "";
+  datasetSelect.addEventListener("change", () => {
+    if (datasetSelect.value) task.datasetRef = { name: datasetSelect.value };
+    else delete task.datasetRef;
+    syncAuthorPayloadTextarea();
+  });
+  const remove = evalEl("button", "text-button danger", "Remove task");
+  remove.type = "button";
+  remove.addEventListener("click", () => {
+    payload.tasks.splice(index, 1);
+    syncAuthorPayloadTextarea();
+    renderAuthorForm();
+  });
+  card.append(idInput, titleInput, turnsArea, gradersArea, datasetSelect, remove);
+  return card;
+}
+
+function renderAuthorHistory() {
+  const list = $("evalAuthorHistory");
+  if (!list) return;
+  list.replaceChildren();
+  const history = [...(evalState().author.history || [])].reverse();
+  if (history.length === 0) {
+    list.appendChild(evalEl("p", "meta", "No revisions yet."));
+    return;
+  }
+  for (const entry of history) {
+    const row = evalEl("div", "eval-revision-row");
+    row.appendChild(evalEl("span", "", `r${entry.revision} · ${entry.status}`));
+    row.appendChild(evalEl("span", "eval-rev-meta", `${String(entry.digest).slice(0, 12)}… · ${entry.createdAt || ""}`));
+    const view = evalEl("button", "text-button", "View");
+    view.type = "button";
+    view.addEventListener("click", () => {
+      const author = evalState().author;
+      author.payload = entry.payload;
+      author.viewingRevision = entry.revision;
+      renderAuthor();
+      setAuthorStatus(`Viewing revision ${entry.revision} (${entry.status}).`);
+    });
+    row.appendChild(view);
+    list.appendChild(row);
+  }
+}
+
+function localAuthorValidation(kind, payload) {
+  const issues = [];
+  const ev = evalState();
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return [{ path: "/", code: "INVALID_TYPE", message: "payload must be an object" }];
+  }
+  if (kind === "suite") {
+    if (payload.schemaVersion !== "1.0") issues.push({ path: "/schemaVersion", code: "UNSUPPORTED_SCHEMA_VERSION", message: 'schemaVersion must be "1.0"' });
+    const tasks = Array.isArray(payload.tasks) ? payload.tasks : [];
+    if (tasks.length === 0) issues.push({ path: "/tasks", code: "EMPTY_TASKS", message: "suite must declare at least one task" });
+    const graderNames = new Set((ev.graders || []).map((grader) => grader.name));
+    const datasetNames = new Set((ev.datasets || []).map((dataset) => dataset.name));
+    tasks.forEach((task, index) => {
+      if (!task || typeof task !== "object") return;
+      if (!task.id) issues.push({ path: `/tasks/${index}/id`, code: "MISSING_ID", message: "task id is required" });
+      if (!Array.isArray(task.turns) || task.turns.length === 0) {
+        issues.push({ path: `/tasks/${index}/turns`, code: "EMPTY_TURNS", message: "task must declare at least one turn" });
+      }
+      const graders = Array.isArray(task.graders) ? task.graders : [];
+      graders.forEach((grader, graderIndex) => {
+        if (grader?.type === "llm_rubric" && grader.required !== false) {
+          issues.push({
+            path: `/tasks/${task.id || index}/graders/${graderIndex}`,
+            code: "UNQUALIFIED_GRADER",
+            message: "required llm_rubric graders need a qualified rubric judge and cannot be published here",
+          });
+        }
+      });
+      for (const ref of Array.isArray(task.graderRefs) ? task.graderRefs : []) {
+        if (ref && typeof ref.id === "string" && !graderNames.has(ref.id)) {
+          issues.push({ path: `/tasks/${task.id || index}/graderRefs`, code: "DANGLING_GRADER_REF", message: `grader "${ref.id}" does not exist in this scope` });
+        }
+      }
+      if (task.datasetRef && typeof task.datasetRef.name === "string" && !datasetNames.has(task.datasetRef.name)) {
+        issues.push({ path: `/tasks/${task.id || index}/datasetRef`, code: "DANGLING_DATASET_REF", message: `dataset "${task.datasetRef.name}" does not exist in this scope` });
+      }
+    });
+  } else if (kind === "dataset") {
+    const rows = Array.isArray(payload.rows) ? payload.rows : [];
+    if (rows.length === 0) issues.push({ path: "/rows", code: "EMPTY_ROWS", message: "dataset must declare at least one row" });
+    rows.forEach((row, index) => {
+      if (!row?.id) issues.push({ path: `/rows/${index}/id`, code: "MISSING_ID", message: "row id is required" });
+      if (!row || !("input" in row)) issues.push({ path: `/rows/${index}/input`, code: "MISSING_INPUT", message: "row input is required" });
+    });
+  } else if (kind === "grader") {
+    const allowed = new Set(["text", "tool_calls", "outcome_state", "effect_receipts", "transcript_limits", "llm_rubric"]);
+    if (!allowed.has(payload.type)) issues.push({ path: "/type", code: "UNKNOWN_GRADER", message: `unknown grader type ${JSON.stringify(payload.type ?? null)}` });
+  }
+  return issues;
+}
+
+function parseAuthorPayloadFromTextarea() {
+  const text = $("evalAuthorPayload").value;
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("payload must be an object");
+    }
+    evalState().author.payload = parsed;
+    return parsed;
+  } catch (error) {
+    setAuthorStatus(`Could not parse YAML/JSON: ${error.message}`);
+    return null;
+  }
+}
+
+function syncAuthorYamlIntoForm() {
+  const parsed = parseAuthorPayloadFromTextarea();
+  if (!parsed) return;
+  renderAuthorForm();
+  setAuthorStatus("YAML synced into the form.");
+}
+
+async function validateAuthorDraft() {
+  const ev = evalState();
+  const kind = ev.author.kind;
+  const payload = parseAuthorPayloadFromTextarea();
+  if (!payload) return;
+  const issues = localAuthorValidation(kind, payload);
+  if (ev.author.resourceId) {
+    try {
+      const result = await apiValidateAuthorResource(kind, ev.author.resourceId, { payload });
+      for (const issue of result.issues || []) {
+        if (!issues.some((existing) => existing.path === issue.path && existing.code === issue.code)) issues.push(issue);
+      }
+    } catch (error) {
+      issues.push({ path: "/", code: "VALIDATION_FAILED", message: error.message });
+    }
+  }
+  setAuthorOutput([
+    issues.length === 0 ? "valid: yes" : "valid: no",
+    ...issues.map((issue) => `- ${issue.path} [${issue.code}] ${issue.message}`),
+  ]);
+  setAuthorStatus(issues.length === 0 ? "Validation passed." : "Validation found issues.");
+}
+
+async function saveAuthorDraft() {
+  const ev = evalState();
+  const author = ev.author;
+  const kind = author.kind;
+  const payload = parseAuthorPayloadFromTextarea();
+  if (!payload) return false;
+  const name = $("evalAuthorName").value.trim();
+  if (!name) {
+    setAuthorStatus("Name is required.");
+    return false;
+  }
+  try {
+    if (author.resourceId) {
+      const result = await apiSaveAuthorDraft(kind, author.resourceId, {
+        payload,
+        expectedRevision: author.latestRevision,
+      });
+      await refreshEvaluationCatalog();
+      await loadAuthorResource(kind, author.resourceId);
+      setAuthorStatus(`Draft saved (revision ${result.revision.revision}, digest ${String(result.revision.digest).slice(0, 12)}…).`);
+    } else {
+      const created = await apiCreateAuthorResource(kind, name, payload);
+      await refreshEvaluationCatalog();
+      await loadAuthorResource(kind, created.resource.id);
+      setAuthorStatus(`Draft created (revision ${created.revision.revision}, digest ${String(created.revision.digest).slice(0, 12)}…).`);
+    }
+    return true;
+  } catch (error) {
+    if (error.code === "REVISION_CONFLICT") {
+      setAuthorStatus("Draft changed in another tab. Your edits are kept for review — load the latest draft before publishing.");
+      return false;
+    }
+    const blockers = error.details?.blockers || error.details?.issues;
+    if (Array.isArray(blockers)) {
+      setAuthorOutput(blockers.map((entry) => `- ${entry.path} [${entry.code}] ${entry.message}`));
+    }
+    setAuthorStatus(error.message);
+    return false;
+  }
+}
+
+function jsonDiffLines(before, after, path = "") {
+  const lines = [];
+  const beforeIsObject = before && typeof before === "object" && !Array.isArray(before);
+  const afterIsObject = after && typeof after === "object" && !Array.isArray(after);
+  if (beforeIsObject && afterIsObject) {
+    const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+    for (const key of [...keys].sort()) {
+      const childPath = path ? `${path}.${key}` : key;
+      if (!(key in after)) lines.push(`- ${childPath}: ${JSON.stringify(before[key])}`);
+      else if (!(key in before)) lines.push(`+ ${childPath}: ${JSON.stringify(after[key])}`);
+      else lines.push(...jsonDiffLines(before[key], after[key], childPath));
+    }
+    return lines;
+  }
+  if (JSON.stringify(before) !== JSON.stringify(after)) {
+    lines.push(`~ ${path || "/"}: ${JSON.stringify(before)} → ${JSON.stringify(after)}`);
+  }
+  return lines;
+}
+
+async function publishAuthorDraft() {
+  const ev = evalState();
+  const author = ev.author;
+  if (!author.resourceId) {
+    const saved = await saveAuthorDraft();
+    if (!saved) return;
+  }
+  const payload = parseAuthorPayloadFromTextarea();
+  if (!payload) return;
+  const diff = author.previousPublishedPayload
+    ? jsonDiffLines(author.previousPublishedPayload, payload)
+    : [];
+  try {
+    const result = await apiPublishAuthorResource(author.kind, author.resourceId, {
+      expectedRevision: author.latestRevision,
+    });
+    const lines = [`Published revision ${result.revision.revision} · digest ${result.revision.digest}`];
+    if (author.previousPublishedPayload) {
+      lines.push("", "Changes since previous published revision:");
+      lines.push(...(diff.length > 0 ? diff : ["(no changes)"]));
+    } else {
+      lines.push("First publication — no previous revision to diff.");
+    }
+    await refreshEvaluationCatalog();
+    await loadAuthorResource(author.kind, author.resourceId);
+    setAuthorOutput(lines);
+    setAuthorStatus(`Published revision ${result.revision.revision}.`);
+  } catch (error) {
+    const blockers = error.details?.blockers;
+    if (Array.isArray(blockers)) {
+      setAuthorOutput(blockers.map((entry) => `- ${entry.path} [${entry.code}] ${entry.message}`));
+    }
+    setAuthorStatus(error.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Compare and baselines (AGT-70)
+// ---------------------------------------------------------------------------
+
+function renderCompareSelects() {
+  const ev = evalState();
+  const terminalRuns = (ev.runs || []).filter((run) => run.status === "completed" || run.status === "failed");
+  const fillRunSelect = (select, previous) => {
+    if (!select) return;
+    select.replaceChildren();
+    for (const run of terminalRuns) {
+      const candidate = run.candidate || {};
+      const option = document.createElement("option");
+      option.value = run.id;
+      option.textContent = `${String(run.id).slice(0, 8)} · ${candidate.agentName || "?"} v${candidate.version ?? "?"} · r${run.suiteRevision} · ${run.status}`;
+      select.appendChild(option);
+    }
+    if (previous && terminalRuns.some((run) => run.id === previous)) select.value = previous;
+  };
+  fillRunSelect($("evalCompareBaseline"), $("evalCompareBaseline")?.value);
+  fillRunSelect($("evalCompareCandidate"), $("evalCompareCandidate")?.value);
+  if (($("evalCompareCandidate")?.options.length || 0) > 1 && $("evalCompareCandidate").value === $("evalCompareBaseline").value) {
+    $("evalCompareCandidate").selectedIndex = 1;
+  }
+  const suiteSelect = $("evalBaselineSuite");
+  if (suiteSelect) {
+    const previous = suiteSelect.value;
+    suiteSelect.replaceChildren();
+    for (const suite of ev.suites || []) {
+      const option = document.createElement("option");
+      option.value = suite.id;
+      option.textContent = suite.name;
+      suiteSelect.appendChild(option);
+    }
+    if (previous && (ev.suites || []).some((suite) => suite.id === previous)) suiteSelect.value = previous;
+  }
+  renderBaselineRunSelect();
+  updateBaselinePromoteButton();
+}
+
+function renderBaselineRunSelect() {
+  const ev = evalState();
+  const suiteId = $("evalBaselineSuite")?.value || "";
+  const select = $("evalBaselineRun");
+  if (!select) return;
+  const previous = select.value;
+  select.replaceChildren();
+  const runs = (ev.runs || []).filter((run) => run.status === "completed" && run.suiteId === suiteId);
+  for (const run of runs) {
+    const candidate = run.candidate || {};
+    const option = document.createElement("option");
+    option.value = run.id;
+    const when = run.completedAt || run.createdAt || "";
+    option.textContent = `${String(run.id).slice(0, 8)} · ${candidate.agentName || "?"} v${candidate.version ?? "?"} · r${run.suiteRevision} · ${when.slice(0, 19).replace("T", " ")}`;
+    select.appendChild(option);
+  }
+  if (previous && runs.some((run) => run.id === previous)) select.value = previous;
+  updateBaselinePromoteButton();
+}
+
+function updateBaselinePromoteButton() {
+  const button = $("evalBaselinePromote");
+  if (!button) return;
+  const reviewer = canPromoteEvaluationBaseline();
+  const hasSelection = Boolean($("evalBaselineSuite")?.value && $("evalBaselineRun")?.value);
+  button.disabled = !reviewer || !hasSelection;
+  button.title = reviewer
+    ? "Promote the selected run as active baseline (does not deploy the target)"
+    : "Requires the evaluations:baseline grant or an admin role";
+  button.textContent = reviewer ? "Promote baseline" : "Promote baseline (reviewer only)";
+}
+
+async function runComparison() {
+  const status = $("evalCompareStatus");
+  const baselineRunId = $("evalCompareBaseline")?.value;
+  const candidateRunId = $("evalCompareCandidate")?.value;
+  if (!baselineRunId || !candidateRunId) {
+    status.textContent = "Select a baseline run and a candidate run first.";
+    return;
+  }
+  status.textContent = "Comparing…";
+  try {
+    const payload = await api("POST", "/v1/evaluations/comparisons", {
+      baselineRunId,
+      candidateRunId,
+      variable: $("evalCompareVariable")?.value || "unspecified",
+    });
+    evalState().compare = payload.comparison;
+    renderComparison();
+    status.textContent = "Comparison complete.";
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+
+function invalidateComparison() {
+  const ev = evalState();
+  if (!ev.compare) return;
+  ev.compare = null;
+  renderComparison();
+  $("evalCompareStatus").textContent = "Selection changed — compare again for a fresh review.";
+}
+
+function renderComparison() {
+  const ev = evalState();
+  const comparison = ev.compare;
+  const summary = $("evalCompareSummary");
+  const badges = $("evalCompareBadges");
+  const tableHost = $("evalCompareTable");
+  const config = $("evalCompareConfig");
+  summary.replaceChildren();
+  badges.replaceChildren();
+  tableHost.replaceChildren();
+  config.hidden = true;
+  $("evalCompareMismatch").hidden = true;
+  if (!comparison) return;
+  const cards = [
+    ["Comparable", comparison.comparable ? "yes" : "no"],
+    ["Release ready", comparison.releaseReady ? "yes" : "no"],
+    ["Pass@1 delta", `${comparison.totals.passAt1Delta >= 0 ? "+" : ""}${comparison.totals.passAt1Delta}`],
+    ["Mean score delta", `${comparison.totals.meanScoreDelta >= 0 ? "+" : ""}${comparison.totals.meanScoreDelta}`],
+    ["Cost delta", `${comparison.totals.costDeltaUsd >= 0 ? "+" : ""}$${comparison.totals.costDeltaUsd.toFixed(4)}`],
+    ["Trials (base → cand)", `${comparison.totals.baselineTrials} → ${comparison.totals.candidateTrials}`],
+  ];
+  for (const [label, value] of cards) {
+    const cell = evalEl("div", "metric");
+    cell.append(evalEl("span", "metric-value", value), evalEl("span", "metric-label", label));
+    summary.appendChild(cell);
+  }
+  const explain = (text) => badges.appendChild(evalEl("div", "", text));
+  if (comparison.releaseReady) {
+    explain("Release ready: arms are comparable, no missing cases and no per-task regressions.");
+  } else {
+    for (const blocker of comparison.blockers || []) {
+      explain(`${blocker.code}: ${blocker.message}`);
+    }
+    for (const regression of comparison.regressions || []) {
+      explain(`REGRESSION: task ${regression.taskId} passed ${regression.baselinePassed}/${regression.baselineTotal} in baseline vs ${regression.candidatePassed}/${regression.candidateTotal} in candidate.`);
+    }
+  }
+  if (Number(comparison.totals.baselineCoverage ?? 1) < 1 || Number(comparison.totals.candidateCoverage ?? 1) < 1) {
+    explain(`Coverage: ${Math.round(Number(comparison.totals.baselineCoverage ?? 0) * 100)}% of baseline trials and ${Math.round(Number(comparison.totals.candidateCoverage ?? 0) * 100)}% of candidate trials were graded.`);
+  }
+  if ((comparison.tasks || []).length === 0) {
+    explain("No matched cases were found across the two arms.");
+  }
+  const table = document.createElement("table");
+  table.className = "data-table";
+  table.setAttribute(
+    "aria-label",
+    `Matched case comparison from run ${String(comparison.baselineRunId).slice(0, 8)} to run ${String(comparison.candidateRunId).slice(0, 8)}`,
+  );
+  const head = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const label of ["Task", "Baseline", "Candidate", "Score Δ", "Pass Δ", "Cost Δ", "Duration Δ", "Coverage", "Status", ""]) {
+    const th = document.createElement("th");
+    th.textContent = label;
+    headRow.appendChild(th);
+  }
+  head.appendChild(headRow);
+  table.appendChild(head);
+  const body = document.createElement("tbody");
+  for (const task of comparison.tasks || []) {
+    const row = document.createElement("tr");
+    const cells = [
+      task.taskId,
+      `${task.baselinePassed}/${task.baselineTotal}`,
+      `${task.candidatePassed}/${task.candidateTotal}`,
+      `${task.scoreDelta >= 0 ? "+" : ""}${task.scoreDelta}`,
+      `${task.passDelta >= 0 ? "+" : ""}${task.passDelta}`,
+      `${task.candidateCostUsd - task.baselineCostUsd >= 0 ? "+" : ""}$${(task.candidateCostUsd - task.baselineCostUsd).toFixed(4)}`,
+      `${(task.durationDeltaMs ?? 0) >= 0 ? "+" : ""}${Number(task.durationDeltaMs ?? 0).toFixed(0)}ms`,
+      `${Math.round(Number(task.baselineCoverage ?? 0) * 100)}% → ${Math.round(Number(task.candidateCoverage ?? 0) * 100)}%`,
+      task.regression ? "regression" : task.improvement ? "improvement" : "unchanged",
+    ];
+    for (const value of cells) {
+      const td = document.createElement("td");
+      td.textContent = value;
+      row.appendChild(td);
+    }
+    const actionCell = document.createElement("td");
+    if (task.regression) {
+      const button = evalEl("button", "text-button", "Inspect mismatch");
+      button.type = "button";
+      button.addEventListener("click", () => void inspectComparisonMismatch(task));
+      actionCell.appendChild(button);
+    }
+    row.appendChild(actionCell);
+    body.appendChild(row);
+  }
+  table.appendChild(body);
+  tableHost.appendChild(table);
+  const configLines = [
+    `intended variable: ${comparison.changedInputs.variable ?? "unspecified"}`,
+    `target changed: ${comparison.changedInputs.targetChanged}`,
+    `baseline target: ${JSON.stringify(comparison.changedInputs.baselineTarget)}`,
+    `candidate target: ${JSON.stringify(comparison.changedInputs.candidateTarget)}`,
+    `mode changed: ${comparison.changedInputs.modeChanged} (${comparison.changedInputs.baselineMode} → ${comparison.changedInputs.candidateMode})`,
+    `suite changed: ${comparison.suite.suiteChanged} (${String(comparison.suite.baselineSuiteDigest).slice(0, 10)}… → ${String(comparison.suite.candidateSuiteDigest).slice(0, 10)}…)`,
+    `missing in candidate: ${(comparison.missing.missingInCandidate || []).join(", ") || "none"}`,
+    `missing in baseline: ${(comparison.missing.missingInBaseline || []).join(", ") || "none"}`,
+    `coverage (graded/all trials): ${Math.round(Number(comparison.totals.baselineCoverage ?? 0) * 100)}% → ${Math.round(Number(comparison.totals.candidateCoverage ?? 0) * 100)}%`,
+    `avg duration: ${Number(comparison.totals.baselineAvgDurationMs ?? 0).toFixed(0)}ms → ${Number(comparison.totals.candidateAvgDurationMs ?? 0).toFixed(0)}ms`,
+    `baseline cost: $${Number(comparison.totals.baselineCostUsd ?? 0).toFixed(4)} · candidate cost: $${Number(comparison.totals.candidateCostUsd ?? 0).toFixed(4)}`,
+  ];
+  config.textContent = configLines.join("\n");
+  config.hidden = false;
+}
+
+async function inspectComparisonMismatch(task) {
+  const baselineRunId = $("evalCompareBaseline")?.value;
+  const candidateRunId = $("evalCompareCandidate")?.value;
+  const box = $("evalCompareMismatch");
+  box.hidden = false;
+  box.replaceChildren(evalEl("p", "meta", "Loading candidate mismatch…"));
+  try {
+    const trialsPayload = await api("GET", `/v1/evaluations/runs/${encodeURIComponent(candidateRunId)}/trials`);
+    const trial = (trialsPayload.trials || []).find((entry) => entry.taskId === task.taskId && entry.passed !== true);
+    if (!trial) {
+      box.replaceChildren(evalEl("p", "meta", `No failing candidate trial found for task ${task.taskId}.`));
+      return;
+    }
+    const detailPayload = await api(
+      "GET",
+      `/v1/evaluations/runs/${encodeURIComponent(candidateRunId)}/trials/${encodeURIComponent(trial.trialId)}`,
+    );
+    const detail = detailPayload.trial;
+    box.replaceChildren();
+    box.appendChild(evalEl("h4", "", `Mismatch · task ${task.taskId} · candidate trial ${detail.trialId}`));
+    box.appendChild(evalEl("p", "meta", `Baseline ${task.baselinePassed}/${task.baselineTotal} passed · candidate ${task.candidatePassed}/${task.candidateTotal} passed (baseline ${baselineRunId.slice(0, 8)} → candidate ${candidateRunId.slice(0, 8)})`));
+    const traceVisible = detailPayload.traceVisible === true;
+    for (const grade of detail.grades || []) {
+      if (grade.passed === true) continue;
+      const card = evalEl("div", "eval-trial-row");
+      const text = evalEl("div");
+      text.appendChild(evalEl("div", "eval-trial-label", `${grade.type} · ${grade.status}`));
+      if (traceVisible) {
+        if (grade.expected) text.appendChild(evalEl("div", "meta", `expected: ${grade.expected}`));
+        if (grade.observed) text.appendChild(evalEl("div", "meta", `observed: ${grade.observed}`));
+        if (grade.message) text.appendChild(evalEl("div", "meta", `message: ${grade.message}`));
+      } else {
+        text.appendChild(evalEl("div", "meta", "Trace details hidden — requires evaluations:trace."));
+      }
+      card.appendChild(text);
+      box.appendChild(card);
+    }
+  } catch (error) {
+    box.replaceChildren(evalEl("p", "meta", error.message));
+  }
+}
+
+async function loadEvaluationBaseline() {
+  const ev = evalState();
+  const suiteId = $("evalBaselineSuite")?.value || "";
+  if (!suiteId) return;
+  const payload = await api("GET", `/v1/evaluations/baselines?suiteId=${encodeURIComponent(suiteId)}`);
+  ev.baseline = { suiteId, ...payload };
+  const info = $("evalBaselineInfo");
+  const historyHost = $("evalBaselineHistory");
+  historyHost.replaceChildren();
+  if (payload.active) {
+    info.textContent = `Active baseline r${payload.active.revision} · ${payload.active.label} · run ${String(payload.active.runId).slice(0, 8)} · suite digest ${String(payload.active.suiteDigest).slice(0, 10)}…`;
+  } else {
+    info.textContent = "No active baseline for this suite in this scope.";
+  }
+  for (const entry of payload.history || []) {
+    const row = evalEl("div", "eval-revision-row");
+    row.append(
+      evalEl("span", "", `r${entry.revision}${entry.isActive ? " · active" : " · superseded"}`),
+      evalEl("span", "eval-rev-meta", `${entry.label} · run ${String(entry.runId).slice(0, 8)} · ${entry.approvedByPrincipalId || ""}${entry.createdAt ? ` · ${String(entry.createdAt).slice(0, 10)}` : ""}`),
+    );
+    historyHost.appendChild(row);
+  }
+  updateBaselinePromoteButton();
+}
+
+async function promoteEvaluationBaseline() {
+  const ev = evalState();
+  const status = $("evalBaselineStatus");
+  if (!canPromoteEvaluationBaseline()) {
+    status.textContent = "Baseline promotion requires the evaluations:baseline grant or admin role.";
+    return;
+  }
+  const suiteId = $("evalBaselineSuite")?.value;
+  const runId = $("evalBaselineRun")?.value;
+  if (!suiteId || !runId) {
+    status.textContent = "Choose a suite and a completed run to promote.";
+    return;
+  }
+  if (!window.confirm("Promote this run as the active baseline? This changes review baselines only and does not deploy the target.")) {
+    return;
+  }
+  const expectedRevision = ev.baseline.suiteId === suiteId && ev.baseline.active ? ev.baseline.active.revision : 0;
+  status.textContent = "Promoting…";
+  try {
+    const payload = await api("POST", "/v1/evaluations/baselines", {
+      suiteId,
+      runId,
+      expectedRevision,
+      label: $("evalBaselineLabel")?.value.trim() || undefined,
+    });
+    status.textContent = `Baseline promoted: revision ${payload.baseline.revision} (${payload.baseline.label}).`;
+    $("evalBaselineLabel").value = "";
+    await loadEvaluationBaseline();
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+
+
+
+function bindEvaluationEvents() {
+  $("openEvaluations")?.addEventListener("click", () => void showEvaluationsView());
+  $("evaluationsRefresh")?.addEventListener("click", () => void loadEvaluations());
+  for (const button of document.querySelectorAll("[data-eval-tab]")) {
+    button.addEventListener("click", () => showEvaluationsTab(button.dataset.evalTab));
+  }
+  $("evalPreviewButton")?.addEventListener("click", () => void previewEvaluationStart());
+  $("evalStartButton")?.addEventListener("click", () => void startEvaluationRun());
+  for (const id of ["evalStartSuite", "evalStartAgent", "evalStartMode", "evalStartRepeat"]) {
+    $(id)?.addEventListener("change", () => invalidatePreviewIfChanged());
+  }
+  $("evalRunCancel")?.addEventListener("click", () => void cancelEvaluationRun());
+  $("evalRunRepeat")?.addEventListener("click", () => void repeatEvaluationRun());
+  $("evalQuickstart")?.addEventListener("click", () => void runEvaluationQuickstart());
+  $("evalAuthorKind")?.addEventListener("change", () => {
+    renderAuthorKindSelect();
+    const kinds = { suite: defaultAuthorPayload("suite"), dataset: defaultAuthorPayload("dataset"), grader: defaultAuthorPayload("grader") };
+    void kinds;
+  });
+  $("evalAuthorLoad")?.addEventListener("click", () => void loadAuthorResource().catch((error) => setAuthorStatus(error.message)));
+  $("evalAuthorNew")?.addEventListener("click", () => newAuthorDraft());
+  $("evalAuthorSync")?.addEventListener("click", () => syncAuthorYamlIntoForm());
+  $("evalAuthorValidate")?.addEventListener("click", () => void validateAuthorDraft());
+  $("evalAuthorSave")?.addEventListener("click", () => void saveAuthorDraft());
+  $("evalAuthorPublish")?.addEventListener("click", () => void publishAuthorDraft());
+  $("evalAuthorPayload")?.addEventListener("input", () => {
+    setAuthorStatus("YAML edited — choose “Sync YAML into form” or save to apply.");
+  });
+  $("evalCompareButton")?.addEventListener("click", () => void runComparison());
+  $("evalBaselineRefresh")?.addEventListener("click", () => void loadEvaluationBaseline().catch((error) => {
+    $("evalBaselineStatus").textContent = error.message;
+  }));
+  $("evalBaselinePromote")?.addEventListener("click", () => void promoteEvaluationBaseline());
+  $("evalBaselineSuite")?.addEventListener("change", () => {
+    renderBaselineRunSelect();
+    void loadEvaluationBaseline().catch(() => undefined);
+  });
+  $("evalBaselineRun")?.addEventListener("change", () => updateBaselinePromoteButton());
+  for (const id of ["evalCompareBaseline", "evalCompareCandidate", "evalCompareVariable"]) {
+    $(id)?.addEventListener("change", () => invalidateComparison());
+  }
+  $("evalStartRepeat")?.addEventListener("input", () => invalidatePreviewIfChanged());
+}
+
 function bindEvents() {
   bindModelMenus();
   $("loginForm").addEventListener("submit", emailLogin);
@@ -8589,6 +10408,7 @@ function bindEvents() {
     if (state.mcpDetailId) void deleteMcp(state.mcpDetailId);
   });
   bindUploadDropZone();
+  bindEvaluationEvents();
 }
 
 bindEvents();

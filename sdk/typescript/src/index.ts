@@ -173,6 +173,7 @@ export interface EvaluationRun {
   budget: Record<string, unknown>;
   totalTrials: number;
   completedTrials: number;
+  passedTrials?: number;
   failedTrials: number;
   cancelledTrials: number;
   costUsd: number;
@@ -233,6 +234,11 @@ export interface EvaluationComparisonTaskDelta {
   improvement: boolean;
   baselineCostUsd: number;
   candidateCostUsd: number;
+  baselineCoverage?: number;
+  candidateCoverage?: number;
+  baselineAvgDurationMs?: number;
+  candidateAvgDurationMs?: number;
+  durationDeltaMs?: number;
 }
 
 export interface EvaluationComparison {

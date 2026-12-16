@@ -148,6 +148,11 @@ export interface ComparisonTaskDelta {
   improvement: boolean;
   baselineCostUsd: number;
   candidateCostUsd: number;
+  baselineCoverage: number;
+  candidateCoverage: number;
+  baselineAvgDurationMs: number;
+  candidateAvgDurationMs: number;
+  durationDeltaMs: number;
 }
 
 export interface EvaluationComparison {
@@ -189,6 +194,11 @@ export interface EvaluationComparison {
     costDeltaUsd: number;
     baselineTrials: number;
     candidateTrials: number;
+    baselineCoverage: number;
+    candidateCoverage: number;
+    baselineAvgDurationMs: number;
+    candidateAvgDurationMs: number;
+    durationDeltaMs: number;
   };
   tasks: ComparisonTaskDelta[];
   regressions: ComparisonTaskDelta[];
@@ -200,16 +210,31 @@ function mean(values: number[]): number {
   return values.reduce((sum, value) => sum + value, 0) / values.length;
 }
 
-function summarizeTrials(trials: Array<Record<string, any>>): Map<string, { passed: number; total: number; scores: number[]; costUsd: number }> {
-  const byTask = new Map<string, { passed: number; total: number; scores: number[]; costUsd: number }>();
+function trialDurationMs(trial: Record<string, any>): number {
+  const start = trial.created_at ? Date.parse(String(trial.created_at)) : NaN;
+  const end = trial.completed_at ? Date.parse(String(trial.completed_at)) : NaN;
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return 0;
+  return Math.max(0, end - start);
+}
+
+function meanDurationMs(trials: Array<Record<string, any>>): number {
+  if (trials.length === 0) return 0;
+  return Number((trials.reduce((sum, trial) => sum + trialDurationMs(trial), 0) / trials.length).toFixed(2));
+}
+
+function summarizeTrials(
+  trials: Array<Record<string, any>>,
+): Map<string, { passed: number; total: number; scores: number[]; costUsd: number; durationMs: number }> {
+  const byTask = new Map<string, { passed: number; total: number; scores: number[]; costUsd: number; durationMs: number }>();
   for (const trial of trials) {
     const taskId = String(trial.task_id);
-    const entry = byTask.get(taskId) ?? { passed: 0, total: 0, scores: [], costUsd: 0 };
+    const entry = byTask.get(taskId) ?? { passed: 0, total: 0, scores: [], costUsd: 0, durationMs: 0 };
     entry.total += 1;
     if (trial.passed === true) entry.passed += 1;
     if (trial.score !== null && trial.score !== undefined) entry.scores.push(Number(trial.score));
     const summary = (trial.execution_summary ?? {}) as Record<string, any>;
     entry.costUsd += Number(summary.costUsd ?? 0) || 0;
+    entry.durationMs += trialDurationMs(trial);
     byTask.set(taskId, entry);
   }
   return byTask;
@@ -247,6 +272,25 @@ export async function computeEvaluationComparison(
   if (baselineRun.status === "cancelled" || candidateRun.status === "cancelled") {
     blockers.push({ path: "/runs", code: "INCOMPLETE_RUN", message: "a cancelled arm cannot be compared for release readiness" });
   }
+  if (baselineRun.status === "failed" || candidateRun.status === "failed") {
+    blockers.push({ path: "/runs", code: "INVALID_EVIDENCE", message: "a failed arm cannot be compared as release-ready evidence" });
+  }
+  for (const [arm, trials] of [
+    ["baseline", baseTrials],
+    ["candidate", candTrials],
+  ] as const) {
+    for (const trial of trials) {
+      const grades = Array.isArray(trial.grades) ? trial.grades : [];
+      const unsupported = grades.some((grade: any) => grade?.status === "unsupported");
+      if (trial.status !== "completed" || unsupported) {
+        blockers.push({
+          path: `/${arm}/trials/${String(trial.trial_id)}`,
+          code: "INVALID_EVIDENCE",
+          message: `${arm} trial ${String(trial.trial_id)} is not complete valid evidence (${String(trial.status)}${unsupported ? ", unsupported grader" : ""})`,
+        });
+      }
+    }
+  }
 
   const baseIds = new Set(baseTrials.map((trial) => String(trial.trial_id)));
   const candIds = new Set(candTrials.map((trial) => String(trial.trial_id)));
@@ -264,14 +308,16 @@ export async function computeEvaluationComparison(
   const candidateByTask = summarizeTrials(candTrials);
   const taskIds = [...new Set([...baselineByTask.keys(), ...candidateByTask.keys()])].sort();
   const tasks: ComparisonTaskDelta[] = taskIds.map((taskId) => {
-    const base = baselineByTask.get(taskId) ?? { passed: 0, total: 0, scores: [], costUsd: 0 };
-    const cand = candidateByTask.get(taskId) ?? { passed: 0, total: 0, scores: [], costUsd: 0 };
+    const base = baselineByTask.get(taskId) ?? { passed: 0, total: 0, scores: [], costUsd: 0, durationMs: 0 };
+    const cand = candidateByTask.get(taskId) ?? { passed: 0, total: 0, scores: [], costUsd: 0, durationMs: 0 };
     const baselineMeanScore = mean(base.scores);
     const candidateMeanScore = mean(cand.scores);
     const passDelta = cand.passed - base.passed;
     const scoreDelta = Number((candidateMeanScore - baselineMeanScore).toFixed(6));
     const regression = cand.total > 0 && base.total > 0 && (passDelta < 0 || scoreDelta < 0);
     const improvement = cand.total > 0 && base.total > 0 && (passDelta > 0 || scoreDelta > 0);
+    const baselineAvgDurationMs = base.total ? Number((base.durationMs / base.total).toFixed(2)) : 0;
+    const candidateAvgDurationMs = cand.total ? Number((cand.durationMs / cand.total).toFixed(2)) : 0;
     return {
       taskId,
       baselinePassed: base.passed,
@@ -286,6 +332,11 @@ export async function computeEvaluationComparison(
       improvement,
       baselineCostUsd: Number(base.costUsd.toFixed(6)),
       candidateCostUsd: Number(cand.costUsd.toFixed(6)),
+      baselineCoverage: base.total ? Number((base.scores.length / base.total).toFixed(6)) : 0,
+      candidateCoverage: cand.total ? Number((cand.scores.length / cand.total).toFixed(6)) : 0,
+      baselineAvgDurationMs,
+      candidateAvgDurationMs,
+      durationDeltaMs: Number((candidateAvgDurationMs - baselineAvgDurationMs).toFixed(2)),
     };
   });
 
@@ -344,6 +395,11 @@ export async function computeEvaluationComparison(
       costDeltaUsd: Number((candidateCostUsd - baselineCostUsd).toFixed(6)),
       baselineTrials: baseTrials.length,
       candidateTrials: candTrials.length,
+      baselineCoverage: baseTrials.length ? Number((baseScores.length / baseTrials.length).toFixed(6)) : 0,
+      candidateCoverage: candTrials.length ? Number((candScores.length / candTrials.length).toFixed(6)) : 0,
+      baselineAvgDurationMs: meanDurationMs(baseTrials),
+      candidateAvgDurationMs: meanDurationMs(candTrials),
+      durationDeltaMs: Number((meanDurationMs(candTrials) - meanDurationMs(baseTrials)).toFixed(2)),
     },
     tasks,
     regressions: tasks.filter((task) => task.regression),

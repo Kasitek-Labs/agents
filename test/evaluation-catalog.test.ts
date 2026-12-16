@@ -100,6 +100,11 @@ afterAll(async () => {
 
 describe("AGT-61 scoped evaluation catalog", () => {
   it("creates drafts with optimistic concurrency, publishes immutably, and survives restart", async () => {
+    const grader = await request("POST", "/v1/evaluations/graders", {
+      name: "tone-check",
+      payload: { type: "text", op: "contains", value: "sorry" },
+    });
+    expect(grader.status).toBe(201);
     const created = await request("POST", "/v1/evaluations/suites", {
       name: "field-exceptions",
       payload: suitePayload,
@@ -157,6 +162,13 @@ describe("AGT-61 scoped evaluation catalog", () => {
   });
 
   it("isolates tenants and projects, validates payloads, and archives", async () => {
+    const graderB = await request(
+      "POST",
+      "/v1/evaluations/graders",
+      { name: "tone-check", payload: { type: "text", op: "contains", value: "sorry" } },
+      "test-key-b",
+    );
+    expect(graderB.status).toBe(201);
     const projectA = await request("POST", "/v1/projects", { name: "Project A" });
     const projectB = await request("POST", "/v1/projects", { name: "Project B" });
     expect(projectA.status).toBe(201);

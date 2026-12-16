@@ -22,6 +22,7 @@ export interface UiSessionRecord {
   tenantId: string;
   principalId: string;
   role: "admin" | "user";
+  grants: string[];
   csrfToken: string;
   expiresAt: Date;
   apiKey: string;
@@ -124,13 +125,16 @@ export class UiSessionService {
       tenant_id: string;
       principal_id: string;
       role: string;
+      grants: string[] | null;
       csrf_token: string;
       encrypted_api_key: string;
       expires_at: Date;
     }>(
-      `select id, tenant_id, principal_id, role, csrf_token,
-              encrypted_api_key, expires_at
-       from ui_sessions where token_hash = $1`,
+      `select s.id, s.tenant_id, s.principal_id, s.role, p.grants, s.csrf_token,
+              s.encrypted_api_key, s.expires_at
+       from ui_sessions s
+       left join principals p on p.id = s.principal_id and p.tenant_id = s.tenant_id
+       where s.token_hash = $1`,
       [hashUiToken(token)],
     );
     if (!row) return undefined;
@@ -151,6 +155,7 @@ export class UiSessionService {
       tenantId: row.tenant_id,
       principalId: row.principal_id,
       role: row.role === "admin" ? "admin" : "user",
+      grants: row.grants ?? [],
       csrfToken: row.csrf_token,
       expiresAt: row.expires_at,
       apiKey,

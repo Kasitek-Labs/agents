@@ -748,3 +748,92 @@ export async function commitEvaluationImport(
   );
   return { suite: created.resource, revision: updated!, plan };
 }
+
+// ---------------------------------------------------------------------------
+// Publish-time suite validation (AGT-68): references must resolve in scope
+// and required rubric graders are unqualified for Agents-local execution.
+// ---------------------------------------------------------------------------
+export interface SuitePublishBlocker {
+  path: string;
+  code: string;
+  message: string;
+}
+
+export async function validateSuitePublication(
+  db: Database,
+  scope: CatalogScope,
+  payload: unknown,
+): Promise<SuitePublishBlocker[]> {
+  const blockers: SuitePublishBlocker[] = [];
+  const deps = suiteDependencies(payload);
+  for (const dataset of deps.datasets) {
+    const row = await db.one<{ id: string }>(
+      `select id from evaluation_datasets
+       where tenant_id = $1 and coalesce(project_id, '') = $2 and coalesce(environment_id, '') = $3
+         and name = $4 and archived_at is null`,
+      [scope.tenantId, scope.projectId ?? "", scope.environmentId ?? "", dataset.name],
+    );
+    if (!row) {
+      blockers.push({
+        path: `/dependencies/datasets/${dataset.name}`,
+        code: "DANGLING_DATASET_REF",
+        message: `dataset "${dataset.name}" does not exist in this scope`,
+      });
+    }
+  }
+  const graderCache = new Map<string, string | null>();
+  for (const graderId of deps.graders) {
+    const row = await db.one<{ payload: Record<string, unknown> }>(
+      `select r.payload from evaluation_graders g
+       join lateral (
+         select payload from evaluation_grader_revisions where grader_id = g.id order by revision desc limit 1
+       ) r on true
+       where g.tenant_id = $1 and coalesce(g.project_id, '') = $2 and coalesce(g.environment_id, '') = $3
+         and g.name = $4 and g.archived_at is null`,
+      [scope.tenantId, scope.projectId ?? "", scope.environmentId ?? "", graderId],
+    );
+    if (!row) {
+      blockers.push({
+        path: `/dependencies/graders/${graderId}`,
+        code: "DANGLING_GRADER_REF",
+        message: `grader "${graderId}" does not exist in this scope`,
+      });
+      graderCache.set(graderId, null);
+    } else {
+      graderCache.set(graderId, typeof row.payload?.type === "string" ? row.payload.type : null);
+    }
+  }
+  const payloadRecord = isRecord(payload) ? payload : {};
+  const tasks = Array.isArray(payloadRecord.tasks) ? payloadRecord.tasks : [];
+  tasks.forEach((taskRaw, taskIndex) => {
+    if (!isRecord(taskRaw)) return;
+    const task = taskRaw;
+    const taskId = typeof task.id === "string" ? task.id : String(taskIndex);
+    const inline = Array.isArray(task.graders) ? task.graders : [];
+    inline.forEach((graderRaw, graderIndex) => {
+      if (!isRecord(graderRaw)) return;
+      const required = graderRaw.required !== false;
+      if (graderRaw.type === "llm_rubric" && required) {
+        blockers.push({
+          path: `/tasks/${taskId}/graders/${graderIndex}`,
+          code: "UNQUALIFIED_GRADER",
+          message: "required llm_rubric graders need a qualified rubric judge and are not runnable in Agents",
+        });
+      }
+    });
+    const refs = Array.isArray(task.graderRefs) ? task.graderRefs : [];
+    refs.forEach((refRaw, refIndex) => {
+      if (!isRecord(refRaw) || typeof refRaw.id !== "string") return;
+      const refRequired = refRaw.required !== false;
+      const type = graderCache.get(refRaw.id);
+      if (type === "llm_rubric" && refRequired) {
+        blockers.push({
+          path: `/tasks/${taskId}/graderRefs/${refIndex}`,
+          code: "UNQUALIFIED_GRADER",
+          message: `grader "${refRaw.id}" is a rubric grader that requires a qualified rubric judge and cannot be published as required`,
+        });
+      }
+    });
+  });
+  return blockers;
+}

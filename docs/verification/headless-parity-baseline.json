@@ -2,7 +2,11 @@
   "reviewedAt": "2026-12-15",
   "card": "AGT-01",
   "description": "Reviewed operations that Fastify registers outside the public versioned contract in docs/openapi.json. Entries are intentionally not public API. A new gap fails CI until it is documented or added here with a disposition, owner and reason; stale entries fail CI too.",
-  "allowedDispositions": ["internal", "transport", "browser-adapter"],
+  "allowedDispositions": [
+    "internal",
+    "transport",
+    "browser-adapter"
+  ],
   "entries": [
     {
       "method": "GET",
@@ -38,6 +42,13 @@
       "disposition": "browser-adapter",
       "owner": "agents-console",
       "reason": "Cookie-session SSE adapter for console run events; public equivalents are GET /v1/runs/{id}/events/stream and GET /v1/sessions/{id}/events/stream."
+    },
+    {
+      "method": "GET",
+      "path": "/ui/evaluations/runs/{id}/events/stream",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Cookie-session SSE adapter for console evaluation run progress; public equivalent is GET /v1/evaluations/runs/{id}/events/stream."
     },
     {
       "method": "GET",

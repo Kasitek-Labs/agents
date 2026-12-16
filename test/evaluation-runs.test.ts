@@ -164,6 +164,7 @@ async function waitForRunTerminal(runId: string) {
 
 describe("AGT-64 customer evaluation runs", () => {
   it("executes a mock suite through the bounded worker and retains sanitized evidence", async () => {
+    const before = await request("GET", `/v1/agents/${agentId}`);
     const started = await request("POST", "/v1/evaluations/runs", {
       suiteId,
       mode: "mock",
@@ -175,7 +176,12 @@ describe("AGT-64 customer evaluation runs", () => {
     expect(started.status).toBe(202);
     const runId = started.body.run.id as string;
     expect(started.body.run.statusUrl).toBe(`/v1/evaluations/runs/${runId}`);
-    expect(started.body.run.sandboxDeploymentId).toBeTruthy();
+    expect(started.body.run.sandboxDeploymentId).toBeNull();
+    const deploymentsAfterMock = await request("GET", `/v1/agents/${agentId}`);
+    expect(deploymentsAfterMock.body.deployments.map((d: any) => d.id)).toEqual(
+      before.body.deployments.map((d: any) => d.id),
+    );
+    expect(before.body.deployments.length).toBeGreaterThan(0);
 
     const terminal = await waitForRunTerminal(runId);
     expect(terminal.status).toBe("completed");
