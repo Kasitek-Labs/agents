@@ -574,6 +574,7 @@ describe("AGT-04 UI and SDK parity release check", () => {
         "/v1/frontend-tools/registrations",
         "/v1/interactions",
         "/v1/principals",
+        "/v1/evaluations/preview",
         "/v1/evaluations/suites",
         "/v1/evaluations/suites/{id}/export",
         "/v1/evaluations/imports/preview",

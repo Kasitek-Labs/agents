@@ -14356,6 +14356,95 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/evaluations/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview a budgeted evaluation against an isolated candidate (read-only, no effects) */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        suiteId: string;
+                        revision?: number;
+                        /** @enum {string} */
+                        mode: "mock" | "sandbox";
+                        target?: {
+                            agentId?: string;
+                            deploymentId?: string;
+                            versionId?: string;
+                        };
+                        repeat?: number;
+                        maxConcurrent?: number;
+                        budget?: {
+                            currency?: string;
+                            limitMinor?: number;
+                            limitUsd?: number;
+                            hardLimit?: boolean;
+                        };
+                    };
+                };
+            };
+            responses: {
+                /** @description Evaluation preview */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            preview: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+                /** @description invalid preview request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description suite not found in scope */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {

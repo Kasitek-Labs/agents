@@ -61,6 +61,7 @@ import {
   type EvaluationResourceKind,
   type EvaluationImportRemapping,
 } from "../../../packages/core/src/evaluations/catalog.js";
+import { previewEvaluation } from "../../../packages/core/src/evaluations/preview.js";
 import {
   cancelInteraction,
   createInteraction,
@@ -5272,6 +5273,45 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         revision: serializeCatalogRevision("suite", result.revision as unknown as Record<string, unknown>),
         plan: result.plan,
       };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+
+  app.post("/v1/evaluations/preview", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, any>;
+    const mode = body.mode === "sandbox" ? "sandbox" : body.mode === "mock" ? "mock" : null;
+    if (!mode) {
+      throw new ApiHttpError(400, "INVALID_PREVIEW", 'mode must be "mock" or "sandbox"', { fieldPath: "mode", retryable: false });
+    }
+    if (typeof body.suiteId !== "string" || !body.suiteId) {
+      throw new ApiHttpError(400, "INVALID_PREVIEW", "suiteId is required", { fieldPath: "suiteId", retryable: false });
+    }
+    try {
+      const preview = await previewEvaluation(deps.db, {
+        scope: catalogScopeOf(scope),
+        principalId: auth.principalId,
+        suiteId: body.suiteId,
+        revision: typeof body.revision === "number" ? body.revision : undefined,
+        mode,
+        target: {
+          agentId: typeof body.target?.agentId === "string" ? body.target.agentId : undefined,
+          deploymentId: typeof body.target?.deploymentId === "string" ? body.target.deploymentId : undefined,
+          versionId: typeof body.target?.versionId === "string" ? body.target.versionId : undefined,
+        },
+        repeat: typeof body.repeat === "number" ? body.repeat : undefined,
+        maxConcurrent: typeof body.maxConcurrent === "number" ? body.maxConcurrent : undefined,
+        budget: {
+          currency: typeof body.budget?.currency === "string" ? body.budget.currency : undefined,
+          limitMinor: typeof body.budget?.limitMinor === "number" ? body.budget.limitMinor : undefined,
+          limitUsd: typeof body.budget?.limitUsd === "number" ? body.budget.limitUsd : undefined,
+          hardLimit: body.budget?.hardLimit === true,
+        },
+      });
+      return { preview };
     } catch (error) {
       return catalogError(error);
     }

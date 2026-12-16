@@ -117,6 +117,43 @@ export interface EvaluationImportPlan {
   blockers: Array<{ path: string; code: string; message: string }>;
 }
 
+export interface EvaluationPreview {
+  previewDigest: string;
+  exploratory: boolean;
+  suite: { id: string; name: string; revision: number; digest: string; status: string };
+  candidate: {
+    agentId: string;
+    agentName: string;
+    deploymentId: string | null;
+    versionId: string;
+    version: number;
+    pointerActive: boolean;
+  } | null;
+  mode: "mock" | "sandbox";
+  isolationMode: "mock" | "sandbox-test-deployment";
+  approvedIdentity: string;
+  trialCount: number;
+  taskCount: number;
+  repeat: number;
+  maxConcurrent: number;
+  budget: {
+    currency: string;
+    limitMinor: number | null;
+    limitUsd: number | null;
+    hardLimit: boolean;
+    estimatedUsd: number | null;
+    pricingCovered: boolean;
+  };
+  capabilities: {
+    required: string[];
+    gaps: Array<{ capability: string; taskId: string; graderIndex: number }>;
+  };
+  blockers: Array<{ path: string; code: string; message: string; remedy?: string }>;
+  warnings: Array<{ path: string; code: string; message: string }>;
+  expiresAt: string;
+  scope: { tenantId: string; projectId: string | null; environmentId: string | null };
+}
+
 export interface Session {
   id: string;
   sessionId?: string;
@@ -2123,6 +2160,23 @@ export class AgentServerClient {
       {},
       { headers: this.scopeHeaders(scope) },
     );
+  }
+
+  previewEvaluation(
+    input: {
+      suiteId: string;
+      revision?: number;
+      mode: "mock" | "sandbox";
+      target?: { agentId?: string; deploymentId?: string; versionId?: string };
+      repeat?: number;
+      maxConcurrent?: number;
+      budget?: { currency?: string; limitMinor?: number; limitUsd?: number; hardLimit?: boolean };
+    },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ preview: EvaluationPreview }>("POST", "/v1/evaluations/preview", input, {
+      headers: this.scopeHeaders(scope),
+    });
   }
 
   exportEvaluationSuite(id: string, revision?: number, scope: ScopeOptions = {}) {

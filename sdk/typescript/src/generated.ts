@@ -1250,6 +1250,11 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/evaluations/imports",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/preview",
+    "description": null
   }
 ] as const;
 
