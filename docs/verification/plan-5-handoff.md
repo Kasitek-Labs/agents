@@ -8,7 +8,7 @@
 
 | Repo | Branch | Work commits (local) | Notes |
 |---|---|---|---|
-| Agents | `feat/c5-evaluate-execute` | C8/C9 commits through `9fa760a` (evaluations `e338ba3`, `3e2fc0c`; workflows `9078047`, `d895f40`, `54b21bf`, `083ea44`, `58e4e92`; console `631cb00`, `9cddbb1`, `62cafa9`, `9fa760a`; plus this docs commit) | Migrations 0047–0056; OpenAPI 316 ops / 336 registered method-path pairs |
+| Agents | `feat/c5-evaluate-execute` | C8/C9 commits through `9fa760a` (evaluations `e338ba3`, `3e2fc0c`; workflows `9078047`, `d895f40`, `54b21bf`, `083ea44`, `58e4e92`; console `631cb00`, `9cddbb1`, `62cafa9`, `9fa760a`), first-scope race fix `ef734ad`, docs/handoff `b50a769` | Migrations 0047–0056; OpenAPI 316 ops / 336 registered method-path pairs |
 | Runtime | `feat/c5-durable-workflows` | `54be69d` | Bounded typed agent steps with handoff grant/limit preservation |
 | Execution | `feat/c5-durable-workflows` | `06a9720`, `7376725` | Real-engine wait/signal conformance, producer response contract, Gate G5 journal replay |
 | Evals | `feat/c5-durable-workflows` | `a13f462` | Field-service journey suite, synthetic test host and deterministic evidence artifact |
@@ -19,6 +19,7 @@ No remote was updated; `engineering` was left untouched (its untracked `next-dev
 
 ### C8 · Customer evaluations (AGT-61–70)
 - Catalog/revisions, portable import/export, preview blockers/isolation digest, bounded mock/sandbox runs, SSE progress + trace gate, paired comparisons, scope-safe promotion and console authoring/monitoring/comparison.
+- Full agents regression after C8/C9: `DATABASE_URL=postgresql://postgres@127.0.0.1:55439/kasitek_agent_server_test pnpm test` — 98 test files / 514 tests passed; agents SDK `pnpm build && pnpm test` — 18/18 passed.
 - Commands (agents repo, throwaway Postgres on `127.0.0.1:55439`):
   - `DATABASE_URL=postgresql://postgres@127.0.0.1:55439/kasitek_agent_server_test pnpm exec vitest run test/evaluations-console-ui.test.ts test/evaluation-catalog.test.ts test/evaluation-import-export.test.ts test/evaluation-preview.test.ts test/evaluation-runs.test.ts test/evaluation-progress.test.ts test/evaluation-experiments.test.ts` — all pass.
   - `pnpm lint && pnpm typecheck` — clean.
@@ -26,7 +27,7 @@ No remote was updated; `engineering` was left untouched (its untracked `next-dev
 ### C9 · Durable workflows, approvals & recovery (AGT-32–39, 46–48, 60)
 - Workflow contract/validator/simulator and resolver refs; durable run ledger with wait/outbox reconciliation; digest-bound approvals with supervisor/portal review, separation of duty, change/opt-out invalidation and execution-time rechecks; uncertain tool-effect reconciliation ledger with audited operator resolution; versioned schedule/event triggers with pause/stop/concurrency/missed-run controls; Workflows console; input/approval inboxes; redacted run inspector with resumable stream and controlled reconciliation; signed outbound webhooks with filtered events, rotation, retry budgets, inactive stop and audited replay; Developers console.
 - Cross-repo evidence:
-  - Agents: `test/workflows.test.ts`, `test/workflow-runs.test.ts`, `test/workflow-approvals.test.ts`, `test/workflow-triggers.test.ts`, `test/tool-effects.test.ts`, `test/engine-api-e2e.test.ts`, `test/workflows-console-ui.test.ts`, `test/inboxes-console-ui.test.ts`, `test/run-inspector-ui.test.ts`, `test/webhooks-delivery.test.ts`, `test/developers-console-ui.test.ts`, parity/OpenAPI/migration tests pass; lint/typecheck clean.
+  - Agents full regression (2026-12-16): `DATABASE_URL=postgresql://postgres@127.0.0.1:55439/kasitek_agent_server_test pnpm test` — 98 test files / 514 tests passed after fixing first-workspace scope ordering in `ui/app.js` (`ef734ad`). Targeted C9 suites: `test/workflows.test.ts`, `test/workflow-runs.test.ts`, `test/workflow-approvals.test.ts`, `test/workflow-triggers.test.ts`, `test/tool-effects.test.ts`, `test/engine-api-e2e.test.ts`, `test/workflows-console-ui.test.ts`, `test/inboxes-console-ui.test.ts`, `test/run-inspector-ui.test.ts`, `test/webhooks-delivery.test.ts`, `test/developers-console-ui.test.ts`, parity/OpenAPI/migration tests pass; lint/typecheck clean.
   - Runtime: `pnpm test` (25 files / 183 tests, including `test/typed-step.test.ts` 7 tests) passes; `tsc` clean.
   - Execution SDK: `cd sdk/typescript && pnpm test` — 5/5 pass against compiled `kasitek-execution-server`, including `signal-wait-conformance` and `gate-g5-recovery`.
   - Evals: `pnpm verify` — 62 test files / 365 tests pass, boundaries/typecheck/engine-consumer/smoke/templates/regression validations pass; `packages/core/test/field-service-journey.test.ts` publishes deterministic `suites/field-service/evidence.json` (11 cases, 7 pass / 4 intentionally failing injected cases).
