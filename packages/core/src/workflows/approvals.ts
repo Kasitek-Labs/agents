@@ -336,7 +336,14 @@ export function serializeWorkflowApproval(
     base.eligible = eligible;
     base.selfApprovalBlocked = selfApprovalBlocked(row, options.caller.principalId);
   }
-  if ((options.includePortal || options.portal) && row.portal_token_hash && row.portal_token) {
+  // The client-portal URL embeds a bearer capability. Only the portal caller
+  // itself (already holding the token), an admin, or the original requester
+  // may receive it; unrelated or ineligible readers never get the capability.
+  const mayRevealPortal =
+    options.portal === true ||
+    (options.caller !== undefined &&
+      (options.caller.role === "admin" || options.caller.principalId === row.requested_by_principal_id));
+  if ((options.includePortal || options.portal) && mayRevealPortal && row.portal_token_hash && row.portal_token) {
     base.portalUrl = `/v1/client-portal/approvals/${row.portal_token}`;
   }
   return base;

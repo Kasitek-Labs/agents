@@ -381,6 +381,23 @@ describe("AGT-36 workflow action approvals bound to exact action details", () =>
     );
     expect(outsiderDecision.status).toBe(403);
     expect(outsiderDecision.body.error.code).toBe("NOT_ELIGIBLE");
+    // An ineligible reader sees only coordination metadata and never the
+    // bearer portal URL capability or confidential proposed action values.
+    const outsiderDetail = await call(
+      "GET",
+      `/v1/workflow-approvals/${authRun.approval.id}`,
+      undefined,
+      "outsider-key",
+    );
+    expect(outsiderDetail.status).toBe(200);
+    expect(outsiderDetail.body.approval).toMatchObject({
+      eligible: false,
+      confidentialWithheld: true,
+      actionSummary: null,
+    });
+    expect(outsiderDetail.body.approval.portalUrl).toBeUndefined();
+    expect(JSON.stringify(outsiderDetail.body)).not.toContain("12 Field Road");
+    expect(JSON.stringify(outsiderDetail.body)).not.toContain("/v1/client-portal/approvals/");
     // Direct signal cannot bypass an approval wait.
     const bypass = await call(
       "POST",
