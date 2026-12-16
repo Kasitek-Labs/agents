@@ -16,7 +16,7 @@ import {
   type DelegationConstraints,
   type DelegationMode,
 } from "../../../packages/core/src/access.js";
-import { validateApplicationManifest } from "../../../packages/core/src/applications.js";
+import { canonicalManifestJson, validateApplicationManifest } from "../../../packages/core/src/applications.js";
 import {
   PortableDefinitionError,
   derivedPermissions,
@@ -149,7 +149,6 @@ import {
   evaluationRunPayloadHash,
   expandEvaluationTrials,
   finalizeEvaluationRunIfDone,
-  finalizeEvaluationTrial,
   emitEvaluationRunEvent,
   gradeLocalTrial,
   listEvaluationRuns,
@@ -158,6 +157,72 @@ import {
   resumeInterruptedEvaluationRuns,
   type ExpandedTrialSpec,
 } from "../../../packages/core/src/evaluations/runs.js";
+import {
+  extractReplayObservations,
+  gradeReplayObservation,
+} from "../../../packages/core/src/evaluations/isolation.js";
+import {
+  JudgeError,
+  applyJudgeGrade,
+  createJudgeCalibration,
+  createJudgeConnection,
+  getJudgeConnection,
+  invokeJudgeRubric,
+  listJudgeCalibrations,
+  listJudgeConnections,
+  resolveQualifiedJudge,
+  reviewJudgeCalibration,
+  updateJudgeConnection,
+} from "../../../packages/core/src/evaluations/judges.js";
+import {
+  GateError,
+  addTargetMappingRevision,
+  approveTargetMappingRevision,
+  archiveGatePolicy,
+  bindGatePolicy,
+  buildEvaluationEvidence,
+  createGatePolicy,
+  createTargetMapping,
+  evaluateDeploymentGate,
+  getEffectiveGatePolicy,
+  getGatePolicy,
+  getTargetMapping,
+  listGateDecisions,
+  listGatePolicies,
+  listTargetMappings,
+  publishGatePolicy,
+  revokeTargetMappingRevision,
+  updateGatePolicyDraft,
+} from "../../../packages/core/src/evaluations/gates.js";
+import {
+  CaptureError,
+  expireEvaluationCapture,
+  inspectEvaluationCapture,
+  listEvaluationCaptures,
+  proposeEvaluationCapture,
+  rejectEvaluationCapture,
+  reviewEvaluationCapture,
+  validateSuiteCaptureRefs,
+  withdrawCapturesForSource,
+  withdrawEvaluationCapture,
+} from "../../../packages/core/src/evaluations/capture.js";
+import {
+  EVALUATION_WORKER_DRAIN_DOC,
+  EvaluationQueueError,
+  checkEvaluationAdmission,
+  claimEvaluationRunLease,
+  cleanupEvaluationRunResources,
+  disableAndDrainEvaluationTenant,
+  finalizeEvaluationTrialWithLease,
+  evaluationLeaseIsCurrent,
+  getEvaluationQueueHealth,
+  getEvaluationQueueLimits,
+  reconcileEvaluationWorker,
+  releaseEvaluationRunLease,
+  renewEvaluationRunLease,
+  reserveEvaluationAdmission,
+  updateEvaluationQueueLimits,
+} from "../../../packages/core/src/evaluations/worker.js";
 import {
   cancelInteraction,
   createInteraction,
@@ -4408,6 +4473,45 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   // move the pointer or pause a deployment; the caller must hold
   // agents:write (admins included via their grants) unless acting through a
   // delegated operator grant, which resolveScope already permission-checked.
+  const gateFingerprint = (kind: "source" | "target", binding: Record<string, unknown>): string =>
+    createHash("sha256")
+      .update(canonicalManifestJson({ scope: kind === "source" ? "target-mapping-source" : "target-mapping-target", binding }))
+      .digest("hex");
+
+  const evaluationRunBindingSnapshot = (
+    scope: { tenantId: string; projectId: string | null; environmentId: string | null },
+    mode: string,
+    candidate: { agentId: string; versionId: string },
+    definitionDigest: string | null,
+  ): Record<string, unknown> => {
+    const core = {
+      mode,
+      agentId: candidate.agentId,
+      versionId: candidate.versionId,
+      definitionDigest,
+      projectId: scope.projectId ?? null,
+      environmentId: scope.environmentId ?? null,
+    };
+    return { ...core, fingerprint: gateFingerprint("source", core) };
+  };
+
+  const activationBindingSnapshot = (
+    scope: { tenantId: string; projectId: string | null; environmentId: string | null },
+    agentId: string,
+    versionId: string,
+    definitionDigest: string,
+  ): Record<string, unknown> => {
+    const core = {
+      mode: "production",
+      agentId,
+      versionId,
+      definitionDigest,
+      projectId: scope.projectId ?? null,
+      environmentId: scope.environmentId ?? null,
+    };
+    return { ...core, fingerprint: gateFingerprint("target", core) };
+  };
+
   const requireDeployAuthority = (
     auth: { grants: readonly string[]; role: string },
     scope: Awaited<ReturnType<typeof resolveScope>>,
@@ -5216,6 +5320,49 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     throw error;
   };
 
+  const judgeError = (error: unknown): never => {
+    if (error instanceof JudgeError) {
+      throw new ApiHttpError(error.status, error.code, error.message, {
+        fieldPath: error.fieldPath,
+        retryable: false,
+        details: error.details,
+      });
+    }
+    return catalogError(error);
+  };
+
+  const gateError = (error: unknown): never => {
+    if (error instanceof GateError) {
+      throw new ApiHttpError(error.status, error.code, error.message, {
+        fieldPath: error.fieldPath,
+        retryable: false,
+        details: error.details,
+      });
+    }
+    return catalogError(error);
+  };
+
+  const captureError = (error: unknown): never => {
+    if (error instanceof CaptureError) {
+      throw new ApiHttpError(error.status, error.code, error.message, {
+        fieldPath: error.fieldPath,
+        retryable: false,
+        details: error.details,
+      });
+    }
+    return catalogError(error);
+  };
+
+  const queueError = (error: unknown): never => {
+    if (error instanceof EvaluationQueueError) {
+      throw new ApiHttpError(error.status, error.code, error.message, {
+        retryable: error.status === 429 || error.status === 503,
+        details: error.details,
+      });
+    }
+    return catalogError(error);
+  };
+
   const serializeCatalogRevision = (kind: EvaluationResourceKind, row: Record<string, unknown>) => ({
     id: row.id,
     resourceId: row[`${kind}_id`],
@@ -5387,7 +5534,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       try {
         if (kind === "suite") {
           const latest = await getCatalogRevision(deps.db, "suite", catalogScopeOf(scope), id, body.expectedRevision);
-          const blockers = await validateSuitePublication(deps.db, catalogScopeOf(scope), latest.revision.payload);
+          const blockers = [
+            ...(await validateSuitePublication(deps.db, catalogScopeOf(scope), latest.revision.payload)),
+            ...(await validateSuiteCaptureRefs(deps.db, catalogScopeOf(scope), latest.revision.payload)),
+          ];
           if (blockers.length > 0) {
             throw new ApiHttpError(400, "PUBLISH_BLOCKED", "suite references or graders must be resolved before publishing", {
               retryable: false,
@@ -5498,15 +5648,16 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
     const body = (request.body ?? {}) as Record<string, any>;
-    const mode = body.mode === "sandbox" ? "sandbox" : body.mode === "mock" ? "mock" : null;
+    const mode =
+      body.mode === "sandbox" ? "sandbox" : body.mode === "mock" ? "mock" : body.mode === "replay" ? "replay" : null;
     if (!mode) {
-      throw new ApiHttpError(400, "INVALID_PREVIEW", 'mode must be "mock" or "sandbox"', { fieldPath: "mode", retryable: false });
+      throw new ApiHttpError(400, "INVALID_PREVIEW", 'mode must be "mock", "sandbox" or "replay"', { fieldPath: "mode", retryable: false });
     }
     if (typeof body.suiteId !== "string" || !body.suiteId) {
       throw new ApiHttpError(400, "INVALID_PREVIEW", "suiteId is required", { fieldPath: "suiteId", retryable: false });
     }
     try {
-      const preview = await previewEvaluation(deps.db, {
+      let preview = await previewEvaluation(deps.db, {
         scope: catalogScopeOf(scope),
         principalId: auth.principalId,
         suiteId: body.suiteId,
@@ -5519,6 +5670,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         },
         repeat: typeof body.repeat === "number" ? body.repeat : undefined,
         maxConcurrent: typeof body.maxConcurrent === "number" ? body.maxConcurrent : undefined,
+        replayOfRunId: typeof body.replayOfRunId === "string" ? body.replayOfRunId : undefined,
         budget: {
           currency: typeof body.budget?.currency === "string" ? body.budget.currency : undefined,
           limitMinor: typeof body.budget?.limitMinor === "number" ? body.budget.limitMinor : undefined,
@@ -5526,6 +5678,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           hardLimit: body.budget?.hardLimit === true,
         },
       });
+      const suiteRevision = await getCatalogRevision(deps.db, "suite", catalogScopeOf(scope), body.suiteId, preview.suite.revision);
+      const captureBlockers = await validateSuiteCaptureRefs(deps.db, catalogScopeOf(scope), suiteRevision.revision.payload);
+      if (captureBlockers.length > 0) {
+        preview = { ...preview, blockers: [...preview.blockers, ...captureBlockers] };
+      }
       return { preview };
     } catch (error) {
       return catalogError(error);
@@ -5564,6 +5721,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     status: row.status,
     previewDigest: row.preview_digest ?? null,
     repeatOfRunId: row.repeat_of_run_id ?? null,
+    replayOfRunId: row.replay_of_run_id ?? null,
+    evaluationIsolation: row.evaluation_isolation === true,
+    definitionDigest: row.definition_digest ?? null,
+    gatePolicyId: row.gate_policy_id ?? null,
+    gatePolicyRevisionId: row.gate_policy_revision_id ?? null,
+    gatePolicyDigest: row.gate_policy_digest ?? null,
+    invalidatedAt: isoOrNull(row.invalidated_at),
+    invalidationReason: row.invalidation_reason ?? null,
+    leaseEpoch: Number(row.lease_epoch ?? 0),
+    attemptCount: Number(row.attempt_count ?? 0),
+    cleanupStatus: row.cleanup_status ?? "pending",
+    reservedCostUsd: Number(row.reserved_cost_usd ?? 0),
     sandboxDeploymentId: row.sandbox_deployment_id ?? null,
     repeat: Number(row.repeat_count),
     maxConcurrent: Number(row.max_concurrent),
@@ -5634,8 +5803,68 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     run: Record<string, unknown>,
     trialRow: Record<string, unknown>,
     spec: ExpandedTrialSpec,
+    leaseOwner: string,
+    leaseEpoch: number,
   ): Promise<void> {
     const tenantId = String(run.tenant_id);
+    const runId = String(run.id);
+    const lease = {
+      tenantId,
+      runId,
+      leaseOwner,
+      leaseEpoch,
+      trialRowId: String(trialRow.id),
+    };
+    if (run.mode === "replay") {
+      const sourceRunId = typeof run.replay_of_run_id === "string" ? run.replay_of_run_id : "";
+      const sourceTrial = sourceRunId
+        ? await deps.db.one<Record<string, unknown>>(
+            `select execution_summary, replay_observations from evaluation_trials
+             where run_id = $1 and trial_id = $2 and tenant_id = $3`,
+            [sourceRunId, spec.trialId, tenantId],
+          )
+        : undefined;
+      const observation = extractReplayObservations(sourceTrial ?? {});
+      if (!observation) {
+        await finalizeEvaluationTrialWithLease(deps.db, {
+          ...lease,
+          status: "failed",
+          score: null,
+          passed: false,
+          grades: [],
+          executionSummary: { replayOfRunId: sourceRunId || null },
+          error: `REPLAY_OBSERVATION_MISSING: no recorded observation for trial "${spec.trialId}"`,
+          agentSessionId: null,
+          agentRunIds: [],
+          costUsd: 0,
+        });
+        return;
+      }
+      const graded = gradeReplayObservation(spec, observation);
+      await finalizeEvaluationTrialWithLease(deps.db, {
+        ...lease,
+        status: "completed",
+        score: graded.score,
+        passed: graded.passed,
+        grades: graded.grades,
+        executionSummary: {
+          ...observation,
+          replayOfRunId: sourceRunId || null,
+          costUsd: Number(observation.metrics?.costUsd ?? 0),
+          totalTokens: Number(observation.metrics?.totalTokens ?? 0),
+          finalOutput: redactSecrets(observation.finalOutput).slice(0, 2000),
+          assistantTranscript: redactSecrets(observation.assistantTranscript).slice(0, 8000),
+          toolCalls: observation.toolCalls,
+          outcomeState: observation.outcomeState,
+        },
+        error: null,
+        agentSessionId: null,
+        agentRunIds: [],
+        costUsd: Number(observation.metrics?.costUsd ?? 0),
+      });
+      return;
+    }
+
     const candidate = (run.candidate ?? {}) as { agentId?: string; versionId?: string };
     const agentId = String(candidate.agentId ?? "");
     const sessionId = randomUUID();
@@ -5673,7 +5902,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
               sessionId,
               agentId,
               String(candidate.versionId),
-              JSON.stringify({ prompt: turn.content, evaluationRunId: run.id, evaluationTrialId: spec.trialId }),
+              JSON.stringify({
+                prompt: turn.content,
+                evaluationRunId: run.id,
+                evaluationTrialId: spec.trialId,
+                ...(run.mode === "sandbox" ? { evaluationIsolation: true, evaluationMode: "sandbox" } : {}),
+              }),
               run.project_id ?? null,
               run.environment_id ?? null,
             ],
@@ -5731,15 +5965,22 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             : String(caught);
     }
 
+    const baseSummary = {
+      costUsd,
+      totalTokens,
+      finalOutput: redactSecrets(finalOutput).slice(0, 2000),
+      assistantTranscript: redactSecrets(assistantTranscript).slice(0, 8000),
+      toolCalls: toolCalls.map((c) => ({ name: c.name, status: c.status ?? "ok" })),
+      outcomeState: {},
+    };
     if (error) {
-      await finalizeEvaluationTrial(deps.db, {
-        tenantId,
-        trialRowId: String(trialRow.id),
+      await finalizeEvaluationTrialWithLease(deps.db, {
+        ...lease,
         status: "failed",
         score: null,
         passed: false,
         grades: [],
-        executionSummary: { costUsd, finalOutput: redactSecrets(finalOutput).slice(0, 2000), toolCalls: toolCalls.map((c) => ({ name: c.name, status: c.status ?? "ok" })) },
+        executionSummary: baseSummary,
         error: redactSecrets(error).slice(0, 500),
         agentSessionId: sessionId,
         agentRunIds,
@@ -5747,27 +5988,92 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       });
       return;
     }
-    const graded = gradeLocalTrial({
+    let graded: {
+      grades: Array<Record<string, any>>;
+      score: number;
+      passed: boolean;
+      hardGateViolations: number;
+    } = gradeLocalTrial({
       graders: spec.graders,
       finalOutput,
       assistantTranscript,
       toolCalls,
       outcomeState: {},
       metrics: { costUsd, totalTokens },
-    });
-    await finalizeEvaluationTrial(deps.db, {
-      tenantId,
-      trialRowId: String(trialRow.id),
+    }) as never;
+    const rubricGraders = spec.graders.filter((grader) => grader?.type === "llm_rubric");
+    if (rubricGraders.length > 0) {
+      const isolationScope = {
+        tenantId,
+        projectId: (run.project_id as string | null) ?? null,
+        environmentId: (run.environment_id as string | null) ?? null,
+        legacyDefault: false,
+      };
+      let judgeOutcome: Record<string, unknown>;
+      const grader = rubricGraders[0]!;
+      try {
+        const rubricValue = grader.rubric ?? grader.value ?? grader.criteria ?? "";
+        const rubricDigest =
+          typeof grader.rubricDigest === "string" && grader.rubricDigest
+            ? grader.rubricDigest
+            : evaluationPayloadDigest(rubricValue);
+        const promptDigest =
+          typeof grader.promptDigest === "string" && grader.promptDigest
+            ? grader.promptDigest
+            : evaluationPayloadDigest(grader.prompt ?? grader.instructions ?? "");
+        const allowedFields = Array.isArray(grader.fields)
+          ? grader.fields.filter((f: unknown): f is string => typeof f === "string")
+          : ["finalOutput", "assistantTranscript"];
+        const judge = await resolveQualifiedJudge(deps.db, isolationScope, {
+          ...(typeof grader.graderRef === "string"
+            ? { graderRef: grader.graderRef }
+            : typeof grader.ref === "string"
+              ? { graderRef: grader.ref }
+              : {}),
+          rubricDigest,
+          promptDigest,
+          allowedFields,
+        });
+        const result = await invokeJudgeRubric(deps.db, {
+          scope: isolationScope,
+          judge,
+          fields: {
+            finalOutput,
+            assistantTranscript,
+            toolCalls,
+            outcomeState: {},
+            taskInput: spec.turns,
+          },
+          ...(typeof grader.timeoutMs === "number" ? { timeoutMs: grader.timeoutMs } : {}),
+          secretsKey: secretsKeyFor(deps.config),
+          evaluationRunId: runId,
+          evaluationTrialId: String(trialRow.id),
+        });
+        judgeOutcome = { qualified: true, status: "qualified", passed: result.passed, rationale: result.rationale };
+      } catch (judgeCaught) {
+        if (judgeCaught instanceof JudgeError) {
+          judgeOutcome = {
+            qualified: false,
+            status: judgeCaught.code === "JUDGE_UNQUALIFIED" ? "unqualified" : "unavailable",
+            passed: false,
+            error: judgeCaught.message,
+          };
+        } else {
+          judgeOutcome = { qualified: false, status: "unavailable", passed: false, error: "judge unavailable" };
+        }
+      }
+      const judged = applyJudgeGrade(graded.grades, judgeOutcome as never, {
+        hardGateViolations: graded.hardGateViolations,
+      });
+      graded = { ...graded, ...judged };
+    }
+    await finalizeEvaluationTrialWithLease(deps.db, {
+      ...lease,
       status: "completed",
       score: graded.score,
       passed: graded.passed,
       grades: graded.grades,
-      executionSummary: {
-        costUsd,
-        totalTokens,
-        finalOutput: redactSecrets(finalOutput).slice(0, 2000),
-        toolCalls: toolCalls.map((c) => ({ name: c.name, status: c.status ?? "ok" })),
-      },
+      executionSummary: baseSummary,
       error: null,
       agentSessionId: sessionId,
       agentRunIds,
@@ -5775,32 +6081,53 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     });
   }
 
+  async function finalizePlan6Evidence(runId: string): Promise<void> {
+    try {
+      await buildEvaluationEvidence(deps.db, runId);
+    } catch (error) {
+      app.log.error({ error: redactSecrets(error instanceof Error ? error.message : String(error)), runId }, "evaluation evidence projection failed");
+    }
+  }
+
   async function runEvaluationWorker(runId: string): Promise<void> {
     if (evaluationWorkersRunning.has(runId)) return;
     evaluationWorkersRunning.add(runId);
+    const owner = `${deps.config.workerId}:${randomUUID()}`;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
     try {
+      const claimedRun = await claimEvaluationRunLease(deps.db, { runId, owner });
+      if (!claimedRun) return;
+      const leaseEpoch = Number(claimedRun.lease_epoch);
+      heartbeat = setInterval(() => {
+        void renewEvaluationRunLease(deps.db, { runId, owner }).catch(() => false);
+      }, 10_000);
+      (heartbeat as unknown as { unref?: () => void }).unref?.();
       const run = await deps.db.one<Record<string, unknown>>(
         `select * from evaluation_runs where id = $1`,
         [runId],
       );
       if (!run) return;
-      await deps.db.query(`update evaluation_runs set status = 'running', updated_at = now() where id = $1 and status = 'queued'`, [runId]);
       const specs = await loadTrialSpecs(run);
-      const slots = Math.max(1, Number(run.max_concurrent ?? 1));
+      const limits = await getEvaluationQueueLimits(deps.db, String(run.tenant_id));
+      const slots = Math.max(1, Math.min(Number(run.max_concurrent ?? 1), limits.maxConcurrentTrials));
       const slot = async () => {
         for (;;) {
+          if (!(await evaluationLeaseIsCurrent(deps.db, { runId, owner, epoch: leaseEpoch }))) return;
           const claimed = await claimNextEvaluationTrial(deps.db, runId);
           if (!claimed) return;
           await emitEvaluationRunEvent(deps.db, {
             tenantId: String(run.tenant_id),
             runId,
             type: "trial.started",
-            data: { trialId: String(claimed.trial_id), trialRowId: String(claimed.id) },
+            data: { trialId: String(claimed.trial_id), trialRowId: String(claimed.id), leaseEpoch },
           }).catch(() => undefined);
           const spec = specs.get(String(claimed.trial_id));
           if (!spec) {
-            await finalizeEvaluationTrial(deps.db, {
+            await finalizeEvaluationTrialWithLease(deps.db, {
               tenantId: String(run.tenant_id),
+              runId,
+              leaseOwner: owner,
+              leaseEpoch,
               trialRowId: String(claimed.id),
               status: "failed",
               score: null,
@@ -5814,7 +6141,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             });
             continue;
           }
-          await executeEvaluationTrial(run, claimed, spec);
+          await executeEvaluationTrial(run, claimed, spec, owner, leaseEpoch);
         }
       };
       await Promise.all(Array.from({ length: slots }, () => slot()));
@@ -5822,7 +6149,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       app.log.error({ error: redactSecrets(error instanceof Error ? error.message : String(error)), runId }, "evaluation worker failed");
     } finally {
       evaluationWorkersRunning.delete(runId);
-      await finalizeEvaluationRunIfDone(deps.db, runId).catch(() => undefined);
+      if (heartbeat) clearInterval(heartbeat);
+      const finalized = await finalizeEvaluationRunIfDone(deps.db, runId).catch(() => undefined);
+      const current =
+        finalized ??
+        (await deps.db
+          .one<Record<string, unknown>>(`select * from evaluation_runs where id = $1`, [runId])
+          .catch(() => undefined));
+      if (current && ["completed", "failed", "cancelled"].includes(String(current.status))) {
+        await cleanupEvaluationRunResources(deps.db, { runId }).catch(() => undefined);
+        await finalizePlan6Evidence(runId).catch(() => undefined);
+      }
+      await releaseEvaluationRunLease(deps.db, { runId, owner }).catch(() => undefined);
     }
   }
 
@@ -5836,14 +6174,15 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       throw error;
     }
     const body = (request.body ?? {}) as Record<string, any>;
-    const mode = body.mode === "sandbox" ? "sandbox" : body.mode === "mock" ? "mock" : null;
+    const mode =
+      body.mode === "sandbox" ? "sandbox" : body.mode === "mock" ? "mock" : body.mode === "replay" ? "replay" : null;
     if (!mode) {
-      throw new ApiHttpError(400, "INVALID_EVALUATION_RUN", 'mode must be "mock" or "sandbox"', { fieldPath: "mode", retryable: false });
+      throw new ApiHttpError(400, "INVALID_EVALUATION_RUN", 'mode must be "mock", "sandbox" or "replay"', { fieldPath: "mode", retryable: false });
     }
     if (typeof body.suiteId !== "string" || !body.suiteId) {
       throw new ApiHttpError(400, "INVALID_EVALUATION_RUN", "suiteId is required", { fieldPath: "suiteId", retryable: false });
     }
-    const preview = await previewEvaluation(deps.db, {
+    let preview = await previewEvaluation(deps.db, {
       scope: catalogScopeOf(scope),
       principalId: auth.principalId,
       suiteId: body.suiteId,
@@ -5856,6 +6195,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       },
       repeat: typeof body.repeat === "number" ? body.repeat : undefined,
       maxConcurrent: typeof body.maxConcurrent === "number" ? body.maxConcurrent : undefined,
+      replayOfRunId: typeof body.replayOfRunId === "string" ? body.replayOfRunId : undefined,
       budget: {
         currency: typeof body.budget?.currency === "string" ? body.budget.currency : undefined,
         limitMinor: typeof body.budget?.limitMinor === "number" ? body.budget.limitMinor : undefined,
@@ -5863,6 +6203,13 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         hardLimit: body.budget?.hardLimit === true,
       },
     }).catch((error) => catalogError(error));
+    if (preview && mode !== "replay") {
+      const suiteRevision = await getCatalogRevision(deps.db, "suite", catalogScopeOf(scope), body.suiteId, preview.suite.revision);
+      const captureBlockers = await validateSuiteCaptureRefs(deps.db, catalogScopeOf(scope), suiteRevision.revision.payload);
+      if (captureBlockers.length > 0) {
+        preview = { ...preview, blockers: [...preview.blockers, ...captureBlockers] };
+      }
+    }
     if (preview!.blockers.length > 0) {
       throw new ApiHttpError(409, "EVALUATION_BLOCKED", "evaluation preview has blockers; admission refused", {
         retryable: false,
@@ -5895,6 +6242,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       revision: preview!.suite.revision,
       mode,
       target: body.target ?? null,
+      replayOfRunId: typeof body.replayOfRunId === "string" ? body.replayOfRunId : null,
       repeat: preview!.repeat,
       maxConcurrent: preview!.maxConcurrent,
       budget: body.budget ?? null,
@@ -5928,6 +6276,15 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       repeat: preview!.repeat,
     });
     const candidate = preview!.candidate!;
+    try {
+      await checkEvaluationAdmission(deps.db, {
+        scope: scopeForRun,
+        trials: trials.length,
+        reservedUsd: preview!.budget.limitUsd ?? 0,
+      });
+    } catch (error) {
+      return queueError(error);
+    }
     // Mock runs execute the deterministic adapter without touching deployment
     // state; only sandbox runs create an isolated, unactivated test deployment.
     const sandboxDeploymentId = mode === "sandbox" ? randomUUID() : null;
@@ -5973,6 +6330,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         payloadHash,
         idempotencyKey,
         repeatOfRunId: null,
+        replayOfRunId: mode === "replay" ? (preview!.replayOfRunId ?? (typeof body.replayOfRunId === "string" ? body.replayOfRunId : null)) : null,
+        evaluationIsolation: mode === "sandbox",
         sandboxDeploymentId,
         repeatCount: preview!.repeat,
         maxConcurrent: preview!.maxConcurrent,
@@ -6000,6 +6359,63 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(200);
       return { run: serializeEvaluationRun(createdRun), deduplicated: true };
     }
+    try {
+      await reserveEvaluationAdmission(deps.db, {
+        scope: scopeForRun,
+        runId: String(createdRun.id),
+        reservedUsd: preview!.budget.limitUsd ?? null,
+        principalId: auth.principalId,
+      });
+    } catch (error) {
+      if (sandboxDeploymentId) {
+        await deps.db.query(`delete from deployments where id = $1`, [sandboxDeploymentId]).catch(() => undefined);
+      }
+      await deps.db
+        .query(`update evaluation_runs set status = 'failed', cleanup_status = 'not_required', updated_at = now() where id = $1`, [createdRun.id])
+        .catch(() => undefined);
+      return queueError(error);
+    }
+    const candidateVersionRow = await deps.db.one<{ config: AgentVersionConfig }>(
+      `select config from agent_versions where id = $1`,
+      [candidate.versionId],
+    );
+    const candidateAgentRow = await deps.db.one<{ id: string; name: string }>(
+      `select id, name from agents where id = $1 and tenant_id = $2`,
+      [candidate.agentId, scope.tenantId],
+    );
+    let definitionDigest: string | null = null;
+    if (candidateVersionRow && candidateAgentRow) {
+      try {
+        const preflight = await activationPreflight(scope, auth, candidateAgentRow, candidate.versionId, candidateVersionRow.config);
+        definitionDigest = preflight.definitionDigest;
+      } catch {
+        definitionDigest = null;
+      }
+    }
+    const bindingSnapshot = evaluationRunBindingSnapshot(scope, mode, candidate, definitionDigest);
+    const policyContext = await getEffectiveGatePolicy(deps.db, scopeForRun, candidate.agentId).catch(() => null);
+    await deps.db.query(
+      `update evaluation_runs
+       set definition_digest = $2, binding_snapshot = $3::jsonb, gate_policy_id = $4,
+           gate_policy_revision_id = $5, gate_policy_digest = $6, updated_at = now()
+       where id = $1`,
+      [
+        createdRun.id,
+        definitionDigest,
+        JSON.stringify(bindingSnapshot),
+        policyContext?.policy?.id ?? null,
+        policyContext?.revision?.id ?? null,
+        policyContext?.revision?.digest ?? null,
+      ],
+    );
+    createdRun = {
+      ...createdRun,
+      definition_digest: definitionDigest,
+      binding_snapshot: bindingSnapshot,
+      gate_policy_id: policyContext?.policy?.id ?? null,
+      gate_policy_revision_id: policyContext?.revision?.id ?? null,
+      gate_policy_digest: policyContext?.revision?.digest ?? null,
+    };
     await audit(deps.db, auth, "evaluation_run.create", "evaluation_run", String(createdRun.id), {
       suiteId: body.suiteId,
       mode,
@@ -6279,10 +6695,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       principalId: auth.principalId,
       suiteId: String(original.suite_id),
       revision: Number(original.suite_revision),
-      mode: original.mode as "mock" | "sandbox",
+      mode: original.mode as "mock" | "sandbox" | "replay",
       target: { versionId: candidate.versionId, agentId: candidate.agentId },
       repeat: Number(original.repeat_count),
       maxConcurrent: Number(original.max_concurrent),
+      replayOfRunId: typeof original.replay_of_run_id === "string" ? original.replay_of_run_id : undefined,
       budget: {
         currency: typeof (original.budget as any)?.currency === "string" ? (original.budget as any).currency : undefined,
         limitMinor: typeof (original.budget as any)?.limitMinor === "number" ? (original.budget as any).limitMinor : undefined,
@@ -6315,6 +6732,15 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       datasetsByName,
       repeat: preview!.repeat,
     });
+    try {
+      await checkEvaluationAdmission(deps.db, {
+        scope: catalogScopeOf(scope),
+        trials: trials.length,
+        reservedUsd: preview!.budget.limitUsd ?? 0,
+      });
+    } catch (error) {
+      return queueError(error);
+    }
     const sandboxDeploymentId = original.mode === "sandbox" ? randomUUID() : null;
     if (sandboxDeploymentId) {
       await deps.db.tx(async (client) => {
@@ -6350,11 +6776,13 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         versionId: preview!.candidate!.versionId,
         version: preview!.candidate!.version,
       },
-      mode: original.mode as "mock" | "sandbox",
+      mode: original.mode as "mock" | "sandbox" | "replay",
       previewDigest: preview!.previewDigest,
       payloadHash: evaluationRunPayloadHash({ repeatOf: id, previewDigest: preview!.previewDigest }),
       idempotencyKey: typeof body.idempotencyKey === "string" ? body.idempotencyKey : null,
       repeatOfRunId: id,
+      replayOfRunId: original.mode === "replay" && typeof original.replay_of_run_id === "string" ? original.replay_of_run_id : null,
+      evaluationIsolation: original.mode === "sandbox",
       sandboxDeploymentId,
       repeatCount: preview!.repeat,
       maxConcurrent: preview!.maxConcurrent,
@@ -6374,10 +6802,801 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(200);
       return { run: serializeEvaluationRun(created.run), deduplicated: true };
     }
+    try {
+      await reserveEvaluationAdmission(deps.db, {
+        scope: catalogScopeOf(scope),
+        runId: String(created.run.id),
+        reservedUsd: preview!.budget.limitUsd ?? null,
+        principalId: auth.principalId,
+      });
+    } catch (error) {
+      if (sandboxDeploymentId) {
+        await deps.db.query(`delete from deployments where id = $1`, [sandboxDeploymentId]).catch(() => undefined);
+      }
+      await deps.db
+        .query(`update evaluation_runs set status = 'failed', cleanup_status = 'not_required', updated_at = now() where id = $1`, [created.run.id])
+        .catch(() => undefined);
+      return queueError(error);
+    }
+    const repeatCandidate = preview!.candidate!;
+    const repeatVersionRow = await deps.db.one<{ config: AgentVersionConfig }>(
+      `select config from agent_versions where id = $1`,
+      [repeatCandidate.versionId],
+    );
+    const repeatAgentRow = await deps.db.one<{ id: string; name: string }>(
+      `select id, name from agents where id = $1 and tenant_id = $2`,
+      [repeatCandidate.agentId, scope.tenantId],
+    );
+    let repeatDefinitionDigest: string | null = null;
+    if (repeatVersionRow && repeatAgentRow) {
+      try {
+        const preflight = await activationPreflight(scope, auth, repeatAgentRow, repeatCandidate.versionId, repeatVersionRow.config);
+        repeatDefinitionDigest = preflight.definitionDigest;
+      } catch {
+        repeatDefinitionDigest = null;
+      }
+    }
+    const repeatBindingSnapshot = evaluationRunBindingSnapshot(scope, String(original.mode), repeatCandidate, repeatDefinitionDigest);
+    const repeatPolicyContext = await getEffectiveGatePolicy(deps.db, catalogScopeOf(scope), repeatCandidate.agentId).catch(() => null);
+    await deps.db.query(
+      `update evaluation_runs
+       set definition_digest = $2, binding_snapshot = $3::jsonb, gate_policy_id = $4,
+           gate_policy_revision_id = $5, gate_policy_digest = $6, updated_at = now()
+       where id = $1`,
+      [
+        created.run.id,
+        repeatDefinitionDigest,
+        JSON.stringify(repeatBindingSnapshot),
+        repeatPolicyContext?.policy?.id ?? null,
+        repeatPolicyContext?.revision?.id ?? null,
+        repeatPolicyContext?.revision?.digest ?? null,
+      ],
+    );
+    const repeatCreated = {
+      ...created.run,
+      definition_digest: repeatDefinitionDigest,
+      binding_snapshot: repeatBindingSnapshot,
+      gate_policy_id: repeatPolicyContext?.policy?.id ?? null,
+      gate_policy_revision_id: repeatPolicyContext?.revision?.id ?? null,
+      gate_policy_digest: repeatPolicyContext?.revision?.digest ?? null,
+    };
     await audit(deps.db, auth, "evaluation_run.repeat", "evaluation_run", String(created.run.id), { repeatOfRunId: id });
     void runEvaluationWorker(String(created.run.id));
     reply.code(201);
-    return { run: serializeEvaluationRun(created.run), deduplicated: false };
+    return { run: serializeEvaluationRun(repeatCreated), deduplicated: false };
+  });
+
+  // ---------------------------------------------------------------------------
+  // Permissioned production capture and inspector failure -> regression (AGT-71/72)
+  // ---------------------------------------------------------------------------
+
+  const canCaptureEvaluation = (auth: AuthContext): boolean =>
+    auth.role === "admin" || grantsSatisfy(auth.grants, ["evaluations:capture"]);
+  const canReviewEvaluationCapture = (auth: AuthContext): boolean =>
+    auth.role === "admin" || grantsSatisfy(auth.grants, ["evaluations:review"]);
+
+  app.post("/v1/evaluations/captures", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    if (!canCaptureEvaluation(auth)) {
+      throw new ApiHttpError(403, "FORBIDDEN", "evaluations:capture grant is required to capture evaluation sources", { retryable: false });
+    }
+    const body = (request.body ?? {}) as Record<string, any>;
+    const source = (body.source ?? {}) as Record<string, any>;
+    try {
+      const result = await proposeEvaluationCapture(deps.db, {
+        scope: catalogScopeOf(scope),
+        principalId: auth.principalId,
+        source: {
+          kind: source.kind,
+          id: typeof source.id === "string" ? source.id : "",
+          ...(typeof source.sessionId === "string" ? { sessionId: source.sessionId } : {}),
+          ...(typeof source.trialId === "string" ? { trialId: source.trialId } : {}),
+        },
+        selection: body.selection,
+      });
+      await audit(deps.db, auth, "evaluation_capture.propose", "evaluation_capture_proposal", String(result.capture.id), {
+        provenanceRef: result.capture.provenanceRef,
+        sourceKind: result.capture.sourceKind,
+        payloadDigest: result.capture.payloadDigest,
+      });
+      reply.code(201);
+      return result;
+    } catch (error) {
+      return captureError(error);
+    }
+  });
+
+  app.get("/v1/evaluations/captures", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    if (!canCaptureEvaluation(auth) && !canReviewEvaluationCapture(auth)) {
+      throw new ApiHttpError(403, "FORBIDDEN", "evaluations:capture or evaluations:review grant is required", { retryable: false });
+    }
+    const query = request.query as Record<string, unknown>;
+    const captures = await listEvaluationCaptures(deps.db, catalogScopeOf(scope), {
+      ...(typeof query.status === "string" ? { status: query.status as never } : {}),
+      ...(typeof query.sourceKind === "string" ? { sourceKind: query.sourceKind as never } : {}),
+      ...(typeof query.limit === "string" ? { limit: Number(query.limit) } : {}),
+    });
+    return { captures };
+  });
+
+  app.get("/v1/evaluations/captures/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    if (!canCaptureEvaluation(auth) && !canReviewEvaluationCapture(auth)) {
+      throw new ApiHttpError(403, "FORBIDDEN", "evaluations:capture or evaluations:review grant is required", { retryable: false });
+    }
+    const { id } = request.params as { id: string };
+    try {
+      const capture = await inspectEvaluationCapture(deps.db, catalogScopeOf(scope), id);
+      return { capture };
+    } catch (error) {
+      return captureError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/captures/:id/review", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    if (!canReviewEvaluationCapture(auth)) {
+      throw new ApiHttpError(403, "FORBIDDEN", "evaluations:review grant is required to review captures", { retryable: false });
+    }
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, any>;
+    if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "expectedRevision is required", { fieldPath: "expectedRevision", retryable: false });
+    }
+    if (body.destination && !(auth.role === "admin" || grantsSatisfy(auth.grants, ["agents:write"]))) {
+      throw new ApiHttpError(403, "FORBIDDEN", "agents:write grant is required to write the destination suite", { retryable: false });
+    }
+    try {
+      const result = await reviewEvaluationCapture(deps.db, {
+        scope: catalogScopeOf(scope),
+        proposalId: id,
+        expectedRevision: body.expectedRevision,
+        reviewerPrincipalId: auth.principalId,
+        expectedBehavior: body.expectedBehavior,
+        failingControl: body.failingControl,
+        correctedFixture: body.correctedFixture,
+        ...(body.destination
+          ? {
+              destination: {
+                suiteId: typeof body.destination.suiteId === "string" ? body.destination.suiteId : "",
+                expectedRevision: typeof body.destination.expectedRevision === "number" ? body.destination.expectedRevision : NaN,
+              },
+            }
+          : {}),
+      });
+      await audit(deps.db, auth, "evaluation_capture.review", "evaluation_capture_proposal", id, {
+        caseId: result.case.id,
+        digest: result.case.digest,
+        destinationSuiteId: result.destination?.suiteId ?? null,
+        destinationRevision: result.destination?.revision ?? null,
+      });
+      return result;
+    } catch (error) {
+      return captureError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/captures/:id/reject", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    if (!canReviewEvaluationCapture(auth)) {
+      throw new ApiHttpError(403, "FORBIDDEN", "evaluations:review grant is required to reject captures", { retryable: false });
+    }
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, any>;
+    if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "expectedRevision is required", { fieldPath: "expectedRevision", retryable: false });
+    }
+    try {
+      const result = await rejectEvaluationCapture(deps.db, {
+        scope: catalogScopeOf(scope),
+        proposalId: id,
+        expectedRevision: body.expectedRevision,
+        principalId: auth.principalId,
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+      });
+      await audit(deps.db, auth, "evaluation_capture.reject", "evaluation_capture_proposal", id, {});
+      return result;
+    } catch (error) {
+      return captureError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/captures/:id/expire", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    if (!canReviewEvaluationCapture(auth)) {
+      throw new ApiHttpError(403, "FORBIDDEN", "evaluations:review grant is required to expire captures", { retryable: false });
+    }
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, any>;
+    if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "expectedRevision is required", { fieldPath: "expectedRevision", retryable: false });
+    }
+    try {
+      const result = await expireEvaluationCapture(deps.db, {
+        scope: catalogScopeOf(scope),
+        proposalId: id,
+        expectedRevision: body.expectedRevision,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "evaluation_capture.expire", "evaluation_capture_proposal", id, {});
+      return result;
+    } catch (error) {
+      return captureError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/captures/:id/withdraw", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    if (!canCaptureEvaluation(auth) && !canReviewEvaluationCapture(auth)) {
+      throw new ApiHttpError(403, "FORBIDDEN", "evaluations:capture or evaluations:review grant is required to withdraw captures", { retryable: false });
+    }
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, any>;
+    if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "expectedRevision is required", { fieldPath: "expectedRevision", retryable: false });
+    }
+    try {
+      const result = await withdrawEvaluationCapture(deps.db, {
+        scope: catalogScopeOf(scope),
+        proposalId: id,
+        expectedRevision: body.expectedRevision,
+        principalId: auth.principalId,
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+      });
+      await audit(deps.db, auth, "evaluation_capture.withdraw", "evaluation_capture_proposal", id, {
+        invalidatedDependencies: result.invalidated.dependencies,
+        invalidatedRuns: result.invalidated.runs,
+        invalidatedReleaseEvidence: result.invalidated.releaseEvidence,
+      });
+      return result;
+    } catch (error) {
+      return captureError(error);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Versioned deployment gate policies, target mappings and eligibility (AGT-74/75)
+  // ---------------------------------------------------------------------------
+
+  const canManageEvaluationGate = (auth: AuthContext): boolean =>
+    auth.role === "admin" || grantsSatisfy(auth.grants, ["evaluations:gate"]);
+
+  const requireGateManagement = (auth: AuthContext) => {
+    if (!canManageEvaluationGate(auth)) {
+      throw new ApiHttpError(403, "FORBIDDEN", "evaluations:gate grant is required to edit evaluation gate policies", { retryable: false });
+    }
+  };
+
+  app.post("/v1/evaluations/gate-policies", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    requireGateManagement(auth);
+    const body = (request.body ?? {}) as Record<string, any>;
+    try {
+      const result = await createGatePolicy(deps.db, {
+        scope: catalogScopeOf(scope),
+        principalId: auth.principalId,
+        name: typeof body.name === "string" ? body.name : "",
+        payload: body.payload,
+      });
+      await audit(deps.db, auth, "evaluation_gate_policy.create", "evaluation_gate_policy", String(result.policy.id), {
+        name: result.policy.name,
+        digest: result.revision.digest,
+      });
+      reply.code(201);
+      return result;
+    } catch (error) {
+      return gateError(error);
+    }
+  });
+
+  app.get("/v1/evaluations/gate-policies", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    return { policies: await listGatePolicies(deps.db, catalogScopeOf(scope)) };
+  });
+
+  app.get("/v1/evaluations/gate-policies/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      return await getGatePolicy(deps.db, catalogScopeOf(scope), id);
+    } catch (error) {
+      return gateError(error);
+    }
+  });
+
+  app.put("/v1/evaluations/gate-policies/:id/draft", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    requireGateManagement(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, any>;
+    if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "expectedRevision is required", { fieldPath: "expectedRevision", retryable: false });
+    }
+    try {
+      const revision = await updateGatePolicyDraft(deps.db, {
+        scope: catalogScopeOf(scope),
+        policyId: id,
+        expectedRevision: body.expectedRevision,
+        payload: body.payload,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "evaluation_gate_policy.update_draft", "evaluation_gate_policy", id, {
+        revision: revision.revision,
+        digest: revision.digest,
+      });
+      return { revision };
+    } catch (error) {
+      return gateError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/gate-policies/:id/publish", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    requireGateManagement(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, any>;
+    if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "expectedRevision is required", { fieldPath: "expectedRevision", retryable: false });
+    }
+    try {
+      const result = await publishGatePolicy(deps.db, {
+        scope: catalogScopeOf(scope),
+        policyId: id,
+        expectedRevision: body.expectedRevision,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "evaluation_gate_policy.publish", "evaluation_gate_policy", id, {
+        revision: result.revision.revision,
+        digest: result.revision.digest,
+      });
+      return result;
+    } catch (error) {
+      return gateError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/gate-policies/:id/archive", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    requireGateManagement(auth);
+    const { id } = request.params as { id: string };
+    try {
+      const policy = await archiveGatePolicy(deps.db, { scope: catalogScopeOf(scope), policyId: id, principalId: auth.principalId });
+      await audit(deps.db, auth, "evaluation_gate_policy.archive", "evaluation_gate_policy", id, {});
+      return { policy };
+    } catch (error) {
+      return gateError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/gate-policies/:id/bind", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    requireGateManagement(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, any>;
+    try {
+      const binding = await bindGatePolicy(deps.db, {
+        scope: catalogScopeOf(scope),
+        policyId: id,
+        agentId: typeof body.agentId === "string" && body.agentId ? body.agentId : null,
+        policyRevisionId: typeof body.policyRevisionId === "string" ? body.policyRevisionId : undefined,
+        policyRevision: typeof body.policyRevision === "number" ? body.policyRevision : undefined,
+        expectedRevision: typeof body.expectedRevision === "number" ? body.expectedRevision : undefined,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "evaluation_gate_policy.bind", "evaluation_gate_policy", id, {
+        bindingId: binding.id,
+        agentId: binding.agentId ?? null,
+        policyRevision: binding.policyRevision,
+        revision: binding.revision,
+      });
+      return { binding };
+    } catch (error) {
+      return gateError(error);
+    }
+  });
+
+  app.get("/v1/evaluations/gate-eligibility", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const agentId = typeof query.agentId === "string" ? query.agentId : "";
+    if (!agentId) {
+      throw new ApiHttpError(400, "INVALID_REQUEST", "agentId is required", { fieldPath: "agentId", retryable: false });
+    }
+    const agent = await deps.db.one<{ id: string; name: string; tenant_id: string; project_id: string | null; environment_id: string | null }>(
+      `select id, name, tenant_id, project_id, environment_id from agents where id = $1 and tenant_id = $2`,
+      [agentId, scope.tenantId],
+    );
+    if (!agent || !resourceInScope(agent, scope)) {
+      throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
+    }
+    let versionId = typeof query.versionId === "string" && query.versionId ? query.versionId : null;
+    if (!versionId) {
+      const pointer = await deps.db.one<{ deployment_id: string }>(
+        `select deployment_id from environment_pointers
+         where tenant_id = $1 and agent_id = $2 and coalesce(project_id,'') = $3 and coalesce(environment_id,'') = $4`,
+        [scope.tenantId, agentId, scope.projectId ?? "", scope.environmentId ?? ""],
+      );
+      if (pointer?.deployment_id) {
+        const deployment = await deps.db.one<{ version_id: string }>(`select version_id from deployments where id = $1`, [pointer.deployment_id]);
+        versionId = deployment?.version_id ?? null;
+      }
+      if (!versionId) {
+        const latest = await deps.db.one<{ id: string }>(`select id from agent_versions where agent_id = $1 order by version desc limit 1`, [agentId]);
+        versionId = latest?.id ?? null;
+      }
+    }
+    if (!versionId) throw new ApiHttpError(404, "NOT_FOUND", "agent version not found", { retryable: false });
+    const version = await deps.db.one<{ id: string; agent_id: string; config: AgentVersionConfig }>(
+      `select id, agent_id, config from agent_versions where id = $1 and agent_id = $2`,
+      [versionId, agentId],
+    );
+    if (!version) throw new ApiHttpError(404, "NOT_FOUND", "agent version not found", { retryable: false });
+    const preflight = await activationPreflight(scope, auth, agent, versionId, version.config);
+    const action = query.action === "rollback" ? "rollback" : "activate";
+    const eligibility = await evaluateDeploymentGate(deps.db, {
+      scope: catalogScopeOf(scope),
+      agent: { id: agent.id, name: agent.name },
+      versionId,
+      definitionDigest: preflight.definitionDigest,
+      action,
+      bindingSnapshot: activationBindingSnapshot(scope, agent.id, versionId, preflight.definitionDigest),
+      persistDecision: false,
+    });
+    return { eligibility: { ...eligibility, definitionDigest: preflight.definitionDigest, agentId, versionId } };
+  });
+
+  app.get("/v1/evaluations/gate-decisions", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const decisions = await listGateDecisions(deps.db, catalogScopeOf(scope), {
+      agentId: typeof query.agentId === "string" ? query.agentId : undefined,
+      limit: typeof query.limit === "string" ? Number(query.limit) : undefined,
+    });
+    return { decisions };
+  });
+
+  app.post("/v1/evaluations/target-mappings", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    requireGateManagement(auth);
+    const body = (request.body ?? {}) as Record<string, any>;
+    try {
+      const result = await createTargetMapping(deps.db, {
+        scope: catalogScopeOf(scope),
+        principalId: auth.principalId,
+        name: typeof body.name === "string" ? body.name : "",
+        payload: body.payload,
+      });
+      await audit(deps.db, auth, "evaluation_target_mapping.create", "evaluation_target_mapping", String(result.mapping.id), {
+        name: result.mapping.name,
+      });
+      reply.code(201);
+      return result;
+    } catch (error) {
+      return gateError(error);
+    }
+  });
+
+  app.get("/v1/evaluations/target-mappings", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    return { mappings: await listTargetMappings(deps.db, catalogScopeOf(scope)) };
+  });
+
+  app.get("/v1/evaluations/target-mappings/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      return await getTargetMapping(deps.db, catalogScopeOf(scope), id);
+    } catch (error) {
+      return gateError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/target-mappings/:id/revisions", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    requireGateManagement(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, any>;
+    try {
+      const revision = await addTargetMappingRevision(deps.db, {
+        scope: catalogScopeOf(scope),
+        mappingId: id,
+        payload: body.payload,
+        expectedRevision: typeof body.expectedRevision === "number" ? body.expectedRevision : undefined,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "evaluation_target_mapping.add_revision", "evaluation_target_mapping", id, {
+        revision: revision.revision,
+        digest: revision.digest,
+      });
+      reply.code(201);
+      return { revision };
+    } catch (error) {
+      return gateError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/target-mappings/:id/revisions/:revision/approve", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    requireGateManagement(auth);
+    const { id, revision } = request.params as { id: string; revision: string };
+    try {
+      const approved = await approveTargetMappingRevision(deps.db, {
+        scope: catalogScopeOf(scope),
+        mappingId: id,
+        revision: Number(revision),
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "evaluation_target_mapping.approve", "evaluation_target_mapping", id, {
+        revision: Number(revision),
+        digest: approved.digest,
+      });
+      return { revision: approved };
+    } catch (error) {
+      return gateError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/target-mappings/:id/revisions/:revision/revoke", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    requireGateManagement(auth);
+    const { id, revision } = request.params as { id: string; revision: string };
+    try {
+      const revoked = await revokeTargetMappingRevision(deps.db, {
+        scope: catalogScopeOf(scope),
+        mappingId: id,
+        revision: Number(revision),
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "evaluation_target_mapping.revoke", "evaluation_target_mapping", id, {
+        revision: Number(revision),
+      });
+      return { revision: revoked };
+    } catch (error) {
+      return gateError(error);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Evaluation worker limits, leases, reconciliation and queue health (AGT-76)
+  // ---------------------------------------------------------------------------
+
+  app.get("/v1/evaluations/worker/health", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const health = await getEvaluationQueueHealth(deps.db, { tenantId: scope.tenantId });
+    return { health: { ...health, drainProcedure: EVALUATION_WORKER_DRAIN_DOC } };
+  });
+
+  app.get("/v1/evaluations/worker/limits", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    return { limits: await getEvaluationQueueLimits(deps.db, scope.tenantId) };
+  });
+
+  app.put("/v1/evaluations/worker/limits", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWorkspaceAdmin(auth, scope.tenantId);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const limits = await updateEvaluationQueueLimits(deps.db, {
+      tenantId: scope.tenantId,
+      principalId: auth.principalId,
+      patch: {
+        ...(typeof body.maxConcurrentRuns === "number" ? { maxConcurrentRuns: body.maxConcurrentRuns } : {}),
+        ...(typeof body.maxConcurrentTrials === "number" ? { maxConcurrentTrials: body.maxConcurrentTrials } : {}),
+        ...(body.maxCostUsdPerDay === null || typeof body.maxCostUsdPerDay === "number"
+          ? { maxCostUsdPerDay: body.maxCostUsdPerDay as number | null }
+          : {}),
+        ...(typeof body.reservedInteractiveSlots === "number" ? { reservedInteractiveSlots: body.reservedInteractiveSlots } : {}),
+        ...(typeof body.paused === "boolean" ? { paused: body.paused } : {}),
+      },
+    }).catch((error) => queueError(error));
+    await audit(deps.db, auth, "evaluation_worker.limits_update", "evaluation_worker", scope.tenantId, { ...limits });
+    return { limits };
+  });
+
+  app.post("/v1/evaluations/worker/reconcile", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWorkspaceAdmin(auth, scope.tenantId);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const now = typeof body.now === "string" ? new Date(body.now) : undefined;
+    const result = await reconcileEvaluationWorker(deps.db, {
+      ...(now && !Number.isNaN(now.getTime()) ? { now } : {}),
+      owner: `${deps.config.workerId}-manual`,
+    });
+    await audit(deps.db, auth, "evaluation_worker.reconcile", "evaluation_worker", scope.tenantId, { ...result });
+    return { reconciliation: result, health: await getEvaluationQueueHealth(deps.db, { tenantId: scope.tenantId }) };
+  });
+
+  app.post("/v1/evaluations/worker/drain", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWorkspaceAdmin(auth, scope.tenantId);
+    const result = await disableAndDrainEvaluationTenant(deps.db, {
+      tenantId: scope.tenantId,
+      principalId: auth.principalId,
+    });
+    await audit(deps.db, auth, "evaluation_worker.drain", "evaluation_worker", scope.tenantId, {
+      paused: result.paused,
+      reclaimedRuns: result.reclaimedRuns,
+      resetTrials: result.resetTrials,
+    });
+    return { drain: result, procedure: EVALUATION_WORKER_DRAIN_DOC, health: await getEvaluationQueueHealth(deps.db, { tenantId: scope.tenantId }) };
+  });
+
+  // ---------------------------------------------------------------------------
+  // Optional calibrated judge connections (AGT-77)
+  // ---------------------------------------------------------------------------
+
+  app.post("/v1/evaluations/judge-connections", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, any>;
+    try {
+      const connection = await createJudgeConnection(deps.db, {
+        scope: catalogScopeOf(scope),
+        principalId: auth.principalId,
+        secretsKey: secretsKeyFor(deps.config),
+        name: typeof body.name === "string" ? body.name : "",
+        provider: typeof body.provider === "string" ? body.provider : "",
+        model: typeof body.model === "string" ? body.model : "",
+        baseUrl: typeof body.baseUrl === "string" ? body.baseUrl : body.baseUrl === null ? null : undefined,
+        apiKey: typeof body.apiKey === "string" ? body.apiKey : body.apiKey === null ? null : undefined,
+        enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+        dataPermissions: body.dataPermissions ?? {},
+        budget: body.budget ?? {},
+      });
+      await audit(deps.db, auth, "evaluation_judge_connection.create", "evaluation_judge_connection", String(connection.id), {
+        name: connection.name,
+        provider: connection.provider,
+        model: connection.model,
+        enabled: connection.enabled,
+      });
+      reply.code(201);
+      return { connection };
+    } catch (error) {
+      return judgeError(error);
+    }
+  });
+
+  app.get("/v1/evaluations/judge-connections", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    return { connections: await listJudgeConnections(deps.db, catalogScopeOf(scope)) };
+  });
+
+  app.get("/v1/evaluations/judge-connections/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      return { connection: await getJudgeConnection(deps.db, catalogScopeOf(scope), id) };
+    } catch (error) {
+      return judgeError(error);
+    }
+  });
+
+  app.put("/v1/evaluations/judge-connections/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, any>;
+    if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "expectedRevision is required", { fieldPath: "expectedRevision", retryable: false });
+    }
+    const patch: Record<string, unknown> = {};
+    for (const key of ["name", "provider", "model", "baseUrl", "apiKey", "enabled", "dataPermissions", "budget"]) {
+      if (Object.prototype.hasOwnProperty.call(body, key)) patch[key] = body[key];
+    }
+    try {
+      const connection = await updateJudgeConnection(deps.db, {
+        scope: catalogScopeOf(scope),
+        id,
+        expectedRevision: body.expectedRevision,
+        principalId: auth.principalId,
+        secretsKey: secretsKeyFor(deps.config),
+        patch,
+      });
+      await audit(deps.db, auth, "evaluation_judge_connection.update", "evaluation_judge_connection", id, {
+        revision: connection.revision,
+        enabled: connection.enabled,
+      });
+      return { connection };
+    } catch (error) {
+      return judgeError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/judge-connections/:id/calibrations", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, any>;
+    try {
+      const calibration = await createJudgeCalibration(deps.db, {
+        scope: catalogScopeOf(scope),
+        principalId: auth.principalId,
+        connectionId: id,
+        graderRef: typeof body.graderRef === "string" ? body.graderRef : null,
+        rubricDigest: typeof body.rubricDigest === "string" ? body.rubricDigest : "",
+        promptDigest: typeof body.promptDigest === "string" ? body.promptDigest : "",
+        corpusDatasetId: typeof body.corpusDatasetId === "string" ? body.corpusDatasetId : null,
+        corpusDatasetRevision: typeof body.corpusDatasetRevision === "number" ? body.corpusDatasetRevision : null,
+        corpusDigest: typeof body.corpusDigest === "string" ? body.corpusDigest : "",
+        repeats: typeof body.repeats === "number" ? body.repeats : undefined,
+        labeledSamples: Array.isArray(body.labeledSamples) ? body.labeledSamples : undefined,
+        threshold: body.threshold,
+        dataSent: body.dataSent,
+      });
+      await audit(deps.db, auth, "evaluation_judge_calibration.create", "evaluation_judge_calibration", String(calibration.id), {
+        connectionId: id,
+        status: calibration.status,
+        rubricDigest: calibration.rubricDigest,
+      });
+      reply.code(201);
+      return { calibration };
+    } catch (error) {
+      return judgeError(error);
+    }
+  });
+
+  app.get("/v1/evaluations/judge-connections/:id/calibrations", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const query = request.query as Record<string, unknown>;
+    const calibrations = await listJudgeCalibrations(deps.db, catalogScopeOf(scope), {
+      connectionId: id,
+      status: typeof query.status === "string" ? query.status : undefined,
+    });
+    return { calibrations };
+  });
+
+  app.post("/v1/evaluations/judge-calibrations/:id/review", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, any>;
+    try {
+      const calibration = await reviewJudgeCalibration(deps.db, {
+        scope: catalogScopeOf(scope),
+        id,
+        principalId: auth.principalId,
+        decision: body.decision === "rejected" ? "rejected" : body.decision === "approved" ? "approved" : ("" as never),
+        note: typeof body.note === "string" ? body.note : undefined,
+      });
+      await audit(deps.db, auth, "evaluation_judge_calibration.review", "evaluation_judge_calibration", id, {
+        decision: body.decision,
+        status: calibration.status,
+      });
+      return { calibration };
+    } catch (error) {
+      return judgeError(error);
+    }
   });
 
   // ---------------------------------------------------------------------------
@@ -7042,6 +8261,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         void runWorkflowWorker(workflowWorkerContext(), id).catch(() => undefined);
       }
       let stoppedTriggerIds: string[] = [];
+      let withdrawnCaptures: Record<string, unknown> | null = null;
       if (body.optOut === true || body.granted === false) {
         stoppedTriggerIds = await stopTriggersForWorkflowRun(deps.db, {
           runId: id,
@@ -7049,12 +8269,19 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           reason: "client withdrew consent",
           principalId: auth.principalId,
         }).catch(() => []);
+        withdrawnCaptures = await withdrawCapturesForSource(deps.db, {
+          tenantId: scope.tenantId,
+          sourceKind: "workflow_run",
+          sourceId: id,
+          reason: "workflow consent withdrawn",
+        }).catch(() => null);
       }
       return {
         run: serializeWorkflowRun(result.run as never),
         consent: result.consent,
         invalidatedApprovalIds: result.invalidatedApprovalIds,
         ...(stoppedTriggerIds.length > 0 ? { stoppedTriggerIds } : {}),
+        ...(withdrawnCaptures && Number(withdrawnCaptures.count ?? 0) > 0 ? { withdrawnCaptures: withdrawnCaptures.count } : {}),
       };
     } catch (error) {
       return workflowError(error);
@@ -7875,8 +9102,27 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             details: { expectedPlanDigest: body.planDigest, actualPlanDigest: planDigest },
           });
         }
-        const gateError = await evidenceGate(client, scope, id, definitionDigest);
-        if (gateError) throw gateError;
+        const versionedGate = await evaluateDeploymentGate(client as never, {
+          scope: catalogScopeOf(scope),
+          agent: { id, name: agent.name },
+          versionId,
+          definitionDigest,
+          action: "activate",
+          bindingSnapshot: activationBindingSnapshot(scope, id, versionId, definitionDigest),
+          persistDecision: true,
+          actor: { tenantId: auth.tenantId, principalId: auth.principalId },
+          pointerRevision: currentRevision,
+        });
+        if (versionedGate.gated && !versionedGate.allowed) {
+          throw new ApiHttpError(409, "EVIDENCE_REQUIRED", "deployment gate policy is not satisfied; traffic is unchanged", {
+            retryable: false,
+            details: { gate: versionedGate },
+          });
+        }
+        if (!versionedGate.gated) {
+          const gateError = await evidenceGate(client, scope, id, definitionDigest);
+          if (gateError) throw gateError;
+        }
         const sourcePackageRef = typeof body.sourcePackageRef === "string" ? body.sourcePackageRef : null;
         const existingDeployment = await client.query<{ id: string }>(
           `select id from deployments
@@ -8062,8 +9308,28 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             details: { blockers },
           });
         }
-        const rollbackGate = await evidenceGate(client, scope, id, definitionDigest);
-        if (rollbackGate) throw rollbackGate;
+        const versionedRollbackGate = await evaluateDeploymentGate(client as never, {
+          scope: catalogScopeOf(scope),
+          agent: { id, name: agent.name },
+          versionId: target.version_id,
+          definitionDigest,
+          action: "rollback",
+          bindingSnapshot: activationBindingSnapshot(scope, id, target.version_id, definitionDigest),
+          persistDecision: true,
+          actor: { tenantId: auth.tenantId, principalId: auth.principalId },
+          pointerRevision: currentRevision,
+          deploymentId: target.id,
+        });
+        if (versionedRollbackGate.gated && !versionedRollbackGate.allowed) {
+          throw new ApiHttpError(409, "EVIDENCE_REQUIRED", "rollback gate policy is not satisfied; traffic is unchanged", {
+            retryable: false,
+            details: { gate: versionedRollbackGate },
+          });
+        }
+        if (!versionedRollbackGate.gated) {
+          const rollbackGate = await evidenceGate(client, scope, id, definitionDigest);
+          if (rollbackGate) throw rollbackGate;
+        }
         const previousDeploymentId = String(pointer.deployment_id);
         const nextRevision = currentRevision + 1;
         const updated = await client.query<Record<string, unknown>>(
@@ -8220,6 +9486,16 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     commitDigest: row.commit_digest ?? null,
     source: row.source,
     submittedByPrincipalId: row.submitted_by_principal_id ?? null,
+    runId: row.run_id ?? null,
+    candidateVersionId: row.candidate_version_id ?? null,
+    policyId: row.policy_id ?? null,
+    policyRevisionId: row.policy_revision_id ?? null,
+    policyDigest: row.policy_digest ?? null,
+    producerKind: row.producer_kind ?? "legacy_import",
+    producerPrincipalId: row.producer_principal_id ?? null,
+    bindingSnapshot: row.binding_snapshot ?? {},
+    invalidatedAt: isoOrNull(row.invalidated_at),
+    invalidationReason: row.invalidation_reason ?? null,
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
   });
 
@@ -8505,6 +9781,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         details: { reason, definitionDigest },
       });
     if (!latest) return blocked("missing", "this environment requires passing evals evidence for the exact definition digest");
+    if (latest.invalidated_at) return blocked("invalidated", "latest evidence was invalidated (for example by a withdrawn capture)");
     if (latest.verdict !== "passed") return blocked("failed", `latest evidence verdict is "${String(latest.verdict)}", not "passed"`);
     if (!latest.commit_digest) return blocked("uncommitted", "latest evidence has no bundle commit digest and cannot be verified");
     const maxAge = policy.max_age_seconds as number | null;

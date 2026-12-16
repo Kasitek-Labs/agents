@@ -1580,6 +1580,176 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/webhook-deliveries/{id}/replay",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/captures",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/captures",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/captures/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/captures/{id}/review",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/captures/{id}/reject",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/captures/{id}/expire",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/captures/{id}/withdraw",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/gate-policies",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/gate-policies",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/gate-policies/{id}",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/evaluations/gate-policies/{id}/draft",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/gate-policies/{id}/publish",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/gate-policies/{id}/archive",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/gate-policies/{id}/bind",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/gate-eligibility",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/target-mappings",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/target-mappings",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/target-mappings/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/target-mappings/{id}/revisions",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/target-mappings/{id}/revisions/{revision}/approve",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/target-mappings/{id}/revisions/{revision}/revoke",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/judge-connections",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/judge-connections",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/judge-connections/{id}",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/evaluations/judge-connections/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/judge-connections/{id}/calibrations",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/judge-connections/{id}/calibrations",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/judge-calibrations/{id}/review",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/worker/health",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/worker/limits",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/evaluations/worker/limits",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/worker/reconcile",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/worker/drain",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/gate-decisions",
+    "description": null
   }
 ] as const;
 

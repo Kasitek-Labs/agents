@@ -5,6 +5,13 @@ import {
   getCatalogRevision,
 } from "./catalog.js";
 import type { CatalogScope } from "./catalog.js";
+import {
+  sandboxCapabilityPolicy,
+  sandboxMemoryRequirementPaths,
+  validateReplayAvailability,
+  type ReplayObservation,
+  type SandboxCapabilityPolicy,
+} from "./isolation.js";
 
 /**
  * Budgeted evaluation preview (AGT-63): a read-only compiler adapter and
@@ -13,7 +20,14 @@ import type { CatalogScope } from "./catalog.js";
  * mode, the approved identity, budget/pricing coverage, capability gaps
  * with precise per-field blockers, an expiry, and a digest that admission
  * (AGT-64) recomputes to detect staleness.
+ *
+ * AGT-73 extends preview with replay (sanitized recorded observations, pure
+ * regrade) and sandbox isolation policy (local safe tools only, no isolated
+ * memory capability).
  */
+
+export type EvaluationMode = "mock" | "sandbox" | "replay";
+export type EvaluationIsolationMode = "mock" | "sandbox-test-deployment" | "replay-recorded";
 
 export interface EvaluationPreviewBlocker {
   path: string;
@@ -34,8 +48,17 @@ export interface EvaluationPreview {
     version: number;
     pointerActive: boolean;
   } | null;
-  mode: "mock" | "sandbox";
-  isolationMode: "mock" | "sandbox-test-deployment";
+  mode: EvaluationMode;
+  isolationMode: EvaluationIsolationMode;
+  replayOfRunId: string | null;
+  isolation: {
+    mode: EvaluationIsolationMode;
+    memory: boolean;
+    replayOfRunId: string | null;
+    sourceRunDigest: string | null;
+    allowTools?: string[];
+    blockedTools?: string[];
+  };
   approvedIdentity: string;
   trialCount: number;
   taskCount: number;
@@ -52,6 +75,7 @@ export interface EvaluationPreview {
   capabilities: {
     required: string[];
     gaps: Array<{ capability: string; taskId: string; graderIndex: number }>;
+    memory: boolean;
   };
   blockers: EvaluationPreviewBlocker[];
   warnings: Array<{ path: string; code: string; message: string }>;
@@ -75,6 +99,45 @@ function asRecord(value: unknown): Record<string, any> {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, any>) : {};
 }
 
+function replaySourceRunDigest(
+  sourceRun: Record<string, unknown>,
+  observations: Map<string, ReplayObservation>,
+): string {
+  const trialDigests = [...observations.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([trialId, observation]) => ({
+      trialId,
+      finalOutput: observation.finalOutput,
+      assistantTranscript: observation.assistantTranscript,
+      toolCalls: observation.toolCalls,
+      outcomeState: observation.outcomeState,
+      ...(observation.metrics ? { metrics: observation.metrics } : {}),
+    }));
+  return createHash("sha256")
+    .update(
+      canonicalManifestJson({
+        id: sourceRun.id ?? null,
+        tenantId: sourceRun.tenant_id ?? null,
+        projectId: sourceRun.project_id ?? null,
+        environmentId: sourceRun.environment_id ?? null,
+        suiteId: sourceRun.suite_id ?? null,
+        suiteRevision: sourceRun.suite_revision ?? null,
+        suiteDigest: sourceRun.suite_digest ?? null,
+        definitionDigest: sourceRun.definition_digest ?? null,
+        previewDigest: sourceRun.preview_digest ?? null,
+        payloadHash: sourceRun.payload_hash ?? null,
+        mode: sourceRun.mode ?? null,
+        candidate: sourceRun.candidate ?? {},
+        completedAt:
+          sourceRun.completed_at instanceof Date
+            ? sourceRun.completed_at.toISOString()
+            : sourceRun.completed_at ?? null,
+        trials: trialDigests,
+      }),
+    )
+    .digest("hex");
+}
+
 export async function previewEvaluation(
   db: Database,
   input: {
@@ -82,7 +145,8 @@ export async function previewEvaluation(
     principalId: string;
     suiteId: string;
     revision?: number;
-    mode: "mock" | "sandbox";
+    mode: EvaluationMode;
+    replayOfRunId?: string;
     target?: { agentId?: string; deploymentId?: string; versionId?: string };
     repeat?: number;
     maxConcurrent?: number;
@@ -108,52 +172,188 @@ export async function previewEvaluation(
   const tasks = Array.isArray(payload.tasks) ? payload.tasks : [];
 
   // --- trial count expansion (dataset rows multiply tasks) ---
+  const datasetsByName = new Map<string, { rows: Array<Record<string, any>> }>();
   let expandedTasks = 0;
   for (const [index, taskRaw] of tasks.entries()) {
     const task = asRecord(taskRaw);
     const ref = asRecord(task.datasetRef);
     const datasetName = typeof ref.name === "string" ? ref.name : undefined;
     if (datasetName) {
-      const found = await db.one<{ id: string }>(
-        `select d.id from evaluation_datasets d
-         join evaluation_dataset_revisions r on r.dataset_id = d.id
-         where d.tenant_id = $1 and coalesce(d.project_id, '') = $2 and coalesce(d.environment_id, '') = $3
-           and d.name = $4 and d.archived_at is null
-         order by (r.status = 'published') desc, r.revision desc limit 1`,
-        [input.scope.tenantId, input.scope.projectId ?? "", input.scope.environmentId ?? "", datasetName],
-      ).catch(() => undefined);
-      if (!found) {
-        const foundLoose = await db.one<{ payload: { rows?: unknown[] } }>(
-          `select r.payload from evaluation_datasets d
+      if (!datasetsByName.has(datasetName)) {
+        const found = await db.one<{ id: string }>(
+          `select d.id from evaluation_datasets d
            join evaluation_dataset_revisions r on r.dataset_id = d.id
-           where d.tenant_id = $1 and d.name = $2 and d.archived_at is null
+           where d.tenant_id = $1 and coalesce(d.project_id, '') = $2 and coalesce(d.environment_id, '') = $3
+             and d.name = $4 and d.archived_at is null
            order by (r.status = 'published') desc, r.revision desc limit 1`,
-          [input.scope.tenantId, datasetName],
+          [input.scope.tenantId, input.scope.projectId ?? "", input.scope.environmentId ?? "", datasetName],
         ).catch(() => undefined);
-        if (!foundLoose) {
-          blockers.push(blocker(`/tasks/${index}/datasetRef`, "DANGLING_DATASET_REF", `dataset "${datasetName}" was not found in this scope`, "Attach the dataset to this project/environment or remove the reference."));
-          expandedTasks += 1;
+        if (!found) {
+          const foundLoose = await db.one<{ payload: { rows?: unknown[] } }>(
+            `select r.payload from evaluation_datasets d
+             join evaluation_dataset_revisions r on r.dataset_id = d.id
+             where d.tenant_id = $1 and d.name = $2 and d.archived_at is null
+             order by (r.status = 'published') desc, r.revision desc limit 1`,
+            [input.scope.tenantId, datasetName],
+          ).catch(() => undefined);
+          if (!foundLoose) {
+            blockers.push(blocker(`/tasks/${index}/datasetRef`, "DANGLING_DATASET_REF", `dataset "${datasetName}" was not found in this scope`, "Attach the dataset to this project/environment or remove the reference."));
+            expandedTasks += 1;
+            continue;
+          }
+          const rows = Array.isArray(foundLoose.payload?.rows)
+            ? (foundLoose.payload.rows as Array<Record<string, any>>)
+            : [];
+          datasetsByName.set(datasetName, { rows });
+          expandedTasks += Math.max(1, rows.length);
           continue;
         }
-        expandedTasks += Array.isArray(foundLoose.payload.rows) ? Math.max(1, foundLoose.payload.rows.length) : 1;
+        const dsRevision = await db.one<{ payload: { rows?: unknown[] } }>(
+          `select payload from evaluation_dataset_revisions
+           where dataset_id = $1 and tenant_id = $2 order by (status = 'published') desc, revision desc limit 1`,
+          [found.id, input.scope.tenantId],
+        );
+        const rows = Array.isArray(dsRevision?.payload?.rows)
+          ? (dsRevision.payload.rows as Array<Record<string, any>>)
+          : [];
+        datasetsByName.set(datasetName, { rows });
+        expandedTasks += Math.max(1, rows.length);
         continue;
       }
-      const dsRevision = await db.one<{ payload: { rows?: unknown[] } }>(
-        `select payload from evaluation_dataset_revisions
-         where dataset_id = $1 and tenant_id = $2 order by (status = 'published') desc, revision desc limit 1`,
-        [found.id, input.scope.tenantId],
-      );
-      expandedTasks += Array.isArray(dsRevision?.payload?.rows) ? Math.max(1, dsRevision.payload.rows.length) : 1;
+      const rows = datasetsByName.get(datasetName)?.rows ?? [];
+      expandedTasks += Math.max(1, rows.length);
     } else {
       expandedTasks += 1;
     }
   }
   const trialCount = expandedTasks * Math.max(1, repeat);
 
+  // --- replay source validation (AGT-73): sanitized recorded observations ---
+  let replaySourceRun: Record<string, any> | undefined;
+  let sourceRunDigest: string | null = null;
+  let replayOfRunId: string | null = null;
+  if (input.mode === "replay") {
+    replayOfRunId =
+      typeof input.replayOfRunId === "string" && input.replayOfRunId.trim()
+        ? input.replayOfRunId.trim()
+        : null;
+    if (!replayOfRunId) {
+      blockers.push(
+        blocker(
+          "/replayOfRunId",
+          "REPLAY_TARGET_REQUIRED",
+          "replay mode requires replayOfRunId referencing a completed evaluation run",
+          "Provide replayOfRunId from a completed evaluation run in this scope",
+        ),
+      );
+    } else {
+      const sourceRun = await db
+        .one<Record<string, any>>(
+          `select * from evaluation_runs
+           where id = $1 and tenant_id = $2
+             and coalesce(project_id, '') = $3 and coalesce(environment_id, '') = $4
+           limit 1`,
+          [
+            replayOfRunId,
+            input.scope.tenantId,
+            input.scope.projectId ?? "",
+            input.scope.environmentId ?? "",
+          ],
+        )
+        .catch(() => undefined);
+      if (!sourceRun) {
+        blockers.push(
+          blocker(
+            "/replayOfRunId",
+            "REPLAY_TARGET_NOT_FOUND",
+            `replay source run "${replayOfRunId}" was not found in this scope`,
+            "Provide a completed evaluation run ID from the same project and environment",
+          ),
+        );
+      } else {
+        const status = String(sourceRun.status ?? "");
+        const invalidated =
+          Boolean(sourceRun.invalidated_at) ||
+          sourceRun.invalidated === true ||
+          status === "invalidated";
+        if (status !== "completed" || invalidated) {
+          blockers.push(
+            blocker(
+              "/replayOfRunId",
+              "REPLAY_TARGET_NOT_COMPLETED",
+              `replay source run "${replayOfRunId}" must be completed and not invalidated (status "${status || "unknown"}")`,
+              "Wait for the source run to complete or select a completed, non-invalidated run",
+            ),
+          );
+        } else {
+          replaySourceRun = sourceRun;
+          const sourceTrials = await db
+            .query<Record<string, any>>(
+              `select id, trial_id, task_id, trial, status, execution_summary, replay_observations
+               from evaluation_trials
+               where run_id = $1 and tenant_id = $2
+               order by trial_id asc`,
+              [String(sourceRun.id), input.scope.tenantId],
+            )
+            .catch(() => []);
+          const availability = validateReplayAvailability({
+            suitePayload: payload,
+            datasetsByName,
+            repeat,
+            sourceTrials,
+          });
+          for (const trialId of availability.missingTrialIds) {
+            blockers.push(
+              blocker(
+                `/replay/${trialId}`,
+                "REPLAY_OBSERVATION_MISSING",
+                `replay observation for trial "${trialId}" is missing from source run ${replayOfRunId}`,
+                "Re-run the source evaluation with finalOutput, assistantTranscript, toolCalls and outcomeState captured for every trial, or provide structured replayObservations",
+              ),
+            );
+          }
+          sourceRunDigest = replaySourceRunDigest(sourceRun, availability.observations);
+        }
+      }
+    }
+  }
+
   // --- candidate resolution (sandbox binds a version; mock binds nothing) ---
   let candidate: EvaluationPreview["candidate"] = null;
-  const isolationMode: EvaluationPreview["isolationMode"] = input.mode === "mock" ? "mock" : "sandbox-test-deployment";
-  const target = input.target ?? {};
+  const isolationMode: EvaluationIsolationMode =
+    input.mode === "mock"
+      ? "mock"
+      : input.mode === "replay"
+        ? "replay-recorded"
+        : "sandbox-test-deployment";
+  const target: { agentId?: string; deploymentId?: string; versionId?: string } = {
+    ...(input.target ?? {}),
+  };
+  if (
+    input.mode === "replay" &&
+    replaySourceRun &&
+    !target.agentId &&
+    !target.deploymentId &&
+    !target.versionId
+  ) {
+    const sourceCandidate = asRecord(replaySourceRun.candidate);
+    if (typeof sourceCandidate.agentId === "string" && sourceCandidate.agentId) {
+      target.agentId = sourceCandidate.agentId;
+    }
+    if (typeof sourceCandidate.versionId === "string" && sourceCandidate.versionId) {
+      target.versionId = sourceCandidate.versionId;
+    }
+    if (!target.agentId && !target.versionId) {
+      blockers.push(
+        blocker(
+          "/target",
+          "TARGET_REQUIRED",
+          "replay source run has no bound candidate and no target was provided",
+          "Provide target.agentId/versionId or replay a run with a bound candidate",
+        ),
+      );
+    }
+  }
   if (input.mode === "mock" && target.deploymentId) {
     blockers.push(blocker("/target", "TARGET_MODE_CONFLICT", "mock mode binds a version, not an existing deployment; remove deploymentId or use sandbox mode"));
   }
@@ -253,8 +453,57 @@ export async function previewEvaluation(
     }
   }
 
+  // --- sandbox isolation policy (AGT-73) ---
+  const sandboxPolicy: SandboxCapabilityPolicy | undefined =
+    input.mode === "sandbox" ? sandboxCapabilityPolicy(candidateConfig, payload) : undefined;
+  if (sandboxPolicy?.blockedMemoryReason) {
+    const memoryPaths = sandboxMemoryRequirementPaths(candidateConfig, payload);
+    const effectivePaths = memoryPaths.length > 0 ? memoryPaths : ["/target/memory"];
+    for (const path of effectivePaths) {
+      blockers.push(
+        blocker(
+          path,
+          "MEMORY_ISOLATION_UNAVAILABLE",
+          sandboxPolicy.blockedMemoryReason,
+          "Remove the memory requirement or wait for isolated per-trial memory support before running in sandbox mode",
+        ),
+      );
+    }
+  }
+  if (sandboxPolicy) {
+    for (const toolName of sandboxPolicy.blockedTools ?? []) {
+      warnings.push({
+        path: `/target/tools/${toolName}`,
+        code: "SANDBOX_TOOL_BLOCKED",
+        message: `tool "${toolName}" is blocked during sandbox evaluation isolation; only local deterministic echo/builtin safe tools are permitted`,
+      });
+    }
+  }
+
   // --- capability gaps ---
+  let judgeAvailable: boolean;
+  try {
+    const judgeRow = await db.one<{ id: string }>(
+      `select c.id from evaluation_judge_connections c
+       where c.tenant_id = $1 and coalesce(c.project_id,'') = coalesce($2::text,'')
+         and coalesce(c.environment_id,'') = coalesce($3::text,'')
+         and c.enabled = true
+         and exists (
+           select 1 from evaluation_judge_calibrations cal
+           where cal.judge_connection_id = c.id
+             and cal.status = 'qualified'
+             and cal.invalidated_at is null
+             and cal.connection_config_digest = c.config_digest
+         )
+       limit 1`,
+      [input.scope.tenantId, input.scope.projectId ?? null, input.scope.environmentId ?? null],
+    );
+    judgeAvailable = Boolean(judgeRow);
+  } catch {
+    judgeAvailable = false;
+  }
   const requiredCaps = new Set<string>();
+  if (sandboxPolicy?.blockedMemoryReason) requiredCaps.add("memory");
   const gaps: EvaluationPreview["capabilities"]["gaps"] = [];
   const targetCaps: Record<string, boolean> = {
     transcript: true,
@@ -263,9 +512,15 @@ export async function previewEvaluation(
     mcpEndpoint: false,
     approvals: Boolean(candidateConfig.approvalPolicy),
     cost: Boolean(candidateConfig.limits?.maxCostUsd),
-    judge: false,
-    outcomeState: input.mode === "mock",
+    judge: judgeAvailable,
+    outcomeState: input.mode === "mock" || input.mode === "replay",
   };
+  if (input.mode === "replay") {
+    targetCaps.transcript = true;
+    targetCaps.toolCalls = true;
+    targetCaps.multiTurn = true;
+    targetCaps.outcomeState = true;
+  }
   if (!candidate && input.mode === "mock") {
     targetCaps.toolCalls = true;
     targetCaps.approvals = true;
@@ -307,7 +562,12 @@ export async function previewEvaluation(
   const limitUsd = limitMinor !== null ? limitMinor / 100 : typeof budgetInput.limitUsd === "number" ? budgetInput.limitUsd : null;
   const hardLimit = budgetInput.hardLimit === true || limitUsd !== null;
   const pricedModels = new Set(["deterministic", "mock", "fixture"]);
-  const pricingCovered = input.mode === "mock" || pricedModels.has(candidateModel.toLowerCase()) || candidateModel.includes("mock") || candidateModel.includes("fixture");
+  const pricingCovered =
+    input.mode === "mock" ||
+    input.mode === "replay" ||
+    pricedModels.has(candidateModel.toLowerCase()) ||
+    candidateModel.includes("mock") ||
+    candidateModel.includes("fixture");
   if (hardLimit && !pricingCovered) {
     blockers.push(blocker("/budget", "UNKNOWN_BILLING", `model "${candidateModel || "candidate"}" has no known pricing under a hard budget`, "Use a priced model, remove the hard limit, or run in mock mode"));
   } else if (!pricingCovered && candidate) {
@@ -315,6 +575,18 @@ export async function previewEvaluation(
   }
   const estimatedUsd = pricingCovered ? 0 : null;
 
+  const isolation: EvaluationPreview["isolation"] = {
+    mode: isolationMode,
+    memory: false,
+    replayOfRunId: input.mode === "replay" ? replayOfRunId : null,
+    sourceRunDigest: input.mode === "replay" ? sourceRunDigest : null,
+    ...(sandboxPolicy
+      ? {
+          allowTools: sandboxPolicy.allowTools ?? [],
+          blockedTools: sandboxPolicy.blockedTools ?? [],
+        }
+      : {}),
+  };
   const digestPayload = {
     suiteDigest: revision.digest,
     candidate: candidate
@@ -326,6 +598,7 @@ export async function previewEvaluation(
     budget: { limitMinor, limitUsd, hardLimit },
     scope: { tenantId: input.scope.tenantId, projectId: input.scope.projectId, environmentId: input.scope.environmentId },
     trialCount,
+    ...(input.mode === "replay" ? { replayOfRunId, sourceRunDigest } : {}),
   };
   const previewDigest = createHash("sha256").update(canonicalManifestJson(digestPayload)).digest("hex");
 
@@ -342,6 +615,8 @@ export async function previewEvaluation(
     candidate,
     mode: input.mode,
     isolationMode,
+    replayOfRunId,
+    isolation,
     approvedIdentity: input.principalId,
     trialCount,
     taskCount: tasks.length,
@@ -355,7 +630,7 @@ export async function previewEvaluation(
       estimatedUsd,
       pricingCovered,
     },
-    capabilities: { required: [...requiredCaps].sort(), gaps },
+    capabilities: { required: [...requiredCaps].sort(), gaps, memory: false },
     blockers,
     warnings,
     expiresAt,

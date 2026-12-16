@@ -87,6 +87,7 @@ const state = {
   httpConnections: [],
   secretRefsForHttp: [],
   evaluations: null,
+  governance: null,
   workflows: null,
   inboxes: null,
   inspector: null,
@@ -211,6 +212,7 @@ function signOutLocally() {
   state.session = null;
   stopPolling();
   stopRunStream();
+  resetGovernanceView();
   state.assistantDraft = null;
   $("auth").hidden = false;
   $("app").hidden = true;
@@ -712,6 +714,7 @@ function clearScopeState() {
   stopEvaluationStream();
   state.evaluations = null;
   resetEvaluationsView();
+  resetGovernanceView();
   state.workflows = null;
   resetWorkflowsView();
   state.inboxes = null;
@@ -8409,6 +8412,7 @@ function resetEvaluationsView() {
     const node = $(id);
     if (node) node.replaceChildren();
   }
+  resetGovernanceView();
 }
 
 function showEvaluationsTab(tab) {
@@ -8425,6 +8429,13 @@ function showEvaluationsTab(tab) {
     const suiteSelect = $("evalBaselineSuite");
     if (suiteSelect && suiteSelect.value) void loadEvaluationBaseline().catch(() => undefined);
     updateBaselinePromoteButton();
+  }
+  if (tab === "governance") {
+    initGovernanceForms();
+    applyGovernancePermissions();
+    void loadGovernanceConsole().catch((error) => {
+      setGovError("evalGatePolicyError", govErrorText(error));
+    });
   }
 }
 
@@ -8943,6 +8954,27 @@ function renderEvaluationRun() {
     inspect.type = "button";
     inspect.addEventListener("click", () => void inspectEvaluationTrial(trial.trialId));
     row.append(label, inspect);
+    if (trial.passed === false) {
+      const capture = evalEl("button", "btn secondary", "Create regression test");
+      capture.type = "button";
+      capture.className = "btn secondary eval-trial-capture";
+      capture.dataset.testid = "eval-trial-create-regression";
+      if (canCaptureSource()) {
+        capture.title = "Capture a sanitized regression proposal from this failed trial";
+        capture.addEventListener("click", () => {
+          if (!ev.run) return;
+          void openCaptureWizardFromSource({
+            kind: "evaluation_trial",
+            id: ev.run.id,
+            trialId: trial.trialId,
+          });
+        });
+      } else {
+        capture.disabled = true;
+        capture.title = "Requires the evaluations:capture grant or an admin role";
+      }
+      row.appendChild(capture);
+    }
     list.appendChild(row);
   }
   if (ev.selectedTrialId) void inspectEvaluationTrial(ev.selectedTrialId).catch(() => undefined);
@@ -8963,6 +8995,31 @@ async function inspectEvaluationTrial(trialId) {
     detail.replaceChildren();
     detail.hidden = false;
     detail.appendChild(evalEl("h4", "", `Trial ${trial.trialId} · ${trial.status}${trial.passed === true ? " · passed" : trial.passed === false ? " · failed" : ""}`));
+    if (trial.passed === false) {
+      const capture = evalEl("button", "btn secondary", "Create regression test");
+      capture.type = "button";
+      capture.id = "evalTrialCapture";
+      capture.dataset.testid = "eval-trial-detail-create-regression";
+      if (canCaptureSource()) {
+        capture.addEventListener("click", () => {
+          if (!ev.run) return;
+          void openCaptureWizardFromSource({
+            kind: "evaluation_trial",
+            id: ev.run.id,
+            trialId: trial.trialId,
+          });
+        });
+      } else {
+        capture.disabled = true;
+        capture.title = "Requires the evaluations:capture grant or an admin role";
+      }
+      const wrap = evalEl("div", "button-row");
+      wrap.appendChild(capture);
+      if (!canCaptureSource()) {
+        wrap.appendChild(evalEl("span", "meta", "Creating a regression capture requires the evaluations:capture grant or an admin role."));
+      }
+      detail.appendChild(wrap);
+    }
     if (trial.error) detail.appendChild(evalEl("p", "meta", `Error: ${trial.error}`));
     const grades = trial.grades || [];
     if (grades.length === 0) detail.appendChild(evalEl("p", "meta", "No grades recorded."));
@@ -10009,6 +10066,3104 @@ async function promoteEvaluationBaseline() {
   }
 }
 
+
+
+// ---------------------------------------------------------------------------
+// Plan 6 governance console (AGT-71/72/74/75/76/77): captures wizard and
+// queue, gate policies and release eligibility, target mappings, judge
+// connections/calibrations and evaluation worker health/controls. All calls
+// use documented /v1 evaluation APIs; secrets are never stored or rendered.
+// ---------------------------------------------------------------------------
+
+function governanceState() {
+  if (!state.governance) {
+    state.governance = {
+      policies: [],
+      policyDetail: null,
+      editingPolicyId: null,
+      policyExpectedRevision: null,
+      mappings: [],
+      mappingDetails: {},
+      judgeConnections: [],
+      judgeCalibrations: new Map(),
+      judgeEditingId: null,
+      judgeEditingRevision: null,
+      eligibility: null,
+      eligibilityAgentDetail: null,
+      eligibilityActivation: null,
+      eligibilityVersions: [],
+      workerHealth: null,
+      workerLimits: null,
+      workerDrainProcedure: "",
+      captures: [],
+      wizard: null,
+      suiteDestinations: [],
+      loadingPromise: null,
+      formsInitialized: false,
+    };
+  }
+  return state.governance;
+}
+
+function sessionHasGrant(grant) {
+  const session = state.session;
+  if (!session) return false;
+  if (session.role === "admin") return true;
+  const grants = Array.isArray(session.grants) ? session.grants : [];
+  return grants.includes("*") || grants.includes(grant);
+}
+
+function canCaptureSource() {
+  return sessionHasGrant("evaluations:capture");
+}
+
+function canReviewCapture() {
+  return sessionHasGrant("evaluations:review");
+}
+
+function canWriteAgentsConsole() {
+  return sessionHasGrant("agents:write");
+}
+
+function canManageGateConsole() {
+  return sessionHasGrant("evaluations:gate");
+}
+
+function canManageEvaluationWorker() {
+  return state.session?.role === "admin";
+}
+
+function govErrorText(error) {
+  return `${error?.code ? `${error.code}: ` : ""}${error?.message || "Request failed."}${
+    error?.requestId ? ` Request ID: ${error.requestId}` : ""
+  }`;
+}
+
+function setGovError(id, message) {
+  const node = $(id);
+  if (!node) return;
+  if (!message) {
+    node.hidden = true;
+    node.textContent = "";
+    return;
+  }
+  node.hidden = false;
+  node.textContent = message;
+}
+
+function setGovStatus(id, message) {
+  const node = $(id);
+  if (node) node.textContent = message || "";
+}
+
+function setCaptureWizardError(message) {
+  setGovError("captureWizardError", message);
+}
+
+function setCaptureWizardStatus(message) {
+  setGovStatus("captureWizardStatus", message);
+}
+
+function govValue(value, fallback = "—") {
+  if (value === null || value === undefined || value === "") return fallback;
+  if (typeof value === "boolean") return value ? "yes" : "no";
+  if (typeof value === "object") {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return fallback;
+    }
+  }
+  return String(value);
+}
+
+function govShortDigest(value) {
+  const text = value === null || value === undefined ? "" : String(value);
+  return text ? `${text.slice(0, 16)}${text.length > 16 ? "…" : ""}` : "—";
+}
+
+function parseOptionalNumber(value) {
+  const raw = String(value ?? "").trim();
+  if (!raw) return undefined;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function parseCsvList(value) {
+  return String(value ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+function defaultGatePolicyPayload() {
+  return {
+    schemaVersion: "1.0",
+    allowedModes: ["mock", "sandbox"],
+    expirySeconds: 86400,
+    requiredSuites: [],
+    forbiddenEffects: { requireZeroHardViolations: true, requireCleanupComplete: true, codes: [] },
+    bindingPolicy: { requireExactCandidate: true, requireExactContracts: true, requiredMappings: [] },
+    mappingRefs: [],
+  };
+}
+
+function formatGateForbiddenEffects(value) {
+  if (Array.isArray(value)) return value.join(", ");
+  if (value && typeof value === "object") return JSON.stringify(value);
+  return value === null || value === undefined ? "" : String(value);
+}
+
+function parseGateForbiddenEffects(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return {};
+  if (trimmed.startsWith("{")) {
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (error) {
+      throw new Error(`Forbidden effects JSON is invalid: ${error.message}`, { cause: error });
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Forbidden effects must be a JSON object or comma-separated codes.");
+    }
+    return parsed;
+  }
+  return { ...defaultGatePolicyPayload().forbiddenEffects, codes: parseCsvList(trimmed) };
+}
+
+function defaultTargetMappingPayload() {
+  return {
+    sourceBinding: {},
+    targetBinding: {},
+    contractFingerprints: [],
+    allowedDifferences: [],
+  };
+}
+
+function resetJudgeForm() {
+  const gov = governanceState();
+  gov.judgeEditingId = null;
+  gov.judgeEditingRevision = null;
+  if (!$("evalJudgeName")) return;
+  $("evalJudgeName").value = "";
+  $("evalJudgeProvider").value = "";
+  $("evalJudgeModel").value = "";
+  $("evalJudgeBaseUrl").value = "";
+  $("evalJudgeApiKey").value = "";
+  $("evalJudgeEnabled").checked = false;
+  $("evalJudgeAllowToolArguments").checked = false;
+  $("evalJudgeAllowRawTrace").checked = false;
+  $("evalJudgeMaxUsdPerRun").value = "";
+  $("evalJudgeMaxUsdPerDay").value = "";
+  for (const checkbox of document.querySelectorAll(".eval-judge-allowed-field")) {
+    checkbox.checked = checkbox.value === "finalOutput" || checkbox.value === "assistantTranscript";
+  }
+  $("evalJudgeEditorTitle").textContent = "New judge connection";
+  $("evalJudgeSave").textContent = "Create connection";
+  $("evalJudgeMeta").textContent = "New connection — API key is write-only and cleared after save.";
+  $("evalJudgeApiKey").placeholder = "Write-only API key";
+}
+
+function initGovernanceForms() {
+  const gov = governanceState();
+  if (gov.formsInitialized) return;
+  if (!$("evalGatePolicyPayload")) return;
+  gov.formsInitialized = true;
+  fillGatePolicyForm("", defaultGatePolicyPayload());
+  gov.editingPolicyId = null;
+  gov.policyExpectedRevision = null;
+  $("evalGatePolicyEditorTitle").textContent = "New gate policy draft";
+  $("evalGatePolicyPublish").disabled = true;
+  $("evalGatePolicyMeta").textContent = "New unsaved policy draft.";
+  renderGatePolicyRevisions(null, []);
+  renderGateBindRevisionSelect([]);
+  $("evalTargetMappingPayload").value = JSON.stringify(defaultTargetMappingPayload(), null, 2);
+  $("evalTargetMappingRevisionPayload").value = JSON.stringify(defaultTargetMappingPayload(), null, 2);
+  resetJudgeForm();
+  if ($("evalJudgeSamples")) {
+    $("evalJudgeSamples").replaceChildren();
+    addJudgeSampleRow({ expectedPassed: true, observedPassed: true, label: "positive" });
+  }
+  renderCaptureGraders([]);
+  $("captureExpectedSummary").value = "";
+  $("captureFailingControl").value = "";
+  $("captureCorrectedFixture").value = JSON.stringify(
+    { finalOutput: "", assistantTranscript: "", toolCalls: [], outcomeState: {} },
+    null,
+    2,
+  );
+  renderEligibility();
+  renderWorkerPanel();
+  renderCapturesQueue();
+  applyGovernancePermissions();
+}
+
+function resetGovernanceView() {
+  state.governance = null;
+  const dialog = $("captureWizardDialog");
+  if (dialog?.open) {
+    try {
+      dialog.close();
+    } catch {
+      // ignore close failure during reset
+    }
+  }
+  for (const id of [
+    "evalGatePolicyList",
+    "evalGatePolicyRevisions",
+    "evalGateBindAgent",
+    "evalGateBindRevision",
+    "evalEligibilityAgent",
+    "evalEligibilityVersion",
+    "evalEligibilityResult",
+    "evalTargetMappingList",
+    "evalTargetMappingRevisionTarget",
+    "evalJudgeConnectionList",
+    "evalJudgeSamples",
+    "evalJudgeCalibrationList",
+    "evalJudgeCalConnection",
+    "evalWorkerHealth",
+    "evalWorkerPausedState",
+    "evalCapturesList",
+    "captureWizardPreview",
+    "captureWizardMaskingReport",
+    "captureWizardResultBody",
+    "captureWizardSourceSummary",
+    "captureGradersList",
+  ]) {
+    $(id)?.replaceChildren();
+  }
+  for (const id of [
+    "evalGatePolicyError",
+    "evalTargetMappingsError",
+    "evalJudgeError",
+    "evalWorkerError",
+    "evalCapturesError",
+    "evalEligibilityError",
+    "captureWizardError",
+  ]) {
+    setGovError(id, "");
+  }
+  for (const id of [
+    "evalGatePolicyStatus",
+    "evalGateBindStatus",
+    "evalEligibilityStatus",
+    "evalTargetMappingsStatus",
+    "evalJudgeStatus",
+    "evalJudgeCalStatus",
+    "evalWorkerStatus",
+    "evalCapturesStatus",
+    "captureWizardStatus",
+  ]) {
+    setGovStatus(id, "");
+  }
+  for (const id of [
+    "evalGatePolicyName",
+    "evalGateAllowedModes",
+    "evalGateExpirySeconds",
+    "evalGateForbiddenEffects",
+    "evalGateRequiredSuites",
+    "evalGateMappingRefs",
+    "evalGatePolicyPayload",
+    "evalGatePolicyMeta",
+    "evalTargetMappingName",
+    "evalTargetMappingPayload",
+    "evalTargetMappingRevisionPayload",
+    "evalJudgeName",
+    "evalJudgeProvider",
+    "evalJudgeModel",
+    "evalJudgeBaseUrl",
+    "evalJudgeApiKey",
+    "evalJudgeMaxUsdPerRun",
+    "evalJudgeMaxUsdPerDay",
+    "evalJudgeCalGraderRef",
+    "evalJudgeCalRubricDigest",
+    "evalJudgeCalPromptDigest",
+    "evalJudgeCalCorpusDigest",
+    "evalJudgeCalMinAgreement",
+    "evalJudgeCalMaxFalsePassRate",
+    "evalWorkerMaxConcurrentRuns",
+    "evalWorkerMaxConcurrentTrials",
+    "evalWorkerMaxCostUsdPerDay",
+    "evalWorkerReservedInteractiveSlots",
+    "evalWorkerDrainProcedureText",
+    "captureWizardSelection",
+    "captureExpectedSummary",
+    "captureFailingControl",
+    "captureCorrectedFixture",
+    "captureDecisionReason",
+    "captureWizardPermissionNote",
+  ]) {
+    const node = $(id);
+    if (!node) continue;
+    if (node.tagName === "INPUT" || node.tagName === "TEXTAREA") node.value = "";
+    else node.textContent = "";
+  }
+  for (const id of [
+    "captureWizardPreviewSection",
+    "captureWizardReviewSection",
+    "captureWizardResult",
+    "captureWizardSelectionLabel",
+    "captureWizardPropose",
+    "capturePublishSuite",
+  ]) {
+    const node = $(id);
+    if (node) node.hidden = true;
+  }
+  for (const id of [
+    "evalGatePolicyEditor",
+    "evalGateBindControls",
+    "evalTargetMappingCreateBlock",
+    "evalTargetMappingRevisionBlock",
+    "evalJudgeEditor",
+    "evalJudgeCalibrationCreateBlock",
+  ]) {
+    const node = $(id);
+    if (node) node.hidden = false;
+  }
+}
+
+function applyGovernancePermissions() {
+  const writeAgents = canWriteAgentsConsole();
+  const gateWrite = canManageGateConsole();
+  const capture = canCaptureSource();
+  const review = canReviewCapture();
+  const admin = canManageEvaluationWorker();
+  const setHidden = (id, hidden) => {
+    const node = $(id);
+    if (node) node.hidden = hidden;
+  };
+  setHidden("evalGatePolicyReadOnly", gateWrite);
+  setHidden("evalGatePolicyEditor", !gateWrite);
+  setHidden("evalGateBindControls", !gateWrite);
+  setHidden("evalTargetMappingReadOnly", gateWrite);
+  setHidden("evalTargetMappingCreateBlock", !gateWrite);
+  setHidden("evalTargetMappingRevisionBlock", !gateWrite);
+  setHidden("evalJudgeReadOnly", writeAgents);
+  setHidden("evalJudgeEditor", !writeAgents);
+  setHidden("evalJudgeCalibrationCreateBlock", !writeAgents);
+  setHidden("evalWorkerReadOnly", admin);
+  setHidden("evalCapturesReadOnly", capture || review);
+  const capturesRefresh = $("evalCapturesRefresh");
+  if (capturesRefresh) {
+    capturesRefresh.disabled = !(capture || review);
+    capturesRefresh.title = capture || review ? "" : "Requires evaluations:capture or evaluations:review grant";
+  }
+  const workerControls = $("evalWorkerControls");
+  if (workerControls) {
+    for (const node of workerControls.querySelectorAll("input, button")) {
+      node.disabled = !admin;
+    }
+  }
+  const propose = $("captureWizardPropose");
+  if (propose) {
+    propose.disabled = !capture;
+    propose.title = capture ? "" : "Requires evaluations:capture grant or admin role";
+  }
+  for (const id of ["captureReviewSubmit", "captureRejectSubmit", "captureWithdrawSubmit", "captureExpireSubmit"]) {
+    const node = $(id);
+    if (!node) continue;
+    if (id === "captureWithdrawSubmit") node.disabled = !(review || capture);
+    else node.disabled = !review;
+  }
+  const destination = $("captureDestinationSuite");
+  if (destination) {
+    destination.disabled = !writeAgents;
+    destination.title = writeAgents ? "" : "Requires agents:write grant or admin role to add a suite destination";
+  }
+}
+
+async function loadGovernanceConsole() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  if (gov.loadingPromise) return gov.loadingPromise;
+  initGovernanceForms();
+  applyGovernancePermissions();
+  gov.loadingPromise = (async () => {
+    try {
+      await Promise.all([
+        loadGatePolicies(),
+        loadTargetMappings(),
+        loadJudgeConnections(),
+        loadWorkerConsole(),
+        loadCapturesQueue(),
+        loadEligibilityAgents(),
+      ]);
+      if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+      gov.loaded = true;
+      renderGatePolicyList();
+      renderGateBindAgentSelect();
+      renderEligibility();
+      renderTargetMappings();
+      renderJudgeConnections();
+      renderJudgeCalibrations();
+      renderWorkerPanel();
+      renderCapturesQueue();
+      applyGovernancePermissions();
+    } finally {
+      if (state.governance === gov) gov.loadingPromise = null;
+    }
+  })();
+  return gov.loadingPromise;
+}
+
+// ---------------------------------------------------------------------------
+// Gate policies and release eligibility (AGT-74/75)
+// ---------------------------------------------------------------------------
+
+function fillGatePolicyForm(name, payload) {
+  const p = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : defaultGatePolicyPayload();
+  $("evalGatePolicyName").value = name || "";
+  $("evalGateAllowedModes").value = Array.isArray(p.allowedModes) ? p.allowedModes.join(", ") : "";
+  $("evalGateExpirySeconds").value =
+    p.expirySeconds === null || p.expirySeconds === undefined ? "" : String(p.expirySeconds);
+  $("evalGateForbiddenEffects").value = formatGateForbiddenEffects(p.forbiddenEffects);
+  $("evalGateRequiredSuites").value = JSON.stringify(
+    Array.isArray(p.requiredSuites) ? p.requiredSuites : [],
+    null,
+    2,
+  );
+  const mappingRefs = Array.isArray(p.mappingRefs)
+    ? p.mappingRefs
+    : Array.isArray(p.bindingPolicy?.requiredMappings)
+      ? p.bindingPolicy.requiredMappings
+      : [];
+  $("evalGateMappingRefs").value = JSON.stringify(mappingRefs, null, 2);
+  $("evalGatePolicyPayload").value = JSON.stringify(p, null, 2);
+}
+
+function readGatePolicyPayloadTextarea() {
+  let parsed;
+  try {
+    parsed = JSON.parse($("evalGatePolicyPayload").value || "{}");
+  } catch (error) {
+    throw new Error(`Gate policy payload must be valid JSON: ${error.message}`, { cause: error });
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Gate policy payload must be a JSON object.");
+  }
+  return parsed;
+}
+
+function buildGatePolicyPayloadFromForm() {
+  const payload = { ...readGatePolicyPayloadTextarea() };
+  payload.allowedModes = parseCsvList($("evalGateAllowedModes").value);
+  const expiryRaw = $("evalGateExpirySeconds").value.trim();
+  if (expiryRaw === "") delete payload.expirySeconds;
+  else {
+    const expiry = Number(expiryRaw);
+    if (!Number.isFinite(expiry) || expiry < 0) throw new Error("Expiry seconds must be a non-negative number.");
+    payload.expirySeconds = Math.trunc(expiry);
+  }
+  payload.forbiddenEffects = parseGateForbiddenEffects($("evalGateForbiddenEffects").value);
+  const requiredRaw = $("evalGateRequiredSuites").value.trim();
+  if (requiredRaw) {
+    let parsed;
+    try {
+      parsed = JSON.parse(requiredRaw);
+    } catch (error) {
+      throw new Error(`Required suites must be valid JSON: ${error.message}`, { cause: error });
+    }
+    if (!Array.isArray(parsed)) throw new Error("Required suites must be a JSON array.");
+    payload.requiredSuites = parsed;
+  } else {
+    payload.requiredSuites = [];
+  }
+  const refsRaw = $("evalGateMappingRefs").value.trim();
+  if (refsRaw) {
+    let parsed;
+    try {
+      parsed = JSON.parse(refsRaw);
+    } catch (error) {
+      throw new Error(`Mapping refs must be valid JSON: ${error.message}`, { cause: error });
+    }
+    if (!Array.isArray(parsed)) throw new Error("Mapping refs must be a JSON array.");
+    payload.mappingRefs = parsed;
+    payload.bindingPolicy = { ...(payload.bindingPolicy || {}), requiredMappings: parsed };
+  } else {
+    payload.mappingRefs = [];
+    if (payload.bindingPolicy && typeof payload.bindingPolicy === "object") {
+      payload.bindingPolicy = { ...payload.bindingPolicy, requiredMappings: [] };
+    }
+  }
+  return payload;
+}
+
+function syncGatePayloadFromStructuredFields() {
+  try {
+    const payload = buildGatePolicyPayloadFromForm();
+    $("evalGatePolicyPayload").value = JSON.stringify(payload, null, 2);
+  } catch {
+    // Keep editing; validation errors are shown on save.
+  }
+}
+
+function syncGateStructuredFieldsFromPayload() {
+  try {
+    const payload = readGatePolicyPayloadTextarea();
+    $("evalGateAllowedModes").value = Array.isArray(payload.allowedModes) ? payload.allowedModes.join(", ") : "";
+    $("evalGateExpirySeconds").value =
+      payload.expirySeconds === null || payload.expirySeconds === undefined ? "" : String(payload.expirySeconds);
+    $("evalGateForbiddenEffects").value = formatGateForbiddenEffects(payload.forbiddenEffects);
+    $("evalGateRequiredSuites").value = JSON.stringify(
+      Array.isArray(payload.requiredSuites) ? payload.requiredSuites : [],
+      null,
+      2,
+    );
+    const refs = Array.isArray(payload.mappingRefs)
+      ? payload.mappingRefs
+      : Array.isArray(payload.bindingPolicy?.requiredMappings)
+        ? payload.bindingPolicy.requiredMappings
+        : [];
+    $("evalGateMappingRefs").value = JSON.stringify(refs, null, 2);
+  } catch {
+    // Invalid JSON stays in the authoritative textarea until corrected.
+  }
+}
+
+function gatePolicyLatestRevisionNumber(policy, revisions) {
+  const sorted = [...(revisions || [])].sort((a, b) => Number(a.revision ?? 0) - Number(b.revision ?? 0));
+  const latest = sorted[sorted.length - 1];
+  const value = latest?.revision ?? policy?.latestRevision ?? policy?.revision;
+  const num = Number(value);
+  return Number.isInteger(num) ? num : null;
+}
+
+async function loadGatePolicies() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  try {
+    const payload = await api("GET", "/v1/evaluations/gate-policies");
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    gov.policies = payload.policies || [];
+    setGovError("evalGatePolicyError", "");
+    renderGatePolicyList();
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovError("evalGatePolicyError", govErrorText(error));
+  }
+}
+
+function renderGatePolicyList() {
+  const gov = governanceState();
+  const host = $("evalGatePolicyList");
+  if (!host) return;
+  host.replaceChildren();
+  if (!gov.policies.length) host.appendChild(evalEl("p", "meta", "No gate policies in this scope."));
+  for (const policy of gov.policies) {
+    const row = evalEl("article", "eval-revision-row eval-gov-item");
+    row.dataset.policyId = String(policy.id ?? "");
+    row.dataset.testid = "gate-policy-row";
+    const main = evalEl("div", "eval-gov-item-main");
+    main.appendChild(evalEl("div", "eval-gov-item-title", String(policy.name ?? policy.id ?? "policy")));
+    const latestRevision = policy.latestRevision ?? policy.revision ?? "?";
+    const latestStatus = policy.latestStatus ?? policy.status ?? "draft";
+    const latestDigest = policy.latestDigest ?? policy.digest ?? "";
+    main.appendChild(
+      evalEl(
+        "div",
+        "meta",
+        `r${latestRevision} · ${latestStatus}${latestDigest ? ` · digest ${govShortDigest(latestDigest)}` : ""}`,
+      ),
+    );
+    const open = evalEl("button", "btn secondary", "Open");
+    open.type = "button";
+    open.dataset.testid = "gate-policy-open";
+    open.addEventListener("click", () => void openGatePolicy(policy.id));
+    row.append(main, open);
+    host.appendChild(row);
+  }
+  renderGateBindAgentSelect();
+}
+
+function renderGatePolicyRevisions(policy, revisions) {
+  const host = $("evalGatePolicyRevisions");
+  if (!host) return;
+  host.replaceChildren();
+  const items = [...(revisions || [])].sort((a, b) => Number(a.revision ?? 0) - Number(b.revision ?? 0));
+  if (!items.length) {
+    host.appendChild(evalEl("p", "meta", "No revisions loaded."));
+    return;
+  }
+  for (const revision of items) {
+    const row = evalEl("div", "eval-revision-row");
+    row.dataset.revision = String(revision.revision ?? "");
+    row.dataset.testid = "gate-policy-revision";
+    row.dataset.revisionStatus = String(revision.status ?? "");
+    row.appendChild(evalEl("span", "", `r${revision.revision ?? "?"} · ${revision.status ?? "draft"}`));
+    row.appendChild(
+      evalEl(
+        "span",
+        "meta eval-rev-meta",
+        `digest ${revision.digest ?? revision.payloadDigest ?? "—"}${
+          revision.id ? ` · revision id ${String(revision.id).slice(0, 8)}` : ""
+        }`,
+      ),
+    );
+    const view = evalEl("button", "btn secondary", "View payload");
+    view.type = "button";
+    view.addEventListener("click", () => {
+      const pre = evalEl("pre", "draft-compare", JSON.stringify(revision.payload ?? {}, null, 2));
+      const wrap = evalEl("div", "eval-gov-details");
+      wrap.appendChild(pre);
+      row.appendChild(wrap);
+      view.disabled = true;
+    });
+    row.appendChild(view);
+    host.appendChild(row);
+  }
+}
+
+function renderGateBindAgentSelect() {
+  const select = $("evalGateBindAgent");
+  if (!select) return;
+  const previous = select.value;
+  select.replaceChildren();
+  const scopeOption = document.createElement("option");
+  scopeOption.value = "";
+  scopeOption.textContent = "(workspace scope binding)";
+  select.appendChild(scopeOption);
+  for (const agent of state.agents || []) {
+    const option = document.createElement("option");
+    option.value = agent.id;
+    option.textContent = agent.name || agent.id;
+    select.appendChild(option);
+  }
+  if (previous && [...select.options].some((option) => option.value === previous)) select.value = previous;
+}
+
+function renderGateBindRevisionSelect(revisions) {
+  const select = $("evalGateBindRevision");
+  if (!select) return;
+  const previous = select.value;
+  select.replaceChildren();
+  const items = [...(revisions || [])].sort((a, b) => Number(a.revision ?? 0) - Number(b.revision ?? 0));
+  if (!items.length) {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = "Open a published policy first";
+    select.appendChild(option);
+    return;
+  }
+  for (const revision of items) {
+    const option = document.createElement("option");
+    option.value = String(revision.id ?? revision.policyRevisionId ?? revision.revision ?? "");
+    option.textContent = `r${revision.revision ?? "?"} · ${revision.status ?? "draft"}${
+      revision.digest ? ` · digest ${govShortDigest(revision.digest)}` : ""
+    }${String(revision.status ?? "") !== "published" ? " (publish before binding)" : ""}`;
+    select.appendChild(option);
+  }
+  const published = items.filter((revision) => String(revision.status ?? "") === "published");
+  const preferred = published[published.length - 1] || items[items.length - 1];
+  if (preferred) select.value = String(preferred.id ?? preferred.policyRevisionId ?? preferred.revision ?? "");
+  void previous;
+}
+
+async function openGatePolicy(policyId) {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  setGovError("evalGatePolicyError", "");
+  try {
+    const detail = await api("GET", `/v1/evaluations/gate-policies/${encodeURIComponent(policyId)}`);
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    const revisions = Array.isArray(detail.revisions)
+      ? detail.revisions
+      : detail.revision
+        ? [detail.revision]
+        : [];
+    const sorted = [...revisions].sort((a, b) => Number(a.revision ?? 0) - Number(b.revision ?? 0));
+    const latest = sorted[sorted.length - 1] || null;
+    const policy = detail.policy || detail.resource || { id: policyId };
+    gov.policyDetail = { policy, revisions: sorted };
+    gov.editingPolicyId = policyId;
+    gov.policyExpectedRevision = gatePolicyLatestRevisionNumber(policy, sorted) ?? 1;
+    fillGatePolicyForm(policy.name ?? "", latest?.payload ?? policy.payload ?? defaultGatePolicyPayload());
+    $("evalGatePolicyEditorTitle").textContent = `Edit gate policy: ${policy.name ?? policyId}`;
+    $("evalGatePolicyPublish").disabled = !canManageGateConsole();
+    $("evalGatePolicyMeta").textContent =
+      `Policy ${policy.id ?? policyId} · latest revision ${gov.policyExpectedRevision} (${
+        latest?.status ?? policy.latestStatus ?? "draft"
+      })${latest?.digest ? ` · digest ${latest.digest}` : ""}`;
+    renderGatePolicyRevisions(policy, sorted);
+    renderGateBindRevisionSelect(sorted);
+    applyGovernancePermissions();
+    if (!canManageGateConsole()) $("evalGatePolicyPublish").disabled = true;
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovError("evalGatePolicyError", govErrorText(error));
+  }
+}
+
+function newGatePolicyDraft() {
+  const gov = governanceState();
+  gov.editingPolicyId = null;
+  gov.policyExpectedRevision = null;
+  gov.policyDetail = null;
+  fillGatePolicyForm("", defaultGatePolicyPayload());
+  $("evalGatePolicyEditorTitle").textContent = "New gate policy draft";
+  $("evalGatePolicyPublish").disabled = true;
+  $("evalGatePolicyMeta").textContent = "New unsaved policy draft.";
+  renderGatePolicyRevisions(null, []);
+  renderGateBindRevisionSelect([]);
+  setGovStatus("evalGatePolicyStatus", "Started a new gate policy draft.");
+  setGovError("evalGatePolicyError", "");
+}
+
+async function saveGatePolicyDraft() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  setGovError("evalGatePolicyError", "");
+  if (!canManageGateConsole()) {
+    setGovError("evalGatePolicyError", "FORBIDDEN: evaluations:gate grant or admin role is required to edit gate policies.");
+    return;
+  }
+  const name = $("evalGatePolicyName").value.trim();
+  if (!name) {
+    setGovError("evalGatePolicyError", "Policy name is required.");
+    $("evalGatePolicyName").focus();
+    return;
+  }
+  let payload;
+  try {
+    payload = buildGatePolicyPayloadFromForm();
+  } catch (error) {
+    setGovError("evalGatePolicyError", error.message);
+    return;
+  }
+  $("evalGatePolicyPayload").value = JSON.stringify(payload, null, 2);
+  const editingId = gov.editingPolicyId;
+  const expectedRevision = gov.policyExpectedRevision;
+  try {
+    if (!editingId) {
+      const result = await api("POST", "/v1/evaluations/gate-policies", { name, payload });
+      if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+      const policyId = result.policy?.id ?? result.policyId ?? result.revision?.policyId ?? null;
+      const revisionNumber = result.revision?.revision ?? result.policy?.latestRevision ?? 1;
+      await loadGatePolicies();
+      if (policyId) await openGatePolicy(policyId);
+      setGovStatus("evalGatePolicyStatus", `Gate policy draft created (revision ${revisionNumber}).`);
+    } else {
+      const result = await api("PUT", `/v1/evaluations/gate-policies/${encodeURIComponent(editingId)}/draft`, {
+        expectedRevision,
+        payload,
+      });
+      if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+      const revisionNumber = result.revision?.revision ?? expectedRevision;
+      await loadGatePolicies();
+      await openGatePolicy(editingId);
+      setGovStatus(
+        "evalGatePolicyStatus",
+        `Gate policy draft saved (revision ${revisionNumber}). Publish before binding.`,
+      );
+    }
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovError("evalGatePolicyError", govErrorText(error));
+  }
+}
+
+async function publishGatePolicy() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  setGovError("evalGatePolicyError", "");
+  if (!canManageGateConsole()) {
+    setGovError("evalGatePolicyError", "FORBIDDEN: evaluations:gate grant or admin role is required to publish gate policies.");
+    return;
+  }
+  if (!gov.editingPolicyId) {
+    setGovError("evalGatePolicyError", "Open or save a gate policy draft before publishing.");
+    return;
+  }
+  const policyId = gov.editingPolicyId;
+  const expectedRevision = gov.policyExpectedRevision;
+  try {
+    const result = await api("POST", `/v1/evaluations/gate-policies/${encodeURIComponent(policyId)}/publish`, {
+      expectedRevision,
+    });
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    const revisionNumber =
+      result.revision?.revision ?? result.policy?.latestRevision ?? result.policyRevision?.revision ?? expectedRevision;
+    await loadGatePolicies();
+    await openGatePolicy(policyId);
+    setGovStatus(
+      "evalGatePolicyStatus",
+      `Gate policy revision ${revisionNumber} published. Publishing a policy only changes release evidence rules; no deployment was changed.`,
+    );
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovError("evalGatePolicyError", govErrorText(error));
+  }
+}
+
+async function bindGatePolicy() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  setGovError("evalGatePolicyError", "");
+  setGovStatus("evalGateBindStatus", "");
+  if (!canManageGateConsole()) {
+    setGovStatus("evalGateBindStatus", "Read-only: evaluations:gate grant or admin role is required to bind policies.");
+    return;
+  }
+  if (!gov.editingPolicyId) {
+    setGovStatus("evalGateBindStatus", "Open a gate policy first.");
+    return;
+  }
+  const policyRevisionId = $("evalGateBindRevision").value;
+  const agentId = $("evalGateBindAgent").value;
+  if (!policyRevisionId) {
+    setGovStatus("evalGateBindStatus", "Publish a policy revision before binding.");
+    return;
+  }
+  try {
+    const result = await api(
+      "POST",
+      `/v1/evaluations/gate-policies/${encodeURIComponent(gov.editingPolicyId)}/bind`,
+      {
+        ...(agentId ? { agentId } : {}),
+        policyRevisionId,
+      },
+    );
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    const binding = result.binding || {};
+    setGovStatus(
+      "evalGateBindStatus",
+      `Policy revision ${binding.policyRevisionId ?? policyRevisionId} bound${
+        binding.agentId ? ` to agent ${binding.agentId}` : " to workspace scope"
+      }${binding.digest ? ` · digest ${binding.digest}` : ""}. No deployment was changed; refresh eligibility to see current evidence.`,
+    );
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovStatus("evalGateBindStatus", govErrorText(error));
+  }
+}
+
+async function loadEligibilityAgents() {
+  const gov = governanceState();
+  const select = $("evalEligibilityAgent");
+  if (select) {
+    const previous = select.value || gov.eligibilityAgentId || "";
+    select.replaceChildren();
+    for (const agent of state.agents || []) {
+      const option = document.createElement("option");
+      option.value = agent.id;
+      option.textContent = agent.name || agent.id;
+      select.appendChild(option);
+    }
+    if (previous && [...select.options].some((option) => option.value === previous)) select.value = previous;
+  }
+  if (select && select.value && !gov.eligibilityAgentDetail) {
+    try {
+      await loadEligibilityVersions(select.value);
+    } catch {
+      // Versions select remains empty; user can retry by changing agent.
+    }
+  }
+  renderGateBindAgentSelect();
+}
+
+async function loadEligibilityVersions(agentId, preferredVersionId = null) {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  const select = $("evalEligibilityVersion");
+  if (!agentId) {
+    gov.eligibilityVersions = [];
+    gov.eligibilityAgentDetail = null;
+    gov.eligibilityActivation = null;
+    if (select) select.replaceChildren();
+    return;
+  }
+  if (select) {
+    select.disabled = true;
+    select.replaceChildren(evalEl("option", "", "Loading versions…"));
+  }
+  try {
+    const [detail, activation] = await Promise.all([
+      api("GET", `/v1/agents/${encodeURIComponent(agentId)}`),
+      api("GET", `/v1/agents/${encodeURIComponent(agentId)}/activation`).catch(() => null),
+    ]);
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    gov.eligibilityAgentId = agentId;
+    gov.eligibilityAgentDetail = detail;
+    gov.eligibilityActivation = activation;
+    gov.eligibilityVersions = detail.versions || detail.agent?.versions || [];
+    const pointer = activation?.pointer || activation?.activation || null;
+    const activeVersionId = pointer?.versionId ?? pointer?.version_id ?? null;
+    if (!select) return;
+    select.replaceChildren();
+    select.disabled = false;
+    for (const version of gov.eligibilityVersions) {
+      const id = version.id ?? version.versionId;
+      if (!id) continue;
+      const option = document.createElement("option");
+      option.value = id;
+      option.textContent = `v${version.version ?? version.versionNumber ?? "?"}${
+        id === activeVersionId ? " (active)" : ""
+      }${version.digest ? ` · digest ${govShortDigest(version.digest)}` : ""}`;
+      select.appendChild(option);
+    }
+    if (!select.options.length) {
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = "No versions available";
+      select.appendChild(option);
+    }
+    const preferred =
+      preferredVersionId && [...select.options].some((option) => option.value === preferredVersionId)
+        ? preferredVersionId
+        : activeVersionId && [...select.options].some((option) => option.value === activeVersionId)
+          ? activeVersionId
+          : select.options[0]?.value || "";
+    if (preferred) select.value = preferred;
+    gov.eligibilityVersionId = select.value;
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    if (select) {
+      select.disabled = false;
+      select.replaceChildren();
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = "Unable to load versions";
+      select.appendChild(option);
+    }
+    setGovError("evalEligibilityError", govErrorText(error));
+  }
+}
+
+async function checkGateEligibility() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  setGovError("evalEligibilityError", "");
+  const agentId = $("evalEligibilityAgent")?.value || "";
+  const versionId = $("evalEligibilityVersion")?.value || "";
+  if (!agentId || !versionId) {
+    setGovStatus("evalEligibilityStatus", "Select an agent and version first.");
+    return;
+  }
+  setGovStatus("evalEligibilityStatus", "Checking release eligibility…");
+  const query = new URLSearchParams({ agentId, versionId });
+  try {
+    const payload = await api("GET", `/v1/evaluations/gate-eligibility?${query.toString()}`);
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    gov.eligibility = payload.eligibility || null;
+    gov.eligibilityAgentId = agentId;
+    gov.eligibilityVersionId = versionId;
+    renderEligibility();
+    const eligibility = gov.eligibility;
+    setGovStatus(
+      "evalEligibilityStatus",
+      eligibility
+        ? eligibility.gated
+          ? `Eligibility checked: ${eligibility.state ?? "unknown"} (${eligibility.allowed ? "allowed" : "blocked"}).`
+          : "Eligibility checked: no gate policy configured (not evaluated)."
+        : "Eligibility response was empty.",
+    );
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovError("evalEligibilityError", govErrorText(error));
+    setGovStatus("evalEligibilityStatus", "Eligibility check failed.");
+  }
+}
+
+function renderEligibility() {
+  const gov = governanceState();
+  const host = $("evalEligibilityResult");
+  if (!host) return;
+  host.replaceChildren();
+  delete host.dataset.gated;
+  delete host.dataset.state;
+  delete host.dataset.allowed;
+  delete host.dataset.reasonCode;
+  const eligibility = gov.eligibility;
+  if (!eligibility) {
+    host.appendChild(evalEl("p", "meta", "Select an agent and version, then check release eligibility."));
+    return;
+  }
+  host.dataset.gated = String(Boolean(eligibility.gated));
+  host.dataset.state = String(eligibility.state ?? "");
+  host.dataset.allowed = String(Boolean(eligibility.gated) && Boolean(eligibility.allowed));
+  host.dataset.reasonCode = String(eligibility.reasonCode ?? "");
+  if (!eligibility.gated) {
+    const box = evalEl("div", "eval-eligibility-ungated");
+    box.dataset.testid = "eval-eligibility-ungated";
+    box.appendChild(evalEl("strong", "", "No gate policy configured (not evaluated)"));
+    box.appendChild(
+      evalEl(
+        "p",
+        "meta",
+        "This project has no gate policy for the selected agent/version. Release is not evaluated; this is not a pass.",
+      ),
+    );
+    if (eligibility.explanation) box.appendChild(evalEl("p", "meta", String(eligibility.explanation)));
+    if (eligibility.reasonCode) box.appendChild(evalEl("p", "meta", `Reason: ${eligibility.reasonCode}`));
+    host.appendChild(box);
+    return;
+  }
+  const card = evalEl("div", `eval-eligibility-card state-${String(eligibility.state ?? "unknown")}`);
+  card.dataset.testid = "eval-eligibility-card";
+  const head = evalEl("div", "eval-eligibility-head");
+  head.append(
+    evalEl("strong", "", `Gate ${eligibility.state ?? "unknown"}`),
+    evalEl("span", "inbox-pill", eligibility.allowed ? "allowed" : "blocked"),
+  );
+  card.appendChild(head);
+  if (!eligibility.allowed) {
+    card.appendChild(
+      evalEl(
+        "p",
+        "eval-eligibility-guidance",
+        "Refresh/request a fresh evaluation run on the required suite revision after resolving blockers, then check eligibility again. This panel never deploys anything.",
+      ),
+    );
+  }
+  const meta = evalEl("dl", "inbox-meta-grid");
+  appendInboxMeta(meta, "Gated", "yes");
+  appendInboxMeta(meta, "State", eligibility.state);
+  appendInboxMeta(meta, "Allowed", eligibility.allowed ? "yes" : "no");
+  appendInboxMeta(meta, "Gate kind", eligibility.gateKind);
+  appendInboxMeta(meta, "Reason code", eligibility.reasonCode);
+  if (typeof eligibility.explanation === "string") {
+    appendInboxMeta(meta, "Explanation", eligibility.explanation);
+  } else if (eligibility.explanation && typeof eligibility.explanation === "object") {
+    if (eligibility.explanation.ungatedReason) {
+      appendInboxMeta(meta, "Explanation", eligibility.explanation.ungatedReason);
+    } else if (eligibility.explanation.reasonCode) {
+      appendInboxMeta(meta, "Explanation", `Gate decision ${eligibility.explanation.reasonCode} (${eligibility.explanation.state ?? eligibility.state ?? "unknown"})`);
+    }
+  }
+  appendInboxMeta(meta, "Policy revision", eligibility.policyRevision);
+  appendInboxMeta(meta, "Policy digest", eligibility.policyDigest);
+  appendInboxMeta(meta, "Binding", eligibility.bindingId ? `${eligibility.bindingId} · revision ${eligibility.bindingRevision ?? "?"}` : undefined);
+  appendInboxMeta(meta, "Evidence", eligibility.evidenceId);
+  appendInboxMeta(meta, "Run", eligibility.runId);
+  if (eligibility.trialId !== undefined) appendInboxMeta(meta, "Trial", eligibility.trialId);
+  if (eligibility.caseId !== undefined) appendInboxMeta(meta, "Case", eligibility.caseId);
+  if (eligibility.binding !== undefined) {
+    appendInboxMeta(
+      meta,
+      "Binding",
+      typeof eligibility.binding === "string" ? eligibility.binding : JSON.stringify(eligibility.binding),
+    );
+  }
+  if (eligibility.expectedActor !== undefined || eligibility.actor !== undefined) {
+    appendInboxMeta(
+      meta,
+      "Actor",
+      `expected ${govValue(eligibility.expectedActor)} · actual ${govValue(eligibility.actor)}`,
+    );
+  }
+  if (eligibility.evidenceExpiresAt !== undefined || eligibility.expiresAt !== undefined) {
+    appendInboxMeta(meta, "Evidence expiry", eligibility.evidenceExpiresAt ?? eligibility.expiresAt);
+  }
+  if (eligibility.checkedAt !== undefined) appendInboxMeta(meta, "Checked at", eligibility.checkedAt);
+  card.appendChild(meta);
+
+  const renderList = (label, value, formatter = null) => {
+    if (value === null || value === undefined) return;
+    const items = Array.isArray(value)
+      ? value
+      : typeof value === "string"
+        ? [value]
+        : typeof value === "object"
+          ? [value]
+          : [];
+    if (!items.length) return;
+    const section = evalEl("div", "eval-eligibility-list");
+    section.appendChild(evalEl("h5", "", label));
+    const list = document.createElement("ul");
+    for (const item of items) {
+      const li = document.createElement("li");
+      li.textContent = formatter ? formatter(item) : typeof item === "string" ? item : JSON.stringify(item);
+      list.appendChild(li);
+    }
+    section.appendChild(list);
+    card.appendChild(section);
+  };
+  const formatBlocker = (entry) => {
+    if (typeof entry === "string") return entry;
+    if (!entry || typeof entry !== "object") return String(entry);
+    return `${entry.code ? `${entry.code}: ` : ""}${entry.message ?? ""}${
+      entry.remedy ? ` — remedy: ${entry.remedy}` : ""
+    }${entry.path ? ` (${entry.path})` : ""}`;
+  };
+  const blockers = Array.isArray(eligibility.blockers) ? eligibility.blockers : [];
+  renderList("Missing checks / blockers", blockers, formatBlocker);
+  const remedies = Array.isArray(eligibility.remedies)
+    ? eligibility.remedies
+    : blockers.map((entry) => entry?.remedy).filter(Boolean);
+  renderList("Remedies", remedies);
+  renderList("Failure precedence", eligibility.failurePrecedence ?? eligibility.precedence);
+
+  const details = document.createElement("details");
+  details.className = "eval-gov-details";
+  details.appendChild(evalEl("summary", "", "All eligibility fields"));
+  details.appendChild(evalEl("pre", "", JSON.stringify(eligibility, null, 2)));
+  card.appendChild(details);
+
+  if (eligibility.runId) {
+    const actions = evalEl("div", "button-row");
+    const openRun = evalEl("button", "btn secondary", "Open linked evaluation run");
+    openRun.type = "button";
+    openRun.id = "evalEligibilityOpenRun";
+    openRun.addEventListener("click", () => {
+      showEvaluationsTab("overview");
+      void selectEvaluationRun(String(eligibility.runId), { updateLocation: true }).catch((error) => {
+        setGovStatus("evalEligibilityStatus", govErrorText(error));
+      });
+    });
+    actions.appendChild(openRun);
+    card.appendChild(actions);
+  }
+  host.appendChild(card);
+}
+
+// ---------------------------------------------------------------------------
+// Target mappings (AGT-75)
+// ---------------------------------------------------------------------------
+
+async function loadTargetMappings() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  try {
+    const payload = await api("GET", "/v1/evaluations/target-mappings");
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    gov.mappings = payload.mappings || [];
+    const details = await Promise.all(
+      gov.mappings.map(async (mapping) => {
+        try {
+          const detail = await api("GET", `/v1/evaluations/target-mappings/${encodeURIComponent(mapping.id)}`);
+          return [mapping.id, detail];
+        } catch {
+          return [mapping.id, { mapping, revisions: mapping.revisions || [] }];
+        }
+      }),
+    );
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    gov.mappingDetails = Object.fromEntries(details);
+    setGovError("evalTargetMappingsError", "");
+    renderTargetMappings();
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovError("evalTargetMappingsError", govErrorText(error));
+  }
+}
+
+function mappingRevisions(mapping, detail) {
+  const revisions = Array.isArray(detail?.revisions)
+    ? detail.revisions
+    : Array.isArray(mapping?.revisions)
+      ? mapping.revisions
+      : [];
+  return [...revisions].sort((a, b) => Number(a.revision ?? 0) - Number(b.revision ?? 0));
+}
+
+function mappingLatestRevision(mapping, detail) {
+  const revisions = mappingRevisions(mapping, detail);
+  return revisions[revisions.length - 1] || null;
+}
+
+function renderTargetMappings() {
+  const gov = governanceState();
+  const host = $("evalTargetMappingList");
+  if (!host) return;
+  host.replaceChildren();
+  if (!gov.mappings.length) host.appendChild(evalEl("p", "meta", "No target mappings in this scope."));
+  const writable = canManageGateConsole();
+  for (const mapping of gov.mappings) {
+    const detail = gov.mappingDetails[mapping.id] || { mapping, revisions: [] };
+    const revisions = mappingRevisions(mapping, detail);
+    const latest = revisions[revisions.length - 1] || null;
+    const card = evalEl("article", "eval-revision-row eval-gov-card");
+    card.dataset.mappingId = String(mapping.id);
+    card.dataset.testid = "target-mapping-card";
+    const head = evalEl("div", "eval-gov-card-head");
+    head.appendChild(evalEl("div", "eval-gov-item-title", String(detail.mapping?.name ?? mapping.name ?? mapping.id)));
+    head.appendChild(
+      evalEl(
+        "span",
+        "eval-state-pill",
+        `${latest?.status ?? mapping.latestStatus ?? mapping.status ?? "draft"}${
+          latest?.revision ?? mapping.latestRevision ? ` · r${latest?.revision ?? mapping.latestRevision}` : ""
+        }`,
+      ),
+    );
+    card.appendChild(head);
+    card.appendChild(
+      evalEl(
+        "div",
+        "meta",
+        `mapping ${mapping.id} · latest digest ${govShortDigest(
+          latest?.digest ?? mapping.latestDigest ?? mapping.digest,
+        )} · revision ${latest?.revision ?? mapping.latestRevision ?? "—"}`,
+      ),
+    );
+    const payloadValue = latest?.payload ?? mapping.payload ?? detail.mapping?.payload;
+    if (payloadValue !== undefined) {
+      const details = document.createElement("details");
+      details.className = "eval-gov-details";
+      details.appendChild(evalEl("summary", "", "Fingerprints, bindings and allowed differences"));
+      details.appendChild(evalEl("pre", "", JSON.stringify(payloadValue, null, 2)));
+      card.appendChild(details);
+    }
+    const revList = evalEl("div", "eval-revision-list");
+    if (!revisions.length) revList.appendChild(evalEl("p", "meta", "No mapping revisions recorded."));
+    for (const revision of revisions) {
+      const row = evalEl("div", "eval-revision-row");
+      row.dataset.testid = "target-mapping-revision";
+      row.dataset.revision = String(revision.revision ?? "");
+      row.dataset.status = String(revision.status ?? "");
+      row.appendChild(
+        evalEl(
+          "span",
+          "",
+          `r${revision.revision ?? "?"} · ${revision.status ?? "draft"} · digest ${govShortDigest(
+            revision.digest ?? revision.payloadDigest,
+          )}`,
+        ),
+      );
+      if (revision.payload !== undefined || revision.sourceBindingFingerprint || revision.targetBindingFingerprint) {
+        const details = document.createElement("details");
+        details.className = "eval-gov-details";
+        details.appendChild(evalEl("summary", "", "Revision fingerprints, payload and digest"));
+        details.appendChild(
+          evalEl(
+            "pre",
+            "",
+            `digest: ${revision.digest ?? "—"}\nsourceBindingFingerprint: ${
+              revision.sourceBindingFingerprint ?? "—"
+            }\ntargetBindingFingerprint: ${revision.targetBindingFingerprint ?? "—"}\n${JSON.stringify(
+              revision.payload ?? {},
+              null,
+              2,
+            )}`,
+          ),
+        );
+        row.appendChild(details);
+      }
+      if (writable) {
+        const actions = evalEl("div", "eval-gov-card-actions");
+        for (const [action, label] of [
+          ["approve", "Approve"],
+          ["revoke", "Revoke"],
+        ]) {
+          const button = evalEl("button", "btn secondary", label);
+          button.type = "button";
+          button.dataset.testid = `target-mapping-${action}`;
+          button.dataset.revision = String(revision.revision ?? "");
+          button.disabled =
+            action === "approve"
+              ? String(revision.status ?? "") === "approved" || String(revision.status ?? "") === "revoked"
+              : String(revision.status ?? "") === "revoked";
+          button.addEventListener("click", () => {
+            void targetMappingRevisionAction(mapping.id, revision.revision, action);
+          });
+          actions.appendChild(button);
+        }
+        row.appendChild(actions);
+      }
+      revList.appendChild(row);
+    }
+    card.appendChild(revList);
+    host.appendChild(card);
+  }
+  renderTargetMappingRevisionSelect();
+  applyGovernancePermissions();
+}
+
+function renderTargetMappingRevisionSelect() {
+  const gov = governanceState();
+  const select = $("evalTargetMappingRevisionTarget");
+  if (!select) return;
+  const previous = select.value;
+  select.replaceChildren();
+  for (const mapping of gov.mappings) {
+    const option = document.createElement("option");
+    option.value = mapping.id;
+    option.textContent = `${mapping.name || mapping.id}`;
+    select.appendChild(option);
+  }
+  if (previous && [...select.options].some((option) => option.value === previous)) select.value = previous;
+}
+
+function parseJsonObjectTextarea(id, label) {
+  let parsed;
+  try {
+    parsed = JSON.parse($(id).value || "{}");
+  } catch (error) {
+    throw new Error(`${label} must be valid JSON: ${error.message}`, { cause: error });
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${label} must be a JSON object.`);
+  }
+  return parsed;
+}
+
+async function createTargetMapping() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  setGovError("evalTargetMappingsError", "");
+  if (!canManageGateConsole()) {
+    setGovError("evalTargetMappingsError", "FORBIDDEN: evaluations:gate grant or admin role is required to create target mappings.");
+    return;
+  }
+  const name = $("evalTargetMappingName").value.trim();
+  if (!name) {
+    setGovError("evalTargetMappingsError", "Mapping name is required.");
+    return;
+  }
+  let payload;
+  try {
+    payload = parseJsonObjectTextarea("evalTargetMappingPayload", "Mapping payload");
+  } catch (error) {
+    setGovError("evalTargetMappingsError", error.message);
+    return;
+  }
+  try {
+    const result = await api("POST", "/v1/evaluations/target-mappings", { name, payload });
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    const createdId = result.mapping?.id ?? result.id;
+    $("evalTargetMappingName").value = "";
+    setGovStatus("evalTargetMappingsStatus", `Target mapping created${createdId ? `: ${createdId}` : ""}.`);
+    await loadTargetMappings();
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovError("evalTargetMappingsError", govErrorText(error));
+  }
+}
+
+async function addTargetMappingRevision() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  setGovError("evalTargetMappingsError", "");
+  if (!canManageGateConsole()) {
+    setGovError("evalTargetMappingsError", "FORBIDDEN: evaluations:gate grant or admin role is required to add mapping revisions.");
+    return;
+  }
+  const mappingId = $("evalTargetMappingRevisionTarget").value;
+  if (!mappingId) {
+    setGovError("evalTargetMappingsError", "Create or choose a target mapping first.");
+    return;
+  }
+  let payload;
+  try {
+    payload = parseJsonObjectTextarea("evalTargetMappingRevisionPayload", "Revision payload");
+  } catch (error) {
+    setGovError("evalTargetMappingsError", error.message);
+    return;
+  }
+  const mapping = gov.mappings.find((entry) => entry.id === mappingId);
+  const detail = gov.mappingDetails[mappingId];
+  const latest = mappingLatestRevision(mapping, detail);
+  const expectedRaw = mapping?.revision ?? mapping?.latestRevision ?? latest?.revision;
+  const expectedRevision = Number(expectedRaw);
+  try {
+    const result = await api(
+      "POST",
+      `/v1/evaluations/target-mappings/${encodeURIComponent(mappingId)}/revisions`,
+      {
+        ...(Number.isInteger(expectedRevision) ? { expectedRevision } : {}),
+        payload,
+      },
+    );
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    const rev = result.revision?.revision ?? result.mappingRevision?.revision;
+    setGovStatus(
+      "evalTargetMappingsStatus",
+      `Mapping revision saved${rev !== undefined ? `: r${rev}` : ""}. Approve the revision before use.`,
+    );
+    await loadTargetMappings();
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovError("evalTargetMappingsError", govErrorText(error));
+  }
+}
+
+async function targetMappingRevisionAction(mappingId, revision, action) {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  setGovError("evalTargetMappingsError", "");
+  if (!canManageGateConsole()) {
+    setGovError("evalTargetMappingsError", "FORBIDDEN: evaluations:gate grant or admin role is required to review target mappings.");
+    return;
+  }
+  if (revision === null || revision === undefined) {
+    setGovError("evalTargetMappingsError", "Mapping revision is missing.");
+    return;
+  }
+  try {
+    if (action === "approve") {
+      await api(
+        "POST",
+        `/v1/evaluations/target-mappings/${encodeURIComponent(mappingId)}/revisions/${encodeURIComponent(String(revision))}/approve`,
+        {},
+      );
+    } else {
+      await api(
+        "POST",
+        `/v1/evaluations/target-mappings/${encodeURIComponent(mappingId)}/revisions/${encodeURIComponent(String(revision))}/revoke`,
+        {},
+      );
+    }
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovStatus("evalTargetMappingsStatus", `Mapping revision r${revision} ${action === "approve" ? "approved" : "revoked"}.`);
+    await loadTargetMappings();
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovError("evalTargetMappingsError", govErrorText(error));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Judge connections and calibrations (AGT-77)
+// ---------------------------------------------------------------------------
+
+async function loadJudgeConnections() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  try {
+    const payload = await api("GET", "/v1/evaluations/judge-connections");
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    gov.judgeConnections = payload.connections || [];
+    const calibrations = await Promise.all(
+      gov.judgeConnections.map(async (connection) => {
+        try {
+          const result = await api(
+            "GET",
+            `/v1/evaluations/judge-connections/${encodeURIComponent(connection.id)}/calibrations`,
+          );
+          return [connection.id, result.calibrations || []];
+        } catch {
+          return [connection.id, []];
+        }
+      }),
+    );
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    gov.judgeCalibrations = new Map(calibrations);
+    setGovError("evalJudgeError", "");
+    renderJudgeConnections();
+    renderJudgeCalibrations();
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovError("evalJudgeError", govErrorText(error));
+  }
+}
+
+function renderJudgeConnections() {
+  const gov = governanceState();
+  const host = $("evalJudgeConnectionList");
+  if (!host) return;
+  host.replaceChildren();
+  const writable = canWriteAgentsConsole();
+  if (!gov.judgeConnections.length) host.appendChild(evalEl("p", "meta", "No judge connections in this scope."));
+  for (const connection of gov.judgeConnections) {
+    const enabled = Boolean(connection.enabled);
+    const card = evalEl("article", `eval-revision-row eval-gov-card${enabled ? "" : " eval-judge-disabled"}`);
+    card.dataset.connectionId = String(connection.id);
+    card.dataset.enabled = String(enabled);
+    card.dataset.testid = "judge-connection-card";
+    const head = evalEl("div", "eval-gov-card-head");
+    head.appendChild(evalEl("div", "eval-gov-item-title", String(connection.name ?? connection.id)));
+    head.appendChild(evalEl("span", "inbox-pill", enabled ? "Enabled" : "Disabled"));
+    if (writable) {
+      const actions = evalEl("div", "eval-gov-card-actions");
+      const edit = evalEl("button", "btn secondary", "Edit");
+      edit.type = "button";
+      edit.dataset.testid = "judge-connection-edit";
+      edit.addEventListener("click", () => populateJudgeForm(connection));
+      actions.appendChild(edit);
+      const toggle = evalEl("button", "btn secondary", enabled ? "Disable" : "Enable");
+      toggle.type = "button";
+      toggle.dataset.testid = "judge-connection-toggle";
+      toggle.addEventListener("click", () => void toggleJudgeConnection(connection));
+      actions.appendChild(toggle);
+      head.appendChild(actions);
+    }
+    card.appendChild(head);
+    const meta = evalEl("dl", "inbox-meta-grid");
+    appendInboxMeta(meta, "Provider", connection.provider);
+    appendInboxMeta(meta, "Model", connection.model);
+    appendInboxMeta(meta, "Base URL", connection.baseUrl ?? "provider default");
+    appendInboxMeta(meta, "Revision", connection.revision);
+    appendInboxMeta(meta, "Config digest", connection.configDigest);
+    const permissions = connection.dataPermissions || {};
+    appendInboxMeta(meta, "Allowed fields", (permissions.allowedFields || []).join(", ") || "none");
+    appendInboxMeta(
+      meta,
+      "Permissions",
+      `requireRedaction=${govValue(permissions.requireRedaction)} · allowToolArguments=${govValue(
+        permissions.allowToolArguments,
+      )} · allowRawTrace=${govValue(permissions.allowRawTrace)}`,
+    );
+    const budget = connection.budget || {};
+    appendInboxMeta(
+      meta,
+      "Budget",
+      `${budget.currency || "USD"} · run ${
+        budget.maxUsdPerRun !== undefined && budget.maxUsdPerRun !== null ? `$${budget.maxUsdPerRun}` : "unbounded"
+      } · day ${
+        budget.maxUsdPerDay !== undefined && budget.maxUsdPerDay !== null ? `$${budget.maxUsdPerDay}` : "unbounded"
+      }`,
+    );
+    appendInboxMeta(meta, "API key", connection.hasApiKey ? "stored (write-only)" : "not set");
+    appendInboxMeta(meta, "Updated", connection.updatedAt ?? connection.createdAt);
+    card.appendChild(meta);
+    host.appendChild(card);
+  }
+}
+
+function populateJudgeForm(connection) {
+  const gov = governanceState();
+  gov.judgeEditingId = connection.id;
+  gov.judgeEditingRevision = Number(connection.revision ?? 1);
+  $("evalJudgeName").value = connection.name || "";
+  $("evalJudgeProvider").value = connection.provider || "";
+  $("evalJudgeModel").value = connection.model || "";
+  $("evalJudgeBaseUrl").value = connection.baseUrl || "";
+  $("evalJudgeApiKey").value = "";
+  $("evalJudgeApiKey").placeholder = connection.hasApiKey
+    ? "Leave blank to keep the existing write-only key"
+    : "Write-only API key";
+  $("evalJudgeEnabled").checked = Boolean(connection.enabled);
+  $("evalJudgeAllowToolArguments").checked = Boolean(connection.dataPermissions?.allowToolArguments);
+  $("evalJudgeAllowRawTrace").checked = Boolean(connection.dataPermissions?.allowRawTrace);
+  $("evalJudgeMaxUsdPerRun").value =
+    connection.budget?.maxUsdPerRun !== undefined && connection.budget?.maxUsdPerRun !== null
+      ? String(connection.budget.maxUsdPerRun)
+      : "";
+  $("evalJudgeMaxUsdPerDay").value =
+    connection.budget?.maxUsdPerDay !== undefined && connection.budget?.maxUsdPerDay !== null
+      ? String(connection.budget.maxUsdPerDay)
+      : "";
+  const allowed = new Set(connection.dataPermissions?.allowedFields || []);
+  for (const checkbox of document.querySelectorAll(".eval-judge-allowed-field")) {
+    checkbox.checked = allowed.has(checkbox.value);
+  }
+  $("evalJudgeEditorTitle").textContent = `Edit judge connection: ${connection.name}`;
+  $("evalJudgeSave").textContent = "Save connection";
+  $("evalJudgeMeta").textContent = `Editing revision ${connection.revision} · config digest ${connection.configDigest}. API key is never pre-filled.`;
+}
+
+function collectJudgeForm() {
+  const allowedFields = [...document.querySelectorAll(".eval-judge-allowed-field:checked")].map(
+    (checkbox) => checkbox.value,
+  );
+  if (allowedFields.length === 0) throw new Error("Choose at least one allowed field to send to the judge.");
+  const body = {
+    name: $("evalJudgeName").value.trim(),
+    provider: $("evalJudgeProvider").value.trim(),
+    model: $("evalJudgeModel").value.trim(),
+    enabled: $("evalJudgeEnabled").checked,
+    dataPermissions: {
+      allowedFields,
+      requireRedaction: true,
+      allowToolArguments: $("evalJudgeAllowToolArguments").checked,
+      allowRawTrace: $("evalJudgeAllowRawTrace").checked,
+    },
+    budget: { currency: "USD" },
+  };
+  if (!body.name) throw new Error("Connection name is required.");
+  if (!body.provider) throw new Error("Provider is required.");
+  if (!body.model) throw new Error("Model is required.");
+  const baseUrl = $("evalJudgeBaseUrl").value.trim();
+  if (baseUrl) body.baseUrl = baseUrl;
+  const maxRun = parseOptionalNumber($("evalJudgeMaxUsdPerRun").value);
+  if (maxRun !== undefined) body.budget.maxUsdPerRun = maxRun;
+  const maxDay = parseOptionalNumber($("evalJudgeMaxUsdPerDay").value);
+  if (maxDay !== undefined) body.budget.maxUsdPerDay = maxDay;
+  const apiKey = $("evalJudgeApiKey").value.trim();
+  if (apiKey) body.apiKey = apiKey;
+  return body;
+}
+
+async function saveJudgeConnectionFromUi() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  setGovError("evalJudgeError", "");
+  if (!canWriteAgentsConsole()) {
+    setGovError("evalJudgeError", "FORBIDDEN: agents:write grant or admin role is required to manage judge connections.");
+    return;
+  }
+  let body;
+  try {
+    body = collectJudgeForm();
+  } catch (error) {
+    setGovError("evalJudgeError", error.message);
+    return;
+  }
+  const apiKey = body.apiKey;
+  const editingId = gov.judgeEditingId;
+  const editingRevision = gov.judgeEditingRevision;
+  try {
+    if (!editingId) {
+      const result = await api("POST", "/v1/evaluations/judge-connections", body);
+      if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+      $("evalJudgeApiKey").value = "";
+      setGovStatus(
+        "evalJudgeStatus",
+        `Judge connection created: ${result.connection?.name ?? body.name} (revision ${
+          result.connection?.revision ?? 1
+        }). API key was written only to the server and cleared from this form.`,
+      );
+      resetJudgeForm();
+      await loadJudgeConnections();
+    } else {
+      const updateBody = { expectedRevision: editingRevision, ...body };
+      delete updateBody.apiKey;
+      if (apiKey) updateBody.apiKey = apiKey;
+      const result = await api(
+        "PUT",
+        `/v1/evaluations/judge-connections/${encodeURIComponent(editingId)}`,
+        updateBody,
+      );
+      if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+      $("evalJudgeApiKey").value = "";
+      setGovStatus(
+        "evalJudgeStatus",
+        `Judge connection saved: ${result.connection?.name ?? body.name} (revision ${
+          result.connection?.revision ?? editingRevision
+        }). Existing calibrations may have been invalidated when config changed.`,
+      );
+      resetJudgeForm();
+      await loadJudgeConnections();
+    }
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    $("evalJudgeApiKey").value = "";
+    setGovError("evalJudgeError", govErrorText(error));
+  }
+}
+
+async function toggleJudgeConnection(connection) {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  setGovError("evalJudgeError", "");
+  if (!canWriteAgentsConsole()) {
+    setGovError("evalJudgeError", "FORBIDDEN: agents:write grant or admin role is required to change judge connections.");
+    return;
+  }
+  try {
+    const result = await api(
+      "PUT",
+      `/v1/evaluations/judge-connections/${encodeURIComponent(connection.id)}`,
+      {
+        expectedRevision: Number(connection.revision ?? 1),
+        enabled: !connection.enabled,
+      },
+    );
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovStatus(
+      "evalJudgeStatus",
+      `Judge connection ${result.connection?.name ?? connection.name} is now ${
+        result.connection?.enabled ? "enabled" : "disabled"
+      } (revision ${result.connection?.revision ?? "?"}).`,
+    );
+    await loadJudgeConnections();
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovError("evalJudgeError", govErrorText(error));
+  }
+}
+
+function renderJudgeCalibrationConnectionSelect() {
+  const gov = governanceState();
+  const select = $("evalJudgeCalConnection");
+  if (!select) return;
+  const previous = select.value;
+  select.replaceChildren();
+  for (const connection of gov.judgeConnections) {
+    const option = document.createElement("option");
+    option.value = connection.id;
+    option.textContent = `${connection.name}${connection.enabled ? "" : " (disabled)"}`;
+    select.appendChild(option);
+  }
+  if (previous && [...select.options].some((option) => option.value === previous)) select.value = previous;
+}
+
+function addJudgeSampleRow(sample = {}) {
+  const host = $("evalJudgeSamples");
+  if (!host) return;
+  const row = evalEl("div", "eval-revision-row eval-judge-sample-row");
+  row.dataset.testid = "judge-sample-row";
+  const expected = document.createElement("select");
+  expected.className = "eval-judge-sample-expected";
+  expected.setAttribute("aria-label", "Expected passed");
+  for (const value of ["true", "false"]) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = `expected ${value}`;
+    expected.appendChild(option);
+  }
+  expected.value = String(Boolean(sample.expectedPassed));
+  const observed = document.createElement("select");
+  observed.className = "eval-judge-sample-observed";
+  observed.setAttribute("aria-label", "Observed passed");
+  for (const value of ["true", "false"]) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = `observed ${value}`;
+    observed.appendChild(option);
+  }
+  observed.value = String(Boolean(sample.observedPassed));
+  const label = document.createElement("input");
+  label.className = "eval-judge-sample-label";
+  label.placeholder = "label (optional)";
+  label.autocomplete = "off";
+  label.value = sample.label || "";
+  const remove = evalEl("button", "text-button danger", "Remove");
+  remove.type = "button";
+  remove.addEventListener("click", () => row.remove());
+  row.append(expected, observed, label, remove);
+  host.appendChild(row);
+}
+
+function collectJudgeSamples() {
+  const rows = [...document.querySelectorAll("#evalJudgeSamples .eval-judge-sample-row")];
+  if (rows.length === 0) throw new Error("Add at least one labeled sample before creating a calibration.");
+  return rows.map((row) => {
+    const sample = {
+      expectedPassed: row.querySelector(".eval-judge-sample-expected").value === "true",
+      observedPassed: row.querySelector(".eval-judge-sample-observed").value === "true",
+    };
+    const label = row.querySelector(".eval-judge-sample-label").value.trim();
+    if (label) sample.label = label;
+    return sample;
+  });
+}
+
+async function createJudgeCalibrationFromUi() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  setGovError("evalJudgeError", "");
+  setGovStatus("evalJudgeCalStatus", "");
+  if (!canWriteAgentsConsole()) {
+    setGovStatus("evalJudgeCalStatus", "Read-only: agents:write grant or admin role is required to create calibrations.");
+    return;
+  }
+  const connectionId = $("evalJudgeCalConnection").value;
+  if (!connectionId) {
+    setGovStatus("evalJudgeCalStatus", "Create a judge connection first.");
+    return;
+  }
+  const rubricDigest = $("evalJudgeCalRubricDigest").value.trim();
+  const promptDigest = $("evalJudgeCalPromptDigest").value.trim();
+  const corpusDigest = $("evalJudgeCalCorpusDigest").value.trim();
+  if (!rubricDigest || !promptDigest || !corpusDigest) {
+    setGovStatus("evalJudgeCalStatus", "Rubric, prompt and corpus digests are required.");
+    return;
+  }
+  let samples;
+  try {
+    samples = collectJudgeSamples();
+  } catch (error) {
+    setGovStatus("evalJudgeCalStatus", error.message);
+    return;
+  }
+  const connection = gov.judgeConnections.find((entry) => entry.id === connectionId);
+  const allowedFields = connection?.dataPermissions?.allowedFields || [];
+  const body = {
+    ...(($("evalJudgeCalGraderRef")?.value || "").trim()
+      ? { graderRef: $("evalJudgeCalGraderRef").value.trim() }
+      : {}),
+    rubricDigest,
+    promptDigest,
+    corpusDigest,
+    labeledSamples: samples,
+    dataSent: { allowedFields, redactionCount: 0 },
+  };
+  const minAgreement = parseOptionalNumber($("evalJudgeCalMinAgreement").value);
+  const maxFalsePassRate = parseOptionalNumber($("evalJudgeCalMaxFalsePassRate").value);
+  if (minAgreement !== undefined || maxFalsePassRate !== undefined) {
+    body.threshold = {
+      ...(minAgreement !== undefined ? { minAgreement } : {}),
+      ...(maxFalsePassRate !== undefined ? { maxFalsePassRate } : {}),
+    };
+  }
+  try {
+    const result = await api(
+      "POST",
+      `/v1/evaluations/judge-connections/${encodeURIComponent(connectionId)}/calibrations`,
+      body,
+    );
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovStatus(
+      "evalJudgeCalStatus",
+      `Calibration created: ${result.calibration?.status ?? "pending"} (report qualified=${govValue(
+        result.calibration?.report?.qualified,
+      )}).`,
+    );
+    await loadJudgeConnections();
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovStatus("evalJudgeCalStatus", govErrorText(error));
+  }
+}
+
+function renderJudgeCalibrations() {
+  const gov = governanceState();
+  const host = $("evalJudgeCalibrationList");
+  if (!host) return;
+  host.replaceChildren();
+  renderJudgeCalibrationConnectionSelect();
+  const connectionById = new Map(gov.judgeConnections.map((entry) => [entry.id, entry]));
+  const all = [];
+  for (const [connectionId, calibrations] of gov.judgeCalibrations.entries()) {
+    for (const calibration of calibrations) all.push({ connectionId, calibration });
+  }
+  all.sort((a, b) =>
+    String(b.calibration.createdAt ?? "").localeCompare(String(a.calibration.createdAt ?? "")),
+  );
+  if (all.length === 0) {
+    host.appendChild(evalEl("p", "meta", "No calibrations recorded for these connections."));
+    return;
+  }
+  const writable = canWriteAgentsConsole();
+  for (const { connectionId, calibration } of all) {
+    const connection = connectionById.get(connectionId);
+    const report = calibration.report || {};
+    const card = evalEl("article", "eval-revision-row eval-gov-card");
+    card.dataset.calibrationId = String(calibration.id);
+    card.dataset.status = String(calibration.status ?? "");
+    card.dataset.testid = "judge-calibration-card";
+    const head = evalEl("div", "eval-gov-card-head");
+    head.appendChild(
+      evalEl(
+        "div",
+        "eval-gov-item-title",
+        `${connection?.name || calibration.judgeConnectionId || connectionId} · calibration ${String(
+          calibration.id,
+        ).slice(0, 8)}`,
+      ),
+    );
+    const pill = evalEl("span", "eval-state-pill", String(calibration.status ?? "pending"));
+    pill.dataset.state = String(calibration.status ?? "pending");
+    head.appendChild(pill);
+    card.appendChild(head);
+    const meta = evalEl("dl", "inbox-meta-grid");
+    appendInboxMeta(meta, "Status", calibration.status);
+    appendInboxMeta(meta, "Report qualified", govValue(report.qualified));
+    appendInboxMeta(
+      meta,
+      "Report failures",
+      Array.isArray(report.failures) ? report.failures.join(", ") || "none" : report.failures,
+    );
+    appendInboxMeta(meta, "Agreement", report.agreement);
+    appendInboxMeta(meta, "False pass rate", report.falsePassRate);
+    appendInboxMeta(meta, "Grader ref", calibration.graderRef ?? "—");
+    appendInboxMeta(meta, "Rubric digest", calibration.rubricDigest);
+    appendInboxMeta(meta, "Prompt digest", calibration.promptDigest);
+    appendInboxMeta(meta, "Corpus digest", calibration.corpusDigest);
+    appendInboxMeta(meta, "Allowed fields", (calibration.allowedFields || []).join(", ") || "none");
+    const dataSent = report.dataSent || calibration.dataSent;
+    if (dataSent) {
+      appendInboxMeta(
+        meta,
+        "Data sent summary",
+        `allowedFields=${(dataSent.allowedFields || []).join(", ") || "none"} · fieldsSent=${
+          (dataSent.fieldsSent || []).join(", ") || "none"
+        } · redactions=${dataSent.redactionCount ?? dataSent.redactions ?? 0}`,
+      );
+    } else {
+      appendInboxMeta(meta, "Data sent summary", "no dataSent summary reported");
+    }
+    appendInboxMeta(meta, "Connection config digest", calibration.connectionConfigDigest);
+    appendInboxMeta(
+      meta,
+      "Review",
+      calibration.reviewedAt
+        ? `${calibration.reviewedByPrincipalId ?? "reviewer"} at ${calibration.reviewedAt}`
+        : "not reviewed",
+    );
+    appendInboxMeta(meta, "Review note", calibration.reviewNote ?? "—");
+    if (calibration.invalidatedAt) {
+      appendInboxMeta(meta, "Invalidated", `${calibration.invalidatedAt} · ${calibration.invalidationReason ?? ""}`);
+    }
+    card.appendChild(meta);
+    const details = document.createElement("details");
+    details.className = "eval-gov-details";
+    details.appendChild(evalEl("summary", "", "Calibration report"));
+    details.appendChild(evalEl("pre", "", JSON.stringify(report, null, 2)));
+    card.appendChild(details);
+    if (writable && String(calibration.status ?? "") !== "invalidated") {
+      const reviewRow = evalEl("div", "eval-judge-review-row");
+      const note = document.createElement("input");
+      note.className = "eval-judge-review-note";
+      note.placeholder = "Review note";
+      note.autocomplete = "off";
+      note.dataset.calibrationId = String(calibration.id);
+      const approve = evalEl("button", "btn primary", "Approve calibration");
+      approve.type = "button";
+      approve.dataset.testid = "eval-judge-calibration-approve";
+      approve.disabled = report.qualified !== true || String(calibration.status ?? "") !== "qualified";
+      approve.title = approve.disabled
+        ? "Only a qualified calibration can be approved"
+        : "Approve this qualified calibration";
+      approve.addEventListener("click", () => {
+        void reviewJudgeCalibrationFromUi(calibration.id, "approved", note.value.trim());
+      });
+      const reject = evalEl("button", "btn secondary", "Reject calibration");
+      reject.type = "button";
+      reject.dataset.testid = "eval-judge-calibration-reject";
+      reject.addEventListener("click", () => {
+        void reviewJudgeCalibrationFromUi(calibration.id, "rejected", note.value.trim());
+      });
+      reviewRow.append(note, approve, reject);
+      card.appendChild(reviewRow);
+    }
+    host.appendChild(card);
+  }
+}
+
+async function reviewJudgeCalibrationFromUi(calibrationId, decision, note) {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  setGovError("evalJudgeError", "");
+  setGovStatus("evalJudgeCalStatus", "");
+  if (!canWriteAgentsConsole()) {
+    setGovStatus("evalJudgeCalStatus", "Read-only: agents:write grant or admin role is required to review calibrations.");
+    return;
+  }
+  try {
+    const result = await api(
+      "POST",
+      `/v1/evaluations/judge-calibrations/${encodeURIComponent(calibrationId)}/review`,
+      { decision, ...(note ? { note } : {}) },
+    );
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovStatus(
+      "evalJudgeCalStatus",
+      `Calibration ${calibrationId.slice(0, 8)} ${decision}${note ? ` with note: ${note}` : ""} · status ${
+        result.calibration?.status ?? decision
+      }.`,
+    );
+    await loadJudgeConnections();
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovStatus("evalJudgeCalStatus", govErrorText(error));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation worker health and controls (AGT-76)
+// ---------------------------------------------------------------------------
+
+async function loadWorkerConsole() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  try {
+    const [healthPayload, limitsPayload] = await Promise.all([
+      api("GET", "/v1/evaluations/worker/health"),
+      api("GET", "/v1/evaluations/worker/limits"),
+    ]);
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    gov.workerHealth = healthPayload.health || healthPayload;
+    gov.workerLimits = limitsPayload.limits || gov.workerHealth?.limits || null;
+    setGovError("evalWorkerError", "");
+    renderWorkerPanel();
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovError("evalWorkerError", govErrorText(error));
+  }
+}
+
+function renderWorkerPanel() {
+  const gov = governanceState();
+  const health = gov.workerHealth || {};
+  const limits = gov.workerLimits || health.limits || {};
+  const healthHost = $("evalWorkerHealth");
+  if (healthHost) {
+    healthHost.replaceChildren();
+    const metrics = [
+      ["Queued runs", health.queuedRuns],
+      ["Running runs", health.runningRuns],
+      ["Active leases", health.activeLeases],
+      ["Stale leases", health.staleLeases],
+      ["Cleanup pending", health.cleanupPending],
+      ["Cleanup failed", health.cleanupFailed],
+      ["Settled reservations", health.settledReservations],
+      [
+        "Active reservations",
+        health.activeReservationsUsd !== undefined ? `$${Number(health.activeReservationsUsd).toFixed(4)}` : undefined,
+      ],
+      ["Reserved interactive slots", health.reservedInteractiveSlots ?? limits.reservedInteractiveSlots],
+      ["Evaluation capacity", health.evaluationCapacity],
+      ["Pending trials", health.pendingTrials],
+      ["Paused tenants", health.pausedTenants],
+    ];
+    for (const [label, value] of metrics) {
+      const cell = evalEl("div", "metric");
+      cell.dataset.testid = `worker-metric-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+      cell.append(evalEl("span", "metric-value", govValue(value)), evalEl("span", "metric-label", label));
+      healthHost.appendChild(cell);
+    }
+  }
+  const paused = Boolean(limits.paused) || Number(health.pausedTenants || 0) > 0;
+  const pausedHost = $("evalWorkerPausedState");
+  if (pausedHost) {
+    pausedHost.dataset.paused = String(paused);
+    pausedHost.textContent = paused
+      ? `Paused — evaluation admissions are paused for ${Number(
+          health.pausedTenants ?? (limits.paused ? 1 : 0),
+        )} tenant(s). Existing runs, evidence and timelines remain readable.`
+      : "Active — evaluation admissions are enabled.";
+  }
+  const setInput = (id, value) => {
+    const node = $(id);
+    if (node) node.value = value === null || value === undefined ? "" : String(value);
+  };
+  setInput("evalWorkerMaxConcurrentRuns", limits.maxConcurrentRuns);
+  setInput("evalWorkerMaxConcurrentTrials", limits.maxConcurrentTrials);
+  setInput("evalWorkerMaxCostUsdPerDay", limits.maxCostUsdPerDay);
+  setInput("evalWorkerReservedInteractiveSlots", limits.reservedInteractiveSlots);
+  if ($("evalWorkerPaused")) $("evalWorkerPaused").checked = Boolean(limits.paused);
+  const procedure = health.drainProcedure || gov.workerDrainProcedure || "";
+  const procedureText = $("evalWorkerDrainProcedureText");
+  if (procedureText) procedureText.textContent = String(procedure || "Drain procedure is unavailable.");
+  applyGovernancePermissions();
+}
+
+async function saveWorkerLimits() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  setGovError("evalWorkerError", "");
+  setGovStatus("evalWorkerStatus", "");
+  if (!canManageEvaluationWorker()) {
+    setGovError("evalWorkerError", "FORBIDDEN: workspace admin role is required to change evaluation worker limits.");
+    return;
+  }
+  const body = { paused: Boolean($("evalWorkerPaused").checked) };
+  const numericFields = [
+    ["evalWorkerMaxConcurrentRuns", "maxConcurrentRuns"],
+    ["evalWorkerMaxConcurrentTrials", "maxConcurrentTrials"],
+    ["evalWorkerReservedInteractiveSlots", "reservedInteractiveSlots"],
+  ];
+  for (const [id, key] of numericFields) {
+    const raw = $(id).value.trim();
+    if (raw === "") continue;
+    const parsed = Number(raw);
+    if (!Number.isInteger(parsed)) {
+      setGovError("evalWorkerError", `${key} must be an integer.`);
+      return;
+    }
+    body[key] = parsed;
+  }
+  const costRaw = $("evalWorkerMaxCostUsdPerDay").value.trim();
+  if (costRaw === "") body.maxCostUsdPerDay = null;
+  else {
+    const cost = Number(costRaw);
+    if (!Number.isFinite(cost) || cost < 0) {
+      setGovError("evalWorkerError", "maxCostUsdPerDay must be a non-negative number or blank.");
+      return;
+    }
+    body.maxCostUsdPerDay = cost;
+  }
+  try {
+    const result = await api("PUT", "/v1/evaluations/worker/limits", body);
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    gov.workerLimits = result.limits || gov.workerLimits;
+    await loadWorkerConsole();
+    setGovStatus("evalWorkerStatus", `Worker limits saved (paused=${govValue(gov.workerLimits?.paused)}).`);
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovError("evalWorkerError", govErrorText(error));
+  }
+}
+
+async function reconcileEvaluationWorkerFromUi() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  setGovError("evalWorkerError", "");
+  setGovStatus("evalWorkerStatus", "Reconciling stale leases…");
+  if (!canManageEvaluationWorker()) {
+    setGovError("evalWorkerError", "FORBIDDEN: workspace admin role is required to reconcile the evaluation worker.");
+    return;
+  }
+  try {
+    const result = await api("POST", "/v1/evaluations/worker/reconcile", {});
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    const reconciliation = result.reconciliation || {};
+    if (result.health) gov.workerHealth = result.health;
+    const parts = Object.entries(reconciliation).map(([key, value]) => `${key}=${govValue(value)}`);
+    const message = `Reconciliation complete${parts.length ? `: ${parts.join(" · ")}` : "."}`;
+    await loadWorkerConsole();
+    setGovStatus("evalWorkerStatus", `${message} Health refreshed.`);
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovError("evalWorkerError", govErrorText(error));
+    setGovStatus("evalWorkerStatus", "Reconciliation failed.");
+  }
+}
+
+async function drainEvaluationWorkerFromUi() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  setGovError("evalWorkerError", "");
+  setGovStatus("evalWorkerStatus", "Draining tenant…");
+  if (!canManageEvaluationWorker()) {
+    setGovError("evalWorkerError", "FORBIDDEN: workspace admin role is required to drain the evaluation worker.");
+    return;
+  }
+  try {
+    const result = await api("POST", "/v1/evaluations/worker/drain", {});
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    if (result.health) gov.workerHealth = result.health;
+    if (result.procedure) {
+      gov.workerDrainProcedure = result.procedure;
+      const procedureText = $("evalWorkerDrainProcedureText");
+      if (procedureText) procedureText.textContent = String(result.procedure);
+    }
+    const drain = result.drain || {};
+    const message = `Tenant drain complete: paused=${govValue(drain.paused ?? true)} · reclaimed runs=${govValue(
+      drain.reclaimedRuns ?? 0,
+    )} · reset trials=${govValue(drain.resetTrials ?? 0)}. Existing evidence remains readable.`;
+    await loadWorkerConsole();
+    setGovStatus("evalWorkerStatus", message);
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovError("evalWorkerError", govErrorText(error));
+    setGovStatus("evalWorkerStatus", "Drain failed.");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Captures queue and review wizard (AGT-71/72)
+// ---------------------------------------------------------------------------
+
+async function loadCapturesQueue() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  if (!canCaptureSource() && !canReviewCapture()) {
+    gov.captures = [];
+    renderCapturesQueue();
+    return;
+  }
+  try {
+    const payload = await api("GET", "/v1/evaluations/captures?limit=50");
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    gov.captures = payload.captures || [];
+    setGovError("evalCapturesError", "");
+    renderCapturesQueue();
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setGovError("evalCapturesError", govErrorText(error));
+  }
+}
+
+function renderCapturesQueue() {
+  const gov = governanceState();
+  const host = $("evalCapturesList");
+  if (!host) return;
+  host.replaceChildren();
+  if (!canCaptureSource() && !canReviewCapture()) {
+    host.appendChild(
+      evalEl(
+        "p",
+        "meta",
+        "Captures are hidden for this viewer — requires the evaluations:capture or evaluations:review grant (or admin).",
+      ),
+    );
+    applyGovernancePermissions();
+    return;
+  }
+  if (!gov.captures.length) host.appendChild(evalEl("p", "meta", "No captures in this scope."));
+  for (const capture of gov.captures) {
+    const row = evalEl("article", "eval-revision-row eval-gov-card");
+    row.dataset.captureId = String(capture.id);
+    row.dataset.status = String(capture.status ?? "");
+    row.dataset.testid = "capture-queue-row";
+    const head = evalEl("div", "eval-gov-card-head");
+    head.appendChild(
+      evalEl(
+        "div",
+        "eval-gov-item-title",
+        `${capture.sourceKind || "capture"} · ${String(capture.sourceId ?? capture.id).slice(0, 24)}`,
+      ),
+    );
+    const pill = evalEl("span", "eval-state-pill", String(capture.status ?? "pending_review"));
+    pill.dataset.state = String(capture.status ?? "");
+    head.appendChild(pill);
+    const actions = evalEl("div", "eval-gov-card-actions");
+    const open = evalEl("button", "btn secondary", capture.status === "pending_review" ? "Review" : "Open");
+    open.type = "button";
+    open.dataset.testid = "capture-queue-open";
+    open.disabled = !["pending_review", "approved"].includes(String(capture.status ?? ""));
+    open.title = open.disabled ? "Terminal captures hide their content" : "Open capture";
+    open.addEventListener("click", () => void openCaptureFromQueue(capture.id));
+    actions.appendChild(open);
+    head.appendChild(actions);
+    row.appendChild(head);
+    const meta = evalEl("dl", "inbox-meta-grid");
+    appendInboxMeta(meta, "Capture", capture.id);
+    appendInboxMeta(meta, "Revision", capture.revision);
+    appendInboxMeta(meta, "Provenance", capture.provenanceRef);
+    appendInboxMeta(meta, "Payload digest", capture.payloadDigest);
+    appendInboxMeta(meta, "Expires", capture.expiresAt);
+    appendInboxMeta(meta, "Created", capture.createdAt);
+    row.appendChild(meta);
+    host.appendChild(row);
+  }
+  applyGovernancePermissions();
+}
+
+function resetCaptureWizardDom() {
+  setCaptureWizardError("");
+  setCaptureWizardStatus("");
+  for (const id of [
+    "captureWizardPreview",
+    "captureWizardMaskingReport",
+    "captureWizardResultBody",
+    "captureGradersList",
+  ]) {
+    $(id)?.replaceChildren();
+  }
+  for (const id of [
+    "captureWizardPreviewSection",
+    "captureWizardReviewSection",
+    "captureWizardResult",
+    "capturePublishSuite",
+  ]) {
+    const node = $(id);
+    if (node) node.hidden = true;
+  }
+  for (const id of [
+    "captureWizardSelection",
+    "captureExpectedSummary",
+    "captureFailingControl",
+    "captureCorrectedFixture",
+    "captureDecisionReason",
+  ]) {
+    const node = $(id);
+    if (node) node.value = "";
+  }
+  const destination = $("captureDestinationSuite");
+  if (destination) destination.replaceChildren();
+  if ($("captureDestinationMeta")) $("captureDestinationMeta").textContent = "";
+  if ($("captureWizardSourceSummary")) $("captureWizardSourceSummary").textContent = "";
+  const note = $("captureWizardPermissionNote");
+  if (note) {
+    note.hidden = true;
+    note.textContent = "";
+  }
+  if ($("captureWizardSelectionLabel")) $("captureWizardSelectionLabel").hidden = false;
+  if ($("captureWizardPropose")) $("captureWizardPropose").hidden = false;
+}
+
+function openCaptureWizardDialog() {
+  const dialog = $("captureWizardDialog");
+  if (!dialog) return;
+  if (!dialog.open) dialog.showModal();
+}
+
+function updateCaptureWizardPermissionNote() {
+  const note = $("captureWizardPermissionNote");
+  if (!note) return;
+  const parts = [];
+  if (!canCaptureSource()) parts.push("Creating captures requires the evaluations:capture grant or admin role.");
+  if (!canReviewCapture()) {
+    parts.push("Reviewing, rejecting or withdrawing captures requires the evaluations:review grant or admin role.");
+  }
+  if (!canWriteAgentsConsole()) {
+    parts.push("Adding a destination suite draft requires the agents:write grant or admin role.");
+  }
+  if (!parts.length) {
+    note.hidden = true;
+    note.textContent = "";
+    return;
+  }
+  note.hidden = false;
+  note.textContent = `Permission note: ${parts.join(" ")}`;
+}
+
+async function openCaptureWizardFromSource(source) {
+  const gov = governanceState();
+  if (!canCaptureSource()) {
+    setGovError("evalCapturesError", "FORBIDDEN: evaluations:capture grant or admin role is required to capture a source.");
+    toast("Requires evaluations:capture grant or admin role.");
+    return;
+  }
+  gov.wizard = { mode: "source", source, capture: null, reviewResult: null, busy: false };
+  resetCaptureWizardDom();
+  $("captureWizardSourceSummary").textContent = `Source: ${source.kind} · ${source.id}${
+    source.trialId ? ` · trial ${source.trialId}` : ""
+  }${source.sessionId ? ` · session ${source.sessionId}` : ""}`;
+  $("captureWizardSelectionLabel").hidden = false;
+  $("captureWizardPropose").hidden = false;
+  updateCaptureWizardPermissionNote();
+  applyGovernancePermissions();
+  openCaptureWizardDialog();
+  setCaptureWizardStatus("Capturing a sanitized proposal from the source…");
+  await proposeCaptureForWizard();
+}
+
+function captureSourceBody(source) {
+  return {
+    kind: source.kind,
+    id: source.id,
+    ...(source.sessionId ? { sessionId: source.sessionId } : {}),
+    ...(source.trialId ? { trialId: source.trialId } : {}),
+  };
+}
+
+async function loadCaptureDestinations() {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  try {
+    await refreshEvaluationCatalog();
+  } catch {
+    // Fall back to existing catalog if available.
+  }
+  const ev = state.evaluations;
+  const catalogSuites = ev?.suites || [];
+  const details = await Promise.all(
+    catalogSuites.map(async (suite) => {
+      try {
+        const detail = await api("GET", `/v1/evaluations/suites/${encodeURIComponent(suite.id)}`);
+        const revisions = Array.isArray(detail.revisions) ? detail.revisions : [];
+        const sorted = [...revisions].sort((a, b) => Number(a.revision ?? 0) - Number(b.revision ?? 0));
+        const latest = sorted[sorted.length - 1] || null;
+        const published = sorted.filter((entry) => String(entry.status ?? "") === "published");
+        return {
+          id: String(detail.resource?.id ?? suite.id),
+          name: String(detail.resource?.name ?? suite.name ?? suite.id),
+          revisions: sorted,
+          revision: Number(latest?.revision ?? detail.resource?.latestRevision ?? suite.latestRevision ?? 0),
+          status: String(latest?.status ?? detail.resource?.latestStatus ?? suite.latestStatus ?? "draft"),
+          digest: String(latest?.digest ?? detail.resource?.latestDigest ?? suite.latestDigest ?? ""),
+          previousPublishedDigest: published.length ? String(published[published.length - 1].digest ?? "") : null,
+        };
+      } catch {
+        return {
+          id: String(suite.id),
+          name: String(suite.name ?? suite.id),
+          revisions: [],
+          revision: Number(suite.latestRevision ?? 0),
+          status: String(suite.latestStatus ?? "draft"),
+          digest: String(suite.latestDigest ?? ""),
+          previousPublishedDigest: null,
+        };
+      }
+    }),
+  );
+  if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+  gov.suiteDestinations = details.filter((entry) => entry.id);
+  renderCaptureDestinationSelect();
+}
+
+function renderCaptureDestinationSelect() {
+  const gov = governanceState();
+  const select = $("captureDestinationSuite");
+  if (!select) return;
+  const previous = select.value;
+  select.replaceChildren();
+  const none = document.createElement("option");
+  none.value = "";
+  none.textContent = "No destination suite (review case only)";
+  select.appendChild(none);
+  for (const suite of gov.suiteDestinations || []) {
+    const option = document.createElement("option");
+    option.value = suite.id;
+    option.textContent = `${suite.name} · r${suite.revision} ${suite.status} · digest ${govShortDigest(suite.digest)}`;
+    option.dataset.revision = String(suite.revision);
+    option.dataset.status = suite.status;
+    option.dataset.digest = suite.digest;
+    select.appendChild(option);
+  }
+  if (previous && [...select.options].some((option) => option.value === previous)) select.value = previous;
+  renderCaptureDestinationMeta();
+}
+
+function renderCaptureDestinationMeta() {
+  const gov = governanceState();
+  const meta = $("captureDestinationMeta");
+  if (!meta) return;
+  const selected = $("captureDestinationSuite")?.value || "";
+  if (!selected) {
+    meta.textContent = "No destination selected: approval creates the capture case only; no suite revision is changed.";
+    return;
+  }
+  const suite = (gov.suiteDestinations || []).find((entry) => entry.id === selected);
+  if (!suite) {
+    meta.textContent = "";
+    return;
+  }
+  meta.textContent = `Destination ${suite.name}: expectedRevision ${suite.revision} (currently ${suite.status}, digest ${suite.digest}); previous published digest ${
+    suite.previousPublishedDigest ?? "none"
+  }. Review creates a draft revision only.`;
+}
+
+function capturePreviewBlock(title, value) {
+  const block = evalEl("div", "capture-preview-block");
+  block.appendChild(evalEl("h5", "", title));
+  const pre = document.createElement("pre");
+  pre.textContent = typeof value === "string" ? value : JSON.stringify(value ?? null, null, 2);
+  block.appendChild(pre);
+  return block;
+}
+
+function renderCapturePreview(capture) {
+  const preview = $("captureWizardPreview");
+  const maskHost = $("captureWizardMaskingReport");
+  if (!preview || !maskHost) return;
+  preview.replaceChildren();
+  maskHost.replaceChildren();
+  const payload = capture.payload || {};
+  const meta = evalEl("dl", "inbox-meta-grid");
+  appendInboxMeta(meta, "Capture ID", capture.id);
+  appendInboxMeta(meta, "Status", capture.status);
+  appendInboxMeta(meta, "Revision", capture.revision);
+  appendInboxMeta(meta, "Source", `${capture.sourceKind ?? payload.sourceKind ?? "?"} · ${capture.sourceId ?? "?"}`);
+  appendInboxMeta(meta, "Provenance ref", capture.provenanceRef ?? payload.provenanceRef);
+  appendInboxMeta(meta, "Payload digest", capture.payloadDigest);
+  appendInboxMeta(meta, "Expires", capture.expiresAt);
+  preview.appendChild(meta);
+  const turns = Array.isArray(payload.turns) ? payload.turns : [];
+  const turnBlock = evalEl("div", "capture-preview-block");
+  turnBlock.appendChild(evalEl("h5", "", "Selected turns"));
+  if (turns.length) {
+    const list = document.createElement("ol");
+    list.dataset.testid = "capture-preview-turns";
+    for (const turn of turns) {
+      const li = document.createElement("li");
+      li.textContent = typeof turn === "string" ? turn : String(turn?.content ?? "");
+      list.appendChild(li);
+    }
+    turnBlock.appendChild(list);
+  } else {
+    turnBlock.appendChild(evalEl("p", "meta", "(none selected)"));
+  }
+  preview.appendChild(turnBlock);
+  const observed = payload.observed || {};
+  preview.appendChild(capturePreviewBlock("Sanitized observed fields", observed));
+  if (Array.isArray(payload.omitted) && payload.omitted.length) {
+    const omitted = evalEl("div", "capture-preview-block");
+    omitted.appendChild(evalEl("h5", "", "Omitted paths"));
+    const ul = document.createElement("ul");
+    for (const entry of payload.omitted) {
+      const li = document.createElement("li");
+      li.textContent = String(entry);
+      ul.appendChild(li);
+    }
+    omitted.appendChild(ul);
+    preview.appendChild(omitted);
+  }
+  const masking = capture.maskingReport || {};
+  const entries = Array.isArray(masking.entries) ? masking.entries : [];
+  if (entries.length) {
+    const table = evalEl("table", "capture-mask-table");
+    const thead = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    for (const label of ["Path", "Kind", "Action", "Reason"]) {
+      const th = document.createElement("th");
+      th.textContent = label;
+      headRow.appendChild(th);
+    }
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+    const tbody = document.createElement("tbody");
+    for (const entry of entries) {
+      const row = document.createElement("tr");
+      row.dataset.testid = "capture-masking-entry";
+      for (const value of [entry.path, entry.kind, entry.action, entry.reason]) {
+        const cell = document.createElement("td");
+        cell.textContent = String(value ?? "—");
+        row.appendChild(cell);
+      }
+      tbody.appendChild(row);
+    }
+    table.appendChild(tbody);
+    maskHost.appendChild(table);
+  } else {
+    maskHost.appendChild(evalEl("p", "meta", "No masking entries were reported for this capture."));
+  }
+  const omittedPaths = Array.isArray(masking.omittedPaths) ? masking.omittedPaths : [];
+  if (omittedPaths.length) {
+    const wrap = evalEl("div", "meta");
+    wrap.textContent = `Omitted paths: ${omittedPaths.join(", ")}`;
+    maskHost.appendChild(wrap);
+  }
+  $("captureWizardPreviewSection").hidden = false;
+}
+
+function renderCaptureGraders(graders) {
+  const host = $("captureGradersList");
+  if (!host) return;
+  host.replaceChildren();
+  for (const [index, grader] of graders.entries()) {
+    const row = evalEl("div", "eval-revision-row capture-grader-row");
+    row.dataset.testid = "capture-grader-row";
+    const typeSelect = document.createElement("select");
+    typeSelect.className = "capture-grader-type";
+    typeSelect.setAttribute("aria-label", "Grader type");
+    const typeOption = document.createElement("option");
+    typeOption.value = "text";
+    typeOption.textContent = "text";
+    typeSelect.appendChild(typeOption);
+    const opSelect = document.createElement("select");
+    opSelect.className = "capture-grader-op";
+    opSelect.setAttribute("aria-label", "Grader operator");
+    for (const op of ["contains", "not_contains", "exact", "regex"]) {
+      const option = document.createElement("option");
+      option.value = op;
+      option.textContent = op;
+      opSelect.appendChild(option);
+    }
+    opSelect.value = grader?.op || "contains";
+    const valueInput = document.createElement("input");
+    valueInput.className = "capture-grader-value";
+    valueInput.placeholder = "Expected text or pattern";
+    valueInput.autocomplete = "off";
+    valueInput.value = typeof grader?.value === "string" ? grader.value : "";
+    const remove = evalEl("button", "text-button danger", "Remove");
+    remove.type = "button";
+    remove.addEventListener("click", () => {
+      graders.splice(index, 1);
+      renderCaptureGraders(graders);
+    });
+    row.append(typeSelect, opSelect, valueInput, remove);
+    host.appendChild(row);
+  }
+}
+
+function collectCaptureGraders() {
+  const rows = [...document.querySelectorAll("#captureGradersList .capture-grader-row")];
+  return rows
+    .map((row) => ({
+      type: row.querySelector(".capture-grader-type")?.value || "text",
+      op: row.querySelector(".capture-grader-op")?.value || "contains",
+      value: row.querySelector(".capture-grader-value")?.value ?? "",
+    }))
+    .filter((grader) => grader.value.trim() !== "" || grader.op !== "contains");
+}
+
+function addCaptureGraderRow() {
+  const host = $("captureGradersList");
+  if (!host) return;
+  const graders = [...host.querySelectorAll(".capture-grader-row")].map((row) => ({
+    type: row.querySelector(".capture-grader-type")?.value || "text",
+    op: row.querySelector(".capture-grader-op")?.value || "contains",
+    value: row.querySelector(".capture-grader-value")?.value ?? "",
+  }));
+  graders.push({ type: "text", op: "contains", value: "" });
+  renderCaptureGraders(graders);
+}
+
+function defaultFailingControl(capture) {
+  const observed = capture?.payload?.observed || {};
+  const failing = {};
+  if (typeof observed.finalOutput === "string") failing.finalOutput = observed.finalOutput;
+  if (typeof observed.assistantTranscript === "string") failing.assistantTranscript = observed.assistantTranscript;
+  if (Array.isArray(observed.toolCalls)) {
+    failing.toolCalls = observed.toolCalls.map((call) => ({
+      ...(call?.name ? { name: call.name } : {}),
+      ...(call?.status ? { status: call.status } : {}),
+    }));
+  }
+  if (observed.outcomeState && typeof observed.outcomeState === "object") failing.outcomeState = observed.outcomeState;
+  if (Object.keys(failing).length === 0) failing.finalOutput = "";
+  return failing;
+}
+
+async function renderCaptureWizardCapture(capture, { mode }) {
+  const gov = governanceState();
+  gov.wizard.capture = capture;
+  $("captureWizardSourceSummary").textContent = `${
+    mode === "review" ? "Capture" : "Source"
+  }: ${capture.sourceKind} · ${capture.sourceId ?? "—"} · capture ${capture.id} · revision ${
+    capture.revision
+  } · ${capture.status}`;
+  if (mode === "review") {
+    $("captureWizardSelectionLabel").hidden = true;
+    $("captureWizardPropose").hidden = true;
+  } else {
+    $("captureWizardSelectionLabel").hidden = false;
+    $("captureWizardPropose").hidden = false;
+  }
+  renderCapturePreview(capture);
+  const reviewSection = $("captureWizardReviewSection");
+  const resultSection = $("captureWizardResult");
+  if (resultSection) resultSection.hidden = true;
+  if ($("captureWizardResultBody")) $("captureWizardResultBody").replaceChildren();
+  if (capture.status !== "pending_review") {
+    if (reviewSection) reviewSection.hidden = true;
+    setCaptureWizardStatus(`Capture ${capture.id} is ${capture.status}; content is shown read-only.`);
+    return;
+  }
+  if (reviewSection) reviewSection.hidden = false;
+  $("captureExpectedSummary").value = "";
+  renderCaptureGraders([]);
+  $("captureFailingControl").value = JSON.stringify(defaultFailingControl(capture), null, 2);
+  $("captureCorrectedFixture").value = JSON.stringify(
+    { finalOutput: "", assistantTranscript: "", toolCalls: [], outcomeState: {} },
+    null,
+    2,
+  );
+  await loadCaptureDestinations();
+  renderCaptureDestinationSelect();
+  updateCaptureWizardPermissionNote();
+  applyGovernancePermissions();
+}
+
+async function proposeCaptureForWizard() {
+  const gov = governanceState();
+  const wizard = gov.wizard;
+  if (!wizard?.source) {
+    setCaptureWizardError("No capture source selected.");
+    return;
+  }
+  if (!canCaptureSource()) {
+    setCaptureWizardError("FORBIDDEN: evaluations:capture grant or admin role is required to capture a source.");
+    return;
+  }
+  setCaptureWizardError("");
+  let selection;
+  const selectionRaw = $("captureWizardSelection").value.trim();
+  if (selectionRaw) {
+    try {
+      selection = JSON.parse(selectionRaw);
+    } catch (error) {
+      setCaptureWizardError(`INVALID_SELECTION: Selection must be valid JSON (${error.message}).`);
+      return;
+    }
+    if (!selection || typeof selection !== "object" || Array.isArray(selection)) {
+      setCaptureWizardError("INVALID_SELECTION: Selection must be a JSON object.");
+      return;
+    }
+  }
+  const epoch = state.scopeEpoch;
+  setCaptureWizardStatus("Capturing sanitized source…");
+  $("captureWizardPropose").disabled = true;
+  try {
+    const result = await api("POST", "/v1/evaluations/captures", {
+      source: captureSourceBody(wizard.source),
+      ...(selection ? { selection } : {}),
+    });
+    if (epoch !== state.scopeEpoch || state.governance !== gov || gov.wizard !== wizard) return;
+    const capture = result.capture;
+    await renderCaptureWizardCapture(capture, { mode: "source" });
+    setCaptureWizardStatus(
+      `Sanitized capture ready for review (revision ${capture.revision}). Author expected behavior independently; controls are labeled MUST FAIL and MUST PASS.`,
+    );
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setCaptureWizardError(govErrorText(error));
+    setCaptureWizardStatus("Capture proposal failed.");
+  } finally {
+    if (state.governance === gov && $("captureWizardPropose")) {
+      $("captureWizardPropose").disabled = !canCaptureSource();
+    }
+  }
+}
+
+async function openCaptureFromQueue(captureId) {
+  const epoch = state.scopeEpoch;
+  const gov = governanceState();
+  if (!canCaptureSource() && !canReviewCapture()) {
+    setGovError(
+      "evalCapturesError",
+      "FORBIDDEN: evaluations:capture or evaluations:review grant is required to open captures.",
+    );
+    return;
+  }
+  setGovError("evalCapturesError", "");
+  try {
+    const payload = await api("GET", `/v1/evaluations/captures/${encodeURIComponent(captureId)}`);
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    const capture = payload.capture;
+    gov.wizard = {
+      mode: "review",
+      source: {
+        kind: capture.sourceKind,
+        id: capture.sourceId ?? capture.id,
+        ...(capture.sourceSessionId ? { sessionId: capture.sourceSessionId } : {}),
+        ...(capture.sourceTrialId ? { trialId: capture.sourceTrialId } : {}),
+      },
+      capture,
+      reviewResult: null,
+      busy: false,
+    };
+    resetCaptureWizardDom();
+    openCaptureWizardDialog();
+    await renderCaptureWizardCapture(capture, { mode: "review" });
+    setCaptureWizardStatus(`Loaded capture ${capture.id} (${capture.status}, revision ${capture.revision}).`);
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    if (error.status === 410) {
+      setGovError("evalCapturesError", govErrorText(error));
+      clearCaptureWizardContent();
+      await loadCapturesQueue().catch(() => undefined);
+    } else {
+      setGovError("evalCapturesError", govErrorText(error));
+    }
+  }
+}
+
+function clearCaptureWizardContent() {
+  const gov = governanceState();
+  if (gov.wizard) gov.wizard.capture = null;
+  for (const id of [
+    "captureWizardPreview",
+    "captureWizardMaskingReport",
+    "captureWizardResultBody",
+    "captureGradersList",
+  ]) {
+    $(id)?.replaceChildren();
+  }
+  for (const id of [
+    "captureWizardPreviewSection",
+    "captureWizardReviewSection",
+    "captureWizardResult",
+    "capturePublishSuite",
+  ]) {
+    const node = $(id);
+    if (node) node.hidden = true;
+  }
+  for (const id of [
+    "captureExpectedSummary",
+    "captureFailingControl",
+    "captureCorrectedFixture",
+    "captureDecisionReason",
+  ]) {
+    const node = $(id);
+    if (node) node.value = "";
+  }
+  const destination = $("captureDestinationSuite");
+  if (destination) destination.replaceChildren();
+  if ($("captureDestinationMeta")) $("captureDestinationMeta").textContent = "";
+}
+
+function readFixtureJson(id, label) {
+  let parsed;
+  try {
+    parsed = JSON.parse($(id).value || "{}");
+  } catch (error) {
+    throw new Error(`${label} must be valid JSON: ${error.message}`, { cause: error });
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${label} must be a JSON object.`);
+  }
+  return parsed;
+}
+
+async function submitCaptureReview() {
+  const gov = governanceState();
+  const wizard = gov.wizard;
+  if (!wizard?.capture) {
+    setCaptureWizardError("No capture is loaded for review.");
+    return;
+  }
+  if (!canReviewCapture()) {
+    setCaptureWizardError("FORBIDDEN: evaluations:review grant or admin role is required to review captures.");
+    return;
+  }
+  setCaptureWizardError("");
+  const capture = wizard.capture;
+  const summary = $("captureExpectedSummary").value.trim();
+  if (!summary) {
+    setCaptureWizardError("Expected behavior summary is required.");
+    $("captureExpectedSummary").focus();
+    return;
+  }
+  const graders = collectCaptureGraders();
+  if (graders.length === 0) {
+    setCaptureWizardError(
+      "Add at least one expected-behavior grader. Graders are intentionally empty by default and never prefilled from the observed answer.",
+    );
+    return;
+  }
+  let failingControl;
+  let correctedFixture;
+  try {
+    failingControl = readFixtureJson("captureFailingControl", "Failing control");
+    correctedFixture = readFixtureJson("captureCorrectedFixture", "Corrected fixture");
+  } catch (error) {
+    setCaptureWizardError(error.message);
+    return;
+  }
+  const destinationId = $("captureDestinationSuite")?.value || "";
+  let destination;
+  if (destinationId) {
+    if (!canWriteAgentsConsole()) {
+      setCaptureWizardError(
+        "FORBIDDEN: agents:write grant or admin role is required to write a destination suite draft.",
+      );
+      return;
+    }
+    const suite = (gov.suiteDestinations || []).find((entry) => entry.id === destinationId);
+    if (!suite) {
+      setCaptureWizardError("Choose a valid destination suite.");
+      return;
+    }
+    destination = { suiteId: suite.id, expectedRevision: suite.revision };
+  }
+  const epoch = state.scopeEpoch;
+  const body = {
+    expectedRevision: Number(capture.revision),
+    expectedBehavior: { summary, graders },
+    failingControl,
+    correctedFixture,
+    ...(destination ? { destination } : {}),
+  };
+  setCaptureWizardStatus("Approving capture…");
+  try {
+    const result = await api("POST", `/v1/evaluations/captures/${encodeURIComponent(capture.id)}/review`, body);
+    if (epoch !== state.scopeEpoch || state.governance !== gov || gov.wizard !== wizard) return;
+    wizard.reviewResult = result;
+    wizard.capture = result.capture || capture;
+    renderCaptureReviewResult(result);
+    $("captureWizardReviewSection").hidden = true;
+    setCaptureWizardStatus(`Capture approved. Case ${result.case?.id ?? ""} created.`);
+    await loadCapturesQueue().catch(() => undefined);
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setCaptureWizardError(govErrorText(error));
+    setCaptureWizardStatus("Capture review failed.");
+  }
+}
+
+function renderCaptureReviewResult(result) {
+  const host = $("captureWizardResultBody");
+  if (!host) return;
+  host.replaceChildren();
+  const capture = result.capture || {};
+  const reviewCase = result.case || {};
+  const destination = result.destination || null;
+  const meta = evalEl("dl", "inbox-meta-grid");
+  appendInboxMeta(meta, "Capture", capture.id);
+  appendInboxMeta(meta, "Capture status", capture.status ?? "approved");
+  appendInboxMeta(meta, "Case ID", reviewCase.id);
+  appendInboxMeta(meta, "Case revision", reviewCase.revision ?? 1);
+  appendInboxMeta(meta, "Case digest", reviewCase.digest);
+  if (destination) {
+    appendInboxMeta(meta, "Destination suite", destination.suiteId);
+    appendInboxMeta(meta, "Draft revision", destination.revision);
+    appendInboxMeta(meta, "Draft status", destination.status);
+    appendInboxMeta(meta, "Draft digest", destination.digest);
+    appendInboxMeta(meta, "Previous published digest", destination.previousPublishedDigest ?? "none");
+  } else {
+    appendInboxMeta(meta, "Destination suite", "none");
+  }
+  host.appendChild(meta);
+  const summary = evalEl(
+    "p",
+    "meta",
+    destination
+      ? `Case digest ${reviewCase.digest ?? "—"} · destination draft revision ${destination.revision} (${
+          destination.status
+        }) · previous published digest ${destination.previousPublishedDigest ?? "none"}. This draft is not published until you use Publish suite revision.`
+      : `Case digest ${reviewCase.digest ?? "—"}. No destination suite was changed or published.`,
+  );
+  summary.dataset.testid = "capture-review-result-summary";
+  host.appendChild(summary);
+  const publish = $("capturePublishSuite");
+  if (publish) {
+    if (destination) {
+      publish.hidden = false;
+      publish.disabled = !canWriteAgentsConsole();
+      publish.title = canWriteAgentsConsole()
+        ? "Publish this draft suite revision explicitly"
+        : "Requires agents:write grant or admin role to publish the suite revision";
+      publish.dataset.suiteId = String(destination.suiteId);
+      publish.dataset.expectedRevision = String(destination.revision);
+    } else {
+      publish.hidden = true;
+      publish.disabled = true;
+    }
+  }
+  const resultSection = $("captureWizardResult");
+  if (resultSection) resultSection.hidden = false;
+}
+
+async function publishCapturedSuite() {
+  const gov = governanceState();
+  const wizard = gov.wizard;
+  const result = wizard?.reviewResult;
+  const destination = result?.destination;
+  setCaptureWizardError("");
+  if (!destination) {
+    setCaptureWizardError("No destination draft is available to publish.");
+    return;
+  }
+  if (!canWriteAgentsConsole()) {
+    setCaptureWizardError("FORBIDDEN: agents:write grant or admin role is required to publish the suite revision.");
+    return;
+  }
+  const epoch = state.scopeEpoch;
+  const button = $("capturePublishSuite");
+  if (button) button.disabled = true;
+  try {
+    const published = await api("POST", `/v1/evaluations/suites/${encodeURIComponent(destination.suiteId)}/publish`, {
+      expectedRevision: Number(destination.revision),
+    });
+    if (epoch !== state.scopeEpoch || state.governance !== gov || gov.wizard !== wizard) return;
+    const revision = published.revision || {};
+    const publishedRevision = revision.revision ?? destination.revision;
+    const publishedDigest = revision.digest ?? destination.digest;
+    const previousPublishedDigest = destination.previousPublishedDigest ?? null;
+    destination.status = String(revision.status ?? "published");
+    const host = $("captureWizardResultBody");
+    if (host) {
+      const note = evalEl(
+        "p",
+        "meta",
+        `Published suite revision ${publishedRevision} · status ${destination.status} · digest ${publishedDigest} · previous published digest preserved ${
+          previousPublishedDigest ?? "none"
+        }. No deployment was changed.`,
+      );
+      note.dataset.testid = "capture-published-result";
+      host.appendChild(note);
+    }
+    if (button) {
+      button.hidden = true;
+      button.disabled = true;
+    }
+    setCaptureWizardStatus(
+      `Suite revision ${publishedRevision} published explicitly. Previous published digest ${
+        previousPublishedDigest ?? "none"
+      }.`,
+    );
+    await loadCapturesQueue().catch(() => undefined);
+    if (state.evaluations) await refreshEvaluationCatalog().catch(() => undefined);
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    if (button) button.disabled = false;
+    setCaptureWizardError(govErrorText(error));
+    setCaptureWizardStatus("Suite publication failed.");
+  }
+}
+
+async function submitCaptureLifecycle(action) {
+  const gov = governanceState();
+  const wizard = gov.wizard;
+  if (!wizard?.capture) {
+    setCaptureWizardError("No capture is loaded.");
+    return;
+  }
+  if (action === "withdraw" ? !(canReviewCapture() || canCaptureSource()) : !canReviewCapture()) {
+    setCaptureWizardError(
+      action === "withdraw"
+        ? "FORBIDDEN: evaluations:review or evaluations:capture grant is required to withdraw captures."
+        : "FORBIDDEN: evaluations:review grant or admin role is required to reject or expire captures.",
+    );
+    return;
+  }
+  const capture = wizard.capture;
+  const expectedRevision = Number(capture.revision);
+  const reason = $("captureDecisionReason")?.value.trim() || "";
+  const path =
+    action === "reject"
+      ? `/v1/evaluations/captures/${encodeURIComponent(capture.id)}/reject`
+      : action === "withdraw"
+        ? `/v1/evaluations/captures/${encodeURIComponent(capture.id)}/withdraw`
+        : `/v1/evaluations/captures/${encodeURIComponent(capture.id)}/expire`;
+  const body = {
+    expectedRevision,
+    ...(action !== "expire" && reason ? { reason } : {}),
+  };
+  const epoch = state.scopeEpoch;
+  setCaptureWizardError("");
+  setCaptureWizardStatus(
+    `${action === "reject" ? "Rejecting" : action === "withdraw" ? "Withdrawing" : "Expiring"} capture…`,
+  );
+  try {
+    const result = await api("POST", path, body);
+    if (epoch !== state.scopeEpoch || state.governance !== gov || gov.wizard !== wizard) return;
+    clearCaptureWizardContent();
+    const invalidated = result.invalidated || {};
+    if (action === "withdraw") {
+      setCaptureWizardStatus(
+        `Capture withdrawn (revision ${result.capture?.revision ?? "?"}). Invalidated dependencies ${Number(
+          invalidated.dependencies ?? 0,
+        )}, runs ${Number(invalidated.runs ?? 0)}, release evidence ${Number(
+          invalidated.releaseEvidence ?? 0,
+        )}. Content is hidden and no case or suite revision was published.`,
+      );
+    } else if (action === "reject") {
+      setCaptureWizardStatus(
+        `Capture rejected (revision ${
+          result.capture?.revision ?? "?"
+        }). Content is hidden; no case was created and no suite revision was published.`,
+      );
+    } else {
+      setCaptureWizardStatus(`Capture expired (revision ${result.capture?.revision ?? "?"}). Content is hidden.`);
+    }
+    await loadCapturesQueue().catch(() => undefined);
+  } catch (error) {
+    if (epoch !== state.scopeEpoch || state.governance !== gov) return;
+    setCaptureWizardError(govErrorText(error));
+    setCaptureWizardStatus("Capture action failed.");
+  }
+}
+
+function closeCaptureWizard() {
+  const dialog = $("captureWizardDialog");
+  if (dialog?.open) dialog.close();
+  resetCaptureWizardState();
+}
+
+function resetCaptureWizardState() {
+  if (state.governance) state.governance.wizard = null;
+  resetCaptureWizardDom();
+  if ($("captureWizardSourceSummary")) $("captureWizardSourceSummary").textContent = "";
+}
+
+function bindGovernanceConsoleEvents() {
+  for (const id of [
+    "evalGateAllowedModes",
+    "evalGateExpirySeconds",
+    "evalGateForbiddenEffects",
+    "evalGateRequiredSuites",
+    "evalGateMappingRefs",
+  ]) {
+    $(id)?.addEventListener("input", syncGatePayloadFromStructuredFields);
+  }
+  for (const eventName of ["input", "change"]) {
+    $("evalGatePolicyPayload")?.addEventListener(eventName, syncGateStructuredFieldsFromPayload);
+  }
+  $("evalGatePolicySave")?.addEventListener("click", () => void saveGatePolicyDraft());
+  $("evalGatePolicyPublish")?.addEventListener("click", () => void publishGatePolicy());
+  $("evalGatePolicyNew")?.addEventListener("click", newGatePolicyDraft);
+  $("evalGatePolicyBind")?.addEventListener("click", () => void bindGatePolicy());
+  $("evalEligibilityAgent")?.addEventListener("change", () => {
+    void loadEligibilityVersions($("evalEligibilityAgent").value).catch(() => undefined);
+  });
+  $("evalEligibilityVersion")?.addEventListener("change", () => {
+    const gov = governanceState();
+    gov.eligibilityVersionId = $("evalEligibilityVersion").value;
+  });
+  $("evalEligibilityCheck")?.addEventListener("click", () => void checkGateEligibility());
+  $("evalEligibilityRefresh")?.addEventListener("click", () => void checkGateEligibility());
+  $("evalTargetMappingCreate")?.addEventListener("click", () => void createTargetMapping());
+  $("evalTargetMappingSaveRevision")?.addEventListener("click", () => void addTargetMappingRevision());
+  $("evalJudgeSave")?.addEventListener("click", () => void saveJudgeConnectionFromUi());
+  $("evalJudgeReset")?.addEventListener("click", () => {
+    setGovError("evalJudgeError", "");
+    resetJudgeForm();
+  });
+  $("evalJudgeCalAddSample")?.addEventListener("click", () =>
+    addJudgeSampleRow({ expectedPassed: true, observedPassed: true, label: "" }),
+  );
+  $("evalJudgeCalCreate")?.addEventListener("click", () => void createJudgeCalibrationFromUi());
+  $("evalWorkerSaveLimits")?.addEventListener("click", () => void saveWorkerLimits());
+  $("evalWorkerReconcile")?.addEventListener("click", () => void reconcileEvaluationWorkerFromUi());
+  $("evalWorkerDrain")?.addEventListener("click", () => void drainEvaluationWorkerFromUi());
+  $("evalWorkerRefresh")?.addEventListener("click", () => void loadWorkerConsole());
+  $("evalCapturesRefresh")?.addEventListener("click", () => void loadCapturesQueue());
+  $("captureWizardPropose")?.addEventListener("click", () => void proposeCaptureForWizard());
+  $("captureAddGrader")?.addEventListener("click", addCaptureGraderRow);
+  $("captureDestinationSuite")?.addEventListener("change", renderCaptureDestinationMeta);
+  $("captureReviewSubmit")?.addEventListener("click", () => void submitCaptureReview());
+  $("captureRejectSubmit")?.addEventListener("click", () => void submitCaptureLifecycle("reject"));
+  $("captureWithdrawSubmit")?.addEventListener("click", () => void submitCaptureLifecycle("withdraw"));
+  $("captureExpireSubmit")?.addEventListener("click", () => void submitCaptureLifecycle("expire"));
+  $("capturePublishSuite")?.addEventListener("click", () => void publishCapturedSuite());
+  $("captureWizardClose")?.addEventListener("click", closeCaptureWizard);
+  $("captureWizardCloseFoot")?.addEventListener("click", closeCaptureWizard);
+  $("captureWizardDialog")?.addEventListener("close", () => {
+    resetCaptureWizardState();
+  });
+  $("captureWizardDialog")?.addEventListener("cancel", () => {
+    resetCaptureWizardState();
+  });
+}
 
 
 // ---------------------------------------------------------------------------
@@ -11669,6 +14824,45 @@ function renderInspectorSummary() {
     }
     failuresHost.appendChild(row);
   }
+  if ((timeline.failures || []).length > 0) {
+    const captureRow = evalEl("div", "inspector-capture-row");
+    captureRow.setAttribute("role", "listitem");
+    const capture = document.createElement("button");
+    capture.type = "button";
+    capture.id = "inspectorCreateRegression";
+    capture.className = "btn secondary";
+    capture.dataset.testid = "inspector-create-regression";
+    capture.textContent = "Create regression test";
+    if (canCaptureSource()) {
+      capture.title = "Capture a sanitized regression proposal from this failed run";
+      capture.addEventListener("click", () => {
+        const sourceKind =
+          timeline.kind === "workflow"
+            ? "workflow_run"
+            : timeline.kind === "agent"
+              ? "agent_run"
+              : timeline.kind === "session"
+                ? "session"
+                : `agent_run`;
+        void openCaptureWizardFromSource({ kind: sourceKind, id: timeline.id });
+      });
+    } else {
+      capture.disabled = true;
+      capture.title = "Requires the evaluations:capture grant or an admin role";
+      capture.setAttribute("aria-describedby", "inspectorCaptureGateNote");
+    }
+    captureRow.appendChild(capture);
+    if (!canCaptureSource()) {
+      const note = evalEl(
+        "div",
+        "meta",
+        "Creating a regression capture requires the evaluations:capture grant or an admin role.",
+      );
+      note.id = "inspectorCaptureGateNote";
+      captureRow.appendChild(note);
+    }
+    failuresHost.appendChild(captureRow);
+  }
   if (timeline.permissions?.canCancel) {
     const cancel = document.createElement("button");
     cancel.type = "button";
@@ -12489,7 +15683,10 @@ function bindDeveloperConsoleEvents() {
 
 function bindEvaluationEvents() {
   $("openEvaluations")?.addEventListener("click", () => void showEvaluationsView());
-  $("evaluationsRefresh")?.addEventListener("click", () => void loadEvaluations());
+  $("evaluationsRefresh")?.addEventListener("click", () => {
+    void loadEvaluations();
+    if (activeEvaluationTab() === "governance") void loadGovernanceConsole().catch((error) => setGovError("evalGatePolicyError", govErrorText(error)));
+  });
   for (const button of document.querySelectorAll("[data-eval-tab]")) {
     button.addEventListener("click", () => showEvaluationsTab(button.dataset.evalTab));
   }
@@ -12987,6 +16184,7 @@ function bindEvents() {
   });
   bindUploadDropZone();
   bindEvaluationEvents();
+  bindGovernanceConsoleEvents();
   bindWorkflowConsoleEvents();
   bindInboxConsoleEvents();
   bindInspectorConsoleEvents();

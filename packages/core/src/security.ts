@@ -1,5 +1,5 @@
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
-  [/\b(sk-[A-Za-z0-9_-]{8,})\b/g, "sk-[REDACTED]"],
+  [/\b(?:sk|rk|pk)[-_][A-Za-z0-9_-]{8,}\b/g, "sk-[REDACTED]"],
   [/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1[REDACTED]"],
   [/("(?:api[_-]?key|auth[_-]?token|token|secret|password)"\s*:\s*")[^"]*(")/gi, "$1[REDACTED]$2"],
   [/\b(?:api[_-]?key|token|secret|password)=([^\s&]+)/gi, "secret=[REDACTED]"],
