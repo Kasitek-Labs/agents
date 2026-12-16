@@ -297,6 +297,9 @@ export function serializeWorkflowApproval(
   options: { caller?: ApprovalCaller; includePortal?: boolean; portal?: boolean } = {},
 ): Record<string, unknown> {
   const eligible = options.caller ? principalEligibleForApproval(row, options.caller) : undefined;
+  // Denied (ineligible) callers never receive proposed action values or the
+  // confidential action payload; they see only coordination metadata.
+  const withholdPayload = options.caller !== undefined && eligible === false;
   const base: Record<string, unknown> = {
     id: row.id,
     tenantId: row.tenant_id,
@@ -308,8 +311,9 @@ export function serializeWorkflowApproval(
     workflowRevision: Number(row.workflow_revision),
     stepId: row.step_id,
     operation: row.operation,
-    actionFields: row.action_fields,
-    actionSummary: row.action_summary,
+    actionFields: withholdPayload ? [] : row.action_fields,
+    actionSummary: withholdPayload ? null : row.action_summary,
+    confidentialWithheld: withholdPayload,
     actionDigest: row.action_digest,
     eligibleResponders: row.eligible_responders,
     separationOfDuty: row.separation_of_duty,

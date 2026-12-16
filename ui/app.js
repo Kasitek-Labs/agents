@@ -88,6 +88,7 @@ const state = {
   secretRefsForHttp: [],
   evaluations: null,
   workflows: null,
+  inboxes: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -442,6 +443,15 @@ async function bootWorkspace() {
     });
     return;
   }
+  if (view === "inboxes") {
+    await showInboxesView({
+      updateLocation: false,
+      tab: params.get("inboxTab") || "inputs",
+      interactionId: params.get("interaction"),
+      approvalId: params.get("approval"),
+    });
+    return;
+  }
   const requestedAgent = params.get("agent");
   if (requestedAgent && state.agents.some((agent) => agent.id === requestedAgent)) {
     await selectAgent(requestedAgent);
@@ -695,6 +705,8 @@ function clearScopeState() {
   resetEvaluationsView();
   state.workflows = null;
   resetWorkflowsView();
+  state.inboxes = null;
+  resetInboxesView();
   state.applications = [];
   state.selectedApplication = null;
   state.discovery = null;
@@ -841,9 +853,11 @@ function showHomeView({ updateLocation = true } = {}) {
   $("applicationsView").hidden = true;
   $("evaluationsView").hidden = true;
   $("workflowsView").hidden = true;
+  $("inboxesView").hidden = true;
   $("openApplications")?.removeAttribute("aria-current");
   $("openEvaluations")?.removeAttribute("aria-current");
   $("openWorkflows")?.removeAttribute("aria-current");
+  $("openInboxes")?.removeAttribute("aria-current");
   $("openHome")?.setAttribute("aria-current", "page");
   $("homeView").hidden = false;
   $("agentHome").hidden = true;
@@ -865,6 +879,7 @@ async function showApplicationsView({ updateLocation = true, applicationId = nul
   $("homeView").hidden = true;
   $("evaluationsView").hidden = true;
   $("workflowsView").hidden = true;
+  $("inboxesView").hidden = true;
   $("agentHome").hidden = true;
   $("chatScroll").hidden = true;
   $("composerWrap").hidden = true;
@@ -873,6 +888,7 @@ async function showApplicationsView({ updateLocation = true, applicationId = nul
   $("openHome").removeAttribute("aria-current");
   $("openEvaluations")?.removeAttribute("aria-current");
   $("openWorkflows")?.removeAttribute("aria-current");
+  $("openInboxes")?.removeAttribute("aria-current");
   $("openApplications").setAttribute("aria-current", "page");
   const project = state.scope?.project;
   const environment = state.scope?.environment;
@@ -1740,8 +1756,10 @@ function showAgentHome({ updateLocation = true } = {}) {
   $("applicationsView").hidden = true;
   $("evaluationsView").hidden = true;
   $("workflowsView").hidden = true;
+  $("inboxesView").hidden = true;
   $("openEvaluations")?.removeAttribute("aria-current");
   $("openWorkflows")?.removeAttribute("aria-current");
+  $("openInboxes")?.removeAttribute("aria-current");
   $("agentHome").hidden = false;
   $("chatScroll").hidden = true;
   $("composerWrap").hidden = true;
@@ -1797,8 +1815,10 @@ async function selectConversation(conversationId, { updateLocation = true } = {}
   $("applicationsView").hidden = true;
   $("evaluationsView").hidden = true;
   $("workflowsView").hidden = true;
+  $("inboxesView").hidden = true;
   $("openEvaluations")?.removeAttribute("aria-current");
   $("openWorkflows")?.removeAttribute("aria-current");
+  $("openInboxes")?.removeAttribute("aria-current");
   $("agentHome").hidden = true;
   $("chatScroll").hidden = false;
   $("composerWrap").hidden = false;
@@ -3016,7 +3036,7 @@ function updateUrl(conversationId, options = {}) {
   else url.searchParams.delete("project");
   if (state.scope.environmentId) url.searchParams.set("env", state.scope.environmentId);
   else url.searchParams.delete("env");
-  const agentId = view === "evaluations" || view === "workflows" ? null : state.agent?.id;
+  const agentId = view === "evaluations" || view === "workflows" || view === "inboxes" ? null : state.agent?.id;
   if (agentId) url.searchParams.set("agent", agentId);
   else url.searchParams.delete("agent");
   if (conversationId) url.searchParams.set("session", conversationId);
@@ -3048,8 +3068,30 @@ function updateUrl(conversationId, options = {}) {
     url.searchParams.delete("workflowId");
     url.searchParams.delete("workflowTab");
   }
-  if (view === "home" || view === "applications" || view === "evaluations" || view === "workflows") url.searchParams.set("view", view);
-  else url.searchParams.delete("view");
+  if (view === "inboxes") {
+    url.searchParams.set("view", "inboxes");
+    if (options.inboxTab) url.searchParams.set("inboxTab", options.inboxTab);
+    else url.searchParams.delete("inboxTab");
+    if (options.interactionId) url.searchParams.set("interaction", options.interactionId);
+    else url.searchParams.delete("interaction");
+    if (options.approvalId) url.searchParams.set("approval", options.approvalId);
+    else url.searchParams.delete("approval");
+  } else {
+    url.searchParams.delete("inboxTab");
+    url.searchParams.delete("interaction");
+    url.searchParams.delete("approval");
+  }
+  if (
+    view === "home" ||
+    view === "applications" ||
+    view === "evaluations" ||
+    view === "workflows" ||
+    view === "inboxes"
+  ) {
+    url.searchParams.set("view", view);
+  } else {
+    url.searchParams.delete("view");
+  }
   history.replaceState({}, "", url);
 }
 
@@ -8365,12 +8407,12 @@ async function showEvaluationsView({
 } = {}) {
   const ev = evalState();
   state.view = "evaluations";
-  for (const id of ["homeView", "applicationsView", "workflowsView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
+  for (const id of ["homeView", "applicationsView", "workflowsView", "inboxesView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
     const node = $(id);
     if (node) node.hidden = true;
   }
   $("evaluationsView").hidden = false;
-  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows"]) $(id)?.removeAttribute("aria-current");
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes"]) $(id)?.removeAttribute("aria-current");
   $("openEvaluations")?.setAttribute("aria-current", "page");
   const project = state.scope?.project;
   const environment = state.scope?.environment;
@@ -10024,12 +10066,12 @@ function showWorkflowsView({ updateLocation = true, workflowId = null, tab = nul
   const wf = wfState();
   state.view = "workflows";
   stopEvaluationStream();
-  for (const id of ["homeView", "applicationsView", "evaluationsView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
+  for (const id of ["homeView", "applicationsView", "evaluationsView", "inboxesView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
     const node = $(id);
     if (node) node.hidden = true;
   }
   $("workflowsView").hidden = false;
-  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows"]) {
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes"]) {
     $(id)?.removeAttribute("aria-current");
   }
   $("openWorkflows")?.setAttribute("aria-current", "page");
@@ -10765,6 +10807,650 @@ function bindWorkflowConsoleEvents() {
   $("wtTick")?.addEventListener("click", () => void tickWorkflowTriggersFromUi());
 }
 
+// ---------------------------------------------------------------------------
+// Input and approval inboxes (AGT-47): separate scoped pending queues using
+// the interactions and workflow-approval decision APIs. Denied users never
+// see confidential proposed values, stale tasks are detected without
+// resubmission, and custom host tasks keep a generic fallback form plus a
+// safe deep link to the host application.
+// ---------------------------------------------------------------------------
+
+function inboxState() {
+  if (!state.inboxes) {
+    state.inboxes = {
+      inputs: [],
+      approvals: [],
+      busy: new Set(),
+      drafts: new Map(),
+      focusInteractionId: null,
+      focusApprovalId: null,
+      loaded: false,
+    };
+  }
+  return state.inboxes;
+}
+
+function resetInboxesView() {
+  for (const id of ["inboxInputList", "inboxApprovalList"]) {
+    $(id)?.replaceChildren();
+  }
+  const status = $("inboxStatus");
+  if (status) status.textContent = "";
+  const error = $("inboxesError");
+  if (error) {
+    error.hidden = true;
+    error.textContent = "";
+  }
+  for (const id of ["inboxInputCount", "inboxApprovalCount"]) {
+    const node = $(id);
+    if (node) node.textContent = "0";
+  }
+  updateInboxBadge(0);
+}
+
+function activeInboxTab() {
+  const active = document.querySelector("[data-inbox-tab].active");
+  return active?.dataset.inboxTab || "inputs";
+}
+
+function showInboxTab(tab) {
+  const wanted = tab === "approvals" ? "approvals" : "inputs";
+  for (const button of document.querySelectorAll("[data-inbox-tab]")) {
+    const active = button.dataset.inboxTab === wanted;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+  }
+  for (const panel of document.querySelectorAll("[data-inbox-panel]")) {
+    panel.hidden = panel.dataset.inboxPanel !== wanted;
+  }
+}
+
+function updateInboxBadge(total) {
+  const badge = $("openInboxesBadge");
+  if (!badge) return;
+  badge.textContent = String(total);
+  badge.hidden = total === 0;
+}
+
+function focusInboxStatus() {
+  const status = $("inboxStatus");
+  if (!status) return;
+  status.setAttribute("tabindex", "-1");
+  status.focus({ preventScroll: true });
+}
+
+function showInboxesView({
+  updateLocation = true,
+  tab = null,
+  interactionId = null,
+  approvalId = null,
+} = {}) {
+  const inbox = inboxState();
+  state.view = "inboxes";
+  stopEvaluationStream();
+  for (const id of [
+    "homeView",
+    "applicationsView",
+    "evaluationsView",
+    "workflowsView",
+    "agentHome",
+    "chatScroll",
+    "composerWrap",
+    "inlineApprovals",
+  ]) {
+    const node = $(id);
+    if (node) node.hidden = true;
+  }
+  $("inboxesView").hidden = false;
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes"]) {
+    $(id)?.removeAttribute("aria-current");
+  }
+  $("openInboxes")?.setAttribute("aria-current", "page");
+  if (tab) showInboxTab(tab);
+  if (interactionId) {
+    inbox.focusInteractionId = interactionId;
+    showInboxTab("inputs");
+  }
+  if (approvalId) {
+    inbox.focusApprovalId = approvalId;
+    showInboxTab("approvals");
+  }
+  if (updateLocation) {
+    updateUrl(null, {
+      view: "inboxes",
+      inboxTab: tab || activeInboxTab(),
+      interactionId: interactionId || inbox.focusInteractionId,
+      approvalId: approvalId || inbox.focusApprovalId,
+    });
+  }
+  renderHeaderTitle();
+  return loadInboxes({
+    focusInteractionId: interactionId,
+    focusApprovalId: approvalId,
+  });
+}
+
+async function loadInboxes({ focusInteractionId = null, focusApprovalId = null } = {}) {
+  const epoch = state.scopeEpoch;
+  const inbox = inboxState();
+  try {
+    const [inputPayload, approvalPayload] = await Promise.all([
+      api("GET", "/v1/interactions/pending"),
+      api("GET", "/v1/workflow-approvals?status=pending&limit=100"),
+    ]);
+    if (epoch !== state.scopeEpoch) return;
+    inbox.inputs = inputPayload.interactions || [];
+    inbox.approvals = approvalPayload.approvals || [];
+    inbox.loaded = true;
+    if (focusInteractionId) inbox.focusInteractionId = focusInteractionId;
+    if (focusApprovalId) inbox.focusApprovalId = focusApprovalId;
+    $("inboxesError").hidden = true;
+    renderInboxes();
+  } catch (error) {
+    if (epoch !== state.scopeEpoch) return;
+    $("inboxesError").hidden = false;
+    $("inboxesError").textContent =
+      `${error.message || "Inboxes unavailable."}${error.requestId ? ` Request ID: ${error.requestId}` : ""}`;
+  }
+}
+
+function renderInboxes() {
+  const inbox = inboxState();
+  const inputCount = $("inboxInputCount");
+  const approvalCount = $("inboxApprovalCount");
+  if (inputCount) inputCount.textContent = String(inbox.inputs.length);
+  if (approvalCount) approvalCount.textContent = String(inbox.approvals.length);
+  updateInboxBadge(inbox.inputs.length + inbox.approvals.length);
+  renderInputInbox();
+  renderApprovalInbox();
+}
+
+function appendInboxMeta(grid, label, value) {
+  const host = document.createElement("div");
+  host.appendChild(evalEl("dt", "", label));
+  host.appendChild(evalEl("dd", "", value === null || value === undefined || value === "" ? "—" : String(value)));
+  grid.appendChild(host);
+  return host;
+}
+
+function safeHostDeepLink(props) {
+  if (!props || typeof props !== "object" || Array.isArray(props)) return null;
+  for (const key of ["deepLink", "hostUrl", "url"]) {
+    const value = props[key];
+    if (typeof value !== "string" || !value.trim()) continue;
+    const trimmed = value.trim();
+    if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") return parsed.toString();
+    } catch {
+      // ignore malformed host link
+    }
+  }
+  return null;
+}
+
+function interactionDraft(interaction) {
+  const inbox = inboxState();
+  let draft = inbox.drafts.get(interaction.id);
+  if (!draft) {
+    draft = {};
+    inbox.drafts.set(interaction.id, draft);
+  }
+  return draft;
+}
+
+function buildInteractionCard(interaction) {
+  const inbox = inboxState();
+  const card = document.createElement("article");
+  card.className = "inbox-card";
+  card.dataset.interactionId = interaction.id;
+  card.dataset.interactionKind = interaction.kind;
+  if (inbox.focusInteractionId === interaction.id) card.classList.add("inbox-focus");
+
+  const head = evalEl("div", "inbox-card-head");
+  const title = evalEl(
+    "div",
+    "inbox-card-title",
+    interaction.prompt || `${interaction.kind === "selection" ? "Selection" : "Input"} requested`,
+  );
+  const pill = evalEl("span", "inbox-pill", interaction.kind || "input");
+  head.append(title, pill);
+  card.appendChild(head);
+
+  const meta = evalEl("dl", "inbox-meta-grid");
+  appendInboxMeta(meta, "Requester", interaction.createdByPrincipalId);
+  const targetParts = [];
+  if (interaction.sessionId) targetParts.push(`session ${interaction.sessionId}`);
+  if (interaction.runId) targetParts.push(`run ${interaction.runId}`);
+  appendInboxMeta(meta, "Business target", targetParts.join(" · ") || "host application");
+  appendInboxMeta(meta, "Deadline", interaction.deadlineAt || "no deadline");
+  appendInboxMeta(
+    meta,
+    "Policy",
+    `Responder-only visibility · revision ${interaction.revision} · one committed response`,
+  );
+  if (interaction.schemaSnapshot?.component) {
+    const component = interaction.schemaSnapshot.component;
+    appendInboxMeta(
+      meta,
+      "Component",
+      `${component.name} v${component.version}${component.custom ? " (custom host task)" : " (built-in)"}`,
+    );
+  }
+  card.appendChild(meta);
+
+  const draft = interactionDraft(interaction);
+  const form = document.createElement("form");
+  form.className = "inbox-form";
+  form.noValidate = true;
+  form.dataset.interactionForm = interaction.id;
+
+  const component = interaction.schemaSnapshot?.component;
+  if (component?.custom) {
+    const note = evalEl(
+      "div",
+      "inbox-custom-note",
+      `Custom task for host component "${component.name}" v${component.version}. Use the host application for its full UI, or use the approved generic fallback controls below.`,
+    );
+    const deepLink = safeHostDeepLink(component.props);
+    if (deepLink) {
+      const link = document.createElement("a");
+      link.href = deepLink;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.className = "btn secondary";
+      link.dataset.hostDeepLink = "true";
+      link.textContent = "Open in host application";
+      note.appendChild(link);
+    }
+    form.appendChild(note);
+  }
+
+  const fields = Array.isArray(interaction.schemaSnapshot?.fields) ? interaction.schemaSnapshot.fields : [];
+  if (fields.length === 0) {
+    const label = document.createElement("label");
+    label.className = "field";
+    const span = document.createElement("span");
+    span.textContent = "Response JSON (generic fallback)";
+    const area = document.createElement("textarea");
+    area.rows = 3;
+    area.className = "code";
+    area.name = "__json";
+    area.dataset.inboxField = "__json";
+    area.spellcheck = false;
+    area.placeholder = '{"response":"value"}';
+    area.value = typeof draft.__json === "string" ? draft.__json : "{}";
+    area.addEventListener("input", () => {
+      draft.__json = area.value;
+    });
+    label.append(span, area);
+    form.appendChild(label);
+  } else {
+    for (const field of fields) {
+      const label = document.createElement("label");
+      label.className = "field";
+      const span = document.createElement("span");
+      span.textContent = `${field.name}${field.required ? " *" : ""}`;
+      let control;
+      if (Array.isArray(field.options) && field.options.length > 0) {
+        control = document.createElement("select");
+        const blank = document.createElement("option");
+        blank.value = "";
+        blank.textContent = "Select…";
+        control.appendChild(blank);
+        for (const option of field.options) {
+          const node = document.createElement("option");
+          node.value = String(option);
+          node.textContent = String(option);
+          control.appendChild(node);
+        }
+      } else if (field.type === "boolean") {
+        control = document.createElement("select");
+        for (const [value, text] of [["", "Select…"], ["true", "true"], ["false", "false"]]) {
+          const node = document.createElement("option");
+          node.value = value;
+          node.textContent = text;
+          control.appendChild(node);
+        }
+      } else {
+        control = document.createElement("input");
+        control.type = field.type === "number" ? "number" : "text";
+        control.autocomplete = "off";
+      }
+      control.name = field.name;
+      control.dataset.inboxField = field.name;
+      if (field.required) control.required = true;
+      if (draft[field.name] !== undefined) control.value = String(draft[field.name]);
+      const sync = () => {
+        draft[field.name] = control.value;
+      };
+      control.addEventListener("input", sync);
+      control.addEventListener("change", sync);
+      label.append(span, control);
+      form.appendChild(label);
+    }
+  }
+
+  const errorNode = evalEl("p", "inbox-card-error");
+  errorNode.setAttribute("role", "alert");
+  errorNode.hidden = true;
+  form.appendChild(errorNode);
+
+  const actions = evalEl("div", "inbox-actions");
+  const submit = document.createElement("button");
+  submit.type = "submit";
+  submit.className = "btn primary";
+  submit.dataset.inboxSubmit = interaction.id;
+  submit.textContent = "Submit response";
+  actions.appendChild(submit);
+  form.appendChild(actions);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void submitInteractionResponse(interaction, form, errorNode);
+  });
+  card.appendChild(form);
+  return card;
+}
+
+function collectInteractionResponse(interaction, form) {
+  const fields = Array.isArray(interaction.schemaSnapshot?.fields) ? interaction.schemaSnapshot.fields : [];
+  if (fields.length === 0) {
+    const raw = form.querySelector('[data-inbox-field="__json"]')?.value ?? "{}";
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error("Response must be valid JSON.");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Response JSON must be an object.");
+    }
+    return parsed;
+  }
+  const response = {};
+  for (const field of fields) {
+    const control = form.querySelector(`[data-inbox-field="${field.name}"]`);
+    const raw = control?.value ?? "";
+    if (!raw) {
+      if (field.required) throw new Error(`Field "${field.name}" is required.`);
+      continue;
+    }
+    if (field.type === "number") response[field.name] = Number(raw);
+    else if (field.type === "boolean") response[field.name] = raw === "true";
+    else response[field.name] = raw;
+  }
+  return response;
+}
+
+function isStaleInboxError(error) {
+  const staleCodes = new Set([
+    "INTERACTION_ALREADY_RESPONDED",
+    "INTERACTION_NOT_PENDING",
+    "INTERACTION_EXPIRED",
+    "INTERACTION_CANCELLED",
+    "REVISION_CONFLICT",
+    "APPROVAL_ALREADY_DECIDED",
+    "APPROVAL_NOT_PENDING",
+    "APPROVAL_EXPIRED",
+    "APPROVAL_INVALIDATED",
+    "APPROVAL_STALE",
+    "APPROVAL_REVOKED",
+    "APPROVAL_CANCELLED",
+    "APPROVAL_WAIT_NOT_PENDING",
+    "APPROVAL_NOT_ACTIVE",
+    "RUN_TERMINAL",
+    "RUN_ALREADY_TERMINAL",
+    "WORKFLOW_CANCELLED",
+    "OPTED_OUT",
+    "NOT_ELIGIBLE",
+    "SELF_APPROVAL_FORBIDDEN",
+  ]);
+  return staleCodes.has(String(error?.code || "")) || error?.status === 409 || error?.status === 410;
+}
+
+async function submitInteractionResponse(interaction, form, errorNode) {
+  const inbox = inboxState();
+  if (inbox.busy.has(interaction.id)) return;
+  errorNode.hidden = true;
+  errorNode.textContent = "";
+  let response;
+  try {
+    response = collectInteractionResponse(interaction, form);
+  } catch (error) {
+    errorNode.textContent = error.message;
+    errorNode.hidden = false;
+    const firstInvalid = form.querySelector('[data-inbox-field]');
+    firstInvalid?.setAttribute("aria-invalid", "true");
+    firstInvalid?.focus();
+    return;
+  }
+  inbox.busy.add(interaction.id);
+  const controls = [...form.querySelectorAll("button, input, select, textarea")];
+  for (const node of controls) node.disabled = true;
+  const submit = form.querySelector("[data-inbox-submit]");
+  if (submit) submit.textContent = "Submitting…";
+  try {
+    await api("POST", `/v1/interactions/${encodeURIComponent(interaction.id)}/respond`, {
+      revision: interaction.revision,
+      response,
+    });
+    inbox.busy.delete(interaction.id);
+    inbox.drafts.delete(interaction.id);
+    $("inboxStatus").textContent = `Response committed for interaction ${interaction.id}.`;
+    focusInboxStatus();
+    await loadInboxes();
+  } catch (error) {
+    inbox.busy.delete(interaction.id);
+    if (isStaleInboxError(error)) {
+      inbox.drafts.delete(interaction.id);
+      $("inboxStatus").textContent =
+        `Task is stale (${error.code || "STALE"}): ${error.message}. Reloaded pending tasks without resubmission.`;
+      focusInboxStatus();
+      await loadInboxes();
+      return;
+    }
+    for (const node of controls) node.disabled = false;
+    if (submit) submit.textContent = "Submit response";
+    errorNode.textContent = `${error.code ? `${error.code}: ` : ""}${error.message}`;
+    errorNode.hidden = false;
+  }
+}
+
+function renderInputInbox() {
+  const inbox = inboxState();
+  const host = $("inboxInputList");
+  if (!host) return;
+  host.replaceChildren();
+  if (inbox.inputs.length === 0) {
+    host.appendChild(
+      evalEl("p", "inbox-empty", "No pending inputs assigned to you. Questions and slot selections from host apps appear here."),
+    );
+    return;
+  }
+  for (const interaction of inbox.inputs) {
+    host.appendChild(buildInteractionCard(interaction));
+  }
+  if (inbox.focusInteractionId) {
+    const card = host.querySelector(`[data-interaction-id="${inbox.focusInteractionId}"]`);
+    card?.scrollIntoView({ block: "nearest" });
+    inbox.focusInteractionId = null;
+  }
+}
+
+function buildWorkflowApprovalCard(approval) {
+  const inbox = inboxState();
+  const card = document.createElement("article");
+  card.className = "inbox-card inbox-approval";
+  card.dataset.approvalId = approval.id;
+  if (approval.confidentialWithheld) card.classList.add("inbox-confidential");
+  if (inbox.focusApprovalId === approval.id) card.classList.add("inbox-focus");
+
+  const head = evalEl("div", "inbox-card-head");
+  const title = evalEl("div", "inbox-card-title", approval.operation || approval.stepId || "Approval requested");
+  const pill = evalEl("span", "inbox-pill", approval.status || "pending");
+  head.append(title, pill);
+  card.appendChild(head);
+
+  const meta = evalEl("dl", "inbox-meta-grid");
+  appendInboxMeta(meta, "Requester", approval.requestedByPrincipalId);
+  appendInboxMeta(
+    meta,
+    "Business target",
+    `${approval.workflowId} r${approval.workflowRevision} · run ${approval.runId} · step ${approval.stepId}`,
+  );
+  appendInboxMeta(meta, "Deadline", approval.expiresAt || "no deadline");
+  appendInboxMeta(
+    meta,
+    "Policy",
+    `${approval.separationOfDuty ? "Separation of duty — requester cannot approve" : "Standard review"} · eligible: ${
+      Array.isArray(approval.eligibleResponders) ? approval.eligibleResponders.join(", ") : "—"
+    }`,
+  );
+  appendInboxMeta(
+    meta,
+    "Action digest",
+    approval.actionDigest ? `${String(approval.actionDigest).slice(0, 16)}…` : "—",
+  );
+  card.appendChild(meta);
+
+  if (approval.confidentialWithheld || !approval.actionSummary) {
+    card.appendChild(
+      evalEl(
+        "div",
+        "inbox-withheld",
+        approval.confidentialWithheld
+          ? "Proposed values withheld — your account is not an eligible approver for this action."
+          : "No proposed values were provided for this action.",
+      ),
+    );
+  } else {
+    const values = evalEl("div", "inbox-values");
+    values.appendChild(evalEl("h4", "", "Proposed values"));
+    const grid = document.createElement("dl");
+    const fields = approval.actionSummary?.fields;
+    if (fields && typeof fields === "object" && !Array.isArray(fields) && Object.keys(fields).length > 0) {
+      for (const [key, value] of Object.entries(fields)) {
+        grid.appendChild(evalEl("dt", "", key));
+        grid.appendChild(
+          evalEl("dd", "", typeof value === "string" ? value : JSON.stringify(value)),
+        );
+      }
+    } else {
+      grid.appendChild(evalEl("dt", "", "operation"));
+      grid.appendChild(evalEl("dd", "", String(approval.actionSummary?.operation ?? approval.operation)));
+    }
+    values.appendChild(grid);
+    card.appendChild(values);
+  }
+
+  const actions = evalEl("div", "inbox-actions");
+  if (approval.status !== "pending") {
+    actions.appendChild(evalEl("span", "meta", `Approval is ${approval.status}; no decision is available.`));
+  } else if (!approval.eligible) {
+    actions.appendChild(evalEl("span", "meta", "Not eligible to decide this approval."));
+  } else if (approval.selfApprovalBlocked) {
+    actions.appendChild(evalEl("span", "meta", "Self-approval is blocked by separation of duty; another eligible approver must decide."));
+  } else {
+    const reasonLabel = document.createElement("label");
+    reasonLabel.className = "field";
+    const reasonSpan = document.createElement("span");
+    reasonSpan.textContent = "Decision reason (optional)";
+    const reason = document.createElement("input");
+    reason.type = "text";
+    reason.autocomplete = "off";
+    reason.placeholder = "Note for the audit trail";
+    reason.dataset.approvalReason = approval.id;
+    reasonLabel.append(reasonSpan, reason);
+    const approve = document.createElement("button");
+    approve.type = "button";
+    approve.className = "btn primary";
+    approve.dataset.inboxApprovalDecision = "approved";
+    approve.textContent = "Approve";
+    const deny = document.createElement("button");
+    deny.type = "button";
+    deny.className = "btn secondary";
+    deny.dataset.inboxApprovalDecision = "denied";
+    deny.textContent = "Deny";
+    approve.addEventListener("click", () => void decideWorkflowApprovalFromUi(approval, true, reason, card));
+    deny.addEventListener("click", () => void decideWorkflowApprovalFromUi(approval, false, reason, card));
+    actions.append(reasonLabel, approve, deny);
+  }
+  card.appendChild(actions);
+  return card;
+}
+
+async function decideWorkflowApprovalFromUi(approval, approved, reasonInput, card) {
+  const inbox = inboxState();
+  if (inbox.busy.has(approval.id)) return;
+  inbox.busy.add(approval.id);
+  const controls = [...card.querySelectorAll("button, input, textarea, select")];
+  for (const node of controls) node.disabled = true;
+  const buttons = [...card.querySelectorAll("[data-inbox-approval-decision]")];
+  const active = buttons.find(
+    (button) => button.dataset.inboxApprovalDecision === (approved ? "approved" : "denied"),
+  );
+  const originalText = active?.textContent;
+  if (active) active.textContent = approved ? "Approving…" : "Denying…";
+  try {
+    await api("POST", `/v1/workflow-approvals/${encodeURIComponent(approval.id)}/decision`, {
+      approved,
+      ...(reasonInput?.value?.trim() ? { reason: reasonInput.value.trim() } : {}),
+      expectedDigest: approval.actionDigest,
+    });
+    inbox.busy.delete(approval.id);
+    $("inboxStatus").textContent =
+      `Approval ${approved ? "approved" : "denied"}: ${approval.operation || approval.stepId} (${approval.id}).`;
+    focusInboxStatus();
+    await loadInboxes();
+  } catch (error) {
+    inbox.busy.delete(approval.id);
+    for (const node of controls) node.disabled = false;
+    if (active && originalText) active.textContent = originalText;
+    if (isStaleInboxError(error)) {
+      $("inboxStatus").textContent =
+        `Task is stale (${error.code || "STALE"}): ${error.message}. Reloaded pending tasks without resubmission.`;
+      focusInboxStatus();
+      await loadInboxes();
+    } else {
+      $("inboxStatus").textContent =
+        `Decision failed: ${error.code ? `${error.code}: ` : ""}${error.message}`;
+      focusInboxStatus();
+    }
+  }
+}
+
+function renderApprovalInbox() {
+  const inbox = inboxState();
+  const host = $("inboxApprovalList");
+  if (!host) return;
+  host.replaceChildren();
+  if (inbox.approvals.length === 0) {
+    host.appendChild(evalEl("p", "inbox-empty", "No pending approvals for this scope."));
+    return;
+  }
+  for (const approval of inbox.approvals) {
+    host.appendChild(buildWorkflowApprovalCard(approval));
+  }
+  if (inbox.focusApprovalId) {
+    const card = host.querySelector(`[data-approval-id="${inbox.focusApprovalId}"]`);
+    card?.scrollIntoView({ block: "nearest" });
+    inbox.focusApprovalId = null;
+  }
+}
+
+function bindInboxConsoleEvents() {
+  $("openInboxes")?.addEventListener("click", () => void showInboxesView());
+  $("inboxesRefresh")?.addEventListener("click", () => void loadInboxes());
+  for (const button of document.querySelectorAll("[data-inbox-tab]")) {
+    button.addEventListener("click", () => {
+      const tab = button.dataset.inboxTab || "inputs";
+      showInboxTab(tab);
+      updateUrl(null, { view: "inboxes", inboxTab: tab });
+    });
+  }
+}
+
 function bindEvaluationEvents() {
   $("openEvaluations")?.addEventListener("click", () => void showEvaluationsView());
   $("evaluationsRefresh")?.addEventListener("click", () => void loadEvaluations());
@@ -11266,6 +11952,7 @@ function bindEvents() {
   bindUploadDropZone();
   bindEvaluationEvents();
   bindWorkflowConsoleEvents();
+  bindInboxConsoleEvents();
 }
 
 bindEvents();

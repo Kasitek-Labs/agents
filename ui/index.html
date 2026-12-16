@@ -108,6 +108,10 @@
           <button id="openWorkflows" class="home-nav" type="button">
             <span>Workflows</span>
           </button>
+          <button id="openInboxes" class="home-nav" type="button">
+            <span>Inboxes</span>
+            <span id="openInboxesBadge" class="approvals-badge" hidden>0</span>
+          </button>
           <div class="nav-label">Agents</div>
           <div id="agentsList" class="agent-list"></div>
         </section>
@@ -397,6 +401,42 @@
             <div id="evalBaselineInfo" class="meta"></div>
             <div id="evalBaselineStatus" class="invite-status" role="status" aria-live="polite"></div>
             <div id="evalBaselineHistory" class="eval-revision-list"></div>
+          </section>
+        </div>
+      </section>
+
+      <section id="inboxesView" class="home-view" aria-labelledby="inboxesTitle" hidden>
+        <div class="home-head">
+          <div>
+            <h2 id="inboxesTitle">Inboxes</h2>
+            <p id="inboxesSub" class="home-sub">Scoped requests assigned to you. Each response commits once.</p>
+          </div>
+          <button id="inboxesRefresh" class="btn secondary" type="button">Refresh</button>
+        </div>
+        <div id="inboxesError" class="home-card home-error" role="alert" hidden></div>
+        <div class="tabs eval-tabs" role="tablist" aria-label="Inbox sections">
+          <button type="button" class="tab active" role="tab" aria-selected="true" data-inbox-tab="inputs">
+            Inputs <span id="inboxInputCount" class="inbox-tab-count">0</span>
+          </button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-inbox-tab="approvals">
+            Approvals <span id="inboxApprovalCount" class="inbox-tab-count">0</span>
+          </button>
+        </div>
+        <div id="inboxStatus" class="invite-status" role="status" aria-live="polite" tabindex="-1"></div>
+
+        <div data-inbox-panel="inputs">
+          <section class="home-card" aria-labelledby="inboxInputsTitle">
+            <h3 id="inboxInputsTitle">Pending inputs</h3>
+            <p class="meta">Answer a slot question or host task. You do not need approval rights to answer an input assigned to you.</p>
+            <div id="inboxInputList" class="inbox-list"></div>
+          </section>
+        </div>
+
+        <div data-inbox-panel="approvals" hidden>
+          <section class="home-card" aria-labelledby="inboxApprovalsTitle">
+            <h3 id="inboxApprovalsTitle">Pending approvals</h3>
+            <p class="meta">Exceptions and durable actions requiring an eligible approver. Values are bound to the action digest shown on each request.</p>
+            <div id="inboxApprovalList" class="inbox-list"></div>
           </section>
         </div>
       </section>
