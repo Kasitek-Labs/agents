@@ -119,7 +119,7 @@ function defaultToolRisk(tool: ToolConfig): ToolDefinition["risk"] {
   return "write";
 }
 
-function toolDefinition(
+export function toolDefinition(
   tool: ToolConfig,
   effectStore?: ToolEffectStore,
   onExternalCost?: (record: { toolName: string; costUsd: number }) => void,

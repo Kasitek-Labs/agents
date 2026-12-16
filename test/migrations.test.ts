@@ -82,11 +82,12 @@ describe("versioned migrations", () => {
       "0049_evaluation_run_events",
       "0050_evaluation_experiments",
       "0051_workflows",
+      "0052_workflow_runs",
     ]);
     expect(rows.every((row) => row.checksum.length === 64)).toBe(true);
     await migrate(db);
     const second = await db.query(`select id from schema_migrations`);
-    expect(second).toHaveLength(51);
+    expect(second).toHaveLength(52);
     const tables = await db.query<{ table_name: string }>(
       `select table_name from information_schema.tables
        where table_schema = 'public' and table_name in ('runs', 'outbox_jobs', 'engine_run_events')`,
@@ -126,6 +127,6 @@ describe("versioned migrations", () => {
     await resetDatabase(db);
     await Promise.all([migrate(db), migrate(db), migrate(db)]);
     const rows = await db.query(`select id from schema_migrations where id not like 'test_%'`);
-    expect(rows).toHaveLength(51);
+    expect(rows).toHaveLength(52);
   });
 });

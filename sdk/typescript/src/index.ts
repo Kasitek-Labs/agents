@@ -2535,6 +2535,59 @@ export class AgentServerClient {
     );
   }
 
+  startWorkflowRun(input: { workflowId: string; revision?: number; input?: Record<string, unknown>; facts?: Record<string, unknown> }, scope: ScopeOptions = {}) {
+    return this.request<{ run: Record<string, unknown> }>("POST", "/v1/workflow-runs", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  listWorkflowRuns(options: ScopeOptions & { workflowId?: string; status?: string; limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.workflowId) query.set("workflowId", options.workflowId);
+    if (options.status) query.set("status", options.status);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ runs: Array<Record<string, unknown>> }>(
+      "GET",
+      `/v1/workflow-runs${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getWorkflowRun(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ run: Record<string, unknown> }>(
+      "GET",
+      `/v1/workflow-runs/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  signalWorkflowRun(
+    id: string,
+    input: { waitId?: string; stepId?: string; response?: unknown; payload?: unknown; idempotencyKey?: string },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<Record<string, unknown>>(
+      "POST",
+      `/v1/workflow-runs/${encodeURIComponent(id)}/signal`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  cancelWorkflowRun(id: string, input: { reason?: string } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ run: Record<string, unknown> }>(
+      "POST",
+      `/v1/workflow-runs/${encodeURIComponent(id)}/cancel`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
   previewEvaluation(
     input: {
       suiteId: string;

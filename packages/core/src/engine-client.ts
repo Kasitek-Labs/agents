@@ -344,4 +344,8 @@ export class EngineHttpClient {
   async resolveWait(id: string, waitId: string, resolution: JsonValue): Promise<EngineExecution> {
     return this.post(`/v1/executions/${encodeURIComponent(id)}/waits/${encodeURIComponent(waitId)}/resolve`, resolution);
   }
+
+  async signal(id: string, name: string, payload: JsonValue): Promise<EngineExecution> {
+    return this.post(`/v1/executions/${encodeURIComponent(id)}/signals`, { name, payload });
+  }
 }

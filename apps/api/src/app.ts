@@ -78,6 +78,17 @@ import {
 } from "../../../packages/core/src/workflows/store.js";
 import type { WorkflowFixture } from "../../../packages/core/src/workflows/contract.js";
 import {
+  cancelWorkflowRun,
+  createWorkflowRun,
+  inspectWorkflowRun,
+  listWorkflowRuns,
+  runWorkflowWorker,
+  serializeWorkflowRun,
+  submitWorkflowSignal,
+  workflowModeDiscovery,
+  type WorkflowWorkerContext,
+} from "../../../packages/core/src/workflows/runtime.js";
+import {
   computeEvaluationComparison,
   createEvaluationExperiment,
   listBaselines,
@@ -1696,6 +1707,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         enabledModes,
         engineConfigured: Boolean(deps.config.engine || deps.config.engines),
         queueConfigured: deps.config.executionMode === "queue",
+        capabilities: workflowModeDiscovery(deps.config).capabilities,
+        modes: workflowModeDiscovery(deps.config).modes,
       },
       resourceKinds: [
         "project",
@@ -6631,6 +6644,140 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       const fixtures = Array.isArray(body.fixtures) ? (body.fixtures as WorkflowFixture[]) : undefined;
       const result = await simulateWorkflowForScope(deps.db, workflowScopeOf(scope), definition, fixtures);
       return { validation: result, simulation: result.simulation };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Durable workflow runs (AGT-35): pinned transitions, durable waits,
+  // response/outbox persistence and reconciliation.
+  // ---------------------------------------------------------------------------
+
+  const workflowWorkerContext = (): WorkflowWorkerContext => ({
+    db: deps.db,
+    config: deps.config,
+    modelFactory: deps.modelFactory,
+    workerId: deps.config.workerId,
+  });
+
+  app.post("/v1/workflow-runs", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.workflowId !== "string" || !body.workflowId) {
+      throw new ApiHttpError(400, "INVALID_WORKFLOW_RUN", "workflowId is required", {
+        fieldPath: "workflowId",
+        retryable: false,
+      });
+    }
+    try {
+      const run = await createWorkflowRun(deps.db, {
+        scope: workflowScopeOf(scope),
+        workflowId: body.workflowId,
+        revision: typeof body.revision === "number" ? body.revision : undefined,
+        input: body.input && typeof body.input === "object" && !Array.isArray(body.input)
+          ? (body.input as Record<string, unknown>)
+          : {},
+        facts: body.facts && typeof body.facts === "object" && !Array.isArray(body.facts)
+          ? (body.facts as Record<string, unknown>)
+          : {},
+        principalId: auth.principalId,
+        principalGrants: auth.grants,
+        config: deps.config,
+      });
+      await audit(deps.db, auth, "workflow_run.create", "workflow_run", String(run.id), {
+        workflowId: body.workflowId,
+        revision: run.workflowRevision,
+      });
+      void runWorkflowWorker(workflowWorkerContext(), String(run.id)).catch((error) => {
+        app.log.error({ error: error instanceof Error ? error.message : String(error), runId: run.id }, "workflow worker failed");
+      });
+      reply.code(202);
+      return { run };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.get("/v1/workflow-runs", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const rows = await listWorkflowRuns(deps.db, workflowScopeOf(scope), {
+      workflowId: typeof query.workflowId === "string" ? query.workflowId : undefined,
+      status: typeof query.status === "string" ? query.status : undefined,
+      limit: typeof query.limit === "string" ? Number(query.limit) : undefined,
+    });
+    return {
+      runs: rows.map((row) => serializeWorkflowRun(row)),
+    };
+  });
+
+  app.get("/v1/workflow-runs/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const run = await inspectWorkflowRun(workflowWorkerContext(), workflowScopeOf(scope), id);
+      return { run };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-runs/:id/signal", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (!("response" in body) && !("payload" in body)) {
+      throw new ApiHttpError(400, "INVALID_WORKFLOW_SIGNAL", "response is required", {
+        fieldPath: "response",
+        retryable: false,
+      });
+    }
+    try {
+      const result = await submitWorkflowSignal(deps.db, {
+        scope: workflowScopeOf(scope),
+        runId: id,
+        waitId: typeof body.waitId === "string" ? body.waitId : undefined,
+        stepId: typeof body.stepId === "string" ? body.stepId : undefined,
+        response: body.response !== undefined ? body.response : body.payload,
+        idempotencyKey: typeof body.idempotencyKey === "string" ? body.idempotencyKey : undefined,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow_run.signal", "workflow_run", id, {
+        waitId: result.waitId,
+        queued: result.queued,
+        ...(result.duplicate ? { duplicate: true } : {}),
+      });
+      if (!result.duplicate) {
+        void runWorkflowWorker(workflowWorkerContext(), id).catch((error) => {
+          app.log.error({ error: error instanceof Error ? error.message : String(error), runId: id }, "workflow worker failed");
+        });
+      }
+      reply.code(202);
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-runs/:id/cancel", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const run = await cancelWorkflowRun(deps.db, workflowScopeOf(scope), id, {
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow_run.cancel", "workflow_run", id, {
+        reason: typeof body.reason === "string" ? body.reason : null,
+      });
+      return { run };
     } catch (error) {
       return workflowError(error);
     }

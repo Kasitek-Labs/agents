@@ -16,8 +16,8 @@ This matrix records every route registered by `apps/api/src/app.ts` against the 
 
 | Measure | Count |
 |---|---:|
-| Unique registered method/path pairs (GET/POST/PUT/PATCH/DELETE) | 296 |
-| Documented OpenAPI operations | 277 |
+| Unique registered method/path pairs (GET/POST/PUT/PATCH/DELETE) | 301 |
+| Documented OpenAPI operations | 282 |
 | Reviewed non-public exceptions | 19 |
 | Registered public operations missing from OpenAPI | 0 |
 | Documented operations missing from the live router | 0 |

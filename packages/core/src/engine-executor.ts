@@ -6,6 +6,34 @@ import type { RunExecutor } from "./run-executor.js";
 import { EngineHttpClient, type JsonValue } from "./engine-client.js";
 import { EngineRunSession } from "./engine-run-session.js";
 
+/** Advertised execution-mode durability matrix used by workflow preflight. */
+export function executionModeCapabilities(
+  config: Pick<ServerConfig, "executionMode" | "engine" | "engines">,
+): Array<{ mode: "inline" | "queue" | "engine"; capabilities: string[]; engineConfigured: boolean }> {
+  const engineConfigured = Boolean(
+    config.engine?.baseUrl ||
+      Object.values(config.engines ?? {}).some((entry) => Boolean(entry?.baseUrl)),
+  );
+  return [
+    { mode: "inline", capabilities: ["workflow-steps"], engineConfigured },
+    { mode: "queue", capabilities: ["workflow-steps"], engineConfigured },
+    {
+      mode: "engine",
+      capabilities: engineConfigured
+        ? ["workflow-steps", "durable-waits", "wait-replay", "restart-recovery"]
+        : ["workflow-steps"],
+      engineConfigured,
+    },
+  ];
+}
+
+export class WorkflowWaitSuspension extends Error {
+  constructor(readonly opId: string) {
+    super(`workflow wait suspended at ${opId}`);
+    this.name = "WorkflowWaitSuspension";
+  }
+}
+
 export function createEngineClient(config: ServerConfig): EngineHttpClient {
   return createEngineClientForTenant(config, config.tenantId);
 }
@@ -127,6 +155,20 @@ export class EngineExecutionAdapter implements ExecutionAdapter {
       request: request as unknown as JsonValue,
     });
     throw new ApprovalSuspensionSignal(context.opId);
+  }
+
+  /**
+   * Suspend an engine-journaled workflow wait (input, signal, approval or
+   * timer) through EngineRunSession; the workflow ledger resolves waits with
+   * the same lease boundary and reconciles the response outbox.
+   */
+  async awaitWorkflowWait(context: ExecutionStepContext, wait: ApprovalRequest | JsonValue): Promise<never> {
+    const existing = await this.session.client.getStep(this.session.executionId, context.opId);
+    if (existing) {
+      throw new WorkflowWaitSuspension(context.opId);
+    }
+    await this.session.suspend(context.opId, wait as JsonValue);
+    throw new WorkflowWaitSuspension(context.opId);
   }
 }
 
