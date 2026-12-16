@@ -1354,6 +1354,12 @@ export async function cancelWorkflowRun(
     if (["completed", "failed"].includes(run.status)) {
       throw new WorkflowError(409, "RUN_ALREADY_TERMINAL", `workflow run is already ${run.status}`);
     }
+    const completedEffects = await client.query<{ scope: string; key: string; output: unknown; receipt: unknown }>(
+      `select scope, key, output, receipt from tool_effects
+       where tenant_id = $1 and key like $2 and status = 'completed'
+       order by updated_at asc`,
+      [scope.tenantId, `${runId}:%`],
+    );
     const updated = await client.query<WorkflowRunRow>(
       `update workflow_runs
        set status = 'cancelled', cancelled_at = now(), updated_at = now(),
@@ -1365,6 +1371,16 @@ export async function cancelWorkflowRun(
           code: "WORKFLOW_CANCELLED",
           message: input.reason ?? "workflow run cancelled",
           ...(input.principalId ? { cancelledBy: input.principalId } : {}),
+          ...(completedEffects.rows.length > 0
+            ? {
+                completedEffects: completedEffects.rows.map((row) => ({
+                  scope: row.scope,
+                  key: row.key,
+                  output: row.output ?? null,
+                  receipt: row.receipt ?? row.output ?? null,
+                })),
+              }
+            : {}),
         }),
       ],
     );

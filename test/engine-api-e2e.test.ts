@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { spawn, type ChildProcess } from "node:child_process";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -22,6 +23,8 @@ import {
 import { EngineDispatcher } from "../packages/core/src/engine-dispatcher.js";
 import { WorkerCrashError } from "../packages/core/src/run-executor.js";
 import { ApprovalDispatcher } from "../packages/core/src/approval-dispatcher.js";
+import { PgToolEffectStore, getToolEffect } from "../packages/core/src/tool-effects.js";
+import { toolDefinition } from "../packages/core/src/runtime.js";
 import type { ServerConfig } from "../packages/core/src/config.js";
 import type { AgentVersionConfig, ToolConfig } from "../packages/contracts/src/types.js";
 
@@ -453,4 +456,201 @@ suite("public API engine mode", () => {
     const run = await request("GET", `/v1/runs/${submitted.body.runId}`);
     expect(run.body.run.status).toBe("cancelled");
   });
+
+  it("recovers uncertain provider writes with deduplicating and unsafe fixtures", async () => {
+    await startApp([{ content: "ok" }]);
+    const jobs = new Map<string, string>();
+    let dedupHits = 0;
+    let unsafeHits = 0;
+    const mock = createServer((req: IncomingMessage, res: ServerResponse) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        if (req.url === "/dedup_job") {
+          dedupHits += 1;
+          const key = String(req.headers["idempotency-key"] ?? "none");
+          if (!jobs.has(key)) jobs.set(key, `job-${jobs.size + 1}`);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jobId: jobs.get(key), body }));
+          return;
+        }
+        if (req.url === "/unsafe_job") {
+          unsafeHits += 1;
+          if (unsafeHits === 1) {
+            // Provider acknowledges the write after the client timeout window,
+            // leaving the outcome unknown to the caller.
+            setTimeout(() => {
+              if (!res.writableEnded && !res.destroyed) {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify({ jobId: "job-unsafe-1" }));
+              }
+            }, 300);
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jobId: "job-unsafe-2" }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise<void>((resolve) => mock.listen(0, "127.0.0.1", resolve));
+    const mockAddress = mock.address() as { port: number };
+    const mockUrl = `http://127.0.0.1:${mockAddress.port}`;
+    try {
+      const ctx = (runId: string, callId: string, idempotencyKey: string) => ({
+        runId,
+        turn: 1,
+        callId,
+        idempotencyKey,
+        identity: { tenantId: tenant, principalId: "principal-engine", grants: ["jobs:write"] },
+        signal: new AbortController().signal,
+      });
+
+      // Deduplicating provider: provider acknowledged the write, then the worker
+      // died before committing the ledger completion. Replay presents the same
+      // provider key and returns the original job receipt with one job created.
+      const effectKey = "dedup-run-1:create_job#1";
+      const dedupTool: ToolConfig = {
+        name: "create_job",
+        description: "Create job with dedup key",
+        kind: "http",
+        inputSchema: { type: "object", properties: {} },
+        url: `${mockUrl}/dedup_job`,
+        method: "POST",
+        risk: "write",
+        requiredGrants: ["jobs:write"],
+        allowedHosts: ["127.0.0.1"],
+        retry: { mode: "deduplicated", maxAttempts: 1 },
+        idempotencyHeader: "idempotency-key",
+        timeoutMs: 2000,
+      };
+      const deadStore = new PgToolEffectStore(db, tenant, { owner: "worker-1", leaseMs: 1 });
+      const claim = await deadStore.begin("create_job", effectKey, { caseId: "c1" } as never, {
+        contract: "deduplicated",
+        providerKey: effectKey,
+      });
+      expect(claim.state).toBe("new");
+      const acknowledged = await fetch(`${mockUrl}/dedup_job`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": effectKey },
+        body: JSON.stringify({ caseId: "c1" }),
+      });
+      const firstReceipt = (await acknowledged.json()) as { jobId: string };
+      expect(firstReceipt.jobId).toBe("job-1");
+      expect(dedupHits).toBe(1);
+      // Simulate worker death after provider acknowledgement, before ledger commit.
+      await db.query(
+        `update tool_effects set lease_expires_at = now() - interval '1 minute'
+         where tenant_id = $1 and scope = 'create_job' and key = $2`,
+        [tenant, effectKey],
+      );
+      const replacementStore = new PgToolEffectStore(db, tenant, { owner: "worker-2", leaseMs: 5000 });
+      const dedupDefinition = toolDefinition(dedupTool, replacementStore);
+      const recovered = await dedupDefinition.execute(
+        { caseId: "c1" } as never,
+        ctx("dedup-run-1", "create_job#1", effectKey),
+      );
+      expect(recovered).toEqual({ jobId: firstReceipt.jobId, body: expect.any(String) });
+      expect(dedupHits).toBe(2, "replacement replays with the same provider idempotency key");
+      expect(jobs.size).toBe(1);
+      const completedEffect = await getToolEffect(db, tenant, "create_job", effectKey);
+      expect(completedEffect).toMatchObject({
+        status: "completed",
+        attempts: 2,
+        contract: "deduplicated",
+        providerKey: effectKey,
+      });
+      expect((completedEffect?.receipt as { jobId: string }).jobId).toBe("job-1");
+      expect((completedEffect?.output as { jobId: string }).jobId).toBe("job-1");
+
+      // Unsafe (manual reconciliation) provider: unknown outcome blocks blind
+      // replay, API status lookup shows reconciliation required and only an
+      // audited operator resolution allows the stored receipt to surface.
+      const unsafeKey = "unsafe-run-1:create_job#1";
+      const unsafeTool: ToolConfig = {
+        name: "unsafe_job",
+        description: "Unsafe provider without dedup key",
+        kind: "http",
+        inputSchema: { type: "object", properties: {} },
+        url: `${mockUrl}/unsafe_job`,
+        method: "POST",
+        risk: "write",
+        requiredGrants: ["jobs:write"],
+        allowedHosts: ["127.0.0.1"],
+        timeoutMs: 120,
+        retry: { mode: "manual" },
+      };
+      const unsafeStore = new PgToolEffectStore(db, tenant, { owner: "worker-unsafe" });
+      const unsafeDefinition = toolDefinition(unsafeTool, unsafeStore);
+      await expect(
+        unsafeDefinition.execute({} as never, ctx("unsafe-run-1", "create_job#1", unsafeKey)),
+      ).rejects.toMatchObject({ code: "EFFECT_RECONCILIATION_REQUIRED" });
+      expect(unsafeHits).toBe(1);
+      await expect(
+        unsafeDefinition.execute({} as never, ctx("unsafe-run-1", "create_job#1", unsafeKey)),
+      ).rejects.toMatchObject({ code: "EFFECT_RECONCILIATION_REQUIRED" });
+      expect(unsafeHits).toBe(1, "blind replay is blocked without another provider call");
+      const unknown = await getToolEffect(db, tenant, "unsafe_job", unsafeKey);
+      expect(unknown).toMatchObject({
+        status: "unknown",
+        contract: "manual",
+        reconciliationState: "required",
+      });
+      const lookup = await request("GET", `/v1/tool-effects/unsafe_job/${encodeURIComponent(unsafeKey)}`);
+      expect(lookup.status).toBe(200);
+      expect(lookup.body.effect.status).toBe("unknown");
+      const resolved = await request("POST", `/v1/tool-effects/unsafe_job/${encodeURIComponent(unsafeKey)}/resolve`, {
+        resolution: "completed",
+        output: { jobId: "job-unsafe-1" },
+        note: "provider status lookup confirmed job-unsafe-1",
+      });
+      expect(resolved.status, JSON.stringify(resolved.body)).toBe(200);
+      expect(resolved.body.effect).toMatchObject({
+        status: "completed",
+        reconciliationState: "resolved_completed",
+        resolvedBy: "principal-engine",
+        resolutionNote: "provider status lookup confirmed job-unsafe-1",
+      });
+      const surfaced = await unsafeDefinition.execute(
+        {} as never,
+        ctx("unsafe-run-1", "create_job#1", unsafeKey),
+      );
+      expect(surfaced).toEqual({ jobId: "job-unsafe-1" });
+      expect(unsafeHits).toBe(1);
+      const auditRows = await db.query<{ action: string; resource_id: string }>(
+        `select action, resource_id from audit_log where tenant_id = $1 and action = 'tool_effect.resolve'`,
+        [tenant],
+      );
+      expect(auditRows.some((row) => row.resource_id === `unsafe_job/${unsafeKey}`)).toBe(true);
+
+      // Notification retries are independent from the completed job receipt.
+      const notifyKey = "dedup-run-1:notify#1";
+      const notifyStore = new PgToolEffectStore(db, tenant, { owner: "worker-notify" });
+      const notifyBegin = await notifyStore.begin("notify_sms", notifyKey, { to: "+100" } as never, {
+        contract: "deduplicated",
+        providerKey: notifyKey,
+      });
+      expect(notifyBegin.state).toBe("new");
+      expect(await notifyStore.fail("notify_sms", notifyKey, "sms gateway 503", { uncertain: false })).toBe("failed");
+      expect(
+        (await notifyStore.begin("notify_sms", notifyKey, { to: "+100" } as never, {
+          contract: "deduplicated",
+          providerKey: notifyKey,
+        })).state,
+      ).toBe("new");
+      await notifyStore.complete("notify_sms", notifyKey, { messageId: "sms-1" } as never);
+      const jobAfterNotify = await getToolEffect(db, tenant, "create_job", effectKey);
+      expect(jobAfterNotify?.status).toBe("completed");
+      expect((jobAfterNotify?.receipt as { jobId: string }).jobId).toBe("job-1");
+      expect(jobAfterNotify?.attempts).toBe(2);
+    } finally {
+      mock.closeAllConnections?.();
+      await new Promise<void>((resolve) => mock.close(() => resolve()));
+    }
+  });
 });
+

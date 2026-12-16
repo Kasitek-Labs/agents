@@ -1450,6 +1450,21 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/client-portal/approvals/{token}/decision",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/tool-effects",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/tool-effects/{scope}/{key}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/tool-effects/{scope}/{key}/resolve",
+    "description": null
   }
 ] as const;
 

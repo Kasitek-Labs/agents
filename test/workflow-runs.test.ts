@@ -685,4 +685,47 @@ describe("AGT-35 durable workflow runs and input waits", () => {
     });
     expect(finished.body.run.result).toEqual({ done: true });
   }, 120_000);
+
+  it("surfaces completed effects when a run is cancelled after the write committed", async () => {
+    await startApp(engineConfig);
+    await createEchoTool();
+    const workflow = await createPublishedWorkflow("cancel-after-write", {
+      schemaVersion: "1.0",
+      id: "cancel-after-write",
+      entry: "record",
+      steps: [
+        { id: "record", kind: "tool", tool: "record_tool" },
+        { id: "hold", kind: "wait", waitFor: "input", prompt: "Wait before notification", timeoutMs: 600_000 },
+        { id: "done", kind: "complete", result: { done: true } },
+        { id: "expired", kind: "complete", result: { expired: true } },
+      ],
+      edges: [
+        { from: "record", to: "hold", on: "success" },
+        { from: "hold", to: "done", on: "success" },
+        { from: "hold", to: "expired", on: "timeout" },
+      ],
+    });
+    const started = await call("POST", "/v1/workflow-runs", {
+      workflowId: workflow.id,
+      input: { caseId: "cancel-after-write" },
+    }, "operator-key");
+    expect(started.status).toBe(202);
+    const runId = started.body.run.id as string;
+    await waitFor(async () => {
+      const current = await call("GET", `/v1/workflow-runs/${runId}`, undefined, "operator-key");
+      return current.body.run?.status === "waiting" && current.body.run?.currentStep === "hold";
+    }, 15_000, "hold after write");
+    const beforeCancel = await call("GET", `/v1/workflow-runs/${runId}`, undefined, "operator-key");
+    expect(beforeCancel.body.run.steps.record).toBeTruthy();
+    const cancelled = await call("POST", `/v1/workflow-runs/${runId}/cancel`, { reason: "stop after booking" }, "operator-key");
+    expect(cancelled.status).toBe(200);
+    expect(cancelled.body.run.status).toBe("cancelled");
+    const completedEffects = cancelled.body.run.error.completedEffects as Array<Record<string, any>>;
+    expect(completedEffects).toHaveLength(1);
+    expect(completedEffects[0].scope).toBe("record_tool");
+    expect(completedEffects[0].key.startsWith(`${runId}:`)).toBe(true);
+    expect(completedEffects[0].receipt).toEqual(completedEffects[0].output);
+    expect(completedEffects[0].receipt.steps).toBeDefined();
+  }, 90_000);
 });
+

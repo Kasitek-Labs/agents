@@ -2676,6 +2676,46 @@ export class AgentServerClient {
     );
   }
 
+  listToolEffects(options: ScopeOptions & { scope?: string; key?: string; status?: string; limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.scope) query.set("scope", options.scope);
+    if (options.key) query.set("key", options.key);
+    if (options.status) query.set("status", options.status);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ effects: Array<Record<string, unknown>> }>(
+      "GET",
+      `/v1/tool-effects${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getToolEffect(scope: string, key: string, options: ScopeOptions = {}) {
+    return this.request<{ effect: Record<string, unknown> }>(
+      "GET",
+      `/v1/tool-effects/${encodeURIComponent(scope)}/${encodeURIComponent(key)}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  resolveToolEffect(
+    scope: string,
+    key: string,
+    input: { resolution: "completed" | "failed" | "retry"; output?: unknown; note?: string },
+    options: ScopeOptions = {},
+  ) {
+    return this.request<{ effect: Record<string, unknown> }>(
+      "POST",
+      `/v1/tool-effects/${encodeURIComponent(scope)}/${encodeURIComponent(key)}/resolve`,
+      input,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
   previewEvaluation(
     input: {
       suiteId: string;

@@ -2,17 +2,52 @@ import { randomUUID } from "node:crypto";
 import type { JsonValue } from "@kasitek/runtime";
 import type { Database } from "../../db/src/db.js";
 import { checkQuota } from "./quotas.js";
+import { redactSecrets } from "./security.js";
 
 export type ToolEffectClaim =
   | { state: "new" }
   | { state: "completed"; output: JsonValue }
   | { state: "retry" };
 
+export type ToolEffectRecordStatus = "in_progress" | "completed" | "failed" | "unknown";
+
+export interface ToolEffectRecord {
+  tenantId: string;
+  scope: string;
+  key: string;
+  status: ToolEffectRecordStatus;
+  input: unknown;
+  output: unknown;
+  error: unknown;
+  attempts: number;
+  contract: string | null;
+  providerKey: string | null;
+  receipt: unknown;
+  reconciliationState: string | null;
+  resolutionNote: string | null;
+  resolvedBy: string | null;
+  resolvedAt: string | null;
+  leaseOwner: string | null;
+  leaseExpiresAt: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
 export interface ToolEffectStore {
-  begin(scope: string, key: string, input: JsonValue): Promise<ToolEffectClaim>;
+  begin(
+    scope: string,
+    key: string,
+    input: JsonValue,
+    options?: { contract?: "deduplicated" | "manual"; providerKey?: string },
+  ): Promise<ToolEffectClaim>;
   renew(scope: string, key: string): Promise<void>;
   complete(scope: string, key: string, output: JsonValue): Promise<void>;
-  fail(scope: string, key: string, message: string): Promise<void>;
+  fail(
+    scope: string,
+    key: string,
+    message: string,
+    options?: { uncertain?: boolean },
+  ): Promise<"failed" | "reconciliation_required">;
 }
 
 export interface ToolEffectOptions {
@@ -26,9 +61,101 @@ export const toolEffectMetrics = {
   replays: 0,
   staleReclaims: 0,
   failures: 0,
+  reconciliations: 0,
+  resolutions: 0,
   latencyMsTotal: 0,
   latencySamples: 0,
 };
+
+export class ToolEffectReconciliationRequiredError extends Error {
+  readonly code = "EFFECT_RECONCILIATION_REQUIRED";
+  readonly scope: string;
+  readonly key: string;
+  readonly providerKey: string | null;
+  readonly reason: string;
+
+  constructor(scope: string, key: string, reason: string, providerKey: string | null = null) {
+    super(`tool effect ${scope}/${key} has an uncertain outcome and requires operator reconciliation: ${reason}`);
+    this.name = "ToolEffectReconciliationRequiredError";
+    this.scope = scope;
+    this.key = key;
+    this.providerKey = providerKey;
+    this.reason = reason;
+  }
+}
+
+export class ToolEffectResolutionError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly details: Record<string, unknown> = {},
+  ) {
+    super(message);
+    this.name = "ToolEffectResolutionError";
+  }
+}
+
+interface ToolEffectRow {
+  tenant_id: string;
+  scope: string;
+  key: string;
+  status: string;
+  input: unknown;
+  output: unknown;
+  error: unknown;
+  lease_owner: string | null;
+  lease_expires_at: Date | null;
+  attempts: number;
+  contract?: string | null;
+  provider_key?: string | null;
+  receipt?: unknown;
+  reconciliation_state?: string | null;
+  resolution_note?: string | null;
+  resolved_by?: string | null;
+  resolved_at?: Date | null;
+  created_at?: Date | null;
+  updated_at?: Date | null;
+}
+
+function iso(value: unknown): string | null {
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === "string") return value;
+  return null;
+}
+
+function redactDeep(value: unknown): unknown {
+  if (typeof value === "string") return redactSecrets(value);
+  if (Array.isArray(value)) return value.map(redactDeep);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, redactDeep(entry)]));
+  }
+  return value;
+}
+
+export function serializeToolEffect(row: ToolEffectRow): ToolEffectRecord {
+  return {
+    tenantId: row.tenant_id,
+    scope: row.scope,
+    key: row.key,
+    status: row.status as ToolEffectRecordStatus,
+    input: redactDeep(row.input ?? {}),
+    output: redactDeep(row.output ?? null),
+    error: redactDeep(row.error ?? null),
+    attempts: Number(row.attempts ?? 0),
+    contract: row.contract ?? null,
+    providerKey: row.provider_key ?? null,
+    receipt: redactDeep(row.receipt ?? null),
+    reconciliationState: row.reconciliation_state ?? null,
+    resolutionNote: row.resolution_note ?? null,
+    resolvedBy: row.resolved_by ?? null,
+    resolvedAt: iso(row.resolved_at),
+    leaseOwner: row.lease_owner ?? null,
+    leaseExpiresAt: iso(row.lease_expires_at),
+    createdAt: iso(row.created_at),
+    updatedAt: iso(row.updated_at),
+  };
+}
 
 /**
  * Durable tool-effect ledger.
@@ -37,6 +164,10 @@ export const toolEffectMetrics = {
  * duplicate call with the same key returns the stored result instead of
  * invoking the external tool again. In-flight claims carry a lease; a worker
  * that dies is reclaimed after expiry instead of stranding the key forever.
+ *
+ * Providers with an explicit `manual` reconciliation contract that fail after
+ * dispatch are recorded as `unknown` and cannot be replayed until an operator
+ * resolves them through the status/resolve API.
  */
 export class PgToolEffectStore implements ToolEffectStore {
   private readonly owner: string;
@@ -74,35 +205,73 @@ export class PgToolEffectStore implements ToolEffectStore {
     this.startedAt.delete(this.effectKey(scope, key));
   }
 
-  async begin(scope: string, key: string, input: JsonValue): Promise<ToolEffectClaim> {
-    const existing = await this.db.one(
-      `select 1 as ok from tool_effects where tenant_id = $1 and scope = $2 and key = $3`,
+  async begin(
+    scope: string,
+    key: string,
+    input: JsonValue,
+    options: { contract?: "deduplicated" | "manual"; providerKey?: string } = {},
+  ): Promise<ToolEffectClaim> {
+    const existing = await this.db.one<ToolEffectRow>(
+      `select * from tool_effects where tenant_id = $1 and scope = $2 and key = $3`,
       [this.tenantId, scope, key],
     );
     if (!existing) {
       await checkQuota(this.db, this.tenantId, "toolCalls");
     }
-    const inserted = await this.db.one<{ status: string }>(
-      `insert into tool_effects(
-         tenant_id, scope, key, status, input, lease_owner, lease_expires_at, attempts
-       ) values ($1, $2, $3, 'in_progress', $4::jsonb, $5, now() + ($6::text || ' seconds')::interval, 1)
-       on conflict (tenant_id, scope, key) do nothing
-       returning status`,
-      [this.tenantId, scope, key, JSON.stringify(input), this.owner, this.leaseSeconds()],
-    );
-    if (inserted) {
-      toolEffectMetrics.claims += 1;
-      this.markStart(scope, key);
-      return { state: "new" };
+    if (existing?.status === "unknown") {
+      throw new ToolEffectReconciliationRequiredError(
+        scope,
+        key,
+        "provider outcome is unknown",
+        existing.provider_key ?? null,
+      );
+    }
+    const contract = options.contract ?? (existing?.contract === "manual" ? "manual" : existing?.contract ?? null);
+    const providerKey = options.providerKey ?? existing?.provider_key ?? null;
+    const inserted = existing
+      ? undefined
+      : await this.db.one<{ status: string }>(
+          `insert into tool_effects(
+             tenant_id, scope, key, status, input, lease_owner, lease_expires_at, attempts,
+             contract, provider_key
+           ) values ($1, $2, $3, 'in_progress', $4::jsonb, $5, now() + ($6::text || ' seconds')::interval, 1, $7, $8)
+           on conflict (tenant_id, scope, key) do nothing
+           returning status`,
+          [
+            this.tenantId,
+            scope,
+            key,
+            JSON.stringify(input),
+            this.owner,
+            this.leaseSeconds(),
+            contract,
+            providerKey,
+          ],
+        );
+    if (inserted || !existing) {
+      // `inserted` undefined when a concurrent request inserted first; fall through to wait/reclaim.
+      if (inserted) {
+        toolEffectMetrics.claims += 1;
+        this.markStart(scope, key);
+        return { state: "new" };
+      }
     }
 
     const deadline = Date.now() + this.maxWaitMs;
     while (Date.now() <= deadline) {
-      const row = await this.db.one<{ status: string; output: JsonValue | null; lease_expires_at: Date | null }>(
-        `select status, output, lease_expires_at from tool_effects
+      const row = await this.db.one<ToolEffectRow>(
+        `select * from tool_effects
          where tenant_id = $1 and scope = $2 and key = $3`,
         [this.tenantId, scope, key],
       );
+      if (row?.status === "unknown") {
+        throw new ToolEffectReconciliationRequiredError(
+          scope,
+          key,
+          "provider outcome is unknown",
+          row.provider_key ?? null,
+        );
+      }
       if (row?.status === "completed") {
         toolEffectMetrics.replays += 1;
         return { state: "completed", output: row.output as JsonValue };
@@ -112,10 +281,11 @@ export class PgToolEffectStore implements ToolEffectStore {
           `update tool_effects
            set status = 'in_progress', error = null, lease_owner = $4,
                lease_expires_at = now() + ($5::text || ' seconds')::interval,
-               attempts = attempts + 1, updated_at = now()
+               attempts = attempts + 1, updated_at = now(),
+               contract = coalesce($6, contract), provider_key = coalesce($7, provider_key)
            where tenant_id = $1 and scope = $2 and key = $3 and status = 'failed'
            returning status`,
-          [this.tenantId, scope, key, this.owner, this.leaseSeconds()],
+          [this.tenantId, scope, key, this.owner, this.leaseSeconds(), contract, providerKey],
         );
         if (claimed) {
           toolEffectMetrics.claims += 1;
@@ -131,12 +301,13 @@ export class PgToolEffectStore implements ToolEffectStore {
           `update tool_effects
            set status = 'in_progress', error = null, lease_owner = $4,
                lease_expires_at = now() + ($5::text || ' seconds')::interval,
-               attempts = attempts + 1, updated_at = now()
+               attempts = attempts + 1, updated_at = now(),
+               contract = coalesce($6, contract), provider_key = coalesce($7, provider_key)
            where tenant_id = $1 and scope = $2 and key = $3
              and status = 'in_progress'
              and (lease_expires_at is null or lease_expires_at <= now())
            returning status`,
-          [this.tenantId, scope, key, this.owner, this.leaseSeconds()],
+          [this.tenantId, scope, key, this.owner, this.leaseSeconds(), contract, providerKey],
         );
         if (claimed) {
           toolEffectMetrics.staleReclaims += 1;
@@ -164,26 +335,165 @@ export class PgToolEffectStore implements ToolEffectStore {
     this.recordLatency(scope, key);
     await this.db.query(
       `update tool_effects
-       set status = 'completed', output = $4::jsonb, error = null,
-           lease_owner = null, lease_expires_at = null, updated_at = now()
+       set status = 'completed', output = $4::jsonb, receipt = $4::jsonb, error = null,
+           lease_owner = null, lease_expires_at = null,
+           reconciliation_state = coalesce(reconciliation_state, 'completed'),
+           updated_at = now()
        where tenant_id = $1 and scope = $2 and key = $3
          and status = 'in_progress' and lease_owner = $5`,
       [this.tenantId, scope, key, JSON.stringify(output), this.owner],
     );
   }
 
-  async fail(scope: string, key: string, message: string): Promise<void> {
+  async fail(
+    scope: string,
+    key: string,
+    message: string,
+    options: { uncertain?: boolean } = {},
+  ): Promise<"failed" | "reconciliation_required"> {
     toolEffectMetrics.failures += 1;
     this.recordLatency(scope, key);
+    const row = await this.db.one<ToolEffectRow>(
+      `select * from tool_effects where tenant_id = $1 and scope = $2 and key = $3`,
+      [this.tenantId, scope, key],
+    );
+    if (!row) return "failed";
+    const uncertain = options.uncertain === true || row.contract === "manual" && options.uncertain !== false;
+    if (uncertain) {
+      toolEffectMetrics.reconciliations += 1;
+      await this.db.query(
+        `update tool_effects
+         set status = 'unknown', error = $4::jsonb,
+             reconciliation_state = 'required', resolution_note = null,
+             lease_owner = null, lease_expires_at = null, updated_at = now()
+         where tenant_id = $1 and scope = $2 and key = $3
+           and status = 'in_progress'`,
+        [this.tenantId, scope, key, JSON.stringify({ message, uncertain: true })],
+      );
+      return "reconciliation_required";
+    }
     await this.db.query(
       `update tool_effects
        set status = 'failed', error = $4::jsonb,
            lease_owner = null, lease_expires_at = null, updated_at = now()
        where tenant_id = $1 and scope = $2 and key = $3
-         and status = 'in_progress' and lease_owner = $5`,
-      [this.tenantId, scope, key, JSON.stringify({ message }), this.owner],
-    );
+         and status in ('in_progress', 'unknown') and lease_owner is not distinct from $5`,
+      [this.tenantId, scope, key, JSON.stringify({ message }), row.status === "unknown" ? null : this.owner],
+    ).catch(async () => {
+      await this.db.query(
+        `update tool_effects
+         set status = 'failed', error = $4::jsonb,
+             lease_owner = null, lease_expires_at = null, updated_at = now()
+         where tenant_id = $1 and scope = $2 and key = $3 and status = 'in_progress'`,
+        [this.tenantId, scope, key, JSON.stringify({ message })],
+      );
+    });
+    return "failed";
   }
+
+  async lookup(scope: string, key: string): Promise<ToolEffectRecord | undefined> {
+    const row = await this.db.one<ToolEffectRow>(
+      `select * from tool_effects where tenant_id = $1 and scope = $2 and key = $3`,
+      [this.tenantId, scope, key],
+    );
+    return row ? serializeToolEffect(row) : undefined;
+  }
+}
+
+export async function listToolEffects(
+  db: Database,
+  tenantId: string,
+  filters: { scope?: string; key?: string; status?: string; limit?: number } = {},
+): Promise<ToolEffectRecord[]> {
+  const rows = await db.query<ToolEffectRow>(
+    `select * from tool_effects
+     where tenant_id = $1
+       and ($2::text is null or scope = $2)
+       and ($3::text is null or key = $3)
+       and ($4::text is null or status = $4)
+     order by updated_at desc limit $5`,
+    [
+      tenantId,
+      filters.scope ?? null,
+      filters.key ?? null,
+      filters.status ?? null,
+      Math.min(Math.max(filters.limit ?? 100, 1), 200),
+    ],
+  );
+  return rows.map(serializeToolEffect);
+}
+
+export async function getToolEffect(
+  db: Database,
+  tenantId: string,
+  scope: string,
+  key: string,
+): Promise<ToolEffectRecord | undefined> {
+  const row = await db.one<ToolEffectRow>(
+    `select * from tool_effects where tenant_id = $1 and scope = $2 and key = $3`,
+    [tenantId, scope, key],
+  );
+  return row ? serializeToolEffect(row) : undefined;
+}
+
+export async function resolveToolEffect(
+  db: Database,
+  tenantId: string,
+  input: {
+    scope: string;
+    key: string;
+    resolution: "completed" | "failed" | "retry";
+    output?: JsonValue;
+    note?: string;
+    resolvedBy: string;
+  },
+): Promise<ToolEffectRecord> {
+  return db.tx(async (client) => {
+    const result = await client.query<ToolEffectRow>(
+      `select * from tool_effects where tenant_id = $1 and scope = $2 and key = $3 for update`,
+      [tenantId, input.scope, input.key],
+    );
+    const row = result.rows[0];
+    if (!row) {
+      throw new ToolEffectResolutionError(404, "NOT_FOUND", "tool effect not found");
+    }
+    if (row.status === "completed" && input.resolution !== "completed") {
+      throw new ToolEffectResolutionError(409, "EFFECT_ALREADY_COMPLETED", "completed effect cannot be changed");
+    }
+    let updated: ToolEffectRow;
+    if (input.resolution === "completed") {
+      if (input.output === undefined) {
+        throw new ToolEffectResolutionError(400, "OUTPUT_REQUIRED", "completed resolution requires an output receipt", {
+          fieldPath: "output",
+        });
+      }
+      const outputJson = JSON.stringify(input.output);
+      const res = await client.query<ToolEffectRow>(
+        `update tool_effects
+         set status = 'completed', output = $4::jsonb, receipt = $4::jsonb, error = null,
+             reconciliation_state = 'resolved_completed', resolution_note = $5,
+             resolved_by = $6, resolved_at = now(), updated_at = now(),
+             lease_owner = null, lease_expires_at = null
+         where tenant_id = $1 and scope = $2 and key = $3 returning *`,
+        [tenantId, input.scope, input.key, outputJson, input.note ?? null, input.resolvedBy],
+      );
+      updated = res.rows[0]!;
+    } else {
+      const state = input.resolution === "retry" ? "resolved_retry" : "resolved_failed";
+      const res = await client.query<ToolEffectRow>(
+        `update tool_effects
+         set status = 'failed',
+             reconciliation_state = $4, resolution_note = $5,
+             resolved_by = $6, resolved_at = now(), updated_at = now(),
+             lease_owner = null, lease_expires_at = null
+         where tenant_id = $1 and scope = $2 and key = $3 returning *`,
+        [tenantId, input.scope, input.key, state, input.note ?? null, input.resolvedBy],
+      );
+      updated = res.rows[0]!;
+    }
+    toolEffectMetrics.resolutions += 1;
+    return serializeToolEffect(updated);
+  });
 }
 
 export async function cleanupToolEffects(db: Database, olderThanDays: number): Promise<number> {

@@ -238,7 +238,14 @@ import {
   type ServerSpan,
   type ServerTracer,
 } from "../../../packages/core/src/telemetry.js";
-import { PgToolEffectStore, toolEffectMetrics } from "../../../packages/core/src/tool-effects.js";
+import {
+  PgToolEffectStore,
+  ToolEffectResolutionError,
+  getToolEffect,
+  listToolEffects,
+  resolveToolEffect,
+  toolEffectMetrics,
+} from "../../../packages/core/src/tool-effects.js";
 import { providerMetrics } from "../../../packages/core/src/resilience.js";
 import { bindInlineToolsWithClient, bindToolsWithClient } from "../../../packages/core/src/app-bind.js";
 import { cancelDescendantSessions } from "../../../packages/core/src/cancellation.js";
@@ -7038,6 +7045,77 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         approved: outcome.approved,
       },
     };
+  });
+
+  // ---------------------------------------------------------------------------
+  // Tool effect ledger diagnostics and audited operator reconciliation (AGT-37)
+  // ---------------------------------------------------------------------------
+
+  app.get("/v1/tool-effects", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const effects = await listToolEffects(deps.db, scope.tenantId, {
+      scope: typeof query.scope === "string" ? query.scope : undefined,
+      key: typeof query.key === "string" ? query.key : undefined,
+      status: typeof query.status === "string" ? query.status : undefined,
+      limit: typeof query.limit === "string" ? Number(query.limit) : undefined,
+    });
+    return { effects };
+  });
+
+  app.get("/v1/tool-effects/:scope/:key", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { scope: effectScope, key } = request.params as { scope: string; key: string };
+    const effect = await getToolEffect(deps.db, scope.tenantId, effectScope, key);
+    if (!effect) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "tool effect not found" } };
+    }
+    return { effect };
+  });
+
+  app.post("/v1/tool-effects/:scope/:key/resolve", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    if (auth.role !== "admin" && !grantsSatisfy(auth.grants, ["tools:reconcile"])) {
+      throw new ApiHttpError(403, "FORBIDDEN", "tool effect reconciliation requires admin or tools:reconcile grant", {
+        retryable: false,
+      });
+    }
+    const { scope: effectScope, key } = request.params as { scope: string; key: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (!["completed", "failed", "retry"].includes(String(body.resolution))) {
+      throw new ApiHttpError(400, "INVALID_RESOLUTION", "resolution must be completed, failed or retry", {
+        fieldPath: "resolution",
+        retryable: false,
+      });
+    }
+    try {
+      const effect = await resolveToolEffect(deps.db, scope.tenantId, {
+        scope: effectScope,
+        key,
+        resolution: body.resolution as "completed" | "failed" | "retry",
+        ...(body.output !== undefined ? { output: body.output as never } : {}),
+        ...(typeof body.note === "string" ? { note: body.note } : {}),
+        resolvedBy: auth.principalId,
+      });
+      await audit(deps.db, auth, "tool_effect.resolve", "tool_effect", `${effectScope}/${key}`, {
+        resolution: body.resolution,
+        status: effect.status,
+        reconciliationState: effect.reconciliationState,
+      });
+      return { effect };
+    } catch (error) {
+      if (error instanceof ToolEffectResolutionError) {
+        throw new ApiHttpError(error.status, error.code, error.message, {
+          retryable: false,
+          details: error.details,
+        });
+      }
+      throw error;
+    }
   });
 
   app.post("/v1/agents/:id/activate", async (request, reply) => {
