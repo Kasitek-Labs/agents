@@ -1,12 +1,15 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createScriptedModelAdapter } from "@kasitek/runtime";
 import { buildApp } from "../apps/api/src/app.js";
 import { createDatabase, migrate, resetDatabase, type Database } from "../packages/db/src/db.js";
 import { seedIdentity } from "../packages/core/src/auth.js";
 import type { ServerConfig } from "../packages/core/src/config.js";
 import {
+  acquireWorkflowRunLease,
   createWorkflowRun,
+  releaseWorkflowRunLease,
   runWorkflowWorker,
   submitWorkflowSignal,
   type WorkflowWorkerContext,
@@ -19,6 +22,9 @@ if (!databaseUrl) throw new Error("DATABASE_URL is required for workflow run tes
 let db: Database;
 let app: FastifyInstance | null = null;
 let baseUrl = "";
+let mockServer: ReturnType<typeof createServer>;
+let mockUrl = "";
+let countHits = 0;
 
 const baseConfig: ServerConfig = {
   port: 0,
@@ -192,12 +198,26 @@ function workerCtx(config: ServerConfig, modelFactory?: AppModelFactory): Workfl
 beforeAll(async () => {
   db = createDatabase(databaseUrl);
   await migrate(db);
+  mockServer = createServer((request: IncomingMessage, response: ServerResponse) => {
+    if ((request.url ?? "").startsWith("/count")) {
+      countHits += 1;
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ ok: true, hits: countHits }));
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  await new Promise<void>((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+  const address = mockServer.address() as { port: number };
+  mockUrl = `http://127.0.0.1:${address.port}`;
 });
 
 beforeEach(async () => {
   if (app) await app.close();
   app = null;
   await resetDatabase(db);
+  countHits = 0;
   await seedIdentity(db, {
     tenantId: "tenant-a",
     tenantName: "Alpha",
@@ -217,6 +237,7 @@ beforeEach(async () => {
 
 afterAll(async () => {
   if (app) await app.close();
+  if (mockServer) await new Promise<void>((resolve) => mockServer.close(() => resolve()));
   if (db) await db.pool.end();
 });
 
@@ -727,5 +748,163 @@ describe("AGT-35 durable workflow runs and input waits", () => {
     expect(completedEffects[0].receipt).toEqual(completedEffects[0].output);
     expect(completedEffects[0].receipt.steps).toBeDefined();
   }, 90_000);
+
+  it("leases workflow runs so another worker cannot process the same run while a lease is active or unexpired", async () => {
+    await startApp(engineConfig);
+    await createEchoTool();
+    const workflow = await createPublishedWorkflow("lease-flow", earlyResponseDefinition("lease-flow"));
+    const started = await call("POST", "/v1/workflow-runs", {
+      workflowId: workflow.id,
+      input: { caseId: "lease-1" },
+    }, "operator-key");
+    expect(started.status).toBe(202);
+    const runId = started.body.run.id as string;
+    await waitFor(async () => {
+      const current = await call("GET", `/v1/workflow-runs/${runId}`, undefined, "operator-key");
+      return current.body.run?.status === "waiting";
+    }, 15_000, "lease run waiting");
+    const waiting = await call("GET", `/v1/workflow-runs/${runId}`, undefined, "operator-key");
+    const waitId = waiting.body.run.wait.id as string;
+
+    expect(await acquireWorkflowRunLease(db, runId, "external-worker")).toBe(true);
+    expect(await acquireWorkflowRunLease(db, runId, "second-worker")).toBe(false);
+    const signalled = await call("POST", `/v1/workflow-runs/${runId}/signal`, {
+      waitId,
+      response: { slot: "s-lease" },
+      idempotencyKey: "lease-signal-1",
+    }, "operator-key");
+    expect(signalled.status).toBe(202);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const blocked = await call("GET", `/v1/workflow-runs/${runId}`, undefined, "operator-key");
+    expect(blocked.body.run.status).toBe("waiting");
+    expect(blocked.body.run.currentStep).toBe("select");
+    expect(blocked.body.run.steps.record).toBeUndefined();
+
+    // Expire the lease; a replacement worker can take over and consume the pending response.
+    await db.query(
+      `update workflow_runs set worker_lease_expires_at = now() - interval '1 minute' where id = $1`,
+      [runId],
+    );
+    expect(await acquireWorkflowRunLease(db, runId, "replacement-worker")).toBe(true);
+    await releaseWorkflowRunLease(db, runId, "replacement-worker");
+    await waitFor(async () => {
+      const current = await call("GET", `/v1/workflow-runs/${runId}`, undefined, "operator-key");
+      return current.body.run?.status === "completed";
+    }, 15_000, "lease run completed after takeover");
+    const completed = await call("GET", `/v1/workflow-runs/${runId}`, undefined, "operator-key");
+    expect(completed.body.run.steps.select).toEqual({ slot: "s-lease" });
+    expect(completed.body.run.result).toEqual({ done: true });
+  }, 90_000);
+
+  it("loads configured tools for workflow agent steps and reuses committed provider effects when a step replays", async () => {
+    const scripted = createScriptedModelAdapter([
+      { toolCalls: [{ callId: "call-a", name: "count_tool", arguments: { value: "same" } }] },
+      { content: JSON.stringify({ date: "2026-01-05", zone: "A", region: "EU" }) },
+      { toolCalls: [{ callId: "call-b", name: "count_tool", arguments: { value: "same" } }] },
+      { content: JSON.stringify({ date: "2026-01-05", zone: "A", region: "EU" }) },
+    ]);
+    await startApp(engineConfig, async () => scripted);
+    const agent = await call("POST", "/v1/agents", {
+      name: "tool-agent",
+      config: {
+        instructions: "Extract fields; use count_tool when needed.",
+        model: { model: "scripted" },
+        tools: [
+          {
+            name: "count_tool",
+            description: "Count a call",
+            kind: "http",
+            inputSchema: { type: "object", properties: { value: { type: "string" } } },
+            url: `${mockUrl}/count`,
+            method: "GET",
+            allowedHosts: ["127.0.0.1"],
+            config: { timeoutMs: 2_000 },
+          },
+        ],
+      },
+    });
+    expect(agent.status, JSON.stringify(agent.body)).toBe(200);
+    const workflow = await createPublishedWorkflow("agent-tool-flow", {
+      schemaVersion: "1.0",
+      id: "agent-tool-flow",
+      entry: "extract",
+      steps: [
+        {
+          id: "extract",
+          kind: "agent",
+          agent: "tool-agent",
+          outputSchema: {
+            type: "object",
+            required: ["date", "zone", "region"],
+            additionalProperties: false,
+            properties: {
+              date: { type: "string" },
+              zone: { type: "string" },
+              region: { type: "string" },
+            },
+          },
+          maxTurns: 3,
+        },
+        { id: "done", kind: "complete", result: { done: true } },
+      ],
+      edges: [{ from: "extract", to: "done", on: "success" }],
+    });
+    const started = await call("POST", "/v1/workflow-runs", {
+      workflowId: workflow.id,
+      input: { caseId: "agent-replay-1" },
+    }, "operator-key");
+    expect(started.status, JSON.stringify(started.body)).toBe(202);
+    const runId = started.body.run.id as string;
+    await waitFor(async () => {
+      const current = await call("GET", `/v1/workflow-runs/${runId}`, undefined, "operator-key");
+      return current.body.run?.status === "completed" || current.body.run?.status === "failed";
+    }, 15_000, "agent tool workflow completed");
+    const finished = await call("GET", `/v1/workflow-runs/${runId}`, undefined, "operator-key");
+    expect(finished.body.run.status, JSON.stringify(finished.body.run.error)).toBe("completed");
+    expect(finished.body.run.steps.extract).toEqual({ date: "2026-01-05", zone: "A", region: "EU" });
+    expect(countHits).toBe(1);
+    const effectsBefore = await db.query<{ scope: string; key: string; status: string; attempts: number }>(
+      `select scope, key, status, attempts from tool_effects where tenant_id = 'tenant-a' and key like $1`,
+      [`${runId}:%`],
+    );
+    expect(effectsBefore).toHaveLength(1);
+    expect(effectsBefore[0]).toMatchObject({ scope: "count_tool", status: "completed", attempts: 1 });
+    expect(effectsBefore[0]!.key).toContain(":extract#1:count_tool:");
+
+    // Simulate a crash after the provider effect committed but before the
+    // workflow step checkpoint persisted: replaying extract must reuse the
+    // completed effect rather than calling the provider again.
+    const freshState = {
+      facts: { caseId: "agent-replay-1" },
+      steps: {},
+      completedOps: {},
+      visits: {},
+      loopCounts: {},
+    };
+    await db.query(
+      `update workflow_runs
+       set status = 'running', current_step = 'extract', result = null, error = null,
+           completed_at = null, cancelled_at = null, state = $2::jsonb,
+           worker_lease_owner = null, worker_lease_expires_at = null
+       where id = $1`,
+      [runId, JSON.stringify(freshState)],
+    );
+    let replayed: Awaited<ReturnType<typeof call>> | null = null;
+    await waitFor(async () => {
+      replayed = await call("GET", `/v1/workflow-runs/${runId}`, undefined, "operator-key");
+      return replayed.body.run?.status === "completed" || replayed.body.run?.status === "failed";
+    }, 10_000, "replayed agent workflow completed");
+    expect(replayed!.body.run.status, JSON.stringify(replayed!.body.run.error)).toBe("completed");
+    expect(replayed!.body.run.steps.extract).toEqual({ date: "2026-01-05", zone: "A", region: "EU" });
+    expect(countHits).toBe(1);
+    expect(scripted.calls).toHaveLength(4);
+    const effectsAfter = await db.query<{ key: string; status: string; attempts: number }>(
+      `select key, status, attempts from tool_effects where tenant_id = 'tenant-a' and key like $1`,
+      [`${runId}:%`],
+    );
+    expect(effectsAfter).toHaveLength(1);
+    expect(effectsAfter[0]).toMatchObject({ key: effectsBefore[0]!.key, status: "completed", attempts: 1 });
+  }, 90_000);
 });
+
 

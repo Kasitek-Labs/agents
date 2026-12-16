@@ -1111,7 +1111,16 @@ export async function lookupRunTimeline(
     `select scope, key, status, tenant_id, reconciliation_state, updated_at
      from tool_effects
      where tenant_id = $1
-       and (key = $2 or provider_key = $2 or key like '%' || $2 || '%' or (scope || '/' || key) = $2)
+       and (
+         key = $2
+         or provider_key = $2
+         or key like '%' || $2 || '%'
+         or (scope || '/' || key) = $2
+         or strpos(coalesce(input::text, ''), $2) > 0
+         or strpos(coalesce(output::text, ''), $2) > 0
+         or strpos(coalesce(receipt::text, ''), $2) > 0
+         or strpos(coalesce(error::text, ''), $2) > 0
+       )
      order by updated_at desc limit 20`,
     [scope.tenantId, requestId],
   );

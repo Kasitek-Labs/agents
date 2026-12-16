@@ -298,7 +298,7 @@ async function toolFromRow(db: Database, tenantId: string, row: ToolRow): Promis
   };
 }
 
-interface LoadedTools {
+export interface LoadedTools {
   /** Tools the model can call immediately. */
   always: ToolConfig[];
   /** Tools discoverable through search_tools. */
@@ -316,7 +316,7 @@ function matchesToolPattern(name: string, pattern: string): boolean {
   return new RegExp(`^${escaped}$`).test(name);
 }
 
-async function loadTools(
+export async function loadTools(
   db: Database,
   tenantId: string,
   config: AgentVersionConfig,

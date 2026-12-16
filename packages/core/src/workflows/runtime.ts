@@ -1,8 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createAgentRuntime, createLocalExecutionAdapter } from "@kasitek/runtime";
 import type { Database } from "../../../db/src/db.js";
 import type { ServerConfig } from "../config.js";
 import { buildAgentDefinition, toolDefinition, type ModelFactory } from "../runtime.js";
+import { loadTools } from "../executor.js";
+import { canonicalManifestJson } from "../applications.js";
+import type { AgentVersionConfig } from "../../../contracts/src/types.js";
 import { executionModeCapabilities } from "../engine-executor.js";
 import { PgToolEffectStore } from "../tool-effects.js";
 import type { ToolConfig } from "../../../contracts/src/types.js";
@@ -115,6 +118,8 @@ interface WorkflowRunRow {
   opt_out_reason: string | null;
   consent: Record<string, unknown> | null;
   orchestration_mode: string;
+  worker_lease_owner: string | null;
+  worker_lease_expires_at: Date | null;
   engine_execution_id: string | null;
   created_by_principal_id: string | null;
   created_at: Date;
@@ -485,6 +490,72 @@ type StepExecution =
   | { kind: "completed"; output: unknown; next: string | null; outcome?: string }
   | { kind: "terminal"; output: Record<string, unknown> };
 
+const WORKFLOW_RUN_LEASE_SECONDS = 30;
+
+/** Claim a workflow run for one worker instance; stale leases expire after 30s. */
+export async function acquireWorkflowRunLease(
+  db: Database,
+  runId: string,
+  owner: string,
+  leaseSeconds = WORKFLOW_RUN_LEASE_SECONDS,
+): Promise<boolean> {
+  const row = await db.one<{ id: string }>(
+    `update workflow_runs
+     set worker_lease_owner = $2,
+         worker_lease_expires_at = now() + ($3::text || ' seconds')::interval,
+         updated_at = now()
+     where id = $1
+       and status not in ('completed', 'failed', 'cancelled')
+       and (
+         worker_lease_owner is null
+         or worker_lease_owner = $2
+         or worker_lease_expires_at is null
+         or worker_lease_expires_at <= now()
+       )
+     returning id`,
+    [runId, owner, String(Math.max(1, Math.ceil(leaseSeconds)))],
+  );
+  return Boolean(row);
+}
+
+export async function renewWorkflowRunLease(
+  db: Database,
+  runId: string,
+  owner: string,
+  leaseSeconds = WORKFLOW_RUN_LEASE_SECONDS,
+): Promise<boolean> {
+  const row = await db.one<{ id: string }>(
+    `update workflow_runs
+     set worker_lease_expires_at = now() + ($3::text || ' seconds')::interval,
+         updated_at = now()
+     where id = $1 and worker_lease_owner = $2
+       and status not in ('completed', 'failed', 'cancelled')
+     returning id`,
+    [runId, owner, String(Math.max(1, Math.ceil(leaseSeconds)))],
+  );
+  return Boolean(row);
+}
+
+export async function releaseWorkflowRunLease(
+  db: Database,
+  runId: string,
+  owner: string,
+): Promise<void> {
+  await db.query(
+    `update workflow_runs
+     set worker_lease_owner = null, worker_lease_expires_at = null, updated_at = now()
+     where id = $1 and worker_lease_owner = $2`,
+    [runId, owner],
+  );
+}
+
+export class WorkflowLeaseLostError extends Error {
+  constructor(runId: string, owner: string) {
+    super(`workflow run ${runId} lease was lost by ${owner}`);
+    this.name = "WorkflowLeaseLostError";
+  }
+}
+
 const activeWorkflowWorkers = new Map<string, Promise<void>>();
 const workflowAbortControllers = new Map<string, AbortController>();
 
@@ -498,7 +569,20 @@ export class WorkflowCancelledError extends Error {
 export async function runWorkflowWorker(ctx: WorkflowWorkerContext, runId: string): Promise<void> {
   const existing = activeWorkflowWorkers.get(runId);
   if (existing) return existing;
-  const task = doRunWorkflowWorker(ctx, runId).finally(() => {
+  const owner = `${ctx.workerId}:${randomUUID()}`;
+  const task = (async () => {
+    if (!(await acquireWorkflowRunLease(ctx.db, runId, owner))) return;
+    const heartbeat = setInterval(() => {
+      void renewWorkflowRunLease(ctx.db, runId, owner).catch(() => false);
+    }, 10_000);
+    (heartbeat as unknown as { unref?: () => void }).unref?.();
+    try {
+      await doRunWorkflowWorker(ctx, runId, owner);
+    } finally {
+      clearInterval(heartbeat);
+      await releaseWorkflowRunLease(ctx.db, runId, owner).catch(() => undefined);
+    }
+  })().finally(() => {
     activeWorkflowWorkers.delete(runId);
     workflowAbortControllers.delete(runId);
   });
@@ -506,10 +590,13 @@ export async function runWorkflowWorker(ctx: WorkflowWorkerContext, runId: strin
   await task;
 }
 
-async function doRunWorkflowWorker(ctx: WorkflowWorkerContext, runId: string): Promise<void> {
+async function doRunWorkflowWorker(ctx: WorkflowWorkerContext, runId: string, leaseOwner: string): Promise<void> {
   const controller = new AbortController();
   workflowAbortControllers.set(runId, controller);
   for (let iteration = 0; iteration < 200; iteration += 1) {
+    if (!(await renewWorkflowRunLease(ctx.db, runId, leaseOwner))) {
+      return;
+    }
     const run = await loadRunRow(ctx.db, runId);
     if (!run) return;
     if (["completed", "failed", "cancelled"].includes(run.status) || run.cancelled_at) {
@@ -556,11 +643,14 @@ async function doRunWorkflowWorker(ctx: WorkflowWorkerContext, runId: string): P
       if (result.kind === "waiting") return;
       if (result.kind === "terminal") {
         await ctx.db.tx(async (client) => {
-          const fresh = await client.query<{ status: string }>(
-            `select status from workflow_runs where id = $1 for update`,
+          const fresh = await client.query<{ status: string; worker_lease_owner: string | null }>(
+            `select status, worker_lease_owner from workflow_runs where id = $1 for update`,
             [runId],
           );
           if (fresh.rows[0]?.status === "cancelled") throw new WorkflowCancelledError();
+          if (fresh.rows[0]?.worker_lease_owner && fresh.rows[0].worker_lease_owner !== leaseOwner) {
+            throw new WorkflowLeaseLostError(runId, leaseOwner);
+          }
           state.completedOps[opKey] = { output: result.output, next: null };
           state.steps[step.id] = result.output;
           await client.query(
@@ -592,12 +682,19 @@ async function doRunWorkflowWorker(ctx: WorkflowWorkerContext, runId: string): P
         return;
       }
       await ctx.db.tx(async (client) => {
-        const fresh = await client.query<{ status: string; cancelled_at: Date | null }>(
-          `select status, cancelled_at from workflow_runs where id = $1 for update`,
+        const fresh = await client.query<{
+          status: string;
+          cancelled_at: Date | null;
+          worker_lease_owner: string | null;
+        }>(
+          `select status, cancelled_at, worker_lease_owner from workflow_runs where id = $1 for update`,
           [runId],
         );
         if (!fresh.rows[0] || fresh.rows[0].status === "cancelled" || fresh.rows[0].cancelled_at) {
           throw new WorkflowCancelledError();
+        }
+        if (fresh.rows[0].worker_lease_owner && fresh.rows[0].worker_lease_owner !== leaseOwner) {
+          throw new WorkflowLeaseLostError(runId, leaseOwner);
         }
         state.completedOps[opKey] = { output: result.output ?? {}, next: result.next };
         state.steps[step.id] = result.output ?? {};
@@ -611,6 +708,7 @@ async function doRunWorkflowWorker(ctx: WorkflowWorkerContext, runId: string): P
       });
     } catch (error) {
       if (error instanceof WorkflowCancelledError) return;
+      if (error instanceof WorkflowLeaseLostError) return;
       if (controller.signal.aborted) return;
       await failWorkflowRun(ctx.db, runId, error);
       return;
@@ -736,11 +834,11 @@ async function resolveAgentByName(
   db: Database,
   run: WorkflowRunRow,
   logicalName: string,
-): Promise<{ id: string; config: Record<string, unknown> }> {
-  const row = await db.one<{ id: string; config: Record<string, unknown> }>(
-    `select a.id, av.config from agents a
+): Promise<{ id: string; config: Record<string, unknown>; version_id: string }> {
+  const row = await db.one<{ id: string; config: Record<string, unknown>; version_id: string }>(
+    `select a.id, av.config, av.version_id from agents a
      join lateral (
-       select config from agent_versions
+       select id as version_id, config from agent_versions
        where agent_id = a.id and published = true
        order by version desc limit 1
      ) av on true
@@ -840,29 +938,62 @@ async function executeWorkflowStep(
   }
   if (step.kind === "agent") {
     const agent = await resolveAgentByName(ctx.db, run, String(step.agent ?? ""));
-    const built = buildAgentDefinition(agent.id, agent.config as never);
-    const agentDefinition = {
-      ...built,
-      outputSchema: step.outputSchema ?? { type: "object" },
-      ...(step.maxTurns
-        ? { limits: { ...(built.limits ?? {}), maxTurns: step.maxTurns } }
-        : {}),
-    };
-    const model = await ctx.modelFactory(agent.config as never, run.tenant_id);
-    const runtime = createAgentRuntime({
-      model,
-      executionAdapter: createLocalExecutionAdapter(),
-    });
-    const identity = {
-      tenantId: run.tenant_id,
-      principalId: run.approved_identity?.principalId ?? run.created_by_principal_id ?? "workflow",
-      grants: Array.isArray(run.approved_identity?.grants) ? run.approved_identity.grants : [],
-    };
-    const outcome = await runtime.run(
-      agentDefinition,
-      { prompt: JSON.stringify(inputContext(run, state)) },
-      { identity, signal },
-    );
+    const config = agent.config as unknown as AgentVersionConfig;
+    const loaded = await loadTools(ctx.db, run.tenant_id, config, agent.version_id);
+    try {
+      const effectStore = new PgToolEffectStore(ctx.db, run.tenant_id, { owner: ctx.workerId });
+      const built = buildAgentDefinition(
+        agent.id,
+        config,
+        loaded.always,
+        Array.isArray(config.delegates) ? config.delegates : [],
+        undefined,
+        effectStore,
+        undefined,
+        loaded.catalog,
+      );
+      // Rewrite each tool's idempotency key to a deterministic workflow-step
+      // key so replaying an agent step after a worker crash returns the
+      // committed provider effect instead of invoking the tool again.
+      const wrapTools = (tools: typeof built.tools) =>
+        (tools ?? []).map((tool) => ({
+          ...tool,
+          async execute(
+            args: Parameters<typeof tool.execute>[0],
+            toolCtx: Parameters<typeof tool.execute>[1],
+          ) {
+            const digest = createHash("sha256")
+              .update(canonicalManifestJson({ tool: tool.name, args }))
+              .digest("hex")
+              .slice(0, 24);
+            const stableKey = `${run.id}:${opKey}:${tool.name}:${digest}`;
+            return tool.execute(args, { ...toolCtx, idempotencyKey: stableKey });
+          },
+        }));
+      const agentDefinition = {
+        ...built,
+        tools: wrapTools(built.tools),
+        ...(built.toolCatalog ? { toolCatalog: wrapTools(built.toolCatalog) } : {}),
+        outputSchema: step.outputSchema ?? { type: "object" },
+        ...(step.maxTurns
+          ? { limits: { ...(built.limits ?? {}), maxTurns: step.maxTurns } }
+          : {}),
+      };
+      const model = await ctx.modelFactory(config, run.tenant_id);
+      const runtime = createAgentRuntime({
+        model,
+        executionAdapter: createLocalExecutionAdapter(),
+      });
+      const identity = {
+        tenantId: run.tenant_id,
+        principalId: run.approved_identity?.principalId ?? run.created_by_principal_id ?? "workflow",
+        grants: Array.isArray(run.approved_identity?.grants) ? run.approved_identity.grants : [],
+      };
+      const outcome = await runtime.run(
+        agentDefinition,
+        { runId: `${run.id}:${opKey}`, prompt: JSON.stringify(inputContext(run, state)) },
+        { identity, signal },
+      );
     if (outcome.status !== "Completed") {
       const message =
         outcome.status === "Failed"
@@ -870,24 +1001,27 @@ async function executeWorkflowStep(
           : `agent step ended with status ${outcome.status}`;
       throw new WorkflowError(502, "WORKFLOW_AGENT_STEP_FAILED", message);
     }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(outcome.output);
-    } catch {
-      throw new WorkflowError(502, "WORKFLOW_AGENT_STEP_INVALID_OUTPUT", `agent step "${step.id}" output is not valid JSON`);
-    }
-    if (step.outputSchema !== undefined) {
-      const issues = validateSchemaValue(parsed, step.outputSchema, "output.");
-      if (issues.length > 0) {
-        throw new WorkflowError(502, "WORKFLOW_AGENT_STEP_INVALID_OUTPUT", `agent step "${step.id}" output did not match outputSchema`, {
-          issues,
-        });
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(outcome.output);
+      } catch {
+        throw new WorkflowError(502, "WORKFLOW_AGENT_STEP_INVALID_OUTPUT", `agent step "${step.id}" output is not valid JSON`);
       }
+      if (step.outputSchema !== undefined) {
+        const issues = validateSchemaValue(parsed, step.outputSchema, "output.");
+        if (issues.length > 0) {
+          throw new WorkflowError(502, "WORKFLOW_AGENT_STEP_INVALID_OUTPUT", `agent step "${step.id}" output did not match outputSchema`, {
+            issues,
+          });
+        }
+      }
+      const edge = selectEdge(definition, step, "success");
+      if (!edge) throw new WorkflowError(400, "MISSING_NEXT_STEP", `step "${step.id}" has no success edge`);
+      applyLoopEdge(state, edge.edge, edge.index);
+      return { kind: "completed", output: parsed as Record<string, unknown>, next: edge.edge.to };
+    } finally {
+      await loaded.close();
     }
-    const edge = selectEdge(definition, step, "success");
-    if (!edge) throw new WorkflowError(400, "MISSING_NEXT_STEP", `step "${step.id}" has no success edge`);
-    applyLoopEdge(state, edge.edge, edge.index);
-    return { kind: "completed", output: parsed as Record<string, unknown>, next: edge.edge.to };
   }
   // tool step
   const freshRun = await ctx.db.one<WorkflowRunRow>(`select * from workflow_runs where id = $1`, [run.id]);

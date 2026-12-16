@@ -23,6 +23,9 @@ interface ReceivedWebhook {
   keyId: string;
   signature: string;
   signatureValid: boolean;
+  previousKeyId: string;
+  previousSignature: string;
+  previousSignatureValid: boolean;
   attempt: string;
   body: string;
   duplicate: boolean;
@@ -179,6 +182,12 @@ beforeAll(async () => {
       const signature = header("x-kasitek-signature");
       const secret = secretsByKey.get(keyId);
       const signatureValid = secret ? webhookSignature(secret, rawBody) === signature : false;
+      const previousKeyId = header("x-kasitek-signature-key-previous");
+      const previousSignature = header("x-kasitek-signature-previous");
+      const previousSecret = previousKeyId ? secretsByKey.get(previousKeyId) : undefined;
+      const previousSignatureValid = previousSecret
+        ? webhookSignature(previousSecret, rawBody) === previousSignature
+        : false;
       const eventId = header("x-kasitek-event-id");
       const seen = processedByPath.get(path) ?? new Set<string>();
       const duplicate = seen.has(eventId);
@@ -194,6 +203,9 @@ beforeAll(async () => {
         keyId,
         signature,
         signatureValid,
+        previousKeyId,
+        previousSignature,
+        previousSignatureValid,
         attempt: header("x-kasitek-attempt"),
         body: rawBody,
         duplicate,
@@ -526,7 +538,12 @@ describe("AGT-60 signed outbound webhooks, filtering, rotation and replay", () =
     );
     expect(rotatedTest.status).toBe(200);
     const rotatedReceipt = received.find((entry) => entry.eventId === rotatedTest.body.event.id);
-    expect(rotatedReceipt).toMatchObject({ keyId: newKeyId, signatureValid: true });
+    expect(rotatedReceipt).toMatchObject({
+      keyId: newKeyId,
+      signatureValid: true,
+      previousKeyId: oldKeyId,
+      previousSignatureValid: true,
+    });
 
     // Inactive endpoint stops delivery: pending retry is cancelled, replay is refused, and new events create no deliveries.
     const inactiveEndpoint = await createEndpoint({

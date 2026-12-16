@@ -618,6 +618,22 @@ async function attemptDelivery(
   try {
     const secret = decryptUiSecret(secretsKey, endpoint.active_secret_encrypted);
     const signature = webhookSignature(secret, body);
+    let previousSignature: string | null = null;
+    if (
+      endpoint.previous_secret_encrypted &&
+      endpoint.previous_key_id &&
+      endpoint.previous_key_expires_at &&
+      new Date(endpoint.previous_key_expires_at).getTime() > now.getTime()
+    ) {
+      try {
+        previousSignature = webhookSignature(
+          decryptUiSecret(secretsKey, endpoint.previous_secret_encrypted),
+          body,
+        );
+      } catch {
+        previousSignature = null;
+      }
+    }
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(new Error("webhook delivery timeout")), Number(endpoint.timeout_ms));
     try {
@@ -634,6 +650,12 @@ async function attemptDelivery(
           "x-kasitek-timestamp": iso(event.occurred_at) ?? "",
           "x-kasitek-signature-key": endpoint.active_key_id,
           "x-kasitek-signature": signature,
+          ...(previousSignature
+            ? {
+                "x-kasitek-signature-key-previous": endpoint.previous_key_id ?? "",
+                "x-kasitek-signature-previous": previousSignature,
+              }
+            : {}),
         },
         body,
         redirect: "error",
@@ -1087,4 +1109,93 @@ export async function replayWebhookDelivery(
   });
   const delivery = await getWebhookDelivery(db, scope, deliveryId);
   return { delivery, replayed: true };
+}
+
+
+/**
+ * Process due deliveries across every tenant/scope (worker dispatcher loop).
+ */
+export async function dispatchAllWebhookDeliveries(
+  db: Database,
+  secretsKey: string,
+  options: {
+    now?: Date;
+    limit?: number;
+    fetchImpl?: typeof fetch;
+    owner?: string;
+  } = {},
+): Promise<{ now: string; processed: Array<Record<string, unknown>> }> {
+  const now = options.now ?? new Date();
+  const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
+  const owner = options.owner ?? `webhook-dispatcher-${randomUUID().slice(0, 8)}`;
+  await db.query(
+    `update webhook_deliveries
+     set status = 'retrying', lease_owner = null, lease_expires_at = null, updated_at = $1
+     where status = 'delivering'
+       and lease_expires_at is not null and lease_expires_at < $1`,
+    [now],
+  );
+  const scopes = await db.query<{
+    tenant_id: string;
+    project_id: string | null;
+    environment_id: string | null;
+  }>(
+    `select distinct d.tenant_id, e.project_id, e.environment_id
+     from webhook_deliveries d
+     join webhook_endpoints e on e.id = d.endpoint_id
+     where d.status in ('pending', 'retrying')
+       and d.next_attempt_at <= $1
+       and d.attempts < d.max_attempts
+     order by d.tenant_id, e.project_id, e.environment_id
+     limit 100`,
+    [now],
+  );
+  const processed: Array<Record<string, unknown>> = [];
+  let remaining = limit;
+  for (const scope of scopes) {
+    if (remaining <= 0) break;
+    const result = await dispatchWebhookDeliveries(db, secretsKey, {
+      tenantId: scope.tenant_id,
+      projectId: scope.project_id,
+      environmentId: scope.environment_id,
+      legacyDefault: scope.project_id === null && scope.environment_id === null,
+      now,
+      limit: remaining,
+      fetchImpl: options.fetchImpl,
+      owner,
+    });
+    processed.push(...result.processed);
+    remaining -= result.processed.length;
+  }
+  return { now: now.toISOString(), processed };
+}
+
+export class WebhookDispatcher {
+  constructor(
+    private readonly db: Database,
+    private readonly secretsKey: string,
+    private readonly owner = "webhook-dispatcher",
+  ) {}
+
+  async runOnce(now?: Date): Promise<{ now: string; processed: Array<Record<string, unknown>> }> {
+    return dispatchAllWebhookDeliveries(this.db, this.secretsKey, {
+      ...(now ? { now } : {}),
+      owner: this.owner,
+    });
+  }
+
+  async start(signal: AbortSignal, intervalMs = 1_000): Promise<void> {
+    while (!signal.aborted) {
+      await this.runOnce().catch(() => undefined);
+      if (signal.aborted) break;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, intervalMs);
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+  }
 }

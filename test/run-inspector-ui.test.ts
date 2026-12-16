@@ -395,6 +395,25 @@ describe("AGT-48 run timelines and controlled reconciliation", () => {
       ]),
     );
 
+    // Provider/host request IDs stored inside receipt or input JSON are also searchable.
+    const lookupByPayloadRequestId = await call(
+      "GET",
+      `/v1/run-timelines/lookup?requestId=${encodeURIComponent("host-request-1")}`,
+      undefined,
+      "operator-key",
+    );
+    expect(lookupByPayloadRequestId.status).toBe(200);
+    expect(lookupByPayloadRequestId.body.resolved).toBe(runId);
+    expect(lookupByPayloadRequestId.body.matches).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: "tool_effect",
+          timelineId: runId,
+          effect: expect.objectContaining({ scope: "unsafe_job", status: "unknown" }),
+        }),
+      ]),
+    );
+
     const timeline = await call("GET", `/v1/run-timelines/${runId}`, undefined, "operator-key");
     expect(timeline.status, JSON.stringify(timeline.body)).toBe(200);
     const detail = timeline.body.timeline;
