@@ -2716,6 +2716,103 @@ export class AgentServerClient {
     );
   }
 
+  createWorkflowTrigger(input: {
+    name: string;
+    deploymentId: string;
+    workflowId: string;
+    workflowRevision?: number;
+    kind: "schedule" | "event";
+    config: Record<string, unknown>;
+    servicePrincipalId: string;
+  }, scope: ScopeOptions = {}) {
+    return this.request<{ trigger: Record<string, unknown>; version: Record<string, unknown> }>(
+      "POST",
+      "/v1/workflow-triggers",
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  listWorkflowTriggers(scope: ScopeOptions = {}) {
+    return this.request<{ triggers: Array<Record<string, unknown>> }>(
+      "GET",
+      "/v1/workflow-triggers",
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getWorkflowTrigger(id: string, scope: ScopeOptions = {}) {
+    return this.request<{
+      trigger: Record<string, unknown>;
+      versions: Array<Record<string, unknown>>;
+      invocations: Array<Record<string, unknown>>;
+    }>("GET", `/v1/workflow-triggers/${encodeURIComponent(id)}`, undefined, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  createWorkflowTriggerVersion(
+    id: string,
+    input: {
+      deploymentId?: string;
+      workflowId?: string;
+      workflowRevision?: number;
+      kind?: "schedule" | "event";
+      config?: Record<string, unknown>;
+      servicePrincipalId?: string;
+    },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ version: Record<string, unknown> }>(
+      "POST",
+      `/v1/workflow-triggers/${encodeURIComponent(id)}/versions`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  activateWorkflowTriggerVersion(id: string, input: { version: number }, scope: ScopeOptions = {}) {
+    return this.request<{ trigger: Record<string, unknown>; version: Record<string, unknown> }>(
+      "POST",
+      `/v1/workflow-triggers/${encodeURIComponent(id)}/activate`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  stopWorkflowTrigger(id: string, input: { condition: string; reason?: string }, scope: ScopeOptions = {}) {
+    return this.request<{
+      trigger: Record<string, unknown>;
+      cancelledRunIds: string[];
+      invocation?: Record<string, unknown>;
+    }>("POST", `/v1/workflow-triggers/${encodeURIComponent(id)}/stop`, input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  tickWorkflowTriggers(input: { now?: string } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ now: string; invocations: Array<Record<string, unknown>> }>(
+      "POST",
+      "/v1/workflow-triggers/tick",
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  deliverWorkflowTriggerEvent(
+    eventName: string,
+    input: { eventId: string; payload?: Record<string, unknown>; scope?: Record<string, unknown> },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<Record<string, unknown>>(
+      "POST",
+      `/v1/workflow-trigger-events/${encodeURIComponent(eventName)}`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
   previewEvaluation(
     input: {
       suiteId: string;

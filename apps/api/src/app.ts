@@ -78,6 +78,17 @@ import {
 } from "../../../packages/core/src/workflows/store.js";
 import type { WorkflowFixture } from "../../../packages/core/src/workflows/contract.js";
 import {
+  activateWorkflowTriggerVersion,
+  createWorkflowTrigger,
+  createWorkflowTriggerVersion,
+  deliverWorkflowTriggerEvent,
+  getWorkflowTrigger,
+  listWorkflowTriggers,
+  stopTriggersForWorkflowRun,
+  stopWorkflowTrigger,
+  tickWorkflowTriggers,
+} from "../../../packages/core/src/workflows/triggers.js";
+import {
   cancelWorkflowRun,
   createWorkflowRun,
   inspectWorkflowRun,
@@ -6981,10 +6992,20 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       if ((result.invalidatedApprovalIds as string[]).length > 0) {
         void runWorkflowWorker(workflowWorkerContext(), id).catch(() => undefined);
       }
+      let stoppedTriggerIds: string[] = [];
+      if (body.optOut === true || body.granted === false) {
+        stoppedTriggerIds = await stopTriggersForWorkflowRun(deps.db, {
+          runId: id,
+          condition: "opt_out",
+          reason: "client withdrew consent",
+          principalId: auth.principalId,
+        }).catch(() => []);
+      }
       return {
         run: serializeWorkflowRun(result.run as never),
         consent: result.consent,
         invalidatedApprovalIds: result.invalidatedApprovalIds,
+        ...(stoppedTriggerIds.length > 0 ? { stoppedTriggerIds } : {}),
       };
     } catch (error) {
       return workflowError(error);
@@ -7115,6 +7136,220 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         });
       }
       throw error;
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Versioned workflow triggers (AGT-38): schedule/event bindings with time
+  // zones, duplicate suppression, pause/stop conditions and bounded concurrency.
+  // ---------------------------------------------------------------------------
+
+  app.post("/v1/workflow-triggers", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const result = await createWorkflowTrigger(deps.db, {
+        scope: workflowScopeOf(scope),
+        name: typeof body.name === "string" ? body.name : "",
+        deploymentId: typeof body.deploymentId === "string" ? body.deploymentId : "",
+        workflowId: typeof body.workflowId === "string" ? body.workflowId : "",
+        ...(typeof body.workflowRevision === "number" ? { workflowRevision: body.workflowRevision } : {}),
+        kind: body.kind === "event" ? "event" : "schedule",
+        config: body.config && typeof body.config === "object" && !Array.isArray(body.config)
+          ? (body.config as Record<string, unknown>)
+          : {},
+        servicePrincipalId: typeof body.servicePrincipalId === "string" ? body.servicePrincipalId : "",
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow_trigger.create", "workflow_trigger", String(result.trigger.id), {
+        kind: result.trigger.kind,
+        deploymentId: result.trigger.deploymentId,
+        workflowId: result.trigger.workflowId,
+      });
+      reply.code(201);
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.get("/v1/workflow-triggers", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    return { triggers: await listWorkflowTriggers(deps.db, workflowScopeOf(scope)) };
+  });
+
+  app.get("/v1/workflow-triggers/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      return await getWorkflowTrigger(deps.db, workflowScopeOf(scope), id);
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-triggers/:id/versions", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const result = await createWorkflowTriggerVersion(deps.db, {
+        scope: workflowScopeOf(scope),
+        triggerId: id,
+        ...(typeof body.deploymentId === "string" ? { deploymentId: body.deploymentId } : {}),
+        ...(typeof body.workflowId === "string" ? { workflowId: body.workflowId } : {}),
+        ...(typeof body.workflowRevision === "number" ? { workflowRevision: body.workflowRevision } : {}),
+        ...(body.kind === "schedule" || body.kind === "event" ? { kind: body.kind } : {}),
+        ...(body.config && typeof body.config === "object" && !Array.isArray(body.config)
+          ? { config: body.config as Record<string, unknown> }
+          : {}),
+        ...(typeof body.servicePrincipalId === "string" ? { servicePrincipalId: body.servicePrincipalId } : {}),
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow_trigger.version_create", "workflow_trigger", id, {
+        version: result.version.version,
+      });
+      reply.code(201);
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-triggers/:id/activate", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.version !== "number" || !Number.isInteger(body.version)) {
+      throw new ApiHttpError(400, "VERSION_REQUIRED", "version (integer) is required", {
+        fieldPath: "version",
+        retryable: false,
+      });
+    }
+    try {
+      const result = await activateWorkflowTriggerVersion(deps.db, {
+        scope: workflowScopeOf(scope),
+        triggerId: id,
+        version: body.version,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow_trigger.activate", "workflow_trigger", id, {
+        version: body.version,
+        deploymentId: result.trigger.deploymentId,
+      });
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-triggers/:id/stop", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const result = await stopWorkflowTrigger(deps.db, {
+        scope: workflowScopeOf(scope),
+        triggerId: id,
+        condition: typeof body.condition === "string" && body.condition ? body.condition : "manual_stop",
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow_trigger.stop", "workflow_trigger", id, {
+        condition: body.condition ?? "manual_stop",
+        cancelledRunIds: result.cancelledRunIds,
+      });
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-triggers/tick", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    let now = new Date();
+    if (body.now !== undefined) {
+      const parsed = typeof body.now === "string" ? new Date(body.now) : new Date(NaN);
+      if (Number.isNaN(parsed.getTime())) {
+        throw new ApiHttpError(400, "INVALID_CLOCK", "now must be an ISO timestamp", {
+          fieldPath: "now",
+          retryable: false,
+        });
+      }
+      now = parsed;
+    }
+    try {
+      const result = await tickWorkflowTriggers(deps.db, {
+        scope: workflowScopeOf(scope),
+        now,
+        config: deps.config,
+      });
+      for (const invocation of result.invocations) {
+        if (invocation.status === "started" && typeof invocation.runId === "string") {
+          void runWorkflowWorker(workflowWorkerContext(), invocation.runId).catch(() => undefined);
+        }
+      }
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-trigger-events/:eventName", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin" && !grantsSatisfy(auth.grants, ["workflows:trigger"])) {
+      throw new ApiHttpError(403, "FORBIDDEN", "event delivery requires admin or workflows:trigger grant", {
+        retryable: false,
+      });
+    }
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { eventName } = request.params as { eventName: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.eventId !== "string" || !body.eventId.trim()) {
+      throw new ApiHttpError(400, "EVENT_ID_REQUIRED", "eventId is required for duplicate suppression", {
+        fieldPath: "eventId",
+        retryable: false,
+      });
+    }
+    const payload = body.payload && typeof body.payload === "object" && !Array.isArray(body.payload)
+      ? (body.payload as Record<string, unknown>)
+      : {};
+    try {
+      const result = await deliverWorkflowTriggerEvent(deps.db, {
+        scope: workflowScopeOf(scope),
+        eventName,
+        eventId: body.eventId,
+        payload,
+        ...(body.scope && typeof body.scope === "object" && !Array.isArray(body.scope)
+          ? { scopeClaim: body.scope as Record<string, unknown> }
+          : {}),
+        config: deps.config,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow_trigger.event", "workflow_trigger", eventName, {
+        eventId: body.eventId,
+        invocationId: (result.invocation as Record<string, unknown>)?.id ?? null,
+        duplicate: result.duplicate === true,
+      });
+      if (result.error) {
+        reply.code(403);
+        return { error: result.error, invocation: result.invocation };
+      }
+      if (!result.duplicate && typeof result.runId === "string") {
+        void runWorkflowWorker(workflowWorkerContext(), result.runId).catch(() => undefined);
+      }
+      reply.code(202);
+      return result;
+    } catch (error) {
+      return workflowError(error);
     }
   });
 

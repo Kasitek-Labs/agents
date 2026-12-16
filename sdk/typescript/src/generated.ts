@@ -1465,6 +1465,46 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/tool-effects/{scope}/{key}/resolve",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-triggers",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workflow-triggers",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workflow-triggers/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-triggers/{id}/versions",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-triggers/{id}/activate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-triggers/{id}/stop",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-triggers/tick",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-trigger-events/{eventName}",
+    "description": null
   }
 ] as const;
 
