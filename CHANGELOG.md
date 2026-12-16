@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Redacted run detail timelines with request-ID lookup, resumable SSE entries, redacted exports, permitted recovery actions and controlled tool-effect reconciliation in the run inspector (AGT-48).
 - Signed outbound webhook endpoints with filtered events, one-time HMAC signing secrets, key rotation metadata, retry budgets, durable delivery outbox, audited replay without re-invoking business tools, and the Developers console (AGT-60).
 - Bounded typed agent steps in `@kasitek/runtime`, real-engine signal/wait conformance and Gate G5 journal-replay recovery tests, and the field-service evaluation journey suite.
+- Hardening: workflow run worker leases, agent-step tool effect replay safety, worker-hosted webhook dispatcher, previous-signature rotation grace, payload request-ID lookup, and portal capability projection fix.
 
 ## [0.1.0] - 2026-12-09
 

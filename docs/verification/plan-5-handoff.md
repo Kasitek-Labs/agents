@@ -8,7 +8,7 @@
 
 | Repo | Branch | Work commits (local) | Notes |
 |---|---|---|---|
-| Agents | `feat/c5-evaluate-execute` | C8/C9 commits through `9fa760a` (evaluations `e338ba3`, `3e2fc0c`; workflows `9078047`, `d895f40`, `54b21bf`, `083ea44`, `58e4e92`; console `631cb00`, `9cddbb1`, `62cafa9`, `9fa760a`), first-scope race fix `ef734ad`, docs/handoff `b50a769` | Migrations 0047–0056; OpenAPI 316 ops / 336 registered method-path pairs |
+| Agents | `feat/c5-evaluate-execute` | C8/C9 commits through `9fa760a` (evaluations `e338ba3`, `3e2fc0c`; workflows `9078047`, `d895f40`, `54b21bf`, `083ea44`, `58e4e92`; console `631cb00`, `9cddbb1`, `62cafa9`, `9fa760a`), first-scope race fix `ef734ad`, docs/handoff `b50a769`/`c26a9af`, review hardening `f398248`/`f4fb727` | Migrations 0047–0057; OpenAPI 316 ops / 336 registered method-path pairs |
 | Runtime | `feat/c5-durable-workflows` | `54be69d` | Bounded typed agent steps with handoff grant/limit preservation |
 | Execution | `feat/c5-durable-workflows` | `06a9720`, `7376725` | Real-engine wait/signal conformance, producer response contract, Gate G5 journal replay |
 | Evals | `feat/c5-durable-workflows` | `a13f462` | Field-service journey suite, synthetic test host and deterministic evidence artifact |
@@ -38,12 +38,19 @@ No remote was updated; `engineering` was left untouched (its untracked `next-dev
 - Replaying a committed step cannot recreate a forgotten preference: `execution/sdk/typescript/test/gate-g5-recovery.test.mjs` (real engine + runtime durable adapter; preference tool step commits, worker crashes, preference deleted while down, resume replays journal output without re-executing tool; preference stays deleted).
 - Field-service journey grading: Evals `suites/field-service/field-service.yaml` + test host `packages/core/test/field-service-journey.test.ts` (positive, denied, stale-price, change-request, opt-out, revoked permission, fabricated/missing evidence).
 
+## Review hardening
+
+- `f398248` — closed a portal-capability disclosure: `GET /v1/workflow-approvals/:id` now returns `portalUrl` only to admins, the original requester, or the portal caller; ineligible/unrelated readers get redacted coordination metadata only. Regression assertions added in `test/workflow-approvals.test.ts`.
+- `f4fb727` — workflow worker hardening: migration `0057_workflow_run_leases` adds renewable Postgres claim leases with stale-takeover support so two worker instances cannot process one workflow run in parallel; workflow agent steps now load configured/bound tools, pass the shared `PgToolEffectStore`, and rewrite tool idempotency keys to deterministic workflow-step keys so replay after a crash reuses committed provider effects instead of re-invoking tools. Tests in `test/workflow-runs.test.ts` cover blocked concurrent worker, stale lease takeover, configured-tool execution, and agent-step replay with one provider hit.
+- `f4fb727` — webhook hardening: added `WebhookDispatcher` loop wired into both `worker-main` and `engine-supervisor-main` (always-on outbox delivery in worker processes in addition to the controlled dispatch tick); rotation grace now emits `x-kasitek-signature-previous` + `x-kasitek-signature-key-previous` headers during `previousKeyExpiresAt` so consumers holding the old secret can verify while rotating; request-ID lookup now also searches tool-effect input/output/receipt/error JSON for provider/host request IDs. Tests added in `test/webhooks-delivery.test.ts` and `test/run-inspector-ui.test.ts`.
+
 ## Decisions and remaining risks
 
 - Durable-wait workflow graphs require an engine connection (`executionMode=engine` plus engine URL); inline/queue modes reject them with `409 WORKFLOW_DURABILITY_REQUIRED` by design. Trigger activation performs the same mode preflight.
 - Mock evaluation runs use the deterministic adapter and intentionally create zero deployments; sandbox runs create isolated unactivated manifests and clean them up.
-- Webhook signing secrets are returned once at create/rotate; DB stores them encrypted via `secretsKeyFor(config)`. Endpoint URLs targeting localhost/private addresses require explicit `allowedHosts`.
-- Delivery dispatch is exposed as a controlled outbox tick (`POST /v1/webhook-deliveries/dispatch` with optional `now`) and lease-based worker function; no always-on background daemon was added to the API process, matching the deterministic-tick pattern used for workflow triggers.
+- Webhook signing secrets are returned once at create/rotate; DB stores them encrypted via `secretsKeyFor(config)`. Endpoint URLs targeting localhost/private addresses require explicit `allowedHosts`. During the rotation grace window deliveries carry both active and previous-key signatures.
+- Webhook delivery runs continuously in `worker-main`/`engine-supervisor-main` via `WebhookDispatcher`, with the controlled `POST /v1/webhook-deliveries/dispatch` tick retained for deterministic tests/operations. Replay still waits for one delivery attempt synchronously (bounded by the endpoint timeout) so the audit response includes the attempt result.
+- Workflow waits remain backed by the PostgreSQL run/wait/outbox ledger under `executionMode=engine`; the Execution engine journal is used for agent runs, not workflow transitions. Workflow worker leases (`0057`) now prevent multi-instance duplicate processing, and tool effects within workflow steps are replay-safe.
 - Memory lane remains a non-goal of Plan 5; `memory` repo still only contains its initial placeholder commit. The Gate G5 forgotten-preference behavior is verified at the Runtime/Execution boundary with a test memory adapter; MEM-10/11 implementation is deferred to the memory wave.
 - Field-service suite contains intentionally failing injected cases and is kept out of `validate:*` CLI scripts (which require all reference solutions to pass) to preserve its negative-case evidence.
 - All work is local-only per instruction: branches must still be pushed and PRs opened/merged, and release notes need to be attached to the wave-exit tracking issue.
