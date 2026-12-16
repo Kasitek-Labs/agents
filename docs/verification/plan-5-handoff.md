@@ -2,7 +2,7 @@
 
 - Date: 2026-12-16
 - Owner: Agents platform / Evals delivery
-- Status: implementation complete on local feature branches; branches intentionally unpushed and PRs not opened per operator instruction.
+- Status: implementation complete; branches pushed and PRs opened for review (runtime #69, execution #110, evals #124, agents #118).
 
 ## Repository state
 
@@ -13,7 +13,7 @@
 | Execution | `feat/c5-durable-workflows` | `06a9720`, `7376725` | Real-engine wait/signal conformance, producer response contract, Gate G5 journal replay |
 | Evals | `feat/c5-durable-workflows` | `a13f462` | Field-service journey suite, synthetic test host and deterministic evidence artifact |
 
-No remote was updated; `engineering` was left untouched (its untracked `next-development-cycle.md` was preserved). Uncommitted work: none in the four feature repos.
+All four feature branches were pushed to `origin` and PRs opened against `main`: [runtime #69](https://github.com/Kasitek-Labs/runtime/pull/69), [execution #110](https://github.com/Kasitek-Labs/execution/pull/110), [evals #124](https://github.com/Kasitek-Labs/evals/pull/124), [agents #118](https://github.com/Kasitek-Labs/agents/pull/118). `engineering` was left untouched (its untracked `next-development-cycle.md` was preserved). Uncommitted work: none in the four feature repos.
 
 ## Completed and verified
 
@@ -53,11 +53,11 @@ No remote was updated; `engineering` was left untouched (its untracked `next-dev
 - Workflow waits remain backed by the PostgreSQL run/wait/outbox ledger under `executionMode=engine`; the Execution engine journal is used for agent runs, not workflow transitions. Workflow worker leases (`0057`) now prevent multi-instance duplicate processing, and tool effects within workflow steps are replay-safe.
 - Memory lane remains a non-goal of Plan 5; `memory` repo still only contains its initial placeholder commit. The Gate G5 forgotten-preference behavior is verified at the Runtime/Execution boundary with a test memory adapter; MEM-10/11 implementation is deferred to the memory wave.
 - Field-service suite contains intentionally failing injected cases and is kept out of `validate:*` CLI scripts (which require all reference solutions to pass) to preserve its negative-case evidence.
-- All work is local-only per instruction: branches must still be pushed and PRs opened/merged, and release notes need to be attached to the wave-exit tracking issue.
+- PRs are open and awaiting review/merge; CI results and review feedback still need to be addressed, and release notes should be attached to the wave-exit tracking issue.
 
 ## Next action
 
-Push the four feature branches, open PRs linking to AGT issues with the evidence above, merge in dependency order (`runtime`, `execution`, `evals`, `agents`), then run the merged smoke/CI checks (including `pnpm test` in agents with Postgres/engine binary, runtime `pnpm test`, execution SDK `pnpm test`, evals `pnpm verify`). If merged CI differs, start with the failing test's command from the list above; no live services or manual infrastructure are required beyond Postgres and the compiled execution server.
+Review and merge PRs in dependency order: runtime #69, execution #110, evals #124, agents #118, then run the merged CI/smoke checks (agents `pnpm test` with Postgres + engine binary, runtime `pnpm test`, execution SDK `pnpm test`, evals `pnpm verify`). If CI differs, start with the failing test's command from the list above; no live services or manual infrastructure are required beyond Postgres and the compiled execution server.
 
 ## Acceptance
 
