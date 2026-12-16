@@ -1,6 +1,8 @@
 import type { paths } from "./schema.js";
 
 export type OpenAPIPaths = paths;
+// Browser-safe client lives at the "./browser" subpath so packed consumers
+// of this entry point never need browser.js (AGT-26).
 
 export interface Agent {
   id: string;
@@ -15,6 +17,54 @@ export interface Deployment {
   agentId?: string;
   versionId?: string;
   [key: string]: unknown;
+}
+
+export interface EmbeddedSession {
+  id: string;
+  tenantId: string;
+  principalId: string;
+  businessSubject: string | null;
+  audience: string;
+  allowedOrigins: string[];
+  projectId: string | null;
+  environmentId: string | null;
+  agentId: string;
+  deploymentId: string;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  createdAt: string | null;
+  /** Present only on create/renew responses (single-use disclosure). */
+  token?: string;
+}
+
+export interface Interaction {
+  id: string;
+  tenantId: string;
+  sessionId: string | null;
+  runId: string | null;
+  principalId: string;
+  createdByPrincipalId: string | null;
+  kind: "input" | "selection" | "approval";
+  prompt: string | null;
+  schemaSnapshot: { fields: Array<{ name: string; type?: string; required?: boolean; options?: string[] }> };
+  status: "pending" | "responded" | "cancelled" | "expired";
+  response: Record<string, unknown> | null;
+  revision: number;
+  deadlineAt: string | null;
+  deliveredAt: string | null;
+  respondedByPrincipalId: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  respondedAt: string | null;
+}
+
+export interface InteractionReceipt {
+  interactionId: string;
+  status: string;
+  revision: number;
+  response: Record<string, unknown> | null;
+  respondedByPrincipalId: string | null;
+  respondedAt: string | null;
 }
 
 export interface Session {
@@ -1141,12 +1191,45 @@ export class AgentServerClient {
     return this.request<{ keys: Array<Record<string, unknown>> }>("GET", "/v1/api-keys");
   }
 
-  createApiKey(input: { label?: string; expiresAt?: string } = {}) {
-    return this.request<{ key: string; hash: string; label: string; expiresAt: string | null }>(
-      "POST",
-      "/v1/api-keys",
-      input,
-    );
+  createApiKey(input: { label?: string; expiresAt?: string; principalId?: string; grants?: string[] } = {}) {
+    return this.request<{
+      key: string;
+      hash: string;
+      label: string;
+      principalId: string;
+      grants: string[] | null;
+      expiresAt: string | null;
+    }>("POST", "/v1/api-keys", input);
+  }
+
+  previewApiKey(hash: string) {
+    return this.request<{
+      preview: {
+        hashPrefix: string;
+        label: string | null;
+        principalId: string;
+        role: string;
+        grants: string[];
+        grantsInherited: boolean;
+        expiresAt: string | null;
+        revoked: boolean;
+        reach: {
+          canReadAgents: boolean;
+          canWriteAgents: boolean;
+          canActivateDeployments: boolean;
+          canMintEmbeddedSessions: boolean;
+          canManageApiKeys: boolean;
+          canReadAudit: boolean;
+          canManageUsers: boolean;
+        };
+      };
+    }>("GET", `/v1/api-keys/${encodeURIComponent(hash)}/preview`);
+  }
+
+  listPrincipals() {
+    return this.request<{
+      principals: Array<{ id: string; tenant_id: string; name: string; grants: string[]; role: string; created_at: string }>;
+    }>("GET", "/v1/principals");
   }
 
   rotateApiKey(hash: string) {
@@ -1172,8 +1255,17 @@ export class AgentServerClient {
     return this.request<{ id: string; name: string; provider: string }>("POST", "/v1/secret-refs", input);
   }
 
-  listAudit() {
-    return this.request<{ entries: Array<Record<string, unknown>> }>("GET", "/v1/audit");
+  listAudit(filters: { action?: string; resourceType?: string; principalId?: string; limit?: number; beforeId?: number } = {}) {
+    const query = new URLSearchParams();
+    if (filters.action) query.set("action", filters.action);
+    if (filters.resourceType) query.set("resourceType", filters.resourceType);
+    if (filters.principalId) query.set("principalId", filters.principalId);
+    if (filters.limit) query.set("limit", String(filters.limit));
+    if (filters.beforeId) query.set("beforeId", String(filters.beforeId));
+    return this.request<{ entries: Array<Record<string, unknown>> }>(
+      "GET",
+      `/v1/audit${query.size ? `?${query}` : ""}`,
+    );
   }
 
   createKnowledgeBase(name: string, options: {
@@ -1702,6 +1794,122 @@ export class AgentServerClient {
       { headers: this.scopeHeaders(scope) },
     );
   }
+  createInteraction(
+    input: {
+      sessionId?: string;
+      runId?: string;
+      kind?: "input" | "selection" | "approval";
+      prompt?: string;
+      fields?: Array<{ name: string; type?: string; required?: boolean; options?: string[] }>;
+      deadlineSeconds?: number | null;
+      responderPrincipalId?: string;
+    },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ interaction: Interaction }>("POST", "/v1/interactions", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  getInteraction(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ interaction: Interaction }>(
+      "GET",
+      `/v1/interactions/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  listPendingInteractions(options: ScopeOptions & { sessionId?: string; principalId?: string } = {}) {
+    const query = new URLSearchParams();
+    if (options.sessionId) query.set("sessionId", options.sessionId);
+    if (options.principalId) query.set("principalId", options.principalId);
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ interactions: Interaction[] }>(
+      "GET",
+      `/v1/interactions/pending${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  respondToInteraction(id: string, input: { revision: number; response: Record<string, unknown> }, scope: ScopeOptions = {}) {
+    return this.request<{ receipt: InteractionReceipt }>(
+      "POST",
+      `/v1/interactions/${encodeURIComponent(id)}/respond`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  cancelInteraction(id: string, input: { revision?: number } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ receipt: InteractionReceipt }>(
+      "POST",
+      `/v1/interactions/${encodeURIComponent(id)}/cancel`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  expireInteractions(input: { sessionId?: string } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ expired: number }>("POST", "/v1/interactions/expire", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  createEmbeddedSession(
+    input: {
+      audience: string;
+      allowedOrigins: string[];
+      principalId: string;
+      businessSubject?: string;
+      deploymentId?: string;
+      agentId?: string;
+      ttlSeconds?: number;
+    },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ session: EmbeddedSession }>("POST", "/v1/embedded-sessions", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  renewEmbeddedSession(id: string, input: { ttlSeconds?: number } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ session: EmbeddedSession }>(
+      "POST",
+      `/v1/embedded-sessions/${encodeURIComponent(id)}/renew`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  revokeEmbeddedSession(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ revoked: boolean }>(
+      "DELETE",
+      `/v1/embedded-sessions/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  listEmbeddedSessions(options: ScopeOptions & { principalId?: string; agentId?: string; limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.principalId) query.set("principalId", options.principalId);
+    if (options.agentId) query.set("agentId", options.agentId);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ sessions: EmbeddedSession[] }>(
+      "GET",
+      `/v1/embedded-sessions${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
   async createSession(
     deploymentId: string,
     options: { model?: string; title?: string } & ScopeOptions = {},

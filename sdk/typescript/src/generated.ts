@@ -1020,6 +1020,101 @@ export const openapiOperations = [
     "method": "PATCH",
     "path": "/v1/knowledge-bases/{id}/documents/{documentId}/retention",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/embedded-sessions",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/embedded-sessions",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/embedded-sessions/{id}/renew",
+    "description": null
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/embedded-sessions/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/frontend-tools/registrations",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/frontend-tools/registrations",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/frontend-tools/invocations",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/frontend-tools/invocations/{id}/ack",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/frontend-tools/invocations/{id}/result",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/frontend-tools/state",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/frontend-tools/state",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/interactions",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/interactions/pending",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/interactions/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/interactions/{id}/respond",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/interactions/{id}/cancel",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/interactions/expire",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/principals",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/api-keys/{hash}/preview",
+    "description": null
   }
 ] as const;
 

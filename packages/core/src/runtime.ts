@@ -123,6 +123,8 @@ function toolDefinition(
   tool: ToolConfig,
   effectStore?: ToolEffectStore,
   onExternalCost?: (record: { toolName: string; costUsd: number }) => void,
+  invokeFrontendTool?: AgentKnowledgeOptions["invokeFrontendTool"],
+  requestInteraction?: AgentKnowledgeOptions["requestInteraction"],
 ): ToolDefinition {
   const source =
     tool.source ??
@@ -145,7 +147,7 @@ function toolDefinition(
     ...(tool.timeoutMs !== undefined ? { timeoutMs: tool.timeoutMs } : {}),
     async execute(args, ctx): Promise<JsonValue> {
       if (!effectStore) {
-        const output = await invokeTool(tool, args, ctx);
+        const output = await invokeTool(tool, args, ctx, invokeFrontendTool, requestInteraction);
         if (tool.costPerCallUsd) onExternalCost?.({ toolName: tool.name, costUsd: tool.costPerCallUsd });
         return output;
       }
@@ -157,7 +159,7 @@ function toolDefinition(
       }, 30_000);
       (heartbeat as unknown as { unref?: () => void }).unref?.();
       try {
-        const output = await invokeTool(tool, args, ctx);
+        const output = await invokeTool(tool, args, ctx, invokeFrontendTool, requestInteraction);
         await effectStore.complete(tool.name, key, output);
         if (tool.costPerCallUsd) onExternalCost?.({ toolName: tool.name, costUsd: tool.costPerCallUsd });
         return output;
@@ -176,7 +178,27 @@ async function invokeTool(
   tool: ToolConfig,
   args: Parameters<ToolDefinition["execute"]>[0],
   ctx: Parameters<ToolDefinition["execute"]>[1],
+  invokeFrontendTool?: AgentKnowledgeOptions["invokeFrontendTool"],
+  requestInteraction?: AgentKnowledgeOptions["requestInteraction"],
 ): Promise<JsonValue> {
+      if ((tool as { interaction?: boolean }).interaction === true) {
+        if (!requestInteraction) {
+          return {
+            interaction: { error: "interactions are not available on this server", code: "INTERACTION_UNAVAILABLE" },
+          } as JsonValue;
+        }
+        const argsRecord = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
+        return requestInteraction({ toolName: tool.name, args: argsRecord, runId: ctx.runId, callId: ctx.callId });
+      }
+      if ((tool as { frontend?: boolean }).frontend === true) {
+        if (!invokeFrontendTool) {
+          return {
+            frontend: { error: "frontend tools are not available on this server", code: "FRONTEND_UNAVAILABLE" },
+            authoritative: false,
+          } as JsonValue;
+        }
+        return invokeFrontendTool({ toolName: tool.name, args, runId: ctx.runId, callId: ctx.callId });
+      }
       if (tool.execute) return tool.execute(args, ctx);
       if (tool.kind === "echo") return args as JsonValue;
       if (tool.kind === "mcp") {
@@ -250,6 +272,18 @@ export interface SystemHealthPort {
 
 export interface AgentKnowledgeOptions {
   onExternalCost?: (record: { toolName: string; costUsd: number }) => void;
+  invokeFrontendTool?: (input: {
+    toolName: string;
+    args: unknown;
+    runId: string;
+    callId: string;
+  }) => Promise<JsonValue>;
+  requestInteraction?: (input: {
+    toolName: string;
+    args: Record<string, unknown>;
+    runId: string;
+    callId: string;
+  }) => Promise<JsonValue>;
   knowledge?: KnowledgePort;
   retrieval?: RetrievalConfig;
   citationMode?: CitationMode;
@@ -271,8 +305,8 @@ export function buildAgentDefinition(
   catalog: readonly ToolConfig[] = [],
   runtimeContext?: ContextPolicy,
 ): AgentDefinition {
-  const definitions: ToolDefinition[] = tools.map((tool) => toolDefinition(tool, effectStore, knowledgeOptions?.onExternalCost));
-  const catalogDefinitions: ToolDefinition[] = catalog.map((tool) => toolDefinition(tool, effectStore, knowledgeOptions?.onExternalCost));
+  const definitions: ToolDefinition[] = tools.map((tool) => toolDefinition(tool, effectStore, knowledgeOptions?.onExternalCost, knowledgeOptions?.invokeFrontendTool, knowledgeOptions?.requestInteraction));
+  const catalogDefinitions: ToolDefinition[] = catalog.map((tool) => toolDefinition(tool, effectStore, knowledgeOptions?.onExternalCost, knowledgeOptions?.invokeFrontendTool, knowledgeOptions?.requestInteraction));
   if (
     knowledgeOptions?.knowledge &&
     !definitions.some((definition) => definition.name === "search_knowledge")

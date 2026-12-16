@@ -668,6 +668,7 @@
         <nav class="settings-nav" aria-label="Settings sections">
           <button class="settings-tab" id="tabProvider" type="button" data-settings-tab="provider" hidden>AI provider</button>
           <button class="settings-tab" id="tabApiKeys" type="button" data-settings-tab="api-keys" hidden>API keys</button>
+          <button class="settings-tab" id="tabGovernance" type="button" data-settings-tab="governance" hidden>Governance</button>
           <button class="settings-tab" id="tabTools" type="button" data-settings-tab="tools" hidden>Tools</button>
           <button class="settings-tab" id="tabWebSearch" type="button" data-settings-tab="web-search" hidden>Web search advanced</button>
           <button class="settings-tab" id="tabKnowledge" type="button" data-settings-tab="knowledge">Knowledge</button>
@@ -703,6 +704,62 @@
             <div id="apiKeysList" class="team-list"></div>
             <button id="createApiKeyButton" class="btn secondary" type="button">Create API key</button>
             <div id="apiKeyStatus" class="invite-status"></div>
+          </section>
+
+          <section id="governanceSection" class="settings-panel" data-settings-panel="governance" hidden>
+            <h3 class="settings-title">Developer API keys</h3>
+            <p class="field-hint">Scoped keys act as the selected principal with only the ticked grants. Secrets are shown once and cleared when dismissed.</p>
+            <form id="govKeyForm">
+              <div class="advanced-grid">
+                <label class="field"><span>Label</span><input id="govKeyLabel" autocomplete="off" placeholder="dev-laptop" /></label>
+                <label class="field"><span>Principal</span><select id="govKeyPrincipal"></select></label>
+                <label class="field"><span>Expires in (days, optional)</span><input id="govKeyExpiryDays" type="number" min="1" placeholder="Never" /></label>
+              </div>
+              <div class="field-hint">Grants (leave all unticked to inherit the principal grants):</div>
+              <label class="check-row"><input type="checkbox" class="gov-grant" value="agents:read" /><span>agents:read</span></label>
+              <label class="check-row"><input type="checkbox" class="gov-grant" value="agents:write" /><span>agents:write (deploy authority)</span></label>
+              <label class="check-row"><input type="checkbox" class="gov-grant" value="sessions:write" /><span>sessions:write</span></label>
+              <label class="check-row"><input type="checkbox" class="gov-grant" value="knowledge:read" /><span>knowledge:read</span></label>
+              <div class="button-row"><button id="govCreateKey" class="btn primary" type="submit">Provision scoped key</button></div>
+            </form>
+            <div id="govKeyReveal" hidden>
+              <p class="field-hint">Copy this key now — it is shown once and cleared when dismissed.</p>
+              <div class="invite-link-row">
+                <input id="govKeyRevealInput" readonly />
+                <button id="govKeyRevealCopy" class="btn secondary" type="button">Copy</button>
+                <button id="govKeyRevealDismiss" class="btn secondary" type="button">Dismiss</button>
+              </div>
+            </div>
+            <div id="govKeysList" class="team-list"></div>
+            <div id="govKeyStatus" class="invite-status" role="status" aria-live="polite"></div>
+            <pre id="govKeyReach" class="draft-compare" hidden></pre>
+
+            <h3 class="settings-title">Role assignments</h3>
+            <div id="govUsersList" class="team-list"></div>
+
+            <h3 class="settings-title">Audit log</h3>
+            <div class="button-row">
+              <input id="govAuditAction" placeholder="Filter by action, e.g. api_key.create" />
+              <button id="govAuditLoad" class="btn secondary" type="button">Load audit</button>
+            </div>
+            <div id="govAuditList" class="team-list"></div>
+
+            <h3 class="settings-title">SDK quickstarts</h3>
+            <p class="field-hint">Examples use placeholders only — never paste a real key into source.</p>
+            <pre id="govQuickstartCurl" class="draft-compare">curl -X POST "$AGENTS_BASE_URL/v1/sessions" \
+  -H "Authorization: Bearer YOUR_SCOPED_TOKEN" \
+  -H "content-type: application/json" \
+  -d '{"deploymentId":"YOUR_DEPLOYMENT_ID"}'</pre>
+            <button class="btn secondary gov-copy" type="button" data-target="govQuickstartCurl">Copy curl example</button>
+            <pre id="govQuickstartSdk" class="draft-compare">import { createBrowserClient } from "@kasitek/agents-client";
+
+const browser = createBrowserClient({
+  baseUrl: "https://agents.example.com",
+  token: "YOUR_SCOPED_TOKEN", // minted by your backend via createEmbeddedSession
+});
+const session = await browser.createSession();
+await browser.sendMessage(session.id, "Hello");</pre>
+            <button class="btn secondary gov-copy" type="button" data-target="govQuickstartSdk">Copy SDK example</button>
           </section>
 
           <section id="credentialsSection" class="settings-panel" data-settings-panel="tools" hidden>

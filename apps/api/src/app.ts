@@ -1,11 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { AgentVersionConfig, RunRow, ToolConfig } from "../../../packages/contracts/src/types.js";
 import type { Database } from "../../../packages/db/src/db.js";
 import type { ServerConfig } from "../../../packages/core/src/config.js";
-import { authenticate, hashApiKey } from "../../../packages/core/src/auth.js";
+import { authenticate, hashApiKey, type AuthContext } from "../../../packages/core/src/auth.js";
 import {
   evaluateEffectiveAccess,
   grantsSatisfy,
@@ -30,6 +30,30 @@ import {
 } from "../../../packages/core/src/agent-definition.js";
 import { preflightAgentDefinition } from "../../../packages/core/src/preflight.js";
 import { listUsageCosts } from "../../../packages/core/src/usage.js";
+import {
+  ackFrontendInvocation,
+  completeFrontendInvocation,
+  createFrontendInvocation,
+  findFrontendRegistration,
+  FrontendToolError,
+  invocationReceipt,
+  publishAppState,
+  readAppState,
+  upsertFrontendRegistration,
+  validateFrontendRegistration,
+} from "../../../packages/core/src/frontend-tools.js";
+import {
+  cancelInteraction,
+  createInteraction,
+  expireOverdueInteractions,
+  InteractionError,
+  interactionReceipt,
+  listPendingInteractions,
+  loadInteractionForResponder,
+  respondToInteraction,
+  serializeInteraction,
+  type InteractionKind,
+} from "../../../packages/core/src/interactions.js";
 import {
   CredentialRotationError,
   getUnifiedConnection,
@@ -402,6 +426,73 @@ async function audit(
   );
 }
 
+const EMBEDDED_ROUTE_ALLOWLIST: Array<{ method: string; pattern: RegExp }> = [
+  { method: "GET", pattern: /^\/v1\/sessions$/ },
+  { method: "POST", pattern: /^\/v1\/sessions$/ },
+  { method: "GET", pattern: /^\/v1\/sessions\/[^/]+$/ },
+  { method: "POST", pattern: /^\/v1\/sessions\/[^/]+\/messages$/ },
+  { method: "GET", pattern: /^\/v1\/sessions\/[^/]+\/transcript$/ },
+  { method: "GET", pattern: /^\/v1\/sessions\/[^/]+\/activity$/ },
+  { method: "GET", pattern: /^\/v1\/sessions\/[^/]+\/events\/stream$/ },
+  { method: "GET", pattern: /^\/v1\/auth\/me$/ },
+  { method: "POST", pattern: /^\/v1\/frontend-tools\/registrations$/ },
+  { method: "GET", pattern: /^\/v1\/frontend-tools\/registrations$/ },
+  { method: "POST", pattern: /^\/v1\/frontend-tools\/invocations\/[^/]+\/ack$/ },
+  { method: "POST", pattern: /^\/v1\/frontend-tools\/invocations\/[^/]+\/result$/ },
+  { method: "GET", pattern: /^\/v1\/frontend-tools\/state$/ },
+  { method: "PUT", pattern: /^\/v1\/frontend-tools\/state$/ },
+  { method: "GET", pattern: /^\/v1\/interactions\/pending$/ },
+  { method: "GET", pattern: /^\/v1\/interactions\/[^/]+$/ },
+  { method: "POST", pattern: /^\/v1\/interactions\/[^/]+\/respond$/ },
+];
+
+/**
+ * Browser-session token enforcement (AGT-26): origin must be allowlisted,
+ * only interaction routes are reachable, and session creation/access stays
+ * bound to the token's deployment. Returns a denial or null.
+ */
+async function embeddedRequestDenial(
+  request: FastifyRequest,
+  auth: AuthContext,
+): Promise<{ code: string; message: string } | null> {
+  const embedded = auth.embedded!;
+  const origin = request.headers.origin;
+  if (origin && !embedded.allowedOrigins.includes(origin)) {
+    return { code: "EMBEDDED_ORIGIN_DENIED", message: "origin is not allowed for this browser session" };
+  }
+  const pathname = request.url.split("?")[0]!;
+  const allowed = EMBEDDED_ROUTE_ALLOWLIST.some(
+    (entry) => entry.method === request.method && entry.pattern.test(pathname),
+  );
+  if (!allowed) {
+    return { code: "EMBEDDED_TOKEN_FORBIDDEN", message: "browser session tokens cannot access management routes" };
+  }
+  if (request.method === "POST" && pathname === "/v1/sessions") {
+    const body = (request.body ?? {}) as { deploymentId?: unknown; agentId?: unknown };
+    if (typeof body.deploymentId === "string" && body.deploymentId !== embedded.deploymentId) {
+      return { code: "EMBEDDED_DEPLOYMENT_MISMATCH", message: "browser session is bound to a different deployment" };
+    }
+    if (typeof body.agentId === "string" && body.agentId !== embedded.agentId) {
+      return { code: "EMBEDDED_DEPLOYMENT_MISMATCH", message: "browser session is bound to a different agent" };
+    }
+    if (!body.deploymentId && !body.agentId) {
+      request.body = { ...body, deploymentId: embedded.deploymentId };
+    }
+  }
+  const sessionMatch = pathname.match(/^\/v1\/sessions\/([^/]+)/);
+  if (sessionMatch) {
+    const db = (request.server as unknown as { db: Database }).db;
+    const row = await db.one<{ deployment_id: string | null }>(
+      `select deployment_id from sessions where session_id = $1 and tenant_id = $2`,
+      [sessionMatch[1], auth.tenantId],
+    );
+    if (row && row.deployment_id && row.deployment_id !== embedded.deploymentId) {
+      return { code: "EMBEDDED_DEPLOYMENT_MISMATCH", message: "browser session is bound to a different deployment" };
+    }
+  }
+  return null;
+}
+
 async function requireAuth(request: FastifyRequest, reply: FastifyReply): Promise<void> {
   const auth = await authenticate((request.server as unknown as { db: Database }).db, request.headers.authorization);
   if (!auth) {
@@ -409,6 +500,15 @@ async function requireAuth(request: FastifyRequest, reply: FastifyReply): Promis
     return;
   }
   request.auth = auth;
+  if (auth.embedded) {
+    const denial = await embeddedRequestDenial(request, auth);
+    if (denial) {
+      reply.code(403).send({
+        error: { code: denial.code, message: denial.message, requestId: request.id },
+      });
+      return;
+    }
+  }
 }
 
 async function sessionHandle(
@@ -4095,6 +4195,779 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
   };
 
+  // ---------------------------------------------------------------------------
+  // Deployment-scoped browser sessions (AGT-26). A host backend exchanges its
+  // own credentials for a short-lived browser token bound to one deployment;
+  // browsers never see an admin/API key. Renewal revalidates the principal
+  // and that the deployment is still the environment pointer target.
+  // ---------------------------------------------------------------------------
+
+  const isoOrNull = (value: unknown): string | null =>
+    value instanceof Date ? value.toISOString() : value ? String(value) : null;
+
+  const serializeBrowserSession = (row: Record<string, unknown>, token?: string) => ({
+    id: row.id,
+    tenantId: row.tenant_id,
+    principalId: row.principal_id,
+    businessSubject: row.business_subject ?? null,
+    audience: row.audience,
+    allowedOrigins: row.allowed_origins ?? [],
+    projectId: row.project_id ?? null,
+    environmentId: row.environment_id ?? null,
+    agentId: row.agent_id,
+    deploymentId: row.deployment_id,
+    expiresAt: isoOrNull(row.expires_at),
+    revokedAt: isoOrNull(row.revoked_at),
+    createdAt: isoOrNull(row.created_at),
+    ...(token ? { token } : {}),
+  });
+
+  const requireEmbeddedExchangeAuthority = (
+    auth: { grants: readonly string[] },
+    scope: Awaited<ReturnType<typeof resolveScope>>,
+  ) => {
+    if (scope.via !== "member") return;
+    if (!grantsSatisfy(auth.grants, ["agents:write"])) {
+      throw new ApiHttpError(403, "FORBIDDEN", "agents:write grant is required to mint browser sessions", {
+        retryable: false,
+      });
+    }
+  };
+
+  const clampBrowserTtl = (value: unknown): number => {
+    const parsed = typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : 900;
+    return Math.min(Math.max(parsed, 60), 3600);
+  };
+
+  app.post("/v1/embedded-sessions", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireEmbeddedExchangeAuthority(auth, scope);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const audience = typeof body.audience === "string" ? body.audience.trim() : "";
+    if (!audience) {
+      throw new ApiHttpError(400, "INVALID_EMBEDDED_SESSION", "audience is required", { fieldPath: "audience", retryable: false });
+    }
+    const allowedOrigins = Array.isArray(body.allowedOrigins)
+      ? body.allowedOrigins.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+      : [];
+    if (allowedOrigins.length === 0) {
+      throw new ApiHttpError(400, "INVALID_EMBEDDED_SESSION", "allowedOrigins must list at least one origin", {
+        fieldPath: "allowedOrigins",
+        retryable: false,
+      });
+    }
+    const principalId = typeof body.principalId === "string" ? body.principalId.trim() : "";
+    if (!principalId) {
+      throw new ApiHttpError(400, "INVALID_EMBEDDED_SESSION", "principalId is required", { fieldPath: "principalId", retryable: false });
+    }
+    const principal = await deps.db.one<{ id: string }>(
+      `select id from principals where id = $1 and tenant_id = $2`,
+      [principalId, scope.tenantId],
+    );
+    if (!principal) {
+      throw new ApiHttpError(404, "NOT_FOUND", "principal not found in this workspace", { fieldPath: "principalId", retryable: false });
+    }
+    const businessSubject =
+      typeof body.businessSubject === "string" && body.businessSubject.trim() ? body.businessSubject.trim() : null;
+
+    let deployment: { id: string; tenant_id: string; agent_id: string; project_id: string | null; environment_id: string | null } | undefined;
+    const deploymentId = typeof body.deploymentId === "string" && body.deploymentId ? body.deploymentId : null;
+    const agentId = typeof body.agentId === "string" && body.agentId ? body.agentId : null;
+    if (deploymentId) {
+      deployment = await deps.db.one(
+        `select id, tenant_id, agent_id, project_id, environment_id from deployments where id = $1 and tenant_id = $2`,
+        [deploymentId, scope.tenantId],
+      );
+      if (!deployment || !resourceInScope(deployment, scope)) {
+        throw new ApiHttpError(404, "NOT_FOUND", "deployment not found in this scope", { fieldPath: "deploymentId", retryable: false });
+      }
+    } else if (agentId) {
+      const agent = await deps.db.one<{ id: string; tenant_id: string; project_id: string | null; environment_id: string | null }>(
+        `select id, tenant_id, project_id, environment_id from agents where id = $1 and tenant_id = $2`,
+        [agentId, scope.tenantId],
+      );
+      if (!agent || !resourceInScope(agent, scope)) {
+        throw new ApiHttpError(404, "NOT_FOUND", "agent not found in this scope", { fieldPath: "agentId", retryable: false });
+      }
+      const pointer = await deps.db.one<{ deployment_id: string }>(
+        `select deployment_id from environment_pointers
+         where tenant_id = $1 and agent_id = $2 and coalesce(project_id, '') = $3 and coalesce(environment_id, '') = $4`,
+        [scope.tenantId, agentId, scope.projectId ?? "", scope.environmentId ?? ""],
+      );
+      if (pointer) {
+        deployment = await deps.db.one(
+          `select id, tenant_id, agent_id, project_id, environment_id from deployments where id = $1 and tenant_id = $2`,
+          [pointer.deployment_id, scope.tenantId],
+        );
+      }
+      deployment ??= await deps.db.one(
+        `select id, tenant_id, agent_id, project_id, environment_id from deployments d
+         where d.agent_id = $1 and ${scopeFilterSql(scope, "d", { tenant: 2, project: 3, environment: 4, legacyDefault: 5 })}
+         order by d.created_at desc limit 1`,
+        [agentId, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
+      );
+      if (!deployment) {
+        throw new ApiHttpError(400, "INVALID_EMBEDDED_SESSION", "agent has no deployment to bind a browser session to", {
+          fieldPath: "agentId",
+          retryable: false,
+        });
+      }
+    } else {
+      throw new ApiHttpError(400, "INVALID_EMBEDDED_SESSION", "deploymentId or agentId is required", {
+        fieldPath: "deploymentId",
+        retryable: false,
+      });
+    }
+
+    const token = randomBytes(32).toString("base64url");
+    const expiresAt = new Date(Date.now() + clampBrowserTtl(body.ttlSeconds) * 1000);
+    const inserted = await deps.db.one<Record<string, unknown>>(
+      `insert into browser_sessions(
+         id, tenant_id, principal_id, business_subject, audience, allowed_origins,
+         project_id, environment_id, agent_id, deployment_id, token_hash, expires_at,
+         created_by_principal_id
+       ) values ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13)
+       returning *`,
+      [
+        randomUUID(),
+        scope.tenantId,
+        principalId,
+        businessSubject,
+        audience,
+        JSON.stringify(allowedOrigins),
+        deployment.project_id,
+        deployment.environment_id,
+        deployment.agent_id,
+        deployment.id,
+        hashApiKey(token),
+        expiresAt.toISOString(),
+        auth.principalId,
+      ],
+    );
+    await audit(deps.db, auth, "embedded_session.create", "browser_session", String(inserted!.id), {
+      audience,
+      principalId,
+      deploymentId: deployment.id,
+    });
+    reply.code(201);
+    return { session: serializeBrowserSession(inserted!, token) };
+  });
+
+  app.post("/v1/embedded-sessions/:id/renew", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireEmbeddedExchangeAuthority(auth, scope);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { ttlSeconds?: unknown };
+    const current = await deps.db.one<Record<string, unknown>>(
+      `select * from browser_sessions where id = $1 and tenant_id = $2 and revoked_at is null`,
+      [id, scope.tenantId],
+    );
+    if (!current) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "browser session not found" } };
+    }
+    const principal = await deps.db.one<{ id: string }>(
+      `select id from principals where id = $1 and tenant_id = $2`,
+      [current.principal_id, scope.tenantId],
+    );
+    if (!principal) {
+      throw new ApiHttpError(409, "EMBEDDED_PRINCIPAL_INVALID", "browser session principal no longer exists in this workspace", { retryable: false });
+    }
+    const deployment = await deps.db.one<{ id: string }>(
+      `select id from deployments where id = $1 and tenant_id = $2`,
+      [current.deployment_id, scope.tenantId],
+    );
+    if (!deployment) {
+      throw new ApiHttpError(409, "EMBEDDED_DEPLOYMENT_INVALID", "browser session deployment no longer exists", { retryable: false });
+    }
+    const pointer = await deps.db.one<{ deployment_id: string }>(
+      `select deployment_id from environment_pointers
+       where tenant_id = $1 and agent_id = $2 and coalesce(project_id, '') = $3 and coalesce(environment_id, '') = $4`,
+      [
+        scope.tenantId,
+        current.agent_id,
+        (current.project_id as string | null) ?? "",
+        (current.environment_id as string | null) ?? "",
+      ],
+    );
+    if (pointer && String(pointer.deployment_id) !== String(current.deployment_id)) {
+      throw new ApiHttpError(409, "EMBEDDED_DEPLOYMENT_SUPERSEDED", "the environment pointer moved; mint a fresh browser session for the active deployment", {
+        retryable: false,
+      });
+    }
+    const token = randomBytes(32).toString("base64url");
+    const expiresAt = new Date(Date.now() + clampBrowserTtl(body.ttlSeconds) * 1000);
+    const renewed = await deps.db.tx(async (client) => {
+      await client.query(`update browser_sessions set revoked_at = now() where id = $1`, [id]);
+      const inserted = await client.query<Record<string, unknown>>(
+        `insert into browser_sessions(
+           id, tenant_id, principal_id, business_subject, audience, allowed_origins,
+           project_id, environment_id, agent_id, deployment_id, token_hash, expires_at,
+           created_by_principal_id
+         ) values ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13)
+         returning *`,
+        [
+          randomUUID(),
+          current.tenant_id,
+          current.principal_id,
+          current.business_subject ?? null,
+          current.audience,
+          JSON.stringify(current.allowed_origins ?? []),
+          current.project_id ?? null,
+          current.environment_id ?? null,
+          current.agent_id,
+          current.deployment_id,
+          hashApiKey(token),
+          expiresAt.toISOString(),
+          auth.principalId,
+        ],
+      );
+      return inserted.rows[0]!;
+    });
+    await audit(deps.db, auth, "embedded_session.renew", "browser_session", String(renewed.id), {
+      replaces: id,
+      deploymentId: String(current.deployment_id),
+    });
+    return { session: serializeBrowserSession(renewed, token) };
+  });
+
+  app.delete("/v1/embedded-sessions/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireEmbeddedExchangeAuthority(auth, scope);
+    const { id } = request.params as { id: string };
+    const updated = await deps.db.one<{ id: string }>(
+      `update browser_sessions set revoked_at = now()
+       where id = $1 and tenant_id = $2 and revoked_at is null returning id`,
+      [id, scope.tenantId],
+    );
+    if (!updated) {
+      const existing = await deps.db.one<{ id: string }>(
+        `select id from browser_sessions where id = $1 and tenant_id = $2`,
+        [id, scope.tenantId],
+      );
+      if (!existing) {
+        reply.code(404);
+        return { error: { code: "NOT_FOUND", message: "browser session not found" } };
+      }
+      return { revoked: true };
+    }
+    await audit(deps.db, auth, "embedded_session.revoke", "browser_session", id, {});
+    return { revoked: true };
+  });
+
+  app.get("/v1/embedded-sessions", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const limit = Math.min(Math.max(Number(query.limit ?? 50), 1), 200);
+    const principalId = typeof query.principalId === "string" && query.principalId ? query.principalId : null;
+    const agentId = typeof query.agentId === "string" && query.agentId ? query.agentId : null;
+    const rows = await deps.db.query<Record<string, unknown>>(
+      `select * from browser_sessions bs
+       where ${scopeFilterSql(scope, "bs", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}
+         and ($5::text is null or bs.principal_id = $5)
+         and ($6::text is null or bs.agent_id = $6)
+       order by bs.created_at desc
+       limit $7`,
+      [scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope), principalId, agentId, limit],
+    );
+    return { sessions: rows.map((row) => serializeBrowserSession(row)) };
+  });
+
+  // ---------------------------------------------------------------------------
+  // Frontend tools and application state (AGT-28). Registration carries
+  // schemas only (never code); invocations are acknowledged by ID and
+  // complete with a non-authoritative receipt; state is versioned and
+  // allowlisted per audience.
+  // ---------------------------------------------------------------------------
+
+  const frontendApiError = (error: unknown): never => {
+    if (error instanceof FrontendToolError) {
+      throw new ApiHttpError(error.status, error.code, error.message, {
+        fieldPath: (error as { fieldPath?: string }).fieldPath,
+        retryable: false,
+      });
+    }
+    throw error;
+  };
+
+  const frontendPrincipal = (
+    auth: AuthContext,
+    input: { audience?: unknown; principalId?: unknown; deploymentId?: unknown },
+  ): { principalId: string; audience: string; deploymentId: string | null } => {
+    if (auth.embedded) {
+      if (typeof input.audience === "string" && input.audience && input.audience !== auth.embedded.audience) {
+        throw new ApiHttpError(403, "FORBIDDEN", "browser session audience mismatch", { retryable: false });
+      }
+      if (
+        typeof input.deploymentId === "string" &&
+        input.deploymentId &&
+        input.deploymentId !== auth.embedded.deploymentId
+      ) {
+        throw new ApiHttpError(403, "FORBIDDEN", "browser session deployment mismatch", { retryable: false });
+      }
+      return {
+        principalId: auth.principalId,
+        audience: auth.embedded.audience,
+        deploymentId: auth.embedded.deploymentId,
+      };
+    }
+    const audience = typeof input.audience === "string" ? input.audience.trim() : "";
+    if (!audience) {
+      throw new ApiHttpError(400, "INVALID_FRONTEND_TOOL", "audience is required", { fieldPath: "audience", retryable: false });
+    }
+    const requestedPrincipal =
+      typeof input.principalId === "string" && input.principalId ? input.principalId : auth.principalId;
+    if (
+      requestedPrincipal !== auth.principalId &&
+      auth.role !== "admin" &&
+      !grantsSatisfy(auth.grants, ["agents:write"])
+    ) {
+      throw new ApiHttpError(403, "FORBIDDEN", "cannot act for another principal without agents:write", {
+        retryable: false,
+      });
+    }
+    return {
+      principalId: requestedPrincipal,
+      audience,
+      deploymentId: typeof input.deploymentId === "string" && input.deploymentId ? input.deploymentId : null,
+    };
+  };
+
+  const serializeFrontendRegistration = (row: Record<string, unknown>) => ({
+    id: row.id,
+    tenantId: row.tenant_id,
+    principalId: row.principal_id,
+    audience: row.audience,
+    deploymentId: row.deployment_id ?? null,
+    tools: row.tools ?? [],
+    stateKeys: row.state_keys ?? [],
+    createdAt: isoOrNull(row.created_at),
+    updatedAt: isoOrNull(row.updated_at),
+  });
+
+  app.post("/v1/frontend-tools/registrations", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    let validated: ReturnType<typeof validateFrontendRegistration>;
+    try {
+      validated = validateFrontendRegistration(body);
+    } catch (error) {
+      frontendApiError(error);
+    }
+    const identity = frontendPrincipal(auth, {
+      audience: validated!.audience,
+      principalId: body.principalId,
+      deploymentId: validated!.deploymentId ?? undefined,
+    });
+    try {
+      const row = await upsertFrontendRegistration(deps.db, {
+        tenantId: scope.tenantId,
+        principalId: identity.principalId,
+        audience: identity.audience,
+        deploymentId: identity.deploymentId,
+        tools: validated!.tools,
+        stateKeys: validated!.stateKeys,
+      });
+      await audit(deps.db, auth, "frontend_tools.register", "frontend_registration", String(row.id), {
+        audience: identity.audience,
+        tools: validated!.tools.map((tool) => tool.name),
+      });
+      reply.code(201);
+      return { registration: serializeFrontendRegistration(row) };
+    } catch (error) {
+      return frontendApiError(error);
+    }
+  });
+
+  app.get("/v1/frontend-tools/registrations", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const requestedPrincipal = typeof query.principalId === "string" && query.principalId ? query.principalId : null;
+    if (auth.embedded && requestedPrincipal && requestedPrincipal !== auth.principalId) {
+      throw new ApiHttpError(403, "FORBIDDEN", "browser sessions can only read their own registrations", {
+        retryable: false,
+      });
+    }
+    if (!auth.embedded && requestedPrincipal && requestedPrincipal !== auth.principalId && auth.role !== "admin") {
+      throw new ApiHttpError(403, "FORBIDDEN", "cannot read another principal's registrations", { retryable: false });
+    }
+    const principalId = auth.embedded ? auth.principalId : (requestedPrincipal ?? auth.principalId);
+    const rows = await deps.db.query<Record<string, unknown>>(
+      `select * from frontend_tool_registrations
+       where tenant_id = $1 and principal_id = $2 order by updated_at desc`,
+      [scope.tenantId, principalId],
+    );
+    return { registrations: rows.map(serializeFrontendRegistration) };
+  });
+
+  app.post("/v1/frontend-tools/invocations", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    const body = (request.body ?? {}) as { sessionId?: unknown; toolName?: unknown; arguments?: unknown };
+    const sessionId = typeof body.sessionId === "string" ? body.sessionId : "";
+    const toolName = typeof body.toolName === "string" ? body.toolName : "";
+    if (!sessionId || !toolName) {
+      throw new ApiHttpError(400, "INVALID_FRONTEND_TOOL", "sessionId and toolName are required", { retryable: false });
+    }
+    const session = await deps.db.one<{ session_id: string; deployment_id: string | null; tenant_id: string }>(
+      `select session_id, deployment_id, tenant_id from sessions where session_id = $1 and tenant_id = $2`,
+      [sessionId, scope.tenantId],
+    );
+    if (!session) {
+      throw new ApiHttpError(404, "NOT_FOUND", "session not found", { retryable: false });
+    }
+    const registration = await findFrontendRegistration(deps.db, {
+      tenantId: scope.tenantId,
+      principalId: auth.principalId,
+      deploymentId: session.deployment_id,
+    });
+    const tools = (registration?.tools as Array<{ name: string }> | undefined) ?? [];
+    if (!tools.some((tool) => tool.name === toolName)) {
+      throw new ApiHttpError(400, "FRONTEND_TOOL_NOT_REGISTERED", `frontend tool "${toolName}" is not registered by this client`, {
+        fieldPath: "toolName",
+        retryable: false,
+      });
+    }
+    const latestRun = await deps.db.one<{ id: string }>(
+      `select id from runs where session_id = $1 and tenant_id = $2 order by created_at desc limit 1`,
+      [sessionId, scope.tenantId],
+    );
+    const row = await createFrontendInvocation(deps.db, {
+      tenantId: scope.tenantId,
+      principalId: auth.principalId,
+      audience: registration ? String(registration.audience) : null,
+      sessionId,
+      runId: latestRun?.id ?? null,
+      deploymentId: session.deployment_id,
+      toolName,
+      arguments: body.arguments ?? {},
+    });
+    reply.code(201);
+    return { invocation: invocationReceipt(row) };
+  });
+
+  const loadInvocationForClient = async (auth: AuthContext, id: string) => {
+    const row = await deps.db.one<Record<string, unknown>>(
+      `select * from frontend_tool_invocations where id = $1 and tenant_id = $2`,
+      [id, auth.tenantId],
+    );
+    if (!row) {
+      throw new ApiHttpError(404, "NOT_FOUND", "frontend tool invocation not found", { retryable: false });
+    }
+    if (auth.embedded && row.principal_id !== auth.principalId) {
+      throw new ApiHttpError(403, "FORBIDDEN", "invocation belongs to a different browser user", { retryable: false });
+    }
+    return row;
+  };
+
+  app.post("/v1/frontend-tools/invocations/:id/ack", async (request) => {
+    const auth = request.auth!;
+    await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    await loadInvocationForClient(auth, id);
+    try {
+      const row = await ackFrontendInvocation(deps.db, { tenantId: auth.tenantId, invocationId: id });
+      return { receipt: invocationReceipt(row) };
+    } catch (error) {
+      return frontendApiError(error);
+    }
+  });
+
+  app.post("/v1/frontend-tools/invocations/:id/result", async (request) => {
+    const auth = request.auth!;
+    await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { status?: unknown; output?: unknown; error?: unknown };
+    const status = body.status === "completed" || body.status === "unsupported" || body.status === "error"
+      ? body.status
+      : null;
+    if (!status) {
+      throw new ApiHttpError(400, "INVALID_FRONTEND_TOOL", "status must be completed, unsupported, or error", {
+        fieldPath: "status",
+        retryable: false,
+      });
+    }
+    await loadInvocationForClient(auth, id);
+    try {
+      const row = await completeFrontendInvocation(deps.db, {
+        tenantId: auth.tenantId,
+        invocationId: id,
+        status,
+        output: body.output,
+        error: typeof body.error === "string" ? body.error : undefined,
+      });
+      return { receipt: invocationReceipt(row) };
+    } catch (error) {
+      return frontendApiError(error);
+    }
+  });
+
+  app.put("/v1/frontend-tools/state", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const identity = frontendPrincipal(auth, {
+      audience: body.audience,
+      principalId: body.principalId,
+      deploymentId: body.deploymentId,
+    });
+    const key = typeof body.key === "string" ? body.key : "";
+    const version = typeof body.version === "number" ? body.version : Number.NaN;
+    if (!key || !Number.isInteger(version) || version < 1) {
+      throw new ApiHttpError(400, "INVALID_FRONTEND_TOOL", "key and a positive integer version are required", {
+        retryable: false,
+      });
+    }
+    try {
+      const saved = await publishAppState(deps.db, {
+        tenantId: scope.tenantId,
+        principalId: identity.principalId,
+        audience: identity.audience,
+        key,
+        value: body.value ?? null,
+        version,
+      });
+      return {
+        state: {
+          key: saved.state_key,
+          value: saved.value,
+          version: Number(saved.version),
+          updatedAt: isoOrNull(saved.updated_at),
+        },
+      };
+    } catch (error) {
+      return frontendApiError(error);
+    }
+  });
+
+  app.get("/v1/frontend-tools/state", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const identity = frontendPrincipal(auth, {
+      audience: typeof query.audience === "string" ? query.audience : undefined,
+      principalId: typeof query.principalId === "string" ? query.principalId : undefined,
+    });
+    const values = await readAppState(deps.db, {
+      tenantId: scope.tenantId,
+      principalId: identity.principalId,
+      audience: identity.audience,
+    });
+    return { state: values };
+  });
+
+  // ---------------------------------------------------------------------------
+  // Interaction requests (AGT-29): durable scoped requests with schema
+  // snapshot, deadline and revision. Only the responder can see or answer;
+  // responses commit exactly once under revision control.
+  // ---------------------------------------------------------------------------
+
+  const interactionApiError = (error: unknown): never => {
+    if (error instanceof InteractionError) {
+      throw new ApiHttpError(error.status, error.code, error.message, {
+        fieldPath: error.fieldPath,
+        retryable: false,
+      });
+    }
+    throw error;
+  };
+
+  const interactionResponder = (auth: AuthContext, requested?: unknown): string => {
+    const principalId = typeof requested === "string" && requested ? requested : auth.principalId;
+    if (
+      !auth.embedded &&
+      principalId !== auth.principalId &&
+      auth.role !== "admin" &&
+      !grantsSatisfy(auth.grants, ["agents:write"])
+    ) {
+      throw new ApiHttpError(403, "FORBIDDEN", "cannot assign interactions to another principal without agents:write", {
+        retryable: false,
+      });
+    }
+    return auth.embedded ? auth.principalId : principalId;
+  };
+
+  app.post("/v1/interactions", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const sessionId = typeof body.sessionId === "string" && body.sessionId ? body.sessionId : null;
+    let runId = typeof body.runId === "string" && body.runId ? body.runId : null;
+    if (sessionId) {
+      const session = await deps.db.one<{ session_id: string }>(
+        `select session_id from sessions where session_id = $1 and tenant_id = $2`,
+        [sessionId, scope.tenantId],
+      );
+      if (!session) {
+        reply.code(404);
+        return { error: { code: "NOT_FOUND", message: "session not found" } };
+      }
+      if (!runId) {
+        const latest = await deps.db.one<{ id: string }>(
+          `select id from runs where session_id = $1 and tenant_id = $2 order by created_at desc limit 1`,
+          [sessionId, scope.tenantId],
+        );
+        runId = latest?.id ?? null;
+      }
+    }
+    try {
+      const row = await createInteraction(deps.db, {
+        tenantId: scope.tenantId,
+        principalId: interactionResponder(auth, body.responderPrincipalId),
+        createdByPrincipalId: auth.principalId,
+        sessionId,
+        runId,
+        kind: (typeof body.kind === "string" ? body.kind : "input") as InteractionKind,
+        prompt: typeof body.prompt === "string" ? body.prompt : null,
+        fields: body.fields,
+        component: body.component,
+        deadlineSeconds: typeof body.deadlineSeconds === "number" ? body.deadlineSeconds : null,
+      });
+      if (sessionId && runId) {
+        await deps.db.query(
+          `insert into run_events(tenant_id, run_id, session_id, type, data)
+           values ($1, $2, $3, 'interaction.requested', $4::jsonb)`,
+          [
+            scope.tenantId,
+            runId,
+            sessionId,
+            JSON.stringify({ interactionId: row.id, kind: row.kind, prompt: row.prompt ?? null }),
+          ],
+        );
+      }
+      await audit(deps.db, auth, "interaction.create", "interaction", String(row.id), {
+        kind: row.kind,
+        sessionId,
+      });
+      reply.code(201);
+      return { interaction: serializeInteraction(row) };
+    } catch (error) {
+      return interactionApiError(error);
+    }
+  });
+
+  app.get("/v1/interactions/pending", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const principalId = interactionResponder(
+      auth,
+      typeof query.principalId === "string" ? query.principalId : undefined,
+    );
+    const sessionId = typeof query.sessionId === "string" && query.sessionId ? query.sessionId : null;
+    const rows = await listPendingInteractions(deps.db, {
+      tenantId: scope.tenantId,
+      principalId,
+      sessionId,
+    });
+    return { interactions: rows.map(serializeInteraction) };
+  });
+
+  app.get("/v1/interactions/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const row = await loadInteractionForResponder(deps.db, {
+        tenantId: scope.tenantId,
+        interactionId: id,
+        principalId: auth.principalId,
+        markDelivered: true,
+      });
+      return { interaction: serializeInteraction(row) };
+    } catch (error) {
+      // Creators and admins may also inspect their own requests.
+      if (error instanceof InteractionError && error.code === "NOT_FOUND") {
+        const row = await deps.db.one<Record<string, unknown>>(
+          `select * from interaction_requests where id = $1 and tenant_id = $2`,
+          [id, scope.tenantId],
+        );
+        if (row && (row.created_by_principal_id === auth.principalId || auth.role === "admin")) {
+          return { interaction: serializeInteraction(row) };
+        }
+      }
+      return interactionApiError(error);
+    }
+  });
+
+  app.post("/v1/interactions/:id/respond", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { revision?: unknown; response?: unknown };
+    if (typeof body.revision !== "number" || !Number.isInteger(body.revision)) {
+      throw new ApiHttpError(400, "INVALID_INTERACTION", "revision (integer) is required", {
+        fieldPath: "revision",
+        retryable: false,
+      });
+    }
+    if (!body.response || typeof body.response !== "object" || Array.isArray(body.response)) {
+      throw new ApiHttpError(400, "INVALID_INTERACTION", "response must be an object", {
+        fieldPath: "response",
+        retryable: false,
+      });
+    }
+    try {
+      const row = await respondToInteraction(deps.db, {
+        tenantId: scope.tenantId,
+        interactionId: id,
+        principalId: auth.principalId,
+        revision: body.revision,
+        response: body.response as Record<string, unknown>,
+      });
+      return { receipt: interactionReceipt(row) };
+    } catch (error) {
+      return interactionApiError(error);
+    }
+  });
+
+  app.post("/v1/interactions/:id/cancel", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { revision?: unknown };
+    const row = await deps.db.one<Record<string, unknown>>(
+      `select * from interaction_requests where id = $1 and tenant_id = $2`,
+      [id, scope.tenantId],
+    );
+    if (!row) {
+      throw new ApiHttpError(404, "NOT_FOUND", "interaction not found", { retryable: false });
+    }
+    if (
+      row.principal_id !== auth.principalId &&
+      row.created_by_principal_id !== auth.principalId &&
+      auth.role !== "admin"
+    ) {
+      throw new ApiHttpError(404, "NOT_FOUND", "interaction not found", { retryable: false });
+    }
+    try {
+      const cancelled = await cancelInteraction(deps.db, {
+        tenantId: scope.tenantId,
+        interactionId: id,
+        revision: typeof body.revision === "number" ? body.revision : undefined,
+      });
+      return { receipt: interactionReceipt(cancelled) };
+    } catch (error) {
+      return interactionApiError(error);
+    }
+  });
+
+  app.post("/v1/interactions/expire", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    const body = (request.body ?? {}) as { sessionId?: unknown };
+    const sessionId = typeof body.sessionId === "string" && body.sessionId ? body.sessionId : null;
+    const expired = await expireOverdueInteractions(deps.db, scope.tenantId, sessionId);
+    return { expired };
+  });
+
+
   app.post("/v1/agents/:id/activate", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
@@ -6031,34 +6904,133 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return document;
   });
 
+  app.get("/v1/api-keys/:hash/preview", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin") {
+      reply.code(403);
+      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+    }
+    const { hash } = request.params as { hash: string };
+    const row = await deps.db.one<{
+      key_hash: string;
+      label: string | null;
+      principal_id: string;
+      grants: string[] | null;
+      expires_at: Date | null;
+      revoked_at: Date | null;
+      principal_grants: string[];
+      role: string;
+    }>(
+      `select k.key_hash, k.label, k.principal_id, k.grants, k.expires_at, k.revoked_at,
+              p.grants as principal_grants, p.role
+       from api_keys k join principals p on p.id = k.principal_id
+       where k.key_hash = $1 and k.tenant_id = $2`,
+      [hash, auth.tenantId],
+    );
+    if (!row) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "api key not found" } };
+    }
+    const effectiveGrants = row.grants ?? row.principal_grants ?? [];
+    const has = (permission: string) => grantsSatisfy(effectiveGrants, [permission]);
+    return {
+      preview: {
+        hashPrefix: `${row.key_hash.slice(0, 8)}…`,
+        label: row.label,
+        principalId: row.principal_id,
+        role: row.role,
+        grants: effectiveGrants,
+        grantsInherited: row.grants === null,
+        expiresAt: row.expires_at instanceof Date ? row.expires_at.toISOString() : null,
+        revoked: row.revoked_at !== null,
+        reach: {
+          canReadAgents: has("agents:read"),
+          canWriteAgents: has("agents:write"),
+          canActivateDeployments: has("agents:write"),
+          canMintEmbeddedSessions: has("agents:write"),
+          canManageApiKeys: row.role === "admin",
+          canReadAudit: row.role === "admin",
+          canManageUsers: row.role === "admin",
+        },
+      },
+    };
+  });
+
+  app.get("/v1/principals", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin") {
+      reply.code(403);
+      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+    }
+    const principals = await deps.db.query(
+      `select id, tenant_id, name, grants, role, created_at from principals
+       where tenant_id = $1 order by created_at asc`,
+      [auth.tenantId],
+    );
+    return { principals };
+  });
+
+  const ACTIVE_GRANT_PATTERN = /^(\*|[a-z][a-z0-9_-]*:[a-z*_][a-z0-9_*-]*)$/;
+
   app.post("/v1/api-keys", async (request, reply) => {
     const auth = request.auth!;
     if (auth.role !== "admin") {
       reply.code(403);
       return { error: { code: "FORBIDDEN", message: "admin role required" } };
     }
-    const body = (request.body ?? {}) as { label?: string; expiresAt?: string };
+    const body = (request.body ?? {}) as {
+      label?: string;
+      expiresAt?: string;
+      principalId?: string;
+      grants?: string[];
+    };
     let expiresAt: Date | undefined;
     try {
       expiresAt = parseApiKeyExpiry(body.expiresAt);
     } catch (error) {
       return uiError(reply, 400, "INVALID_EXPIRY", error instanceof Error ? error.message : String(error));
     }
+    const principalId =
+      typeof body.principalId === "string" && body.principalId ? body.principalId : auth.principalId;
+    const principal = await deps.db.one<{ id: string }>(
+      `select id from principals where id = $1 and tenant_id = $2`,
+      [principalId, auth.tenantId],
+    );
+    if (!principal) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "principal not found" } };
+    }
+    let keyGrants: string[] | null = null;
+    if (body.grants !== undefined) {
+      if (!Array.isArray(body.grants) || body.grants.some((grant) => typeof grant !== "string" || !ACTIVE_GRANT_PATTERN.test(grant))) {
+        reply.code(400);
+        return { error: { code: "INVALID_GRANTS", message: "grants must be an array of permission strings" } };
+      }
+      keyGrants = [...new Set(body.grants)];
+      if (auth.role !== "admin" && !grantsSatisfy(auth.grants, keyGrants)) {
+        reply.code(403);
+        return { error: { code: "FORBIDDEN", message: "cannot grant permissions the caller does not hold" } };
+      }
+    }
     const raw = `sk_${crypto.randomUUID().replace(/-/g, "")}`;
     const hash = hashApiKey(raw);
     await deps.db.query(
-      `insert into api_keys(key_hash, tenant_id, principal_id, label, expires_at)
-       values ($1, $2, $3, $4, $5)`,
-      [hash, auth.tenantId, auth.principalId, body.label ?? "api-key", expiresAt ?? null],
+      `insert into api_keys(key_hash, tenant_id, principal_id, label, expires_at, grants)
+       values ($1, $2, $3, $4, $5, $6::jsonb)`,
+      [hash, auth.tenantId, principalId, body.label ?? "api-key", expiresAt ?? null, keyGrants ? JSON.stringify(keyGrants) : null],
     );
     await audit(deps.db, auth, "api_key.create", "api_key", hash, {
       label: body.label ?? "api-key",
+      principalId,
+      grants: keyGrants,
       expiresAt: expiresAt?.toISOString() ?? null,
     });
     return {
       key: raw,
       hash,
       label: body.label ?? "api-key",
+      principalId,
+      grants: keyGrants,
       expiresAt: expiresAt?.toISOString() ?? null,
     };
   });
@@ -6071,7 +7043,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     return {
       keys: await deps.db.query(
-        `select key_hash, label, created_at, revoked_at, expires_at, last_used_at
+        `select key_hash, label, principal_id, grants, created_at, revoked_at, expires_at, last_used_at
          from api_keys where tenant_id = $1 and label <> 'ui-login'
          order by created_at desc`,
         [auth.tenantId],
@@ -6086,8 +7058,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { error: { code: "FORBIDDEN", message: "admin role required" } };
     }
     const { hash } = request.params as { hash: string };
-    const existing = await deps.db.one<{ principal_id: string; label: string | null; expires_at: Date | null }>(
-      `select principal_id, label, expires_at from api_keys
+    const existing = await deps.db.one<{ principal_id: string; label: string | null; expires_at: Date | null; grants: string[] | null }>(
+      `select principal_id, label, expires_at, grants from api_keys
        where key_hash = $1 and tenant_id = $2 and revoked_at is null`,
       [hash, auth.tenantId],
     );
@@ -6100,9 +7072,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     await deps.db.tx(async (client) => {
       await client.query(`update api_keys set revoked_at = now() where key_hash = $1`, [hash]);
       await client.query(
-        `insert into api_keys(key_hash, tenant_id, principal_id, label, expires_at)
-         values ($1, $2, $3, $4, $5)`,
-        [newHash, auth.tenantId, existing.principal_id, existing.label ?? "rotated", existing.expires_at],
+        `insert into api_keys(key_hash, tenant_id, principal_id, label, expires_at, grants)
+         values ($1, $2, $3, $4, $5, $6::jsonb)`,
+        [newHash, auth.tenantId, existing.principal_id, existing.label ?? "rotated", existing.expires_at, existing.grants ? JSON.stringify(existing.grants) : null],
       );
     });
     return {
@@ -7527,18 +8499,45 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { deleted: true, tenantId: auth.tenantId };
   });
 
+  const AUDIT_SENSITIVE_KEY = /secret|token|apikey|api_key|password|authorization|credential/i;
+  const redactAuditValue = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(redactAuditValue);
+    if (value && typeof value === "object") {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>).map(([key, entry]) => [
+          key,
+          AUDIT_SENSITIVE_KEY.test(key) ? "[redacted]" : redactAuditValue(entry),
+        ]),
+      );
+    }
+    return value;
+  };
+
   app.get("/v1/audit", async (request, reply) => {
     const auth = request.auth!;
     if (auth.role !== "admin") {
       reply.code(403);
       return { error: { code: "FORBIDDEN", message: "admin role required" } };
     }
+    const query = request.query as Record<string, unknown>;
+    const limit = Math.min(Math.max(Number(query.limit ?? 200), 1), 500);
+    const action = typeof query.action === "string" && query.action ? query.action : null;
+    const resourceType = typeof query.resourceType === "string" && query.resourceType ? query.resourceType : null;
+    const principalId = typeof query.principalId === "string" && query.principalId ? query.principalId : null;
+    const beforeId = typeof query.beforeId === "string" && query.beforeId ? Number(query.beforeId) : null;
+    const rows = await deps.db.query<Record<string, unknown>>(
+      `select id, principal_id, action, resource_type, resource_id, metadata, created_at
+       from audit_log
+       where tenant_id = $1
+         and ($2::text is null or action = $2)
+         and ($3::text is null or resource_type = $3)
+         and ($4::text is null or principal_id = $4)
+         and ($5::bigint is null or id < $5)
+       order by id desc limit $6`,
+      [auth.tenantId, action, resourceType, principalId, beforeId, limit],
+    );
     return {
-      entries: await deps.db.query(
-        `select id, action, resource_type, resource_id, metadata, created_at
-         from audit_log where tenant_id = $1 order by id desc limit 200`,
-        [auth.tenantId],
-      ),
+      entries: rows.map((row) => ({ ...row, metadata: redactAuditValue(row.metadata ?? {}) })),
     };
   });
 
@@ -8750,7 +9749,28 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "session not found" } };
     }
-    return streamEvents(request, reply, deps.db, auth.tenantId, "session_id", id, metrics);
+    return streamEvents(request, reply, deps.db, auth.tenantId, "session_id", id, metrics, {
+      snapshotMessages: async () =>
+        deps.db.query(
+          `select sequence, payload from session_messages
+           where session_id = $1 order by sequence asc limit 1000`,
+          [id],
+        ),
+      reauthorize: async () => {
+        if (auth.embedded) {
+          const row = await deps.db.one<{ ok: boolean }>(
+            `select (revoked_at is null and expires_at > now()) as ok from browser_sessions where id = $1`,
+            [auth.embedded.sessionId],
+          );
+          if (!row?.ok) return false;
+        }
+        const principal = await deps.db.one<{ id: string }>(
+          `select id from principals where id = $1 and tenant_id = $2`,
+          [auth.principalId, auth.tenantId],
+        );
+        return Boolean(principal);
+      },
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -9817,6 +10837,10 @@ function streamEvents(
   column: "run_id" | "session_id",
   value: string,
   metrics: { sseConnections: number },
+  options: {
+    snapshotMessages?: () => Promise<unknown[]>;
+    reauthorize?: () => Promise<boolean>;
+  } = {},
 ): void {
   const query = request.query as { after?: string };
   let lastId = Number(request.headers["last-event-id"] ?? query.after ?? 0);
@@ -9829,8 +10853,23 @@ function streamEvents(
   reply.raw.write(`retry: 1000\n\n`);
   metrics.sseConnections += 1;
   let closed = false;
+  const close = (notify = false) => {
+    if (closed) return;
+    closed = true;
+    metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
+    clearInterval(timer);
+    clearInterval(heartbeat);
+    if (notify) {
+      reply.raw.write(`event: closed\ndata: ${JSON.stringify({ reason: "authorization_lost" })}\n\n`);
+    }
+    reply.raw.end();
+  };
   const send = async () => {
     if (closed) return;
+    if (options.reauthorize && !(await options.reauthorize())) {
+      close(true);
+      return;
+    }
     const events = await db.query<{ id: string; type: string; data: unknown; created_at: Date }>(
       `select id, type, data, created_at from run_events
        where tenant_id = $1 and ${column} = $2 and id > $3 order by id asc limit 100`,
@@ -9841,17 +10880,32 @@ function streamEvents(
       reply.raw.write(`id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
     }
   };
-  void send();
-  const timer = setInterval(() => { void send(); }, 250);
+  const connect = async () => {
+    // Snapshot recovery (AGT-27): a cursor ahead of the head or behind the
+    // oldest retained event cannot be resumed incrementally; send the
+    // committed transcript snapshot at the head cursor, then stream live.
+    if (options.snapshotMessages && lastId > 0) {
+      const bounds = await db.one<{ min_id: string | null; max_id: string | null }>(
+        `select min(id)::text as min_id, max(id)::text as max_id from run_events
+         where tenant_id = $1 and ${column} = $2`,
+        [tenantId, value],
+      );
+      const head = bounds?.max_id ? Number(bounds.max_id) : 0;
+      const oldest = bounds?.min_id ? Number(bounds.min_id) : null;
+      if (lastId > head || (oldest !== null && lastId < oldest - 1)) {
+        const messages = await options.snapshotMessages();
+        reply.raw.write(
+          `id: ${head}\nevent: snapshot\ndata: ${JSON.stringify({ headCursor: head, messages })}\n\n`,
+        );
+        lastId = head;
+      }
+    }
+    await send();
+  };
+  void connect().catch(() => close(false));
+  const timer = setInterval(() => { void send().catch(() => close(false)); }, 250);
   const heartbeat = setInterval(() => { if (!closed) reply.raw.write(": ping\n\n"); }, 15000);
-  request.raw.on("close", () => {
-    if (closed) return;
-    closed = true;
-    metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
-    clearInterval(timer);
-    clearInterval(heartbeat);
-    reply.raw.end();
-  });
+  request.raw.on("close", () => close(false));
 }
 
 function streamKnowledgeEvents(
