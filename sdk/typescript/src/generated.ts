@@ -1115,6 +1115,471 @@ export const openapiOperations = [
     "method": "GET",
     "path": "/v1/api-keys/{hash}/preview",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/suites",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/suites",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/suites/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/suites/{id}/revisions/{revision}",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/evaluations/suites/{id}/draft",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/suites/{id}/validate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/suites/{id}/publish",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/suites/{id}/archive",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/datasets",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/datasets",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/datasets/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/datasets/{id}/revisions/{revision}",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/evaluations/datasets/{id}/draft",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/datasets/{id}/validate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/datasets/{id}/publish",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/datasets/{id}/archive",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/graders",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/graders",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/graders/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/graders/{id}/revisions/{revision}",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/evaluations/graders/{id}/draft",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/graders/{id}/validate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/graders/{id}/publish",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/graders/{id}/archive",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/suites/{id}/export",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/imports/preview",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/imports",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/preview",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/runs",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/runs",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/runs/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/runs/{id}/trials",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/runs/{id}/evidence",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/runs/{id}/cancel",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/runs/{id}/repeat",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/runs/{id}/events/stream",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/runs/{id}/trials/{trialId}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/experiments",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/experiments",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/experiments/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/experiments/{id}/comparison",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/comparisons",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/evaluations/baselines",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/evaluations/baselines",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflows",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workflows",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflows/validate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflows/simulate",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workflows/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workflows/{id}/revisions/{revision}",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/workflows/{id}/draft",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflows/{id}/validate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflows/{id}/publish",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflows/{id}/simulate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-runs",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workflow-runs",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workflow-runs/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-runs/{id}/signal",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-runs/{id}/cancel",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workflow-approvals",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workflow-approvals/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-approvals/{id}/decision",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-approvals/{id}/revoke",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-runs/{id}/changes",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-runs/{id}/consent",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/client-portal/approvals/{token}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/client-portal/approvals/{token}/decision",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/tool-effects",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/tool-effects/{scope}/{key}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/tool-effects/{scope}/{key}/resolve",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-triggers",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workflow-triggers",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workflow-triggers/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-triggers/{id}/versions",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-triggers/{id}/activate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-triggers/{id}/stop",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-triggers/tick",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workflow-trigger-events/{eventName}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/run-timelines/lookup",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/run-timelines/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/run-timelines/{id}/export",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/run-timelines/{id}/stream",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhook-endpoints",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/webhook-endpoints",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/webhook-endpoints/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhook-endpoints/{id}/test",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhook-endpoints/{id}/rotate-key",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhook-endpoints/{id}/deactivate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhook-endpoints/{id}/activate",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/webhook-deliveries",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhook-deliveries/dispatch",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/webhook-deliveries/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhook-deliveries/{id}/replay",
+    "description": null
   }
 ] as const;
 

@@ -364,11 +364,16 @@ export function createBrowserClient(options: BrowserClientOptions): EmbeddedBrow
         let buffer = "";
         try {
           for (;;) {
+            if (closed) return;
             const { done, value } = await reader.read();
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
             let boundary = buffer.indexOf("\n\n");
             while (boundary >= 0) {
+              // close() may be called from onEvent/onSnapshot while a chunk
+              // still contains more buffered events; stop before advancing
+              // lastEventId or delivering callbacks after close.
+              if (closed) return;
               const block = buffer.slice(0, boundary);
               buffer = buffer.slice(boundary + 2);
               boundary = buffer.indexOf("\n\n");

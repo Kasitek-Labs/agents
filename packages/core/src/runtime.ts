@@ -24,7 +24,7 @@ import { createHmac } from "node:crypto";
 import type { ServerConfig } from "./config.js";
 import { createResilientModelProvider } from "./resilience.js";
 import { assertSafeToolUrl } from "./security.js";
-import type { ToolEffectStore } from "./tool-effects.js";
+import { ToolEffectReconciliationRequiredError, type ToolEffectStore } from "./tool-effects.js";
 import type { AgentVersionConfig, DelegateConfig, ToolConfig } from "../../contracts/src/types.js";
 import type { CitationMode } from "./knowledge/contracts.js";
 import { createWebSearchTools } from "./web-search/tools.js";
@@ -119,7 +119,7 @@ function defaultToolRisk(tool: ToolConfig): ToolDefinition["risk"] {
   return "write";
 }
 
-function toolDefinition(
+export function toolDefinition(
   tool: ToolConfig,
   effectStore?: ToolEffectStore,
   onExternalCost?: (record: { toolName: string; costUsd: number }) => void,
@@ -152,7 +152,11 @@ function toolDefinition(
         return output;
       }
       const key = ctx.idempotencyKey ?? `${ctx.runId}:${ctx.callId}`;
-      const claim = await effectStore.begin(tool.name, key, args as JsonValue);
+      const contract = tool.retry?.mode === "manual" ? "manual" : "deduplicated";
+      const claim = await effectStore.begin(tool.name, key, args as JsonValue, {
+        contract,
+        providerKey: key,
+      });
       if (claim.state === "completed") return claim.output;
       const heartbeat = setInterval(() => {
         void effectStore.renew(tool.name, key).catch(() => undefined);
@@ -164,7 +168,19 @@ function toolDefinition(
         if (tool.costPerCallUsd) onExternalCost?.({ toolName: tool.name, costUsd: tool.costPerCallUsd });
         return output;
       } catch (error) {
-        await effectStore.fail(tool.name, key, error instanceof Error ? error.message : String(error));
+        const definitive =
+          Boolean(error && typeof error === "object" && (error as { definitive?: boolean }).definitive === true);
+        const state = await effectStore.fail(tool.name, key, error instanceof Error ? error.message : String(error), {
+          uncertain: contract === "manual" && !definitive,
+        });
+        if (state === "reconciliation_required") {
+          throw new ToolEffectReconciliationRequiredError(
+            tool.name,
+            key,
+            error instanceof Error ? error.message : String(error),
+            key,
+          );
+        }
         throw error;
       } finally {
         clearInterval(heartbeat);
@@ -254,7 +270,10 @@ async function invokeTool(
             return (await response.json()) as JsonValue;
           }
           lastError = new Error(`Tool ${tool.name} returned HTTP ${response.status}`);
-          if (response.status < 500 && response.status !== 429) throw lastError;
+          if (response.status < 500 && response.status !== 429) {
+            (lastError as Error & { definitive?: boolean }).definitive = true;
+            throw lastError;
+          }
         } catch (error) {
           lastError = error;
           if (ctx.signal.aborted || attempt === maxAttempts) throw error;

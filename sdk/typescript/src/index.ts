@@ -67,6 +67,227 @@ export interface InteractionReceipt {
   respondedAt: string | null;
 }
 
+export interface EvaluationCatalogResource {
+  id: string;
+  tenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  name: string;
+  archivedAt: string | null;
+  latestRevision: number | null;
+  latestDigest: string | null;
+  latestStatus: string | null;
+  createdByPrincipalId: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface EvaluationCatalogRevision {
+  id: string;
+  resourceId: string;
+  revision: number;
+  status: string;
+  payload: unknown;
+  digest: string;
+  dependencies: Record<string, unknown>;
+  createdByPrincipalId: string | null;
+  createdAt: string | null;
+  publishedAt: string | null;
+}
+
+export interface EvaluationSuiteExportDocument {
+  schemaVersion: "1.0";
+  kind: "EvaluationSuiteExport";
+  exportedAt: string;
+  suite: { name: string; revision: number; digest: string; payload: unknown };
+  datasets: Array<{ name: string; revision: number; digest: string; payload: unknown }>;
+  graders: Array<{ name: string; revision: number; digest: string; payload: unknown }>;
+}
+
+export interface EvaluationImportRemapping {
+  suiteName?: string;
+  datasets?: Record<string, string>;
+  graders?: Record<string, string>;
+}
+
+export interface EvaluationImportPlan {
+  suiteName: string;
+  sourceDigest: string;
+  actions: Array<{ kind: string; source: string; destination: string; action: "create" | "reuse" | "conflict" }>;
+  blockers: Array<{ path: string; code: string; message: string }>;
+}
+
+export interface EvaluationPreview {
+  previewDigest: string;
+  exploratory: boolean;
+  suite: { id: string; name: string; revision: number; digest: string; status: string };
+  candidate: {
+    agentId: string;
+    agentName: string;
+    deploymentId: string | null;
+    versionId: string;
+    version: number;
+    pointerActive: boolean;
+  } | null;
+  mode: "mock" | "sandbox";
+  isolationMode: "mock" | "sandbox-test-deployment";
+  approvedIdentity: string;
+  trialCount: number;
+  taskCount: number;
+  repeat: number;
+  maxConcurrent: number;
+  budget: {
+    currency: string;
+    limitMinor: number | null;
+    limitUsd: number | null;
+    hardLimit: boolean;
+    estimatedUsd: number | null;
+    pricingCovered: boolean;
+  };
+  capabilities: {
+    required: string[];
+    gaps: Array<{ capability: string; taskId: string; graderIndex: number }>;
+  };
+  blockers: Array<{ path: string; code: string; message: string; remedy?: string }>;
+  warnings: Array<{ path: string; code: string; message: string }>;
+  expiresAt: string;
+  scope: { tenantId: string; projectId: string | null; environmentId: string | null };
+}
+
+export interface EvaluationRun {
+  id: string;
+  tenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  suiteId: string;
+  suiteRevision: number;
+  suiteDigest: string;
+  candidate: Record<string, unknown>;
+  mode: string;
+  status: string;
+  previewDigest: string | null;
+  repeatOfRunId: string | null;
+  sandboxDeploymentId: string | null;
+  repeat: number;
+  maxConcurrent: number;
+  budget: Record<string, unknown>;
+  totalTrials: number;
+  completedTrials: number;
+  passedTrials?: number;
+  failedTrials: number;
+  cancelledTrials: number;
+  costUsd: number;
+  createdByPrincipalId: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  completedAt: string | null;
+  cancelledAt: string | null;
+  statusUrl: string;
+}
+
+export interface EvaluationTrial {
+  id: string;
+  runId: string;
+  trialId: string;
+  taskId: string;
+  trial: number;
+  datasetRowId: string | null;
+  status: string;
+  score: number | null;
+  passed: boolean | null;
+  grades: Array<Record<string, unknown>>;
+  executionSummary: Record<string, unknown>;
+  error: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  completedAt: string | null;
+}
+
+export interface EvaluationExperiment {
+  id: string;
+  tenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  name: string;
+  description: string | null;
+  suiteId: string;
+  baselineRunId: string;
+  candidateRunId: string;
+  variable: string;
+  taskIds: string[] | null;
+  fixtureRef: string | null;
+  createdByPrincipalId: string | null;
+  createdAt: string | null;
+}
+
+export interface EvaluationComparisonTaskDelta {
+  taskId: string;
+  baselinePassed: number;
+  baselineTotal: number;
+  candidatePassed: number;
+  candidateTotal: number;
+  baselineMeanScore: number;
+  candidateMeanScore: number;
+  scoreDelta: number;
+  passDelta: number;
+  regression: boolean;
+  improvement: boolean;
+  baselineCostUsd: number;
+  candidateCostUsd: number;
+  baselineCoverage?: number;
+  candidateCoverage?: number;
+  baselineAvgDurationMs?: number;
+  candidateAvgDurationMs?: number;
+  durationDeltaMs?: number;
+}
+
+export interface EvaluationComparison {
+  baselineRunId: string;
+  candidateRunId: string;
+  comparable: boolean;
+  blockers: Array<{ path: string; code: string; message: string }>;
+  releaseReady: boolean;
+  suite: {
+    baselineSuiteId: string;
+    candidateSuiteId: string;
+    baselineSuiteDigest: string;
+    candidateSuiteDigest: string;
+    suiteChanged: boolean;
+  };
+  changedInputs: {
+    variable: string | null;
+    targetChanged: boolean;
+    baselineTarget: Record<string, unknown>;
+    candidateTarget: Record<string, unknown>;
+    modeChanged: boolean;
+    baselineMode: string;
+    candidateMode: string;
+  };
+  missing: { missingInCandidate: string[]; missingInBaseline: string[]; trialCountDelta: number };
+  totals: Record<string, number>;
+  tasks: EvaluationComparisonTaskDelta[];
+  regressions: EvaluationComparisonTaskDelta[];
+  improvements: EvaluationComparisonTaskDelta[];
+}
+
+export interface EvaluationBaseline {
+  id: string;
+  tenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  scopeKey: string;
+  revision: number;
+  runId: string;
+  suiteId: string;
+  suiteDigest: string;
+  label: string;
+  note: string | null;
+  approvedByPrincipalId: string | null;
+  isActive: boolean;
+  supersededAt: string | null;
+  createdAt: string | null;
+}
+
 export interface Session {
   id: string;
   sessionId?: string;
@@ -1484,6 +1705,59 @@ export class AgentServerClient {
       }
     }
   }
+  async *streamEvaluationRunEvents(
+    runId: string,
+    options: { lastEventId?: string; signal?: AbortSignal } = {},
+  ): AsyncGenerator<{ id: string; type: string; data: any }> {
+    const response = await this.fetchImpl(
+      `${this.baseUrl}/v1/evaluations/runs/${encodeURIComponent(runId)}/events/stream`,
+      {
+        headers: {
+          authorization: await this.authorization(),
+          accept: "text/event-stream",
+          ...(options.lastEventId ? { "last-event-id": options.lastEventId } : {}),
+        },
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
+    );
+    if (!response.ok || !response.body) {
+      throw new Error(`evaluation run stream failed: HTTP ${response.status}`);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += decoder.decode(chunk.value, { stream: true });
+      let index = buffer.indexOf("\n\n");
+      while (index >= 0) {
+        const block = buffer.slice(0, index);
+        buffer = buffer.slice(index + 2);
+        let id = "";
+        let type = "message";
+        const dataLines: string[] = [];
+        for (const line of block.split("\n")) {
+          if (line.startsWith("id:")) id = line.slice(3).trim();
+          else if (line.startsWith("event:")) type = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+        }
+        if (dataLines.length === 0) {
+          index = buffer.indexOf("\n\n");
+          continue;
+        }
+        let data: any;
+        try {
+          data = JSON.parse(dataLines.join("\n"));
+        } catch {
+          data = dataLines.join("\n");
+        }
+        yield { id, type, data };
+        index = buffer.indexOf("\n\n");
+      }
+    }
+  }
+
   getAgent(id: string, scope: ScopeOptions = {}) {
     return this.request<{ agent: Agent; versions: unknown[]; deployments: Deployment[] }>(
       "GET",
@@ -1857,6 +2131,1007 @@ export class AgentServerClient {
     return this.request<{ expired: number }>("POST", "/v1/interactions/expire", input, {
       headers: this.scopeHeaders(scope),
     });
+  }
+
+  createEvaluationSuite(input: { name: string; payload: unknown }, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource; revision: EvaluationCatalogRevision }>(
+      "POST",
+      "/v1/evaluations/suites",
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  listEvaluationSuites(scope: ScopeOptions = {}) {
+    return this.request<{ resources: EvaluationCatalogResource[] }>(
+      "GET",
+      "/v1/evaluations/suites",
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getEvaluationSuite(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource; revisions: EvaluationCatalogRevision[] }>(
+      "GET",
+      `/v1/evaluations/suites/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getEvaluationSuiteRevision(id: string, revision: number, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "GET",
+      `/v1/evaluations/suites/${encodeURIComponent(id)}/revisions/${revision}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  updateEvaluationSuiteDraft(id: string, input: { payload: unknown; expectedRevision: number }, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "PUT",
+      `/v1/evaluations/suites/${encodeURIComponent(id)}/draft`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  validateEvaluationSuite(id: string, input: { payload?: unknown } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ valid: boolean; issues: Array<{ path: string; code: string; message: string }>; digest: string }>(
+      "POST",
+      `/v1/evaluations/suites/${encodeURIComponent(id)}/validate`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  publishEvaluationSuite(id: string, input: { expectedRevision: number }, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "POST",
+      `/v1/evaluations/suites/${encodeURIComponent(id)}/publish`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  archiveEvaluationSuite(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource }>(
+      "POST",
+      `/v1/evaluations/suites/${encodeURIComponent(id)}/archive`,
+      {},
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  createEvaluationDataset(input: { name: string; payload: unknown }, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource; revision: EvaluationCatalogRevision }>(
+      "POST",
+      "/v1/evaluations/datasets",
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  listEvaluationDatasets(scope: ScopeOptions = {}) {
+    return this.request<{ resources: EvaluationCatalogResource[] }>(
+      "GET",
+      "/v1/evaluations/datasets",
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getEvaluationDataset(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource; revisions: EvaluationCatalogRevision[] }>(
+      "GET",
+      `/v1/evaluations/datasets/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getEvaluationDatasetRevision(id: string, revision: number, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "GET",
+      `/v1/evaluations/datasets/${encodeURIComponent(id)}/revisions/${revision}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  updateEvaluationDatasetDraft(id: string, input: { payload: unknown; expectedRevision: number }, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "PUT",
+      `/v1/evaluations/datasets/${encodeURIComponent(id)}/draft`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  validateEvaluationDataset(id: string, input: { payload?: unknown } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ valid: boolean; issues: Array<{ path: string; code: string; message: string }>; digest: string }>(
+      "POST",
+      `/v1/evaluations/datasets/${encodeURIComponent(id)}/validate`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  publishEvaluationDataset(id: string, input: { expectedRevision: number }, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "POST",
+      `/v1/evaluations/datasets/${encodeURIComponent(id)}/publish`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  archiveEvaluationDataset(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource }>(
+      "POST",
+      `/v1/evaluations/datasets/${encodeURIComponent(id)}/archive`,
+      {},
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  createEvaluationGrader(input: { name: string; payload: unknown }, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource; revision: EvaluationCatalogRevision }>(
+      "POST",
+      "/v1/evaluations/graders",
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  listEvaluationGraders(scope: ScopeOptions = {}) {
+    return this.request<{ resources: EvaluationCatalogResource[] }>(
+      "GET",
+      "/v1/evaluations/graders",
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getEvaluationGrader(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource; revisions: EvaluationCatalogRevision[] }>(
+      "GET",
+      `/v1/evaluations/graders/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getEvaluationGraderRevision(id: string, revision: number, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "GET",
+      `/v1/evaluations/graders/${encodeURIComponent(id)}/revisions/${revision}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  updateEvaluationGraderDraft(id: string, input: { payload: unknown; expectedRevision: number }, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "PUT",
+      `/v1/evaluations/graders/${encodeURIComponent(id)}/draft`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  validateEvaluationGrader(id: string, input: { payload?: unknown } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ valid: boolean; issues: Array<{ path: string; code: string; message: string }>; digest: string }>(
+      "POST",
+      `/v1/evaluations/graders/${encodeURIComponent(id)}/validate`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  publishEvaluationGrader(id: string, input: { expectedRevision: number }, scope: ScopeOptions = {}) {
+    return this.request<{ revision: EvaluationCatalogRevision }>(
+      "POST",
+      `/v1/evaluations/graders/${encodeURIComponent(id)}/publish`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  archiveEvaluationGrader(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ resource: EvaluationCatalogResource }>(
+      "POST",
+      `/v1/evaluations/graders/${encodeURIComponent(id)}/archive`,
+      {},
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  createEvaluationExperiment(input: {
+    name: string;
+    description?: string;
+    baselineRunId: string;
+    candidateRunId: string;
+    variable?: "model" | "prompt" | "target" | "dataset" | "grader" | "unspecified";
+    taskIds?: string[];
+    fixtureRef?: string;
+  }, scope: ScopeOptions = {}) {
+    return this.request<{ experiment: EvaluationExperiment }>("POST", "/v1/evaluations/experiments", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  listEvaluationExperiments(options: ScopeOptions & { limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ experiments: EvaluationExperiment[] }>(
+      "GET",
+      `/v1/evaluations/experiments${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getEvaluationExperiment(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ experiment: EvaluationExperiment; comparison: EvaluationComparison }>(
+      "GET",
+      `/v1/evaluations/experiments/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getEvaluationExperimentComparison(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ comparison: EvaluationComparison }>(
+      "GET",
+      `/v1/evaluations/experiments/${encodeURIComponent(id)}/comparison`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  compareEvaluationRuns(input: { baselineRunId: string; candidateRunId: string; variable?: string; taskIds?: string[] }, scope: ScopeOptions = {}) {
+    return this.request<{ comparison: EvaluationComparison }>("POST", "/v1/evaluations/comparisons", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  getEvaluationBaseline(options: ScopeOptions & { suiteId: string; agentId?: string }) {
+    const query = new URLSearchParams();
+    query.set("suiteId", options.suiteId);
+    if (options.agentId) query.set("agentId", options.agentId);
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ active: EvaluationBaseline | null; history: EvaluationBaseline[]; scopeKey: string }>(
+      "GET",
+      `/v1/evaluations/baselines?${query}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  promoteEvaluationBaseline(input: {
+    suiteId: string;
+    runId: string;
+    expectedRevision: number;
+    label?: string;
+    note?: string;
+    agentId?: string;
+  }, scope: ScopeOptions = {}) {
+    return this.request<{ baseline: EvaluationBaseline; replacedRevision: number | null }>(
+      "POST",
+      "/v1/evaluations/baselines",
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  createWorkflow(input: { name: string; description?: string; definition: Record<string, unknown> }, scope: ScopeOptions = {}) {
+    return this.request<{ workflow: Record<string, unknown>; revision: Record<string, unknown> }>("POST", "/v1/workflows", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  listWorkflows(options: ScopeOptions & { limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ workflows: Array<Record<string, unknown>> }>(
+      "GET",
+      `/v1/workflows${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  validateWorkflow(definition: Record<string, unknown>, scope: ScopeOptions = {}) {
+    return this.request<{ validation: Record<string, unknown> }>(
+      "POST",
+      "/v1/workflows/validate",
+      { definition },
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  simulateWorkflowInline(
+    input: { definition: Record<string, unknown>; fixtures?: unknown[] },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ validation: Record<string, unknown>; simulation: Record<string, unknown> }>(
+      "POST",
+      "/v1/workflows/simulate",
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getWorkflow(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ workflow: Record<string, unknown>; revisions: Array<Record<string, unknown>> }>(
+      "GET",
+      `/v1/workflows/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getWorkflowRevision(id: string, revision: number, scope: ScopeOptions = {}) {
+    return this.request<{ workflow: Record<string, unknown>; revision: Record<string, unknown> }>(
+      "GET",
+      `/v1/workflows/${encodeURIComponent(id)}/revisions/${revision}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  updateWorkflowDraft(
+    id: string,
+    input: { definition: Record<string, unknown>; expectedRevision: number },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ revision: Record<string, unknown> }>(
+      "PUT",
+      `/v1/workflows/${encodeURIComponent(id)}/draft`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  validateWorkflowById(id: string, input: { definition?: Record<string, unknown>; revision?: number } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ validation: Record<string, unknown> }>(
+      "POST",
+      `/v1/workflows/${encodeURIComponent(id)}/validate`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  publishWorkflow(id: string, input: { expectedRevision: number }, scope: ScopeOptions = {}) {
+    return this.request<{ revision: Record<string, unknown> }>(
+      "POST",
+      `/v1/workflows/${encodeURIComponent(id)}/publish`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  simulateWorkflow(
+    id: string,
+    input: { definition?: Record<string, unknown>; revision?: number; fixtures?: unknown[] } = {},
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ validation: Record<string, unknown>; simulation: Record<string, unknown> }>(
+      "POST",
+      `/v1/workflows/${encodeURIComponent(id)}/simulate`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  startWorkflowRun(input: { workflowId: string; revision?: number; input?: Record<string, unknown>; facts?: Record<string, unknown> }, scope: ScopeOptions = {}) {
+    return this.request<{ run: Record<string, unknown> }>("POST", "/v1/workflow-runs", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  listWorkflowRuns(options: ScopeOptions & { workflowId?: string; status?: string; limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.workflowId) query.set("workflowId", options.workflowId);
+    if (options.status) query.set("status", options.status);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ runs: Array<Record<string, unknown>> }>(
+      "GET",
+      `/v1/workflow-runs${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getWorkflowRun(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ run: Record<string, unknown> }>(
+      "GET",
+      `/v1/workflow-runs/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  signalWorkflowRun(
+    id: string,
+    input: { waitId?: string; stepId?: string; response?: unknown; payload?: unknown; idempotencyKey?: string },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<Record<string, unknown>>(
+      "POST",
+      `/v1/workflow-runs/${encodeURIComponent(id)}/signal`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  cancelWorkflowRun(id: string, input: { reason?: string } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ run: Record<string, unknown> }>(
+      "POST",
+      `/v1/workflow-runs/${encodeURIComponent(id)}/cancel`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  listWorkflowApprovals(options: ScopeOptions & { status?: string; runId?: string; limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.status) query.set("status", options.status);
+    if (options.runId) query.set("runId", options.runId);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ approvals: Array<Record<string, unknown>> }>(
+      "GET",
+      `/v1/workflow-approvals${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getWorkflowApproval(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ approval: Record<string, unknown> }>(
+      "GET",
+      `/v1/workflow-approvals/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  decideWorkflowApproval(
+    id: string,
+    input: { approved: boolean; reason?: string; expectedDigest?: string },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ approval: Record<string, unknown>; decision: Record<string, unknown> }>(
+      "POST",
+      `/v1/workflow-approvals/${encodeURIComponent(id)}/decision`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  revokeWorkflowApproval(id: string, input: { reason?: string } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ approval: Record<string, unknown>; alreadyRevoked?: boolean }>(
+      "POST",
+      `/v1/workflow-approvals/${encodeURIComponent(id)}/revoke`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  requestWorkflowChange(
+    id: string,
+    input: { changes: Record<string, unknown>; reason?: string },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ run: Record<string, unknown>; invalidatedApprovals: Array<Record<string, unknown>> }>(
+      "POST",
+      `/v1/workflow-runs/${encodeURIComponent(id)}/changes`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  updateWorkflowConsent(
+    id: string,
+    input: { granted?: boolean; optOut?: boolean; reason?: string },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ run: Record<string, unknown>; consent: Record<string, unknown>; invalidatedApprovalIds: string[] }>(
+      "POST",
+      `/v1/workflow-runs/${encodeURIComponent(id)}/consent`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getPortalApproval(token: string) {
+    return this.request<{ approval: Record<string, unknown> }>(
+      "GET",
+      `/v1/client-portal/approvals/${encodeURIComponent(token)}`,
+    );
+  }
+
+  decidePortalApproval(token: string, input: { approved: boolean; reason?: string; expectedDigest?: string }) {
+    return this.request<{ approval: Record<string, unknown>; decision: Record<string, unknown> }>(
+      "POST",
+      `/v1/client-portal/approvals/${encodeURIComponent(token)}/decision`,
+      input,
+    );
+  }
+
+  listToolEffects(options: ScopeOptions & { scope?: string; key?: string; status?: string; limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.scope) query.set("scope", options.scope);
+    if (options.key) query.set("key", options.key);
+    if (options.status) query.set("status", options.status);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ effects: Array<Record<string, unknown>> }>(
+      "GET",
+      `/v1/tool-effects${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getToolEffect(scope: string, key: string, options: ScopeOptions = {}) {
+    return this.request<{ effect: Record<string, unknown> }>(
+      "GET",
+      `/v1/tool-effects/${encodeURIComponent(scope)}/${encodeURIComponent(key)}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  resolveToolEffect(
+    scope: string,
+    key: string,
+    input: { resolution: "completed" | "failed" | "retry"; output?: unknown; note?: string },
+    options: ScopeOptions = {},
+  ) {
+    return this.request<{ effect: Record<string, unknown> }>(
+      "POST",
+      `/v1/tool-effects/${encodeURIComponent(scope)}/${encodeURIComponent(key)}/resolve`,
+      input,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  createWorkflowTrigger(input: {
+    name: string;
+    deploymentId: string;
+    workflowId: string;
+    workflowRevision?: number;
+    kind: "schedule" | "event";
+    config: Record<string, unknown>;
+    servicePrincipalId: string;
+  }, scope: ScopeOptions = {}) {
+    return this.request<{ trigger: Record<string, unknown>; version: Record<string, unknown> }>(
+      "POST",
+      "/v1/workflow-triggers",
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  listWorkflowTriggers(scope: ScopeOptions = {}) {
+    return this.request<{ triggers: Array<Record<string, unknown>> }>(
+      "GET",
+      "/v1/workflow-triggers",
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getWorkflowTrigger(id: string, scope: ScopeOptions = {}) {
+    return this.request<{
+      trigger: Record<string, unknown>;
+      versions: Array<Record<string, unknown>>;
+      invocations: Array<Record<string, unknown>>;
+    }>("GET", `/v1/workflow-triggers/${encodeURIComponent(id)}`, undefined, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  createWorkflowTriggerVersion(
+    id: string,
+    input: {
+      deploymentId?: string;
+      workflowId?: string;
+      workflowRevision?: number;
+      kind?: "schedule" | "event";
+      config?: Record<string, unknown>;
+      servicePrincipalId?: string;
+    },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ version: Record<string, unknown> }>(
+      "POST",
+      `/v1/workflow-triggers/${encodeURIComponent(id)}/versions`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  activateWorkflowTriggerVersion(id: string, input: { version: number }, scope: ScopeOptions = {}) {
+    return this.request<{ trigger: Record<string, unknown>; version: Record<string, unknown> }>(
+      "POST",
+      `/v1/workflow-triggers/${encodeURIComponent(id)}/activate`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  stopWorkflowTrigger(id: string, input: { condition: string; reason?: string }, scope: ScopeOptions = {}) {
+    return this.request<{
+      trigger: Record<string, unknown>;
+      cancelledRunIds: string[];
+      invocation?: Record<string, unknown>;
+    }>("POST", `/v1/workflow-triggers/${encodeURIComponent(id)}/stop`, input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  tickWorkflowTriggers(input: { now?: string } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ now: string; invocations: Array<Record<string, unknown>> }>(
+      "POST",
+      "/v1/workflow-triggers/tick",
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  deliverWorkflowTriggerEvent(
+    eventName: string,
+    input: { eventId: string; payload?: Record<string, unknown>; scope?: Record<string, unknown> },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<Record<string, unknown>>(
+      "POST",
+      `/v1/workflow-trigger-events/${encodeURIComponent(eventName)}`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  lookupRunTimeline(requestId: string, options: ScopeOptions = {}) {
+    const query = new URLSearchParams({ requestId });
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{
+      requestId: string;
+      matches: Array<Record<string, unknown>>;
+      resolved: string | null;
+    }>("GET", `/v1/run-timelines/lookup?${query}`, undefined, {
+      headers: this.scopeHeaders(options),
+    });
+  }
+
+  getRunTimeline(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ timeline: Record<string, unknown> }>(
+      "GET",
+      `/v1/run-timelines/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  exportRunTimeline(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ export: Record<string, unknown> }>(
+      "GET",
+      `/v1/run-timelines/${encodeURIComponent(id)}/export`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  async *streamRunTimeline(
+    id: string,
+    options: { lastEventId?: string; after?: string; signal?: AbortSignal } = {},
+  ): AsyncGenerator<{ id: string; type: string; data: Record<string, unknown> }> {
+    const query = options.after ? `?after=${encodeURIComponent(options.after)}` : "";
+    const response = await this.fetchImpl(
+      `${this.baseUrl}/v1/run-timelines/${encodeURIComponent(id)}/stream${query}`,
+      {
+        headers: {
+          authorization: await this.authorization(),
+          accept: "text/event-stream",
+          ...(options.lastEventId ? { "last-event-id": options.lastEventId } : {}),
+        },
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
+    );
+    if (!response.ok || !response.body) {
+      throw new Error(`run timeline stream failed: HTTP ${response.status}`);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += decoder.decode(chunk.value, { stream: true });
+      let index = buffer.indexOf("\n\n");
+      while (index >= 0) {
+        const block = buffer.slice(0, index);
+        buffer = buffer.slice(index + 2);
+        let id = "";
+        let type = "message";
+        const dataLines: string[] = [];
+        for (const line of block.split("\n")) {
+          if (line.startsWith("id:")) id = line.slice(3).trim();
+          else if (line.startsWith("event:")) type = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+        }
+        if (dataLines.length > 0) {
+          let data: Record<string, unknown>;
+          try {
+            data = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+          } catch {
+            data = { raw: dataLines.join("\n") };
+          }
+          if (type === "timeline") yield { id, type, data };
+        }
+        index = buffer.indexOf("\n\n");
+      }
+    }
+  }
+
+  createWebhookEndpoint(input: {
+    name: string;
+    url: string;
+    description?: string;
+    allowedHosts?: string[];
+    eventFilters?: string[];
+    maxAttempts?: number;
+    timeoutMs?: number;
+    retryBackoffMs?: number;
+  }, scope: ScopeOptions = {}) {
+    return this.request<{
+      endpoint: Record<string, unknown>;
+      signingSecret: string;
+      signingKeyId: string;
+    }>("POST", "/v1/webhook-endpoints", input, { headers: this.scopeHeaders(scope) });
+  }
+
+  listWebhookEndpoints(scope: ScopeOptions = {}) {
+    return this.request<{ endpoints: Array<Record<string, unknown>>; eventTypes: string[] }>(
+      "GET",
+      "/v1/webhook-endpoints",
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getWebhookEndpoint(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ endpoint: Record<string, unknown>; eventTypes: string[] }>(
+      "GET",
+      `/v1/webhook-endpoints/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  testWebhookEndpoint(id: string, input: { now?: string } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ event: Record<string, unknown>; delivery: Record<string, unknown> }>(
+      "POST",
+      `/v1/webhook-endpoints/${encodeURIComponent(id)}/test`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  rotateWebhookEndpointKey(id: string, input: { graceSeconds?: number } = {}, scope: ScopeOptions = {}) {
+    return this.request<{
+      endpoint: Record<string, unknown>;
+      signingSecret: string;
+      signingKeyId: string;
+    }>("POST", `/v1/webhook-endpoints/${encodeURIComponent(id)}/rotate-key`, input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  deactivateWebhookEndpoint(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ endpoint: Record<string, unknown> }>(
+      "POST",
+      `/v1/webhook-endpoints/${encodeURIComponent(id)}/deactivate`,
+      {},
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  activateWebhookEndpoint(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ endpoint: Record<string, unknown> }>(
+      "POST",
+      `/v1/webhook-endpoints/${encodeURIComponent(id)}/activate`,
+      {},
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  listWebhookDeliveries(
+    options: ScopeOptions & { endpointId?: string; status?: string; limit?: number } = {},
+  ) {
+    const query = new URLSearchParams();
+    if (options.endpointId) query.set("endpointId", options.endpointId);
+    if (options.status) query.set("status", options.status);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ deliveries: Array<Record<string, unknown>> }>(
+      "GET",
+      `/v1/webhook-deliveries${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  getWebhookDelivery(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ delivery: Record<string, unknown> }>(
+      "GET",
+      `/v1/webhook-deliveries/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  dispatchWebhookDeliveries(input: { now?: string; limit?: number } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ now: string; processed: Array<Record<string, unknown>> }>(
+      "POST",
+      "/v1/webhook-deliveries/dispatch",
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  replayWebhookDelivery(id: string, input: { now?: string } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ delivery: Record<string, unknown>; replayed: boolean }>(
+      "POST",
+      `/v1/webhook-deliveries/${encodeURIComponent(id)}/replay`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  previewEvaluation(
+    input: {
+      suiteId: string;
+      revision?: number;
+      mode: "mock" | "sandbox";
+      target?: { agentId?: string; deploymentId?: string; versionId?: string };
+      repeat?: number;
+      maxConcurrent?: number;
+      budget?: { currency?: string; limitMinor?: number; limitUsd?: number; hardLimit?: boolean };
+    },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ preview: EvaluationPreview }>("POST", "/v1/evaluations/preview", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  startEvaluationRun(
+    input: {
+      suiteId: string;
+      revision?: number;
+      mode: "mock" | "sandbox";
+      target?: { agentId?: string; deploymentId?: string; versionId?: string };
+      repeat?: number;
+      maxConcurrent?: number;
+      budget?: { currency?: string; limitMinor?: number; limitUsd?: number; hardLimit?: boolean };
+      previewDigest?: string;
+      idempotencyKey?: string;
+    },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ run: EvaluationRun; deduplicated?: boolean }>("POST", "/v1/evaluations/runs", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  listEvaluationRuns(options: ScopeOptions & { suiteId?: string; status?: string; limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.suiteId) query.set("suiteId", options.suiteId);
+    if (options.status) query.set("status", options.status);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.environmentId) query.set("environmentId", options.environmentId);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<{ runs: EvaluationRun[] }>("GET", `/v1/evaluations/runs${query.size ? `?${query}` : ""}`, undefined, {
+      headers: this.scopeHeaders(options),
+    });
+  }
+
+  getEvaluationRun(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ run: EvaluationRun }>("GET", `/v1/evaluations/runs/${encodeURIComponent(id)}`, undefined, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  listEvaluationTrials(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ trials: EvaluationTrial[] }>(
+      "GET",
+      `/v1/evaluations/runs/${encodeURIComponent(id)}/trials`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  getEvaluationEvidence(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ evidence: Record<string, unknown> }>(
+      "GET",
+      `/v1/evaluations/runs/${encodeURIComponent(id)}/evidence`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  cancelEvaluationRun(id: string, scope: ScopeOptions = {}) {
+    return this.request<{ run: EvaluationRun }>("POST", `/v1/evaluations/runs/${encodeURIComponent(id)}/cancel`, {}, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  repeatEvaluationRun(id: string, input: { idempotencyKey?: string } = {}, scope: ScopeOptions = {}) {
+    return this.request<{ run: EvaluationRun; deduplicated?: boolean }>(
+      "POST",
+      `/v1/evaluations/runs/${encodeURIComponent(id)}/repeat`,
+      input,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  exportEvaluationSuite(id: string, revision?: number, scope: ScopeOptions = {}) {
+    const query = revision !== undefined ? `?revision=${revision}` : "";
+    return this.request<{ document: EvaluationSuiteExportDocument }>(
+      "GET",
+      `/v1/evaluations/suites/${encodeURIComponent(id)}/export${query}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  previewEvaluationImport(
+    document: EvaluationSuiteExportDocument,
+    remapping?: EvaluationImportRemapping,
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{ plan: EvaluationImportPlan }>("POST", "/v1/evaluations/imports/preview", { document, remapping }, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  importEvaluationSuite(
+    document: EvaluationSuiteExportDocument,
+    remapping?: EvaluationImportRemapping,
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<{
+      resource: EvaluationCatalogResource;
+      revision: EvaluationCatalogRevision;
+      plan: EvaluationImportPlan;
+    }>("POST", "/v1/evaluations/imports", { document, remapping }, { headers: this.scopeHeaders(scope) });
   }
 
   createEmbeddedSession(

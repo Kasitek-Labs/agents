@@ -7,6 +7,7 @@ import { LocalWorker } from "./worker.js";
 import { tracerFromEnv } from "../../../packages/core/src/telemetry.js";
 import { createKnowledgeService } from "../../../packages/core/src/knowledge/index.js";
 import { createMcpConnectionService } from "../../../packages/core/src/mcp/index.js";
+import { WebhookDispatcher } from "../../../packages/core/src/webhooks.js";
 
 const config = configFromEnv();
 const db = createDatabase(config.databaseUrl, config.dbPoolMax ?? 10);
@@ -34,6 +35,11 @@ const worker = new LocalWorker(
   config.workerId,
   workerTracer,
 );
+const webhookDispatcher = new WebhookDispatcher(
+  db,
+  secretsKeyFor(config),
+  `${config.workerId}-webhooks`,
+);
 const controller = new AbortController();
 process.on("SIGINT", () => controller.abort());
 process.on("SIGTERM", () => controller.abort());
@@ -42,6 +48,10 @@ const knowledgeStart =
   process.env.KNOWLEDGE_WORKER_INLINE === "false"
     ? Promise.resolve()
     : knowledge.start(controller.signal);
-await Promise.all([worker.start(controller.signal), knowledgeStart]);
+await Promise.all([
+  worker.start(controller.signal),
+  webhookDispatcher.start(controller.signal),
+  knowledgeStart,
+]);
 await worker.stop();
 await db.pool.end();

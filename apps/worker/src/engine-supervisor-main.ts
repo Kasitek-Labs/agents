@@ -12,6 +12,7 @@ import { EngineDispatcher } from "../../../packages/core/src/engine-dispatcher.j
 import { EngineEventProjector } from "../../../packages/core/src/engine-event-projector.js";
 import { EngineReconciler } from "../../../packages/core/src/engine-reconciler.js";
 import { ApprovalDispatcher } from "../../../packages/core/src/approval-dispatcher.js";
+import { WebhookDispatcher } from "../../../packages/core/src/webhooks.js";
 import { createKnowledgeService } from "../../../packages/core/src/knowledge/index.js";
 import { createMcpConnectionService } from "../../../packages/core/src/mcp/index.js";
 
@@ -65,6 +66,12 @@ const approvals = new ApprovalDispatcher(
   `approval-dispatcher-${config.workerId}`,
 );
 
+const webhookDispatcher = new WebhookDispatcher(
+  db,
+  secretsKeyFor(config),
+  `${config.workerId}-webhooks`,
+);
+
 const controller = new AbortController();
 process.on("SIGINT", () => controller.abort());
 process.on("SIGTERM", () => controller.abort());
@@ -78,6 +85,7 @@ await Promise.all([
   projector.start(controller.signal),
   reconciler.start(controller.signal),
   approvals.start(controller.signal),
+  webhookDispatcher.start(controller.signal),
   ...(process.env.KNOWLEDGE_WORKER_INLINE === "false" ? [] : [knowledge.start(controller.signal)]),
 ]);
 await dispatcher.stop();

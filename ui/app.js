@@ -86,6 +86,11 @@ const state = {
   connections: [],
   httpConnections: [],
   secretRefsForHttp: [],
+  evaluations: null,
+  workflows: null,
+  inboxes: null,
+  inspector: null,
+  developers: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -422,6 +427,34 @@ async function bootWorkspace() {
       // fall through to the normal selection
     }
   }
+  if (view === "evaluations") {
+    await showEvaluationsView({
+      updateLocation: false,
+      runId: params.get("evalRun"),
+      suiteId: params.get("evalSuite"),
+      agentId: params.get("evalAgent"),
+      tab: params.get("evalTab") || "overview",
+    });
+    return;
+  }
+  if (view === "workflows") {
+    await showWorkflowsView({
+      updateLocation: false,
+      workflowId: params.get("workflowId"),
+      tab: params.get("workflowTab") || "author",
+      runId: params.get("runId"),
+    });
+    return;
+  }
+  if (view === "inboxes") {
+    await showInboxesView({
+      updateLocation: false,
+      tab: params.get("inboxTab") || "inputs",
+      interactionId: params.get("interaction"),
+      approvalId: params.get("approval"),
+    });
+    return;
+  }
   const requestedAgent = params.get("agent");
   if (requestedAgent && state.agents.some((agent) => agent.id === requestedAgent)) {
     await selectAgent(requestedAgent);
@@ -433,6 +466,10 @@ async function bootWorkspace() {
       applicationId: params.get("application"),
       connectionId: params.get("connection"),
     });
+    return;
+  }
+  if (view === "developers") {
+    await showDevelopersView({ updateLocation: false });
     return;
   }
   if (view === "settings") {
@@ -582,8 +619,10 @@ async function loadScope(preferred = {}) {
   const useUrl = preferred.projectId === undefined && preferred.environmentId === undefined;
   const requestedProject = useUrl ? params.get("project") : preferred.projectId;
   const requestedEnvironment = useUrl ? params.get("env") : preferred.environmentId;
-  const [me, projectsPayload, environmentsPayload] = await Promise.all([
-    api("GET", "/v1/auth/me"),
+  // /v1/auth/me ensures the default project/environment exist before the
+  // scoped list calls, avoiding an empty first-workspace race.
+  const me = await api("GET", "/v1/auth/me");
+  const [projectsPayload, environmentsPayload] = await Promise.all([
     api("GET", "/v1/projects?limit=200"),
     api("GET", "/v1/environments?limit=200"),
   ]);
@@ -670,6 +709,18 @@ function clearScopeState() {
   state.readiness = null;
   state.readinessError = null;
   state.homeLoading = false;
+  stopEvaluationStream();
+  state.evaluations = null;
+  resetEvaluationsView();
+  state.workflows = null;
+  resetWorkflowsView();
+  state.inboxes = null;
+  resetInboxesView();
+  stopWorkflowInspectorStream();
+  state.inspector = null;
+  resetInspectorView();
+  state.developers = null;
+  resetDevelopersView();
   state.applications = [];
   state.selectedApplication = null;
   state.discovery = null;
@@ -812,8 +863,18 @@ function renderHome() {
 
 function showHomeView({ updateLocation = true } = {}) {
   state.view = "home";
+  stopEvaluationStream();
+  stopWorkflowInspectorStream();
   $("applicationsView").hidden = true;
+  $("evaluationsView").hidden = true;
+  $("workflowsView").hidden = true;
+  $("inboxesView").hidden = true;
+  $("developerView").hidden = true;
   $("openApplications")?.removeAttribute("aria-current");
+  $("openEvaluations")?.removeAttribute("aria-current");
+  $("openWorkflows")?.removeAttribute("aria-current");
+  $("openInboxes")?.removeAttribute("aria-current");
+  $("openDevelopers")?.removeAttribute("aria-current");
   $("openHome")?.setAttribute("aria-current", "page");
   $("homeView").hidden = false;
   $("agentHome").hidden = true;
@@ -831,13 +892,23 @@ function isConsoleAdmin() {
 
 async function showApplicationsView({ updateLocation = true, applicationId = null, connectionId = null } = {}) {
   state.view = "applications";
+  stopEvaluationStream();
+  stopWorkflowInspectorStream();
   $("homeView").hidden = true;
+  $("evaluationsView").hidden = true;
+  $("workflowsView").hidden = true;
+  $("inboxesView").hidden = true;
+  $("developerView").hidden = true;
   $("agentHome").hidden = true;
   $("chatScroll").hidden = true;
   $("composerWrap").hidden = true;
   $("inlineApprovals").hidden = true;
   $("applicationsView").hidden = false;
   $("openHome").removeAttribute("aria-current");
+  $("openEvaluations")?.removeAttribute("aria-current");
+  $("openWorkflows")?.removeAttribute("aria-current");
+  $("openInboxes")?.removeAttribute("aria-current");
+  $("openDevelopers")?.removeAttribute("aria-current");
   $("openApplications").setAttribute("aria-current", "page");
   const project = state.scope?.project;
   const environment = state.scope?.environment;
@@ -1700,8 +1771,18 @@ function showAgentHome({ updateLocation = true } = {}) {
   resetActivity();
   renderChatModel();
   state.view = "agent";
+  stopEvaluationStream();
+  stopWorkflowInspectorStream();
   $("homeView").hidden = true;
   $("applicationsView").hidden = true;
+  $("evaluationsView").hidden = true;
+  $("workflowsView").hidden = true;
+  $("inboxesView").hidden = true;
+  $("developerView").hidden = true;
+  $("openEvaluations")?.removeAttribute("aria-current");
+  $("openWorkflows")?.removeAttribute("aria-current");
+  $("openInboxes")?.removeAttribute("aria-current");
+  $("openDevelopers")?.removeAttribute("aria-current");
   $("agentHome").hidden = false;
   $("chatScroll").hidden = true;
   $("composerWrap").hidden = true;
@@ -1752,8 +1833,18 @@ async function selectConversation(conversationId, { updateLocation = true } = {}
     await loadConversations(activeAgentId);
   }
   state.view = "chat";
+  stopEvaluationStream();
+  stopWorkflowInspectorStream();
   $("homeView").hidden = true;
   $("applicationsView").hidden = true;
+  $("evaluationsView").hidden = true;
+  $("workflowsView").hidden = true;
+  $("inboxesView").hidden = true;
+  $("developerView").hidden = true;
+  $("openEvaluations")?.removeAttribute("aria-current");
+  $("openWorkflows")?.removeAttribute("aria-current");
+  $("openInboxes")?.removeAttribute("aria-current");
+  $("openDevelopers")?.removeAttribute("aria-current");
   $("agentHome").hidden = true;
   $("chatScroll").hidden = false;
   $("composerWrap").hidden = false;
@@ -2971,7 +3062,7 @@ function updateUrl(conversationId, options = {}) {
   else url.searchParams.delete("project");
   if (state.scope.environmentId) url.searchParams.set("env", state.scope.environmentId);
   else url.searchParams.delete("env");
-  const agentId = state.agent?.id;
+  const agentId = ["evaluations", "workflows", "inboxes", "developers"].includes(view) ? null : state.agent?.id;
   if (agentId) url.searchParams.set("agent", agentId);
   else url.searchParams.delete("agent");
   if (conversationId) url.searchParams.set("session", conversationId);
@@ -2980,8 +3071,57 @@ function updateUrl(conversationId, options = {}) {
   else if (view !== "applications") url.searchParams.delete("application");
   if (options.connectionId) url.searchParams.set("connection", options.connectionId);
   else if (view !== "applications") url.searchParams.delete("connection");
-  if (view === "home" || view === "applications") url.searchParams.set("view", view);
-  else url.searchParams.delete("view");
+  if (view === "evaluations") {
+    url.searchParams.set("view", "evaluations");
+    if (options.evalRun) url.searchParams.set("evalRun", options.evalRun);
+    else url.searchParams.delete("evalRun");
+    if (options.evalSuite) url.searchParams.set("evalSuite", options.evalSuite);
+    else url.searchParams.delete("evalSuite");
+    if (options.evalAgent) url.searchParams.set("evalAgent", options.evalAgent);
+    else url.searchParams.delete("evalAgent");
+  } else {
+    url.searchParams.delete("evalRun");
+    url.searchParams.delete("evalSuite");
+    url.searchParams.delete("evalAgent");
+  }
+  if (view === "workflows") {
+    url.searchParams.set("view", "workflows");
+    if (options.workflowId) url.searchParams.set("workflowId", options.workflowId);
+    else url.searchParams.delete("workflowId");
+    if (options.workflowTab) url.searchParams.set("workflowTab", options.workflowTab);
+    else url.searchParams.delete("workflowTab");
+    if (options.runId) url.searchParams.set("runId", options.runId);
+    else url.searchParams.delete("runId");
+  } else {
+    url.searchParams.delete("workflowId");
+    url.searchParams.delete("workflowTab");
+    url.searchParams.delete("runId");
+  }
+  if (view === "inboxes") {
+    url.searchParams.set("view", "inboxes");
+    if (options.inboxTab) url.searchParams.set("inboxTab", options.inboxTab);
+    else url.searchParams.delete("inboxTab");
+    if (options.interactionId) url.searchParams.set("interaction", options.interactionId);
+    else url.searchParams.delete("interaction");
+    if (options.approvalId) url.searchParams.set("approval", options.approvalId);
+    else url.searchParams.delete("approval");
+  } else {
+    url.searchParams.delete("inboxTab");
+    url.searchParams.delete("interaction");
+    url.searchParams.delete("approval");
+  }
+  if (
+    view === "home" ||
+    view === "applications" ||
+    view === "evaluations" ||
+    view === "workflows" ||
+    view === "inboxes" ||
+    view === "developers"
+  ) {
+    url.searchParams.set("view", view);
+  } else {
+    url.searchParams.delete("view");
+  }
   history.replaceState({}, "", url);
 }
 
@@ -8134,6 +8274,4263 @@ function autosize() {
   input.style.height = `${Math.min(input.scrollHeight, 190)}px`;
 }
 
+// ---------------------------------------------------------------------------
+// Evaluations console (AGT-67..70): workspace overview, authoring, run
+// setup/monitoring, paired comparison and baseline review.
+// ---------------------------------------------------------------------------
+
+function evalEl(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function evalState() {
+  if (!state.evaluations) {
+    state.evaluations = {
+      suites: [],
+      datasets: [],
+      graders: [],
+      runs: [],
+      filterAgentId: "",
+      selectedRunId: null,
+      run: null,
+      trials: [],
+      traceVisible: false,
+      selectedTrialId: null,
+      streamController: null,
+      preview: null,
+      previewKey: "",
+      author: {
+        kind: "suite",
+        resourceId: null,
+        name: "",
+        payload: null,
+        latestRevision: 0,
+        history: [],
+        published: false,
+        previousPublishedPayload: null,
+        viewingRevision: null,
+      },
+      compare: null,
+      baseline: { suiteId: "", active: null, history: [], scopeKey: "" },
+    };
+  }
+  return state.evaluations;
+}
+
+function canPromoteEvaluationBaseline() {
+  const session = state.session;
+  if (!session) return false;
+  if (session.role === "admin") return true;
+  const grants = Array.isArray(session.grants) ? session.grants : [];
+  return grants.includes("*") || grants.includes("evaluations:baseline");
+}
+
+function evaluationStatusDescription(status) {
+  if (status === "never_tested") return "No evaluation runs recorded for this selection.";
+  if (status === "incomplete") return "The latest run is still running or was cancelled.";
+  if (status === "stale") return "The latest run used an older suite revision than the current published revision.";
+  if (status === "failed") return "The latest run completed with one or more failed trials.";
+  return "The latest run completed with no failed trials.";
+}
+
+function evaluationStatusForAgent(agentId, suiteId) {
+  const ev = evalState();
+  const runs = ev.runs.filter((run) => {
+    const candidate = run.candidate || {};
+    if (agentId && candidate.agentId !== agentId) return false;
+    if (suiteId && run.suiteId !== suiteId) return false;
+    return true;
+  });
+  if (runs.length === 0) return { status: "never_tested", run: null };
+  const latest = runs[0];
+  if (!["completed", "failed", "cancelled"].includes(latest.status)) return { status: "incomplete", run: latest };
+  if (latest.status === "cancelled") return { status: "incomplete", run: latest };
+  if (latest.status === "failed") return { status: "failed", run: latest };
+  const suite = ev.suites.find((entry) => entry.id === latest.suiteId);
+  if (
+    suite &&
+    suite.latestRevision !== null &&
+    suite.latestRevision !== undefined &&
+    Number(latest.suiteRevision) < Number(suite.latestRevision)
+  ) {
+    return { status: "stale", run: latest };
+  }
+  if (
+    Number(latest.failedTrials) > 0 ||
+    (Number(latest.completedTrials) > 0 && Number(latest.passedTrials ?? 0) < Number(latest.completedTrials))
+  ) {
+    return { status: "failed", run: latest };
+  }
+  return { status: "passed", run: latest };
+}
+
+function stopEvaluationStream() {
+  const ev = state.evaluations;
+  if (ev?.streamController) {
+    try {
+      ev.streamController.abort();
+    } catch {
+      // already aborted
+    }
+    ev.streamController = null;
+  }
+}
+
+function resetEvaluationsView() {
+  stopEvaluationStream();
+  for (const id of [
+    "evalAgentTabs",
+    "evalOverviewList",
+    "evalRunProgress",
+    "evalRunSummaryStats",
+    "evalRunTrials",
+    "evalTrialDetail",
+    "evalAuthorHistory",
+    "evalCompareTable",
+    "evalCompareSummary",
+    "evalCompareBadges",
+    "evalBaselineHistory",
+  ]) {
+    const node = $(id);
+    if (node) node.replaceChildren();
+  }
+  for (const id of ["evalRunActions", "evalPreviewOutput", "evalAuthorOutput", "evalCompareConfig", "evalCompareMismatch", "evalTrialDetail"]) {
+    const node = $(id);
+    if (node) node.hidden = true;
+  }
+  const summary = $("evalRunSummary");
+  if (summary) summary.textContent = "No run selected. Start a mock run below or open a run from the overview.";
+  const badge = $("evalRunStatusBadge");
+  if (badge) badge.textContent = "";
+  for (const id of ["evalStartSuite", "evalStartAgent", "evalCompareBaseline", "evalCompareCandidate", "evalBaselineSuite", "evalBaselineRun", "evalAuthorSelect"]) {
+    const node = $(id);
+    if (node) node.replaceChildren();
+  }
+}
+
+function showEvaluationsTab(tab) {
+  for (const button of document.querySelectorAll("[data-eval-tab]")) {
+    const active = button.dataset.evalTab === tab;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+  }
+  for (const panel of document.querySelectorAll("[data-eval-panel]")) {
+    panel.hidden = panel.dataset.evalPanel !== tab;
+  }
+  if (tab === "compare") {
+    renderCompareSelects();
+    const suiteSelect = $("evalBaselineSuite");
+    if (suiteSelect && suiteSelect.value) void loadEvaluationBaseline().catch(() => undefined);
+    updateBaselinePromoteButton();
+  }
+}
+
+async function showEvaluationsView({
+  updateLocation = true,
+  runId = null,
+  suiteId = null,
+  agentId = null,
+  tab = null,
+} = {}) {
+  const ev = evalState();
+  state.view = "evaluations";
+  stopWorkflowInspectorStream();
+  for (const id of ["homeView", "applicationsView", "workflowsView", "inboxesView", "developerView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
+    const node = $(id);
+    if (node) node.hidden = true;
+  }
+  $("evaluationsView").hidden = false;
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes", "openDevelopers"]) $(id)?.removeAttribute("aria-current");
+  $("openEvaluations")?.setAttribute("aria-current", "page");
+  const project = state.scope?.project;
+  const environment = state.scope?.environment;
+  $("evaluationsScopeSummary").textContent =
+    project && environment
+      ? `${project.name} / ${environment.name}${environment.isProduction ? " · Production" : ""}`
+      : "No environment selected";
+  if (tab) showEvaluationsTab(tab);
+  if (agentId !== null && agentId !== undefined) ev.filterAgentId = agentId;
+  if (runId) ev.selectedRunId = runId;
+  if (updateLocation) {
+    updateUrl(null, {
+      view: "evaluations",
+      evalRun: runId ?? ev.selectedRunId,
+      evalSuite: suiteId,
+      evalAgent: agentId ?? (ev.filterAgentId || null),
+    });
+  }
+  renderHeaderTitle();
+  await loadEvaluations({ runId, suiteId });
+}
+
+async function refreshEvaluationCatalog() {
+  const ev = evalState();
+  const [suites, datasets, graders] = await Promise.all([
+    api("GET", "/v1/evaluations/suites"),
+    api("GET", "/v1/evaluations/datasets"),
+    api("GET", "/v1/evaluations/graders"),
+  ]);
+  ev.suites = suites.resources || [];
+  ev.datasets = datasets.resources || [];
+  ev.graders = graders.resources || [];
+}
+
+function activeEvaluationTab() {
+  const active = document.querySelector("[data-eval-tab].active");
+  return active?.dataset.evalTab || "overview";
+}
+
+async function loadEvaluations({ runId = null, suiteId = null, skipSelection = false } = {}) {
+  const epoch = state.scopeEpoch;
+  const ev = evalState();
+  try {
+    await refreshEvaluationCatalog();
+    const runsPayload = await api("GET", "/v1/evaluations/runs?limit=100");
+    if (epoch !== state.scopeEpoch) return;
+    ev.runs = runsPayload.runs || [];
+    $("evaluationsError").hidden = true;
+    renderEvaluationsOverview();
+    renderEvaluationStartForm();
+    renderCompareSelects();
+    renderAuthorKindSelect();
+    if (activeEvaluationTab() === "compare" && $("evalBaselineSuite")?.value) {
+      void loadEvaluationBaseline().catch(() => undefined);
+    }
+    if (skipSelection) {
+      // caller selects the run it just started
+    } else if (runId) {
+      await selectEvaluationRun(runId);
+    } else if (ev.selectedRunId) {
+      await selectEvaluationRun(ev.selectedRunId, { updateLocation: false }).catch(() => undefined);
+    } else {
+      renderEvaluationRun();
+    }
+    if (suiteId) {
+      await loadAuthorResource("suite", suiteId).catch(() => undefined);
+    }
+  } catch (error) {
+    if (epoch !== state.scopeEpoch) return;
+    $("evaluationsError").hidden = false;
+    $("evaluationsError").textContent = `${error.message || "Evaluations are unavailable."}${error.requestId ? ` Request ID: ${error.requestId}` : ""}`;
+  }
+}
+
+function renderEvaluationsOverview() {
+  const ev = evalState();
+  const tabs = $("evalAgentTabs");
+  tabs.replaceChildren();
+  const addTab = (id, label, status) => {
+    const button = evalDocButton("eval-agent-tab" + (ev.filterAgentId === id ? " active" : ""), label);
+    button.setAttribute("role", "tab");
+    button.setAttribute("aria-selected", String(ev.filterAgentId === id));
+    button.addEventListener("click", () => {
+      ev.filterAgentId = id;
+      renderEvaluationsOverview();
+    });
+    if (status) {
+      button.dataset.status = status;
+      button.title = evaluationStatusDescription(status);
+    }
+    tabs.appendChild(button);
+  };
+  addTab("", "All agents", null);
+  for (const agent of state.agents || []) {
+    addTab(agent.id, agent.name, evaluationStatusForAgent(agent.id, null).status);
+  }
+  const list = $("evalOverviewList");
+  list.replaceChildren();
+  const suites = ev.suites || [];
+  const empty = suites.length === 0 && ev.runs.length === 0;
+  $("evalEmptyState").hidden = !empty;
+  $("evalOverviewEmptyForAgent").hidden = true;
+  if (empty) return;
+  for (const suite of suites) {
+    const derived = evaluationStatusForAgent(ev.filterAgentId, suite.id);
+    const row = evalEl("div", "eval-overview-row");
+    const name = evalEl(
+      "span",
+      "eval-trial-label",
+      `${suite.name} · revision ${suite.latestRevision ?? "?"} (${suite.latestStatus ?? "draft"})`,
+    );
+    const badge = evalEl("span", `eval-status st-${derived.status}`, derived.status.replaceAll("_", " "));
+    badge.dataset.status = derived.status;
+    badge.title = evaluationStatusDescription(derived.status);
+    badge.setAttribute("aria-label", `${derived.status.replaceAll("_", " ")}: ${evaluationStatusDescription(derived.status)}`);
+    row.append(name, badge);
+    if (derived.run) {
+      const open = evalEl("button", "btn secondary", `Open run ${String(derived.run.id).slice(0, 8)}`);
+      open.type = "button";
+      open.addEventListener("click", () => void selectEvaluationRun(derived.run.id));
+      row.appendChild(open);
+    } else {
+      row.appendChild(evalEl("span", "meta", ev.filterAgentId ? "No run yet for this agent" : "No runs yet"));
+    }
+    list.appendChild(row);
+  }
+  const filteredRuns = ev.runs.filter(
+    (run) => !ev.filterAgentId || (run.candidate || {}).agentId === ev.filterAgentId,
+  );
+  if (filteredRuns.length === 0 && ev.filterAgentId) {
+    $("evalOverviewEmptyForAgent").hidden = false;
+    $("evalOverviewEmptyForAgent").textContent = "No evaluation runs for this agent yet. Start one below.";
+  }
+  for (const run of filteredRuns) {
+    const row = evalEl("div", "eval-overview-row");
+    const candidate = run.candidate || {};
+    const label = evalEl(
+      "span",
+      "eval-trial-label",
+      `Run ${String(run.id).slice(0, 8)} · ${run.mode} · ${candidate.agentName || "candidate"} v${candidate.version ?? "?"} · ${run.status}`,
+    );
+    const meta = evalEl(
+      "span",
+      "meta",
+      `${run.completedTrials}/${run.totalTrials} completed · passed ${run.passedTrials ?? 0} · failed ${run.failedTrials} · $${Number(run.costUsd || 0).toFixed(4)}`,
+    );
+    const open = evalEl("button", "btn secondary", "Open");
+    open.type = "button";
+    open.addEventListener("click", () => void selectEvaluationRun(run.id));
+    row.append(label, meta, open);
+    list.appendChild(row);
+  }
+}
+
+function evalDocButton(className, text) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = className;
+  button.textContent = text;
+  return button;
+}
+
+function renderEvaluationStartForm() {
+  const ev = evalState();
+  const suiteSelect = $("evalStartSuite");
+  const agentSelect = $("evalStartAgent");
+  const previousSuite = suiteSelect.value;
+  const previousAgent = agentSelect.value;
+  suiteSelect.replaceChildren();
+  for (const suite of ev.suites || []) {
+    const option = document.createElement("option");
+    option.value = suite.id;
+    option.textContent = `${suite.name} (r${suite.latestRevision ?? "?"})`;
+    suiteSelect.appendChild(option);
+  }
+  if (previousSuite && ev.suites.some((suite) => suite.id === previousSuite)) suiteSelect.value = previousSuite;
+  agentSelect.replaceChildren();
+  for (const agent of state.agents || []) {
+    const option = document.createElement("option");
+    option.value = agent.id;
+    option.textContent = agent.name;
+    agentSelect.appendChild(option);
+  }
+  if (previousAgent && (state.agents || []).some((agent) => agent.id === previousAgent)) agentSelect.value = previousAgent;
+  invalidatePreviewIfChanged();
+}
+
+function evaluationPreviewKey() {
+  return [
+    $("evalStartSuite")?.value || "",
+    $("evalStartAgent")?.value || "",
+    $("evalStartMode")?.value || "mock",
+    $("evalStartRepeat")?.value || "1",
+  ].join("|");
+}
+
+function invalidatePreviewIfChanged() {
+  const ev = evalState();
+  if (ev.preview && ev.preview.key !== evaluationPreviewKey()) {
+    ev.preview = null;
+    $("evalStartButton").disabled = true;
+    $("evalPreviewOutput").hidden = true;
+    $("evalStartStatus").textContent = "Inputs changed — review the preview again before starting.";
+  }
+}
+
+async function previewEvaluationStart() {
+  const ev = evalState();
+  const status = $("evalStartStatus");
+  const output = $("evalPreviewOutput");
+  const suiteId = $("evalStartSuite").value;
+  const agentId = $("evalStartAgent").value;
+  const mode = $("evalStartMode").value === "sandbox" ? "sandbox" : "mock";
+  const repeat = Math.max(1, Number($("evalStartRepeat").value) || 1);
+  if (!suiteId || !agentId) {
+    status.textContent = "Choose a suite and a candidate agent first.";
+    $("evalStartButton").disabled = true;
+    return;
+  }
+  status.textContent = "Previewing…";
+  $("evalStartButton").disabled = true;
+  try {
+    const detail = await api("GET", `/v1/agents/${encodeURIComponent(agentId)}`);
+    const versionId = detail.versions?.[0]?.id;
+    if (!versionId) throw new Error("candidate agent has no versions");
+    const payload = await api("POST", "/v1/evaluations/preview", {
+      suiteId,
+      mode,
+      target: { agentId, versionId },
+      repeat,
+      maxConcurrent: 1,
+    });
+    const preview = payload.preview;
+    ev.preview = {
+      ...preview,
+      key: evaluationPreviewKey(),
+      versionId,
+      nonce: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+    };
+    const lines = [
+      `suite: ${preview.suite.name} r${preview.suite.revision} (${preview.suite.status})${preview.exploratory ? " — exploratory draft" : ""}`,
+      `candidate: ${preview.candidate?.agentName ?? "?"} v${preview.candidate?.version ?? "?"}`,
+      `mode: ${preview.mode} (${preview.isolationMode}) · trials: ${preview.trialCount}`,
+      `budget: ${preview.budget.currency} limit ${preview.budget.limitUsd !== null ? `$${preview.budget.limitUsd}` : "none"} · pricing ${preview.budget.pricingCovered ? "covered" : "not covered"}`,
+      `expires: ${preview.expiresAt}`,
+      ...(preview.warnings || []).map((warning) => `warning ${warning.path} [${warning.code}] ${warning.message}`),
+      ...(preview.blockers || []).map((blocker) => `BLOCKER ${blocker.path} [${blocker.code}] ${blocker.message}${blocker.remedy ? ` — ${blocker.remedy}` : ""}`),
+    ];
+    output.textContent = lines.join("\n");
+    output.hidden = false;
+    const blocked = (preview.blockers || []).length > 0;
+    $("evalStartButton").disabled = blocked;
+    status.textContent = blocked ? "Preview has blockers; resolve them before starting." : "Preview ready. Start the run when ready.";
+  } catch (error) {
+    ev.preview = null;
+    status.textContent = error.message;
+    $("evalStartButton").disabled = true;
+  }
+}
+
+async function startEvaluationRun() {
+  const ev = evalState();
+  const status = $("evalStartStatus");
+  const preview = ev.preview;
+  if (!preview || preview.key !== evaluationPreviewKey()) {
+    status.textContent = "Review the preview before starting the run.";
+    $("evalStartButton").disabled = true;
+    return;
+  }
+  if (Date.parse(preview.expiresAt) <= Date.now()) {
+    status.textContent = "Preview expired — review the plan again before starting.";
+    $("evalStartButton").disabled = true;
+    return;
+  }
+  status.textContent = "Starting run…";
+  $("evalStartButton").disabled = true;
+  try {
+    const payload = await api("POST", "/v1/evaluations/runs", {
+      suiteId: preview.suite.id,
+      revision: preview.suite.revision,
+      mode: preview.mode,
+      target: { agentId: preview.candidate.agentId, versionId: preview.candidate.versionId },
+      repeat: preview.repeat,
+      maxConcurrent: preview.maxConcurrent,
+      previewDigest: preview.previewDigest,
+      previewExpiresAt: preview.expiresAt,
+      idempotencyKey: `ui-${preview.previewDigest.slice(0, 16)}-${preview.repeat}-${preview.nonce ?? "run"}`,
+    });
+    ev.preview = null;
+    $("evalStartButton").disabled = true;
+    $("evalPreviewOutput").hidden = true;
+    status.textContent = payload.deduplicated ? "Existing run reused (idempotent admission)." : "Run started.";
+    await loadEvaluations({ skipSelection: true });
+    await selectEvaluationRun(payload.run.id);
+  } catch (error) {
+    status.textContent = error.message;
+    if (error.code === "PREVIEW_EXPIRED" || error.code === "STALE_PREVIEW") {
+      ev.preview = null;
+      $("evalStartButton").disabled = true;
+    } else {
+      $("evalStartButton").disabled = false;
+    }
+  }
+}
+
+async function selectEvaluationRun(runId, { updateLocation = true } = {}) {
+  const ev = evalState();
+  const epoch = state.scopeEpoch;
+  stopEvaluationStream();
+  ev.selectedRunId = runId;
+  ev.selectedTrialId = null;
+  $("evalTrialDetail").hidden = true;
+  try {
+    const payload = await api("GET", `/v1/evaluations/runs/${encodeURIComponent(runId)}`);
+    if (epoch !== state.scopeEpoch) return;
+    ev.run = payload.run;
+    if ((ev.runs || []).some((entry) => entry.id === runId)) {
+      ev.runs = ev.runs.map((entry) => (entry.id === runId ? payload.run : entry));
+      renderEvaluationsOverview();
+    }
+    const trialsPayload = await api("GET", `/v1/evaluations/runs/${encodeURIComponent(runId)}/trials`);
+    if (epoch !== state.scopeEpoch) return;
+    ev.trials = trialsPayload.trials || [];
+    ev.traceVisible = trialsPayload.traceVisible === true;
+    if (updateLocation && state.view === "evaluations") {
+      updateUrl(null, { view: "evaluations", evalRun: runId, evalAgent: ev.filterAgentId || null });
+    }
+    renderEvaluationRun();
+    if (["queued", "running"].includes(ev.run.status)) openEvaluationStream(runId);
+  } catch (error) {
+    if (epoch !== state.scopeEpoch) return;
+    stopEvaluationStream();
+    ev.run = null;
+    ev.trials = [];
+    ev.selectedRunId = null;
+    renderEvaluationRun();
+    $("evalRunSummary").textContent =
+      error.status === 404 ? "Evaluation run not found in this workspace." : error.message;
+  }
+}
+
+function openEvaluationStream(runId) {
+  const ev = evalState();
+  stopEvaluationStream();
+  const controller = new window.AbortController();
+  ev.streamController = controller;
+  const epoch = state.scopeEpoch;
+  void (async () => {
+    try {
+      const streamHeaders = { accept: "text/event-stream" };
+      if (state.scope?.projectId) streamHeaders["x-project-id"] = state.scope.projectId;
+      if (state.scope?.environmentId) streamHeaders["x-environment-id"] = state.scope.environmentId;
+      const response = await fetch(`/ui/evaluations/runs/${encodeURIComponent(runId)}/events/stream`, {
+        headers: streamHeaders,
+        credentials: "same-origin",
+        signal: controller.signal,
+      });
+      if (!response.ok || !response.body) return;
+      const reader = response.body.getReader();
+      const decoder = new window.TextDecoder();
+      let buffer = "";
+      const refresh = async () => {
+        if (epoch !== state.scopeEpoch || ev.selectedRunId !== runId) return;
+        const [runPayload, trialsPayload] = await Promise.all([
+          api("GET", `/v1/evaluations/runs/${encodeURIComponent(runId)}`),
+          api("GET", `/v1/evaluations/runs/${encodeURIComponent(runId)}/trials`),
+        ]);
+        if (epoch !== state.scopeEpoch || ev.selectedRunId !== runId) return;
+        ev.run = runPayload.run;
+        ev.trials = trialsPayload.trials || [];
+        ev.traceVisible = trialsPayload.traceVisible === true;
+        renderEvaluationRun();
+        const index = ev.runs.findIndex((entry) => entry.id === runId);
+        if (index >= 0) {
+          ev.runs[index] = runPayload.run;
+          renderEvaluationsOverview();
+        }
+      };
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary >= 0) {
+          const block = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          boundary = buffer.indexOf("\n\n");
+          let type = "message";
+          const dataLines = [];
+          for (const line of block.split("\n")) {
+            if (line.startsWith("event:")) type = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+          }
+          if (dataLines.length === 0) continue;
+          if (type === "closed") {
+            await refresh().catch(() => undefined);
+            $("evalRunProgress").textContent = "Live updates closed: authorization changed.";
+            return;
+          }
+          await refresh().catch(() => undefined);
+          if (["run.completed", "run.failed", "run.cancelled"].includes(type) || type === "snapshot") {
+            if (type !== "snapshot") {
+              stopEvaluationStream();
+              return;
+            }
+          }
+        }
+      }
+    } catch {
+      // stream aborted (selection change / scope change)
+    }
+  })();
+}
+
+async function cancelEvaluationRun() {
+  const ev = evalState();
+  if (!ev.run) return;
+  try {
+    const payload = await api("POST", `/v1/evaluations/runs/${encodeURIComponent(ev.run.id)}/cancel`, {});
+    ev.run = payload.run;
+    await selectEvaluationRun(ev.run.id, { updateLocation: false });
+  } catch (error) {
+    $("evalStartStatus").textContent = error.message;
+  }
+}
+
+async function repeatEvaluationRun() {
+  const ev = evalState();
+  if (!ev.run) return;
+  try {
+    const payload = await api("POST", `/v1/evaluations/runs/${encodeURIComponent(ev.run.id)}/repeat`, {});
+    await loadEvaluations({ skipSelection: true });
+    await selectEvaluationRun(payload.run.id);
+  } catch (error) {
+    $("evalRunProgress").textContent = error.message;
+  }
+}
+
+function renderEvaluationRun() {
+  const ev = evalState();
+  const run = ev.run;
+  const badge = $("evalRunStatusBadge");
+  const summary = $("evalRunSummary");
+  const progress = $("evalRunProgress");
+  const stats = $("evalRunSummaryStats");
+  const list = $("evalRunTrials");
+  const actions = $("evalRunActions");
+  stats.replaceChildren();
+  list.replaceChildren();
+  if (!run) {
+    badge.textContent = "";
+    summary.textContent = "No run selected. Start a mock run below or open a run from the overview.";
+    progress.textContent = "";
+    actions.hidden = true;
+    $("evalTraceGate").textContent = "";
+    $("evalTrialDetail").hidden = true;
+    return;
+  }
+  badge.textContent = `${run.status}${run.mode ? ` · ${run.mode}` : ""}`;
+  badge.dataset.status = run.status;
+  const candidate = run.candidate || {};
+  summary.textContent = `Run ${run.id}${run.repeatOfRunId ? ` (repeat of ${String(run.repeatOfRunId).slice(0, 8)})` : ""} · suite ${run.suiteId} r${run.suiteRevision} · candidate ${candidate.agentName || "?"} v${candidate.version ?? "?"}`;
+  const passed = (ev.trials || []).filter((trial) => trial.passed === true).length;
+  const failedGrades = (ev.trials || []).filter((trial) => trial.passed === false).length;
+  progress.textContent = `Progress: ${run.completedTrials + run.failedTrials + run.cancelledTrials}/${run.totalTrials} trials done · completed ${run.completedTrials} · failed ${run.failedTrials} · cancelled ${run.cancelledTrials}`;
+  const cleanupIncomplete = (ev.trials || []).filter((trial) => {
+    const summary = trial.executionSummary || {};
+    return Array.isArray(summary.cleanupFailures) && summary.cleanupFailures.length > 0;
+  }).length;
+  const cards = [
+    ["Total trials", String(run.totalTrials)],
+    ["Passed", String(passed)],
+    ["Failed", String(failedGrades)],
+    ["Spend", `$${Number(run.costUsd || 0).toFixed(4)}`],
+    ["Cleanup incomplete", String(cleanupIncomplete)],
+  ];
+  for (const [label, value] of cards) {
+    const cell = evalEl("div", "metric");
+    cell.append(evalEl("span", "metric-value", value), evalEl("span", "metric-label", label));
+    stats.appendChild(cell);
+  }
+  actions.hidden = false;
+  $("evalRunCancel").hidden = !["queued", "running"].includes(run.status);
+  $("evalRunRepeat").hidden = ["queued", "running"].includes(run.status);
+  $("evalTraceGate").textContent = ev.traceVisible
+    ? "Full trial diagnostics are visible to this viewer."
+    : "Full trace and grader explanations are hidden — requires the evaluations:trace permission.";
+  for (const trial of ev.trials || []) {
+    const row = evalEl("div", "eval-trial-row");
+    row.dataset.trialId = trial.trialId;
+    const label = evalEl(
+      "span",
+      "eval-trial-label",
+      `${trial.trialId} · ${trial.status}${trial.passed === null || trial.passed === undefined ? "" : trial.passed ? " · passed" : " · failed"}${trial.score !== null && trial.score !== undefined ? ` · score ${Number(trial.score).toFixed(2)}` : ""}`,
+    );
+    const inspect = evalEl("button", "btn secondary", "Inspect");
+    inspect.type = "button";
+    inspect.addEventListener("click", () => void inspectEvaluationTrial(trial.trialId));
+    row.append(label, inspect);
+    list.appendChild(row);
+  }
+  if (ev.selectedTrialId) void inspectEvaluationTrial(ev.selectedTrialId).catch(() => undefined);
+}
+
+async function inspectEvaluationTrial(trialId) {
+  const ev = evalState();
+  if (!ev.run) return;
+  ev.selectedTrialId = trialId;
+  const detail = $("evalTrialDetail");
+  try {
+    const payload = await api(
+      "GET",
+      `/v1/evaluations/runs/${encodeURIComponent(ev.run.id)}/trials/${encodeURIComponent(trialId)}`,
+    );
+    const trial = payload.trial;
+    const traceVisible = payload.traceVisible === true;
+    detail.replaceChildren();
+    detail.hidden = false;
+    detail.appendChild(evalEl("h4", "", `Trial ${trial.trialId} · ${trial.status}${trial.passed === true ? " · passed" : trial.passed === false ? " · failed" : ""}`));
+    if (trial.error) detail.appendChild(evalEl("p", "meta", `Error: ${trial.error}`));
+    const grades = trial.grades || [];
+    if (grades.length === 0) detail.appendChild(evalEl("p", "meta", "No grades recorded."));
+    for (const grade of grades) {
+      const card = evalEl("div", "eval-trial-row");
+      const text = evalEl("div");
+      text.appendChild(evalEl("div", "eval-trial-label", `${grade.type} · ${grade.status}`));
+      if (traceVisible) {
+        if (grade.message) text.appendChild(evalEl("div", "meta", `message: ${grade.message}`));
+        if (grade.expected) text.appendChild(evalEl("div", "meta", `expected: ${grade.expected}`));
+        if (grade.observed) text.appendChild(evalEl("div", "meta", `observed: ${grade.observed}`));
+      } else {
+        text.appendChild(evalEl("div", "meta", "Details hidden for this viewer."));
+      }
+      card.appendChild(text);
+      detail.appendChild(card);
+    }
+    if (traceVisible && trial.executionSummary?.finalOutput) {
+      detail.appendChild(evalEl("pre", "draft-compare", `final output:\n${trial.executionSummary.finalOutput}`));
+    }
+  } catch (error) {
+    detail.replaceChildren(evalEl("p", "meta", error.message));
+    detail.hidden = false;
+  }
+}
+
+async function runEvaluationQuickstart() {
+  const status = $("evalQuickstartStatus");
+  status.textContent = "Preparing quickstart…";
+  try {
+    const agents = state.agents || [];
+    if (agents.length === 0) {
+      status.textContent = "Create an agent first, then start the mock quickstart.";
+      return;
+    }
+    const ev = evalState();
+    const agentId = ev.filterAgentId || agents[0].id;
+    await refreshEvaluationCatalog();
+    let suite = ev.suites.find((entry) => entry.name === "Starter smoke");
+    if (!suite) {
+      const created = await api("POST", "/v1/evaluations/suites", {
+        name: "Starter smoke",
+        payload: {
+          schemaVersion: "1.0",
+          id: "starter-smoke",
+          title: "Starter smoke",
+          suiteKind: "regression",
+          tasks: [
+            {
+              id: "greeting",
+              title: "Greeting",
+              turns: [{ content: "Hello" }],
+              graders: [{ type: "text", op: "contains", value: "deterministic:" }],
+            },
+          ],
+        },
+      });
+      await api("POST", `/v1/evaluations/suites/${encodeURIComponent(created.resource.id)}/publish`, {
+        expectedRevision: created.revision.revision,
+      });
+      await refreshEvaluationCatalog();
+      suite = ev.suites.find((entry) => entry.id === created.resource.id);
+    }
+    const detail = await api("GET", `/v1/agents/${encodeURIComponent(agentId)}`);
+    const versionId = detail.versions?.[0]?.id;
+    if (!versionId) throw new Error("agent has no versions");
+    const previewPayload = await api("POST", "/v1/evaluations/preview", {
+      suiteId: suite.id,
+      mode: "mock",
+      target: { agentId, versionId },
+      repeat: 1,
+      maxConcurrent: 1,
+    });
+    const payload = await api("POST", "/v1/evaluations/runs", {
+      suiteId: suite.id,
+      revision: previewPayload.preview.suite.revision,
+      mode: "mock",
+      target: { agentId, versionId },
+      repeat: 1,
+      maxConcurrent: 1,
+      previewDigest: previewPayload.preview.previewDigest,
+      previewExpiresAt: previewPayload.preview.expiresAt,
+      idempotencyKey: `quickstart-${suite.id}-${agentId}`,
+    });
+    status.textContent = "Mock quickstart run started.";
+    await loadEvaluations({ skipSelection: true });
+    await selectEvaluationRun(payload.run.id);
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Authoring editors (AGT-68)
+// ---------------------------------------------------------------------------
+
+function authorKindList(kind) {
+  const ev = evalState();
+  if (kind === "dataset") return ev.datasets;
+  if (kind === "grader") return ev.graders;
+  return ev.suites;
+}
+
+function apiGetAuthorResource(kind, id) {
+  if (kind === "dataset") return api("GET", `/v1/evaluations/datasets/${encodeURIComponent(id)}`);
+  if (kind === "grader") return api("GET", `/v1/evaluations/graders/${encodeURIComponent(id)}`);
+  return api("GET", `/v1/evaluations/suites/${encodeURIComponent(id)}`);
+}
+
+function apiCreateAuthorResource(kind, name, payload) {
+  if (kind === "dataset") return api("POST", "/v1/evaluations/datasets", { name, payload });
+  if (kind === "grader") return api("POST", "/v1/evaluations/graders", { name, payload });
+  return api("POST", "/v1/evaluations/suites", { name, payload });
+}
+
+function apiSaveAuthorDraft(kind, id, body) {
+  if (kind === "dataset") return api("PUT", `/v1/evaluations/datasets/${encodeURIComponent(id)}/draft`, body);
+  if (kind === "grader") return api("PUT", `/v1/evaluations/graders/${encodeURIComponent(id)}/draft`, body);
+  return api("PUT", `/v1/evaluations/suites/${encodeURIComponent(id)}/draft`, body);
+}
+
+function apiValidateAuthorResource(kind, id, body) {
+  if (kind === "dataset") return api("POST", `/v1/evaluations/datasets/${encodeURIComponent(id)}/validate`, body);
+  if (kind === "grader") return api("POST", `/v1/evaluations/graders/${encodeURIComponent(id)}/validate`, body);
+  return api("POST", `/v1/evaluations/suites/${encodeURIComponent(id)}/validate`, body);
+}
+
+function apiPublishAuthorResource(kind, id, body) {
+  if (kind === "dataset") return api("POST", `/v1/evaluations/datasets/${encodeURIComponent(id)}/publish`, body);
+  if (kind === "grader") return api("POST", `/v1/evaluations/graders/${encodeURIComponent(id)}/publish`, body);
+  return api("POST", `/v1/evaluations/suites/${encodeURIComponent(id)}/publish`, body);
+}
+
+function defaultAuthorPayload(kind) {
+  if (kind === "dataset") {
+    return { format: "jsonl", rows: [{ id: "row-1", input: { content: "" } }] };
+  }
+  if (kind === "grader") {
+    return { type: "text", op: "contains", value: "" };
+  }
+  return {
+    schemaVersion: "1.0",
+    id: "new-suite",
+    title: "New suite",
+    suiteKind: "regression",
+    tasks: [
+      {
+        id: "task-1",
+        title: "Task 1",
+        turns: [{ content: "Hello" }],
+        graders: [{ type: "text", op: "contains", value: "" }],
+      },
+    ],
+  };
+}
+
+function renderAuthorKindSelect() {
+  const kindSelect = $("evalAuthorKind");
+  const kind = kindSelect?.value || "suite";
+  const select = $("evalAuthorSelect");
+  if (!select) return;
+  const previous = select.value;
+  select.replaceChildren();
+  for (const resource of authorKindList(kind)) {
+    const option = document.createElement("option");
+    option.value = resource.id;
+    option.textContent = `${resource.name} (r${resource.latestRevision ?? "?"})`;
+    select.appendChild(option);
+  }
+  if (previous && authorKindList(kind).some((resource) => resource.id === previous)) select.value = previous;
+}
+
+function syncAuthorPayloadTextarea() {
+  const ev = evalState();
+  const payload = ev.author.payload;
+  if (payload !== null && payload !== undefined) {
+    $("evalAuthorPayload").value = JSON.stringify(payload, null, 2);
+  }
+}
+
+function setAuthorStatus(text) {
+  $("evalAuthorStatus").textContent = text || "";
+}
+
+function setAuthorOutput(lines) {
+  const output = $("evalAuthorOutput");
+  if (!lines || lines.length === 0) {
+    output.hidden = true;
+    output.textContent = "";
+    return;
+  }
+  output.textContent = lines.join("\n");
+  output.hidden = false;
+}
+
+function newAuthorDraft() {
+  const ev = evalState();
+  const kind = $("evalAuthorKind").value || "suite";
+  ev.author = {
+    kind,
+    resourceId: null,
+    name: "",
+    payload: defaultAuthorPayload(kind),
+    latestRevision: 0,
+    history: [],
+    published: false,
+    previousPublishedPayload: null,
+    viewingRevision: null,
+  };
+  $("evalAuthorName").value = "";
+  renderAuthor();
+  setAuthorStatus("New draft — save to create it in this workspace.");
+  setAuthorOutput([]);
+}
+
+async function loadAuthorResource(kind = null, resourceId = null) {
+  const ev = evalState();
+  const resolvedKind = kind || $("evalAuthorKind").value || "suite";
+  const id = resourceId || $("evalAuthorSelect")?.value;
+  if (!id) {
+    setAuthorStatus("Choose an existing resource or start a new draft.");
+    return;
+  }
+  const payload = await apiGetAuthorResource(resolvedKind, id);
+  const revisions = payload.revisions || [];
+  const latest = revisions[revisions.length - 1];
+  if (!latest) throw new Error("draft has no revisions");
+  const publishedRevisions = revisions.filter((entry) => entry.status === "published");
+  const previousPublished = publishedRevisions.filter((entry) => entry.revision < latest.revision).at(-1) || null;
+  ev.author = {
+    kind: resolvedKind,
+    resourceId: id,
+    name: payload.resource.name,
+    payload: latest.payload,
+    latestRevision: latest.revision,
+    history: revisions,
+    published: latest.status === "published",
+    previousPublishedPayload: previousPublished ? previousPublished.payload : null,
+    viewingRevision: null,
+  };
+  $("evalAuthorKind").value = resolvedKind;
+  $("evalAuthorName").value = payload.resource.name;
+  renderAuthor();
+  setAuthorStatus(
+    `${resolvedKind} "${payload.resource.name}" · latest revision ${latest.revision} (${latest.status}) · digest ${String(latest.digest).slice(0, 12)}…`,
+  );
+  setAuthorOutput([]);
+}
+
+function renderAuthor() {
+  const ev = evalState();
+  const author = ev.author;
+  $("evalAuthorName").value = author.name || "";
+  syncAuthorPayloadTextarea();
+  const meta = $("evalAuthorMeta");
+  meta.textContent = author.resourceId
+    ? `Draft ${author.kind} · resource ${author.resourceId.slice(0, 8)} · latest revision ${author.latestRevision} · ${author.published ? "published" : "draft"}${author.viewingRevision ? ` · viewing r${author.viewingRevision}` : ""}`
+    : "New unsaved draft.";
+  $("evalAuthorPublish").disabled = !author.resourceId || author.published;
+  $("evalAuthorPublish").textContent = author.published ? "Published latest" : "Publish";
+  renderAuthorForm();
+  renderAuthorHistory();
+}
+
+function renderAuthorForm() {
+  const ev = evalState();
+  const kind = ev.author.kind;
+  const payload = ev.author.payload || {};
+  const form = $("evalAuthorForm");
+  if (!form) return;
+  form.replaceChildren();
+  const field = (labelText, input) => {
+    const label = evalEl("label", "field");
+    label.appendChild(evalEl("span", "", labelText));
+    label.appendChild(input);
+    return label;
+  };
+  if (kind === "suite") {
+    const titleInput = document.createElement("input");
+    titleInput.id = "evalAuthorSuiteTitle";
+    titleInput.value = payload.title || "";
+    titleInput.placeholder = "Suite title";
+    titleInput.addEventListener("input", () => {
+      payload.title = titleInput.value;
+      syncAuthorPayloadTextarea();
+    });
+    form.appendChild(field("Suite title", titleInput));
+    const taskList = evalEl("div", "");
+    taskList.id = "evalAuthorTaskList";
+    taskList.className = "eval-revision-list";
+    (payload.tasks || []).forEach((task, index) => {
+      taskList.appendChild(buildAuthorTaskCard(task, index, payload));
+    });
+    form.appendChild(taskList);
+    const buttons = evalEl("div", "button-row");
+    const addTask = evalEl("button", "btn secondary", "Add task");
+    addTask.type = "button";
+    addTask.addEventListener("click", () => {
+      payload.tasks = payload.tasks || [];
+      payload.tasks.push({
+        id: `task-${payload.tasks.length + 1}`,
+        title: `Task ${payload.tasks.length + 1}`,
+        turns: [{ content: "Hello" }],
+        graders: [{ type: "text", op: "contains", value: "" }],
+      });
+      syncAuthorPayloadTextarea();
+      renderAuthorForm();
+    });
+    const addNegative = evalEl("button", "btn secondary", "Add negative case");
+    addNegative.type = "button";
+    addNegative.id = "evalAuthorAddNegative";
+    addNegative.addEventListener("click", () => {
+      payload.tasks = payload.tasks || [];
+      payload.tasks.push({
+        id: `negative-${payload.tasks.length + 1}`,
+        title: "Negative case",
+        turns: [{ content: "First turn" }, { content: "Second turn" }],
+        graders: [{ type: "text", op: "not_contains", value: "forbidden" }],
+      });
+      syncAuthorPayloadTextarea();
+      renderAuthorForm();
+    });
+    buttons.append(addTask, addNegative);
+    form.appendChild(buttons);
+  } else if (kind === "dataset") {
+    const rows = Array.isArray(payload.rows) ? payload.rows : [];
+    const container = evalEl("div", "eval-revision-list");
+    rows.forEach((row, index) => {
+      const rowEl = evalEl("div", "eval-revision-row");
+      const idInput = document.createElement("input");
+      idInput.className = "eval-row-id";
+      idInput.placeholder = "row id";
+      idInput.value = row.id || "";
+      idInput.addEventListener("input", () => {
+        row.id = idInput.value;
+        syncAuthorPayloadTextarea();
+      });
+      const contentInput = document.createElement("input");
+      contentInput.className = "eval-row-content";
+      contentInput.placeholder = "input content";
+      contentInput.value = (row.input && row.input.content) || "";
+      contentInput.addEventListener("input", () => {
+        row.input = { ...(row.input || {}), content: contentInput.value };
+        syncAuthorPayloadTextarea();
+      });
+      const remove = evalEl("button", "text-button danger", "Remove");
+      remove.type = "button";
+      remove.addEventListener("click", () => {
+        rows.splice(index, 1);
+        payload.rows = rows;
+        syncAuthorPayloadTextarea();
+        renderAuthorForm();
+      });
+      rowEl.append(idInput, contentInput, remove);
+      container.appendChild(rowEl);
+    });
+    form.appendChild(container);
+    const addRow = evalEl("button", "btn secondary", "Add row");
+    addRow.type = "button";
+    addRow.addEventListener("click", () => {
+      payload.rows = rows;
+      rows.push({ id: `row-${rows.length + 1}`, input: { content: "" } });
+      syncAuthorPayloadTextarea();
+      renderAuthorForm();
+    });
+    form.appendChild(addRow);
+  } else {
+    const typeSelect = document.createElement("select");
+    typeSelect.className = "eval-grader-type";
+    for (const [value, label] of [
+      ["text", "text"],
+      ["tool_calls", "tool_calls"],
+      ["outcome_state", "outcome_state"],
+      ["effect_receipts", "effect_receipts"],
+      ["transcript_limits", "transcript_limits"],
+      ["llm_rubric", "llm_rubric (requires a qualified rubric judge — unavailable here)"],
+    ]) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      if (value === "llm_rubric") option.disabled = true;
+      typeSelect.appendChild(option);
+    }
+    typeSelect.value = payload.type || "text";
+    typeSelect.addEventListener("change", () => {
+      ev.author.payload = { ...defaultAuthorPayload("grader"), type: typeSelect.value };
+      if (typeSelect.value === "tool_calls") ev.author.payload = { type: "tool_calls", op: "must_call", name: "" };
+      syncAuthorPayloadTextarea();
+      renderAuthorForm();
+    });
+    form.appendChild(field("Grader type", typeSelect));
+    const active = ev.author.payload || payload;
+    if (active.type === "text") {
+      const opSelect = document.createElement("select");
+      opSelect.className = "eval-grader-op";
+      for (const op of ["exact", "contains", "not_contains", "regex"]) {
+        const option = document.createElement("option");
+        option.value = op;
+        option.textContent = op;
+        opSelect.appendChild(option);
+      }
+      opSelect.value = active.op || "contains";
+      opSelect.addEventListener("change", () => {
+        active.op = opSelect.value;
+        syncAuthorPayloadTextarea();
+      });
+      const valueInput = document.createElement("input");
+      valueInput.className = "eval-grader-value";
+      valueInput.value = typeof active.value === "string" ? active.value : "";
+      valueInput.addEventListener("input", () => {
+        active.value = valueInput.value;
+        syncAuthorPayloadTextarea();
+      });
+      form.appendChild(field("Text operator", opSelect));
+      form.appendChild(field("Expected text", valueInput));
+    } else if (active.type === "tool_calls") {
+      const opSelect = document.createElement("select");
+      opSelect.className = "eval-grader-op";
+      for (const op of ["must_call", "must_not_call"]) {
+        const option = document.createElement("option");
+        option.value = op;
+        option.textContent = op;
+        opSelect.appendChild(option);
+      }
+      opSelect.value = active.op || "must_call";
+      opSelect.addEventListener("change", () => {
+        active.op = opSelect.value;
+        syncAuthorPayloadTextarea();
+      });
+      const nameInput = document.createElement("input");
+      nameInput.className = "eval-grader-name";
+      nameInput.value = active.name || "";
+      nameInput.addEventListener("input", () => {
+        active.name = nameInput.value;
+        syncAuthorPayloadTextarea();
+      });
+      form.appendChild(field("Tool operator", opSelect));
+      form.appendChild(field("Tool name", nameInput));
+    }
+  }
+}
+
+function buildAuthorTaskCard(task, index, payload) {
+  const card = evalEl("div", "eval-revision-row");
+  card.style.flexDirection = "column";
+  card.style.alignItems = "stretch";
+  const idInput = document.createElement("input");
+  idInput.className = "eval-task-id";
+  idInput.placeholder = "task id";
+  idInput.value = task.id || "";
+  idInput.addEventListener("input", () => {
+    task.id = idInput.value;
+    syncAuthorPayloadTextarea();
+  });
+  const titleInput = document.createElement("input");
+  titleInput.className = "eval-task-title";
+  titleInput.placeholder = "task title";
+  titleInput.value = task.title || "";
+  titleInput.addEventListener("input", () => {
+    task.title = titleInput.value;
+    syncAuthorPayloadTextarea();
+  });
+  const turnsArea = document.createElement("textarea");
+  turnsArea.className = "eval-task-turns";
+  turnsArea.rows = 2;
+  turnsArea.placeholder = "One turn per line";
+  turnsArea.value = (task.turns || []).map((turn) => turn.content || "").join("\n");
+  turnsArea.addEventListener("input", () => {
+    task.turns = turnsArea.value.split("\n").map((content) => ({ content }));
+    syncAuthorPayloadTextarea();
+  });
+  const gradersArea = document.createElement("textarea");
+  gradersArea.className = "eval-task-graders code";
+  gradersArea.rows = 2;
+  gradersArea.placeholder = "Graders JSON";
+  gradersArea.value = JSON.stringify(task.graders || [], null, 0);
+  gradersArea.addEventListener("input", () => {
+    try {
+      const parsed = JSON.parse(gradersArea.value);
+      if (Array.isArray(parsed)) {
+        task.graders = parsed;
+        gradersArea.style.borderColor = "";
+        syncAuthorPayloadTextarea();
+      }
+    } catch {
+      gradersArea.style.borderColor = "#b91c1c";
+    }
+  });
+  const datasetSelect = document.createElement("select");
+  datasetSelect.className = "eval-task-dataset";
+  const none = document.createElement("option");
+  none.value = "";
+  none.textContent = "(no dataset)";
+  datasetSelect.appendChild(none);
+  for (const dataset of evalState().datasets || []) {
+    const option = document.createElement("option");
+    option.value = dataset.name;
+    option.textContent = dataset.name;
+    datasetSelect.appendChild(option);
+  }
+  datasetSelect.value = task.datasetRef?.name || "";
+  datasetSelect.addEventListener("change", () => {
+    if (datasetSelect.value) task.datasetRef = { name: datasetSelect.value };
+    else delete task.datasetRef;
+    syncAuthorPayloadTextarea();
+  });
+  const remove = evalEl("button", "text-button danger", "Remove task");
+  remove.type = "button";
+  remove.addEventListener("click", () => {
+    payload.tasks.splice(index, 1);
+    syncAuthorPayloadTextarea();
+    renderAuthorForm();
+  });
+  card.append(idInput, titleInput, turnsArea, gradersArea, datasetSelect, remove);
+  return card;
+}
+
+function renderAuthorHistory() {
+  const list = $("evalAuthorHistory");
+  if (!list) return;
+  list.replaceChildren();
+  const history = [...(evalState().author.history || [])].reverse();
+  if (history.length === 0) {
+    list.appendChild(evalEl("p", "meta", "No revisions yet."));
+    return;
+  }
+  for (const entry of history) {
+    const row = evalEl("div", "eval-revision-row");
+    row.appendChild(evalEl("span", "", `r${entry.revision} · ${entry.status}`));
+    row.appendChild(evalEl("span", "eval-rev-meta", `${String(entry.digest).slice(0, 12)}… · ${entry.createdAt || ""}`));
+    const view = evalEl("button", "text-button", "View");
+    view.type = "button";
+    view.addEventListener("click", () => {
+      const author = evalState().author;
+      author.payload = entry.payload;
+      author.viewingRevision = entry.revision;
+      renderAuthor();
+      setAuthorStatus(`Viewing revision ${entry.revision} (${entry.status}).`);
+    });
+    row.appendChild(view);
+    list.appendChild(row);
+  }
+}
+
+function localAuthorValidation(kind, payload) {
+  const issues = [];
+  const ev = evalState();
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return [{ path: "/", code: "INVALID_TYPE", message: "payload must be an object" }];
+  }
+  if (kind === "suite") {
+    if (payload.schemaVersion !== "1.0") issues.push({ path: "/schemaVersion", code: "UNSUPPORTED_SCHEMA_VERSION", message: 'schemaVersion must be "1.0"' });
+    const tasks = Array.isArray(payload.tasks) ? payload.tasks : [];
+    if (tasks.length === 0) issues.push({ path: "/tasks", code: "EMPTY_TASKS", message: "suite must declare at least one task" });
+    const graderNames = new Set((ev.graders || []).map((grader) => grader.name));
+    const datasetNames = new Set((ev.datasets || []).map((dataset) => dataset.name));
+    tasks.forEach((task, index) => {
+      if (!task || typeof task !== "object") return;
+      if (!task.id) issues.push({ path: `/tasks/${index}/id`, code: "MISSING_ID", message: "task id is required" });
+      if (!Array.isArray(task.turns) || task.turns.length === 0) {
+        issues.push({ path: `/tasks/${index}/turns`, code: "EMPTY_TURNS", message: "task must declare at least one turn" });
+      }
+      const graders = Array.isArray(task.graders) ? task.graders : [];
+      graders.forEach((grader, graderIndex) => {
+        if (grader?.type === "llm_rubric" && grader.required !== false) {
+          issues.push({
+            path: `/tasks/${task.id || index}/graders/${graderIndex}`,
+            code: "UNQUALIFIED_GRADER",
+            message: "required llm_rubric graders need a qualified rubric judge and cannot be published here",
+          });
+        }
+      });
+      for (const ref of Array.isArray(task.graderRefs) ? task.graderRefs : []) {
+        if (ref && typeof ref.id === "string" && !graderNames.has(ref.id)) {
+          issues.push({ path: `/tasks/${task.id || index}/graderRefs`, code: "DANGLING_GRADER_REF", message: `grader "${ref.id}" does not exist in this scope` });
+        }
+      }
+      if (task.datasetRef && typeof task.datasetRef.name === "string" && !datasetNames.has(task.datasetRef.name)) {
+        issues.push({ path: `/tasks/${task.id || index}/datasetRef`, code: "DANGLING_DATASET_REF", message: `dataset "${task.datasetRef.name}" does not exist in this scope` });
+      }
+    });
+  } else if (kind === "dataset") {
+    const rows = Array.isArray(payload.rows) ? payload.rows : [];
+    if (rows.length === 0) issues.push({ path: "/rows", code: "EMPTY_ROWS", message: "dataset must declare at least one row" });
+    rows.forEach((row, index) => {
+      if (!row?.id) issues.push({ path: `/rows/${index}/id`, code: "MISSING_ID", message: "row id is required" });
+      if (!row || !("input" in row)) issues.push({ path: `/rows/${index}/input`, code: "MISSING_INPUT", message: "row input is required" });
+    });
+  } else if (kind === "grader") {
+    const allowed = new Set(["text", "tool_calls", "outcome_state", "effect_receipts", "transcript_limits", "llm_rubric"]);
+    if (!allowed.has(payload.type)) issues.push({ path: "/type", code: "UNKNOWN_GRADER", message: `unknown grader type ${JSON.stringify(payload.type ?? null)}` });
+  }
+  return issues;
+}
+
+function parseAuthorPayloadFromTextarea() {
+  const text = $("evalAuthorPayload").value;
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("payload must be an object");
+    }
+    evalState().author.payload = parsed;
+    return parsed;
+  } catch (error) {
+    setAuthorStatus(`Could not parse YAML/JSON: ${error.message}`);
+    return null;
+  }
+}
+
+function syncAuthorYamlIntoForm() {
+  const parsed = parseAuthorPayloadFromTextarea();
+  if (!parsed) return;
+  renderAuthorForm();
+  setAuthorStatus("YAML synced into the form.");
+}
+
+async function validateAuthorDraft() {
+  const ev = evalState();
+  const kind = ev.author.kind;
+  const payload = parseAuthorPayloadFromTextarea();
+  if (!payload) return;
+  const issues = localAuthorValidation(kind, payload);
+  if (ev.author.resourceId) {
+    try {
+      const result = await apiValidateAuthorResource(kind, ev.author.resourceId, { payload });
+      for (const issue of result.issues || []) {
+        if (!issues.some((existing) => existing.path === issue.path && existing.code === issue.code)) issues.push(issue);
+      }
+    } catch (error) {
+      issues.push({ path: "/", code: "VALIDATION_FAILED", message: error.message });
+    }
+  }
+  setAuthorOutput([
+    issues.length === 0 ? "valid: yes" : "valid: no",
+    ...issues.map((issue) => `- ${issue.path} [${issue.code}] ${issue.message}`),
+  ]);
+  setAuthorStatus(issues.length === 0 ? "Validation passed." : "Validation found issues.");
+}
+
+async function saveAuthorDraft() {
+  const ev = evalState();
+  const author = ev.author;
+  const kind = author.kind;
+  const payload = parseAuthorPayloadFromTextarea();
+  if (!payload) return false;
+  const name = $("evalAuthorName").value.trim();
+  if (!name) {
+    setAuthorStatus("Name is required.");
+    return false;
+  }
+  try {
+    if (author.resourceId) {
+      const result = await apiSaveAuthorDraft(kind, author.resourceId, {
+        payload,
+        expectedRevision: author.latestRevision,
+      });
+      await refreshEvaluationCatalog();
+      await loadAuthorResource(kind, author.resourceId);
+      setAuthorStatus(`Draft saved (revision ${result.revision.revision}, digest ${String(result.revision.digest).slice(0, 12)}…).`);
+    } else {
+      const created = await apiCreateAuthorResource(kind, name, payload);
+      await refreshEvaluationCatalog();
+      await loadAuthorResource(kind, created.resource.id);
+      setAuthorStatus(`Draft created (revision ${created.revision.revision}, digest ${String(created.revision.digest).slice(0, 12)}…).`);
+    }
+    return true;
+  } catch (error) {
+    if (error.code === "REVISION_CONFLICT") {
+      setAuthorStatus("Draft changed in another tab. Your edits are kept for review — load the latest draft before publishing.");
+      return false;
+    }
+    const blockers = error.details?.blockers || error.details?.issues;
+    if (Array.isArray(blockers)) {
+      setAuthorOutput(blockers.map((entry) => `- ${entry.path} [${entry.code}] ${entry.message}`));
+    }
+    setAuthorStatus(error.message);
+    return false;
+  }
+}
+
+function jsonDiffLines(before, after, path = "") {
+  const lines = [];
+  const beforeIsObject = before && typeof before === "object" && !Array.isArray(before);
+  const afterIsObject = after && typeof after === "object" && !Array.isArray(after);
+  if (beforeIsObject && afterIsObject) {
+    const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+    for (const key of [...keys].sort()) {
+      const childPath = path ? `${path}.${key}` : key;
+      if (!(key in after)) lines.push(`- ${childPath}: ${JSON.stringify(before[key])}`);
+      else if (!(key in before)) lines.push(`+ ${childPath}: ${JSON.stringify(after[key])}`);
+      else lines.push(...jsonDiffLines(before[key], after[key], childPath));
+    }
+    return lines;
+  }
+  if (JSON.stringify(before) !== JSON.stringify(after)) {
+    lines.push(`~ ${path || "/"}: ${JSON.stringify(before)} → ${JSON.stringify(after)}`);
+  }
+  return lines;
+}
+
+async function publishAuthorDraft() {
+  const ev = evalState();
+  const author = ev.author;
+  if (!author.resourceId) {
+    const saved = await saveAuthorDraft();
+    if (!saved) return;
+  }
+  const payload = parseAuthorPayloadFromTextarea();
+  if (!payload) return;
+  const diff = author.previousPublishedPayload
+    ? jsonDiffLines(author.previousPublishedPayload, payload)
+    : [];
+  try {
+    const result = await apiPublishAuthorResource(author.kind, author.resourceId, {
+      expectedRevision: author.latestRevision,
+    });
+    const lines = [`Published revision ${result.revision.revision} · digest ${result.revision.digest}`];
+    if (author.previousPublishedPayload) {
+      lines.push("", "Changes since previous published revision:");
+      lines.push(...(diff.length > 0 ? diff : ["(no changes)"]));
+    } else {
+      lines.push("First publication — no previous revision to diff.");
+    }
+    await refreshEvaluationCatalog();
+    await loadAuthorResource(author.kind, author.resourceId);
+    setAuthorOutput(lines);
+    setAuthorStatus(`Published revision ${result.revision.revision}.`);
+  } catch (error) {
+    const blockers = error.details?.blockers;
+    if (Array.isArray(blockers)) {
+      setAuthorOutput(blockers.map((entry) => `- ${entry.path} [${entry.code}] ${entry.message}`));
+    }
+    setAuthorStatus(error.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Compare and baselines (AGT-70)
+// ---------------------------------------------------------------------------
+
+function renderCompareSelects() {
+  const ev = evalState();
+  const terminalRuns = (ev.runs || []).filter((run) => run.status === "completed" || run.status === "failed");
+  const fillRunSelect = (select, previous) => {
+    if (!select) return;
+    select.replaceChildren();
+    for (const run of terminalRuns) {
+      const candidate = run.candidate || {};
+      const option = document.createElement("option");
+      option.value = run.id;
+      option.textContent = `${String(run.id).slice(0, 8)} · ${candidate.agentName || "?"} v${candidate.version ?? "?"} · r${run.suiteRevision} · ${run.status}`;
+      select.appendChild(option);
+    }
+    if (previous && terminalRuns.some((run) => run.id === previous)) select.value = previous;
+  };
+  fillRunSelect($("evalCompareBaseline"), $("evalCompareBaseline")?.value);
+  fillRunSelect($("evalCompareCandidate"), $("evalCompareCandidate")?.value);
+  if (($("evalCompareCandidate")?.options.length || 0) > 1 && $("evalCompareCandidate").value === $("evalCompareBaseline").value) {
+    $("evalCompareCandidate").selectedIndex = 1;
+  }
+  const suiteSelect = $("evalBaselineSuite");
+  if (suiteSelect) {
+    const previous = suiteSelect.value;
+    suiteSelect.replaceChildren();
+    for (const suite of ev.suites || []) {
+      const option = document.createElement("option");
+      option.value = suite.id;
+      option.textContent = suite.name;
+      suiteSelect.appendChild(option);
+    }
+    if (previous && (ev.suites || []).some((suite) => suite.id === previous)) suiteSelect.value = previous;
+  }
+  renderBaselineRunSelect();
+  updateBaselinePromoteButton();
+}
+
+function renderBaselineRunSelect() {
+  const ev = evalState();
+  const suiteId = $("evalBaselineSuite")?.value || "";
+  const select = $("evalBaselineRun");
+  if (!select) return;
+  const previous = select.value;
+  select.replaceChildren();
+  const runs = (ev.runs || []).filter((run) => run.status === "completed" && run.suiteId === suiteId);
+  for (const run of runs) {
+    const candidate = run.candidate || {};
+    const option = document.createElement("option");
+    option.value = run.id;
+    const when = run.completedAt || run.createdAt || "";
+    option.textContent = `${String(run.id).slice(0, 8)} · ${candidate.agentName || "?"} v${candidate.version ?? "?"} · r${run.suiteRevision} · ${when.slice(0, 19).replace("T", " ")}`;
+    select.appendChild(option);
+  }
+  if (previous && runs.some((run) => run.id === previous)) select.value = previous;
+  updateBaselinePromoteButton();
+}
+
+function updateBaselinePromoteButton() {
+  const button = $("evalBaselinePromote");
+  if (!button) return;
+  const reviewer = canPromoteEvaluationBaseline();
+  const hasSelection = Boolean($("evalBaselineSuite")?.value && $("evalBaselineRun")?.value);
+  button.disabled = !reviewer || !hasSelection;
+  button.title = reviewer
+    ? "Promote the selected run as active baseline (does not deploy the target)"
+    : "Requires the evaluations:baseline grant or an admin role";
+  button.textContent = reviewer ? "Promote baseline" : "Promote baseline (reviewer only)";
+}
+
+async function runComparison() {
+  const status = $("evalCompareStatus");
+  const baselineRunId = $("evalCompareBaseline")?.value;
+  const candidateRunId = $("evalCompareCandidate")?.value;
+  if (!baselineRunId || !candidateRunId) {
+    status.textContent = "Select a baseline run and a candidate run first.";
+    return;
+  }
+  status.textContent = "Comparing…";
+  try {
+    const payload = await api("POST", "/v1/evaluations/comparisons", {
+      baselineRunId,
+      candidateRunId,
+      variable: $("evalCompareVariable")?.value || "unspecified",
+    });
+    evalState().compare = payload.comparison;
+    renderComparison();
+    status.textContent = "Comparison complete.";
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+
+function invalidateComparison() {
+  const ev = evalState();
+  if (!ev.compare) return;
+  ev.compare = null;
+  renderComparison();
+  $("evalCompareStatus").textContent = "Selection changed — compare again for a fresh review.";
+}
+
+function renderComparison() {
+  const ev = evalState();
+  const comparison = ev.compare;
+  const summary = $("evalCompareSummary");
+  const badges = $("evalCompareBadges");
+  const tableHost = $("evalCompareTable");
+  const config = $("evalCompareConfig");
+  summary.replaceChildren();
+  badges.replaceChildren();
+  tableHost.replaceChildren();
+  config.hidden = true;
+  $("evalCompareMismatch").hidden = true;
+  if (!comparison) return;
+  const cards = [
+    ["Comparable", comparison.comparable ? "yes" : "no"],
+    ["Release ready", comparison.releaseReady ? "yes" : "no"],
+    ["Pass@1 delta", `${comparison.totals.passAt1Delta >= 0 ? "+" : ""}${comparison.totals.passAt1Delta}`],
+    ["Mean score delta", `${comparison.totals.meanScoreDelta >= 0 ? "+" : ""}${comparison.totals.meanScoreDelta}`],
+    ["Cost delta", `${comparison.totals.costDeltaUsd >= 0 ? "+" : ""}$${comparison.totals.costDeltaUsd.toFixed(4)}`],
+    ["Trials (base → cand)", `${comparison.totals.baselineTrials} → ${comparison.totals.candidateTrials}`],
+  ];
+  for (const [label, value] of cards) {
+    const cell = evalEl("div", "metric");
+    cell.append(evalEl("span", "metric-value", value), evalEl("span", "metric-label", label));
+    summary.appendChild(cell);
+  }
+  const explain = (text) => badges.appendChild(evalEl("div", "", text));
+  if (comparison.releaseReady) {
+    explain("Release ready: arms are comparable, no missing cases and no per-task regressions.");
+  } else {
+    for (const blocker of comparison.blockers || []) {
+      explain(`${blocker.code}: ${blocker.message}`);
+    }
+    for (const regression of comparison.regressions || []) {
+      explain(`REGRESSION: task ${regression.taskId} passed ${regression.baselinePassed}/${regression.baselineTotal} in baseline vs ${regression.candidatePassed}/${regression.candidateTotal} in candidate.`);
+    }
+  }
+  if (Number(comparison.totals.baselineCoverage ?? 1) < 1 || Number(comparison.totals.candidateCoverage ?? 1) < 1) {
+    explain(`Coverage: ${Math.round(Number(comparison.totals.baselineCoverage ?? 0) * 100)}% of baseline trials and ${Math.round(Number(comparison.totals.candidateCoverage ?? 0) * 100)}% of candidate trials were graded.`);
+  }
+  if ((comparison.tasks || []).length === 0) {
+    explain("No matched cases were found across the two arms.");
+  }
+  const table = document.createElement("table");
+  table.className = "data-table";
+  table.setAttribute(
+    "aria-label",
+    `Matched case comparison from run ${String(comparison.baselineRunId).slice(0, 8)} to run ${String(comparison.candidateRunId).slice(0, 8)}`,
+  );
+  const head = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const label of ["Task", "Baseline", "Candidate", "Score Δ", "Pass Δ", "Cost Δ", "Duration Δ", "Coverage", "Status", ""]) {
+    const th = document.createElement("th");
+    th.textContent = label;
+    headRow.appendChild(th);
+  }
+  head.appendChild(headRow);
+  table.appendChild(head);
+  const body = document.createElement("tbody");
+  for (const task of comparison.tasks || []) {
+    const row = document.createElement("tr");
+    const cells = [
+      task.taskId,
+      `${task.baselinePassed}/${task.baselineTotal}`,
+      `${task.candidatePassed}/${task.candidateTotal}`,
+      `${task.scoreDelta >= 0 ? "+" : ""}${task.scoreDelta}`,
+      `${task.passDelta >= 0 ? "+" : ""}${task.passDelta}`,
+      `${task.candidateCostUsd - task.baselineCostUsd >= 0 ? "+" : ""}$${(task.candidateCostUsd - task.baselineCostUsd).toFixed(4)}`,
+      `${(task.durationDeltaMs ?? 0) >= 0 ? "+" : ""}${Number(task.durationDeltaMs ?? 0).toFixed(0)}ms`,
+      `${Math.round(Number(task.baselineCoverage ?? 0) * 100)}% → ${Math.round(Number(task.candidateCoverage ?? 0) * 100)}%`,
+      task.regression ? "regression" : task.improvement ? "improvement" : "unchanged",
+    ];
+    for (const value of cells) {
+      const td = document.createElement("td");
+      td.textContent = value;
+      row.appendChild(td);
+    }
+    const actionCell = document.createElement("td");
+    if (task.regression) {
+      const button = evalEl("button", "text-button", "Inspect mismatch");
+      button.type = "button";
+      button.addEventListener("click", () => void inspectComparisonMismatch(task));
+      actionCell.appendChild(button);
+    }
+    row.appendChild(actionCell);
+    body.appendChild(row);
+  }
+  table.appendChild(body);
+  tableHost.appendChild(table);
+  const configLines = [
+    `intended variable: ${comparison.changedInputs.variable ?? "unspecified"}`,
+    `target changed: ${comparison.changedInputs.targetChanged}`,
+    `baseline target: ${JSON.stringify(comparison.changedInputs.baselineTarget)}`,
+    `candidate target: ${JSON.stringify(comparison.changedInputs.candidateTarget)}`,
+    `mode changed: ${comparison.changedInputs.modeChanged} (${comparison.changedInputs.baselineMode} → ${comparison.changedInputs.candidateMode})`,
+    `suite changed: ${comparison.suite.suiteChanged} (${String(comparison.suite.baselineSuiteDigest).slice(0, 10)}… → ${String(comparison.suite.candidateSuiteDigest).slice(0, 10)}…)`,
+    `missing in candidate: ${(comparison.missing.missingInCandidate || []).join(", ") || "none"}`,
+    `missing in baseline: ${(comparison.missing.missingInBaseline || []).join(", ") || "none"}`,
+    `coverage (graded/all trials): ${Math.round(Number(comparison.totals.baselineCoverage ?? 0) * 100)}% → ${Math.round(Number(comparison.totals.candidateCoverage ?? 0) * 100)}%`,
+    `avg duration: ${Number(comparison.totals.baselineAvgDurationMs ?? 0).toFixed(0)}ms → ${Number(comparison.totals.candidateAvgDurationMs ?? 0).toFixed(0)}ms`,
+    `baseline cost: $${Number(comparison.totals.baselineCostUsd ?? 0).toFixed(4)} · candidate cost: $${Number(comparison.totals.candidateCostUsd ?? 0).toFixed(4)}`,
+  ];
+  config.textContent = configLines.join("\n");
+  config.hidden = false;
+}
+
+async function inspectComparisonMismatch(task) {
+  const baselineRunId = $("evalCompareBaseline")?.value;
+  const candidateRunId = $("evalCompareCandidate")?.value;
+  const box = $("evalCompareMismatch");
+  box.hidden = false;
+  box.replaceChildren(evalEl("p", "meta", "Loading candidate mismatch…"));
+  try {
+    const trialsPayload = await api("GET", `/v1/evaluations/runs/${encodeURIComponent(candidateRunId)}/trials`);
+    const trial = (trialsPayload.trials || []).find((entry) => entry.taskId === task.taskId && entry.passed !== true);
+    if (!trial) {
+      box.replaceChildren(evalEl("p", "meta", `No failing candidate trial found for task ${task.taskId}.`));
+      return;
+    }
+    const detailPayload = await api(
+      "GET",
+      `/v1/evaluations/runs/${encodeURIComponent(candidateRunId)}/trials/${encodeURIComponent(trial.trialId)}`,
+    );
+    const detail = detailPayload.trial;
+    box.replaceChildren();
+    box.appendChild(evalEl("h4", "", `Mismatch · task ${task.taskId} · candidate trial ${detail.trialId}`));
+    box.appendChild(evalEl("p", "meta", `Baseline ${task.baselinePassed}/${task.baselineTotal} passed · candidate ${task.candidatePassed}/${task.candidateTotal} passed (baseline ${baselineRunId.slice(0, 8)} → candidate ${candidateRunId.slice(0, 8)})`));
+    const traceVisible = detailPayload.traceVisible === true;
+    for (const grade of detail.grades || []) {
+      if (grade.passed === true) continue;
+      const card = evalEl("div", "eval-trial-row");
+      const text = evalEl("div");
+      text.appendChild(evalEl("div", "eval-trial-label", `${grade.type} · ${grade.status}`));
+      if (traceVisible) {
+        if (grade.expected) text.appendChild(evalEl("div", "meta", `expected: ${grade.expected}`));
+        if (grade.observed) text.appendChild(evalEl("div", "meta", `observed: ${grade.observed}`));
+        if (grade.message) text.appendChild(evalEl("div", "meta", `message: ${grade.message}`));
+      } else {
+        text.appendChild(evalEl("div", "meta", "Trace details hidden — requires evaluations:trace."));
+      }
+      card.appendChild(text);
+      box.appendChild(card);
+    }
+  } catch (error) {
+    box.replaceChildren(evalEl("p", "meta", error.message));
+  }
+}
+
+async function loadEvaluationBaseline() {
+  const ev = evalState();
+  const suiteId = $("evalBaselineSuite")?.value || "";
+  if (!suiteId) return;
+  const payload = await api("GET", `/v1/evaluations/baselines?suiteId=${encodeURIComponent(suiteId)}`);
+  ev.baseline = { suiteId, ...payload };
+  const info = $("evalBaselineInfo");
+  const historyHost = $("evalBaselineHistory");
+  historyHost.replaceChildren();
+  if (payload.active) {
+    info.textContent = `Active baseline r${payload.active.revision} · ${payload.active.label} · run ${String(payload.active.runId).slice(0, 8)} · suite digest ${String(payload.active.suiteDigest).slice(0, 10)}…`;
+  } else {
+    info.textContent = "No active baseline for this suite in this scope.";
+  }
+  for (const entry of payload.history || []) {
+    const row = evalEl("div", "eval-revision-row");
+    row.append(
+      evalEl("span", "", `r${entry.revision}${entry.isActive ? " · active" : " · superseded"}`),
+      evalEl("span", "eval-rev-meta", `${entry.label} · run ${String(entry.runId).slice(0, 8)} · ${entry.approvedByPrincipalId || ""}${entry.createdAt ? ` · ${String(entry.createdAt).slice(0, 10)}` : ""}`),
+    );
+    historyHost.appendChild(row);
+  }
+  updateBaselinePromoteButton();
+}
+
+async function promoteEvaluationBaseline() {
+  const ev = evalState();
+  const status = $("evalBaselineStatus");
+  if (!canPromoteEvaluationBaseline()) {
+    status.textContent = "Baseline promotion requires the evaluations:baseline grant or admin role.";
+    return;
+  }
+  const suiteId = $("evalBaselineSuite")?.value;
+  const runId = $("evalBaselineRun")?.value;
+  if (!suiteId || !runId) {
+    status.textContent = "Choose a suite and a completed run to promote.";
+    return;
+  }
+  if (!window.confirm("Promote this run as the active baseline? This changes review baselines only and does not deploy the target.")) {
+    return;
+  }
+  const expectedRevision = ev.baseline.suiteId === suiteId && ev.baseline.active ? ev.baseline.active.revision : 0;
+  status.textContent = "Promoting…";
+  try {
+    const payload = await api("POST", "/v1/evaluations/baselines", {
+      suiteId,
+      runId,
+      expectedRevision,
+      label: $("evalBaselineLabel")?.value.trim() || undefined,
+    });
+    status.textContent = `Baseline promoted: revision ${payload.baseline.revision} (${payload.baseline.label}).`;
+    $("evalBaselineLabel").value = "";
+    await loadEvaluationBaseline();
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+
+
+
+// ---------------------------------------------------------------------------
+// Workflows console (AGT-46): schema-driven workflow editor, read-only step
+// graph, fixture simulation with branch evidence, mode diagnostics and
+// versioned trigger management.
+// ---------------------------------------------------------------------------
+
+function wfState() {
+  if (!state.workflows) {
+    state.workflows = {
+      workflows: [],
+      triggers: [],
+      capabilities: null,
+      selectedId: null,
+      latestRevision: null,
+      publishedRevision: null,
+      revisions: [],
+      definition: null,
+      revisionDetail: null,
+      validation: null,
+      selectedTriggerId: null,
+      triggerDetail: null,
+      inspector: null,
+    };
+  }
+  return state.workflows;
+}
+
+function resetWorkflowsView() {
+  for (const id of [
+    "wfSelect",
+    "wfDiagnostics",
+    "wfGraph",
+    "wfHistory",
+    "wtSelect",
+    "wtWorkflow",
+    "wtVersions",
+    "wtList",
+  ]) {
+    const node = $(id);
+    if (node) node.replaceChildren();
+  }
+  for (const id of ["wfOutput", "wtTickOutput", "wfRevisionInfo", "wtDetail", "wfStatus", "wtStatus"]) {
+    const node = $(id);
+    if (node && node.tagName === "PRE") node.hidden = true;
+    else if (node) node.textContent = "";
+  }
+  for (const id of ["wfName", "wfDefinition", "wfFixtures", "wtName", "wtDeploymentId", "wtServicePrincipal", "wtConfig", "wtStopCondition", "wtTickNow"]) {
+    const node = $(id);
+    if (node) node.value = "";
+  }
+}
+
+function showWorkflowTab(tab) {
+  for (const button of document.querySelectorAll("[data-workflow-tab]")) {
+    const active = button.dataset.workflowTab === tab;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+  }
+  for (const panel of document.querySelectorAll("[data-workflow-panel]")) {
+    panel.hidden = panel.dataset.workflowPanel !== tab;
+  }
+  if (tab === "inspector") renderWorkflowInspector();
+}
+
+function renderWorkflowModeInfo() {
+  const wf = wfState();
+  const host = $("workflowsModeInfo");
+  if (!host) return;
+  const caps = wf.capabilities?.execution;
+  if (!caps) {
+    host.textContent = "";
+    return;
+  }
+  host.textContent =
+    `Execution mode: ${caps.mode} · capabilities: ${(caps.capabilities || []).join(", ") || "none"}` +
+    (Array.isArray(caps.modes)
+      ? ` · modes: ${caps.modes.map((entry) => `${entry.mode} [${(entry.capabilities || []).join(",")}]`).join("; ")}`
+      : "");
+}
+
+function showWorkflowsView({ updateLocation = true, workflowId = null, tab = null, runId = null } = {}) {
+  const wf = wfState();
+  state.view = "workflows";
+  stopEvaluationStream();
+  stopWorkflowInspectorStream();
+  for (const id of ["homeView", "applicationsView", "evaluationsView", "inboxesView", "developerView", "agentHome", "chatScroll", "composerWrap", "inlineApprovals"]) {
+    const node = $(id);
+    if (node) node.hidden = true;
+  }
+  $("workflowsView").hidden = false;
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes", "openDevelopers"]) {
+    $(id)?.removeAttribute("aria-current");
+  }
+  $("openWorkflows")?.setAttribute("aria-current", "page");
+  if (tab) showWorkflowTab(tab);
+  if (workflowId) wf.selectedId = workflowId;
+  if (updateLocation) {
+    updateUrl(null, {
+      view: "workflows",
+      workflowId: workflowId ?? wf.selectedId,
+      workflowTab: tab || activeWorkflowTab(),
+      runId,
+    });
+  }
+  renderHeaderTitle();
+  return loadWorkflowConsole({ workflowId: workflowId ?? wf.selectedId }).then(async () => {
+    if (runId) {
+      if ($("inspectorRunId")) $("inspectorRunId").value = runId;
+      await inspectRunTimeline(runId);
+    } else if ((tab || activeWorkflowTab()) === "inspector") {
+      renderWorkflowInspector();
+    }
+  });
+}
+
+function activeWorkflowTab() {
+  const active = document.querySelector("[data-workflow-tab].active");
+  return active?.dataset.workflowTab || "author";
+}
+
+async function loadWorkflowConsole({ workflowId = null } = {}) {
+  const epoch = state.scopeEpoch;
+  const wf = wfState();
+  try {
+    const [workflowsPayload, capabilitiesPayload, triggersPayload] = await Promise.all([
+      api("GET", "/v1/workflows"),
+      api("GET", "/v1/capabilities"),
+      api("GET", "/v1/workflow-triggers"),
+    ]);
+    if (epoch !== state.scopeEpoch) return;
+    wf.workflows = workflowsPayload.workflows || [];
+    wf.capabilities = capabilitiesPayload;
+    wf.triggers = triggersPayload.triggers || [];
+    $("workflowsError").hidden = true;
+    renderWorkflowModeInfo();
+    renderWorkflowSelectors();
+    renderWorkflowTriggerSelectors();
+    renderWorkflowTriggerList();
+    const targetId = workflowId || wf.selectedId;
+    if (targetId && wf.workflows.some((entry) => entry.id === targetId)) {
+      await loadWorkflowResource(targetId);
+    }
+    if (wf.selectedTriggerId) {
+      await loadWorkflowTrigger(wf.selectedTriggerId).catch(() => undefined);
+    }
+  } catch (error) {
+    if (epoch !== state.scopeEpoch) return;
+    $("workflowsError").hidden = false;
+    $("workflowsError").textContent = `${error.message || "Workflows are unavailable."}${error.requestId ? ` Request ID: ${error.requestId}` : ""}`;
+  }
+}
+
+function renderWorkflowSelectors() {
+  const wf = wfState();
+  const select = $("wfSelect");
+  if (select) {
+    const previous = select.value || wf.selectedId || "";
+    select.replaceChildren();
+    for (const workflow of wf.workflows) {
+      const option = document.createElement("option");
+      option.value = workflow.id;
+      option.textContent = `${workflow.name} (r${workflow.latestRevision}, ${workflow.publishedRevision ? `published r${workflow.publishedRevision}` : "draft"})`;
+      select.appendChild(option);
+    }
+    if (previous && wf.workflows.some((workflow) => workflow.id === previous)) select.value = previous;
+  }
+  const triggerWorkflow = $("wtWorkflow");
+  if (triggerWorkflow) {
+    const previous = triggerWorkflow.value;
+    triggerWorkflow.replaceChildren();
+    for (const workflow of wf.workflows) {
+      const option = document.createElement("option");
+      option.value = workflow.id;
+      option.textContent = `${workflow.name} (published r${workflow.publishedRevision ?? "?"})`;
+      triggerWorkflow.appendChild(option);
+    }
+    if (previous && wf.workflows.some((workflow) => workflow.id === previous)) triggerWorkflow.value = previous;
+  }
+}
+
+function defaultWorkflowTemplate() {
+  return {
+    schemaVersion: "1.0",
+    id: "field-service-ui",
+    title: "Field service UI workflow",
+    entry: "select",
+    inputSchema: {
+      type: "object",
+      required: ["caseId"],
+      properties: { caseId: { type: "string" } },
+    },
+    steps: [
+      { id: "select", kind: "wait", waitFor: "input", prompt: "Pick a slot", timeoutMs: 600000 },
+      { id: "route", kind: "branch" },
+      { id: "record", kind: "tool", tool: "record_tool" },
+      { id: "done", kind: "complete", result: { done: true } },
+      { id: "overtime", kind: "complete", result: { overtime: true } },
+      { id: "expired", kind: "complete", result: { expired: true } },
+    ],
+    edges: [
+      { from: "select", to: "route", on: "success" },
+      { from: "route", to: "overtime", when: { field: "facts.overtime", op: "eq", value: true }, label: "overtime" },
+      { from: "route", to: "record", when: { field: "facts.overtime", op: "eq", value: false }, label: "regular" },
+      { from: "record", to: "done", on: "success" },
+      { from: "select", to: "expired", on: "timeout" },
+    ],
+    fixtures: [
+      {
+        name: "regular",
+        input: { caseId: "case-regular" },
+        facts: { overtime: false },
+        outputs: { record: { slot: "2026-01-05T10:00" } },
+        expect: { terminalStep: "done" },
+      },
+      {
+        name: "overtime",
+        input: { caseId: "case-overtime" },
+        facts: { overtime: true },
+        expect: { terminalStep: "overtime" },
+      },
+    ],
+  };
+}
+
+function newWorkflowDraft() {
+  const wf = wfState();
+  wf.selectedId = null;
+  wf.latestRevision = null;
+  wf.publishedRevision = null;
+  wf.revisions = [];
+  wf.revisionDetail = null;
+  wf.validation = null;
+  const template = defaultWorkflowTemplate();
+  wf.definition = template;
+  $("wfName").value = "";
+  $("wfDefinition").value = JSON.stringify(template, null, 2);
+  $("wfFixtures").value = JSON.stringify(template.fixtures, null, 2);
+  $("wfStatus").textContent = "New draft — save to create it or validate/simulate before saving.";
+  renderWorkflowDiagnostics([]);
+  renderWorkflowGraph(template, null);
+  renderWorkflowRevisionInfo();
+  renderWorkflowHistory();
+  setWorkflowOutput([]);
+}
+
+function setWorkflowOutput(lines) {
+  const output = $("wfOutput");
+  if (!output) return;
+  if (!lines || lines.length === 0) {
+    output.hidden = true;
+    output.textContent = "";
+    return;
+  }
+  output.textContent = lines.join("\n");
+  output.hidden = false;
+}
+
+function parseWorkflowDefinitionField() {
+  const raw = $("wfDefinition").value;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("definition must be an object");
+    return parsed;
+  } catch (error) {
+    $("wfStatus").textContent = `Could not parse definition JSON: ${error.message}`;
+    return null;
+  }
+}
+
+function diagnoseFailingSteps(definition, validation) {
+  const failing = new Set();
+  const diagnostics = validation?.diagnostics || [];
+  const edges = Array.isArray(definition?.edges) ? definition.edges : [];
+  for (const diagnostic of diagnostics) {
+    if (typeof diagnostic.stepId === "string" && diagnostic.stepId) failing.add(diagnostic.stepId);
+    if (Array.isArray(diagnostic.details?.cycle)) {
+      for (const stepId of diagnostic.details.cycle) {
+        if (typeof stepId === "string" && stepId) failing.add(stepId);
+      }
+    }
+    const path = String(diagnostic.path || "");
+    const stepMatch = path.match(/^\/steps\/([^/]+)/);
+    if (stepMatch) failing.add(stepMatch[1]);
+    const edgeMatch = path.match(/^\/edges\/(\d+)/);
+    if (edgeMatch) {
+      const edge = edges[Number(edgeMatch[1])];
+      if (edge?.from) failing.add(edge.from);
+      if (edge?.to) failing.add(edge.to);
+    }
+  }
+  return failing;
+}
+
+function renderWorkflowGraph(definition, validation) {
+  const host = $("wfGraph");
+  if (!host) return;
+  host.replaceChildren();
+  const steps = Array.isArray(definition?.steps) ? definition.steps : [];
+  if (steps.length === 0) {
+    host.appendChild(evalEl("p", "meta", "No steps declared."));
+    return;
+  }
+  const edges = Array.isArray(definition?.edges) ? definition.edges : [];
+  const stepById = new Map(steps.filter((step) => step && typeof step.id === "string").map((step) => [step.id, step]));
+  const order = Array.isArray(validation?.topologicalOrder) && validation.topologicalOrder.length > 0
+    ? [...validation.topologicalOrder]
+    : steps.map((step) => step?.id).filter(Boolean);
+  for (const step of steps) {
+    if (step?.id && !order.includes(step.id)) order.push(step.id);
+  }
+  const failing = diagnoseFailingSteps(definition, validation);
+  for (const stepId of order) {
+    const step = stepById.get(stepId);
+    if (!step) continue;
+    const card = evalEl("div", `wf-graph-step${failing.has(stepId) ? " step-error" : ""}`);
+    card.dataset.stepId = stepId;
+    const head = evalEl("div", "wf-step-head");
+    head.appendChild(evalEl("span", "wf-step-kind", String(step.kind || "step")));
+    head.appendChild(evalEl("strong", "", String(step.title || step.id)));
+    head.appendChild(evalEl("span", "meta", step.id !== step.title ? `(${step.id})` : ""));
+    card.appendChild(head);
+    const details = [];
+    if (step.agent) details.push(`agent ${step.agent}`);
+    if (step.tool) details.push(`tool ${step.tool}`);
+    if (step.timeoutMs !== undefined) details.push(`timeout ${step.timeoutMs}ms`);
+    if (step.delayMs !== undefined) details.push(`delay ${step.delayMs}ms`);
+    if (Array.isArray(step.approvers) && step.approvers.length) details.push(`approvers ${step.approvers.join(", ")}`);
+    if (step.separationOfDuty) details.push("separation of duty");
+    if (Array.isArray(step.actionFields) && step.actionFields.length) details.push(`action fields ${step.actionFields.join(", ")}`);
+    if (details.length) card.appendChild(evalEl("div", "wf-step-meta", details.join(" · ")));
+    const outgoing = edges.filter((edge) => edge.from === stepId);
+    for (const edge of outgoing) {
+      const label = edge.label ? `${edge.label}: ` : "";
+      const predicate = edge.when ? ` when ${JSON.stringify(edge.when)}` : "";
+      const loop = edge.loop ? ` loop≤${edge.maxIterations ?? "?"}` : "";
+      card.appendChild(
+        evalEl("div", "wf-edge", `→ ${edge.to} [${edge.on ?? (edge.when ? "when" : "next")}] ${label}${predicate}${loop}`.trim()),
+      );
+    }
+    host.appendChild(card);
+  }
+}
+
+function renderWorkflowDiagnostics(diagnostics) {
+  const host = $("wfDiagnostics");
+  if (!host) return;
+  host.replaceChildren();
+  for (const diagnostic of diagnostics || []) {
+    const row = evalEl("div", "wf-diagnostic");
+    row.setAttribute("role", "listitem");
+    row.dataset.code = diagnostic.code || "";
+    row.dataset.path = diagnostic.path || "";
+    if (diagnostic.stepId) row.dataset.stepId = diagnostic.stepId;
+    row.textContent = `${diagnostic.code}${diagnostic.stepId ? ` (step ${diagnostic.stepId})` : ""} at ${diagnostic.path || "/"}: ${diagnostic.message}`;
+    host.appendChild(row);
+  }
+}
+
+function renderWorkflowRevisionInfo() {
+  const wf = wfState();
+  const host = $("wfRevisionInfo");
+  if (!host) return;
+  if (wf.revisionDetail) {
+    const revision = wf.revisionDetail;
+    host.textContent = `Pinned revision r${revision.revision} (${revision.status}) · digest ${revision.digest} · workflow ${revision.workflowId}`;
+    return;
+  }
+  if (!wf.selectedId) {
+    host.textContent = "Unsaved draft · validate or simulate without live effects.";
+    return;
+  }
+  const latest = wf.revisions[wf.revisions.length - 1];
+  host.textContent =
+    `Latest revision r${wf.latestRevision} (${latest?.status ?? "?"}) · digest ${latest?.digest ?? "?"}` +
+    ` · published ${wf.publishedRevision ? `r${wf.publishedRevision}` : "none"} · workflow ${wf.selectedId}`;
+}
+
+function renderWorkflowHistory() {
+  const wf = wfState();
+  const host = $("wfHistory");
+  if (!host) return;
+  host.replaceChildren();
+  if (!wf.selectedId || wf.revisions.length === 0) {
+    host.appendChild(evalEl("p", "meta", "No saved revisions."));
+    return;
+  }
+  for (const revision of [...wf.revisions].reverse()) {
+    const row = evalEl("div", "wf-graph-step");
+    row.dataset.revision = String(revision.revision);
+    row.appendChild(
+      evalEl(
+        "div",
+        "wf-step-meta",
+        `r${revision.revision} · ${revision.status} · digest ${String(revision.digest).slice(0, 16)}… · ${revision.createdAt || ""}`,
+      ),
+    );
+    const view = evalEl("button", "btn secondary", "View pinned revision");
+    view.type = "button";
+    view.addEventListener("click", () => void viewWorkflowRevision(revision.revision));
+    row.appendChild(view);
+    host.appendChild(row);
+  }
+}
+
+async function viewWorkflowRevision(revisionNumber) {
+  const wf = wfState();
+  if (!wf.selectedId) return;
+  try {
+    const payload = await api(
+      "GET",
+      `/v1/workflows/${encodeURIComponent(wf.selectedId)}/revisions/${encodeURIComponent(revisionNumber)}`,
+    );
+    wf.revisionDetail = payload.revision;
+    wf.definition = payload.revision.definition;
+    $("wfDefinition").value = JSON.stringify(payload.revision.definition, null, 2);
+    renderWorkflowRevisionInfo();
+    renderWorkflowGraph(payload.revision.definition, null);
+    $("wfStatus").textContent = `Viewing pinned revision r${payload.revision.revision} (${payload.revision.status}).`;
+  } catch (error) {
+    $("wfStatus").textContent = error.message;
+  }
+}
+
+async function loadWorkflowResource(id) {
+  const wf = wfState();
+  const payload = await api("GET", `/v1/workflows/${encodeURIComponent(id)}`);
+  const revisions = payload.revisions || [];
+  const latest = revisions[revisions.length - 1];
+  if (!latest) throw new Error("workflow has no revisions");
+  wf.selectedId = id;
+  wf.revisions = revisions;
+  wf.latestRevision = latest.revision;
+  wf.publishedRevision = payload.workflow.publishedRevision;
+  wf.revisionDetail = null;
+  wf.validation = null;
+  wf.definition = latest.definition;
+  $("wfSelect").value = id;
+  $("wfName").value = payload.workflow.name;
+  $("wfDefinition").value = JSON.stringify(latest.definition, null, 2);
+  $("wfFixtures").value = JSON.stringify(latest.definition?.fixtures ?? [], null, 2);
+  renderWorkflowRevisionInfo();
+  renderWorkflowHistory();
+  renderWorkflowDiagnostics([]);
+  renderWorkflowGraph(latest.definition, null);
+  $("wfStatus").textContent = `Loaded ${payload.workflow.name} · latest r${latest.revision} (${latest.status}) · published ${payload.workflow.publishedRevision ?? "none"}.`;
+  return payload;
+}
+
+async function saveWorkflowDraft() {
+  const wf = wfState();
+  const definition = parseWorkflowDefinitionField();
+  if (!definition) return false;
+  const name = $("wfName").value.trim();
+  if (!wf.selectedId && !name) {
+    $("wfStatus").textContent = "Name is required for a new workflow.";
+    return false;
+  }
+  try {
+    let id = wf.selectedId;
+    if (id) {
+      await api("PUT", `/v1/workflows/${encodeURIComponent(id)}/draft`, {
+        definition,
+        expectedRevision: wf.latestRevision,
+      });
+    } else {
+      const created = await api("POST", "/v1/workflows", { name, definition });
+      id = created.workflow.id;
+      wf.selectedId = id;
+    }
+    const payload = await loadWorkflowResource(id);
+    const latest = payload.revisions[payload.revisions.length - 1];
+    $("wfStatus").textContent = `Draft saved · revision ${latest.revision} (${latest.status}) · digest ${latest.digest}`;
+    renderWorkflowSelectors();
+    renderWorkflowTriggerSelectors();
+    return true;
+  } catch (error) {
+    $("wfStatus").textContent = `Draft save failed: ${error.code ? `${error.code}: ` : ""}${error.message}`;
+    return false;
+  }
+}
+
+async function validateWorkflowEditor() {
+  const wf = wfState();
+  const definition = parseWorkflowDefinitionField();
+  if (!definition) return;
+  $("wfStatus").textContent = "Validating…";
+  try {
+    const payload = wf.selectedId
+      ? await api("POST", `/v1/workflows/${encodeURIComponent(wf.selectedId)}/validate`, { definition })
+      : await api("POST", "/v1/workflows/validate", { definition });
+    const validation = payload.validation;
+    wf.validation = validation;
+    renderWorkflowDiagnostics(validation.diagnostics || []);
+    renderWorkflowGraph(definition, validation);
+    $("wfStatus").textContent = validation.valid
+      ? `Valid · digest ${validation.digest} · topological order: ${validation.topologicalOrder.join(" → ")}`
+      : `Invalid graph: ${(validation.diagnostics || []).map((entry) => entry.code).join(", ")} — local edits kept for review.`;
+  } catch (error) {
+    $("wfStatus").textContent = error.message;
+  }
+}
+
+async function simulateWorkflowEditor() {
+  const wf = wfState();
+  const definition = parseWorkflowDefinitionField();
+  if (!definition) return;
+  let fixtures;
+  const rawFixtures = $("wfFixtures").value.trim();
+  if (rawFixtures) {
+    try {
+      fixtures = JSON.parse(rawFixtures);
+      if (!Array.isArray(fixtures)) throw new Error("fixtures must be an array");
+    } catch (error) {
+      $("wfStatus").textContent = `Could not parse fixtures JSON: ${error.message}`;
+      return;
+    }
+  } else if (Array.isArray(definition.fixtures)) {
+    fixtures = definition.fixtures;
+  } else {
+    fixtures = [];
+  }
+  $("wfStatus").textContent = "Simulating fixtures (no live effects)…";
+  try {
+    const payload = wf.selectedId
+      ? await api("POST", `/v1/workflows/${encodeURIComponent(wf.selectedId)}/simulate`, { definition, fixtures })
+      : await api("POST", "/v1/workflows/simulate", { definition, fixtures });
+    const validation = payload.validation;
+    const simulation = payload.simulation;
+    wf.validation = validation;
+    renderWorkflowDiagnostics(validation.diagnostics || []);
+    renderWorkflowGraph(definition, validation);
+    const lines = [
+      `Simulation ${simulation.passed ? "passed" : "failed"} · ${simulation.fixtures.length} fixture(s) · no live effects`,
+    ];
+    for (const fixture of simulation.fixtures || []) {
+      lines.push(
+        `${fixture.fixture}: ${fixture.passed ? "passed" : "failed"} · terminal ${fixture.terminalStep ?? "(none)"} · path ${fixture.path.join(" → ")}`,
+      );
+      for (const decision of fixture.branchEvidence || []) {
+        lines.push(
+          `  branch at ${decision.stepId} edge ${decision.edgeIndex}${decision.label ? ` (${decision.label})` : ""} → ${decision.to} ${decision.matched ? "matched" : "unmatched"}${decision.on ? ` [${decision.on}]` : ""}`,
+        );
+      }
+      for (const error of fixture.errors || []) {
+        lines.push(`  error ${error.code} at ${error.path}: ${error.message}`);
+      }
+    }
+    setWorkflowOutput(lines);
+    $("wfStatus").textContent = simulation.passed
+      ? "Simulation passed all fixtures; no live effects performed."
+      : "Simulation found failing fixtures; review branch evidence and errors.";
+  } catch (error) {
+    $("wfStatus").textContent = error.message;
+  }
+}
+
+async function publishWorkflowEditor() {
+  const wf = wfState();
+  if (!wf.selectedId) {
+    $("wfStatus").textContent = "Save the draft first before publishing.";
+    return;
+  }
+  try {
+    const payload = await api("POST", `/v1/workflows/${encodeURIComponent(wf.selectedId)}/publish`, {
+      expectedRevision: wf.latestRevision,
+    });
+    await loadWorkflowResource(wf.selectedId);
+    $("wfStatus").textContent = `Published revision ${payload.revision.revision} · digest ${payload.revision.digest}`;
+    renderWorkflowSelectors();
+    renderWorkflowTriggerSelectors();
+  } catch (error) {
+    $("wfStatus").textContent = `Publish failed: ${error.code ? `${error.code}: ` : ""}${error.message}`;
+  }
+}
+
+function renderWorkflowTriggerSelectors() {
+  const wf = wfState();
+  const select = $("wtSelect");
+  if (!select) return;
+  const previous = select.value || wf.selectedTriggerId || "";
+  select.replaceChildren();
+  for (const trigger of wf.triggers) {
+    const option = document.createElement("option");
+    option.value = trigger.id;
+    option.textContent = `${trigger.name} (${trigger.kind}, ${trigger.status})`;
+    select.appendChild(option);
+  }
+  if (previous && wf.triggers.some((trigger) => trigger.id === previous)) select.value = previous;
+}
+
+function renderWorkflowTriggerList() {
+  const wf = wfState();
+  const host = $("wtList");
+  if (!host) return;
+  host.replaceChildren();
+  if (wf.triggers.length === 0) {
+    host.appendChild(evalEl("p", "meta", "No trigger bindings in this scope."));
+    return;
+  }
+  for (const trigger of wf.triggers) {
+    const row = evalEl("div", "wf-graph-step");
+    row.dataset.triggerId = trigger.id;
+    const statusText = `status ${trigger.status}${trigger.stopCondition ? ` · stop ${trigger.stopCondition}` : ""}`;
+    row.appendChild(
+      evalEl(
+        "div",
+        "wf-step-head",
+        `${trigger.name} · ${trigger.kind} · ${statusText} · service ${trigger.servicePrincipalId}`,
+      ),
+    );
+    row.appendChild(
+      evalEl(
+        "div",
+        "wf-step-meta",
+        `target deployment ${trigger.deploymentId} · workflow ${trigger.workflowId} r${trigger.workflowRevision}` +
+          `${trigger.nextRunAt ? ` · next run ${trigger.nextRunAt}` : ""}` +
+          `${trigger.currentVersion ? ` · active version v${trigger.currentVersion}` : " · not activated"}`,
+      ),
+    );
+    const load = evalEl("button", "btn secondary", "Load");
+    load.type = "button";
+    load.addEventListener("click", () => {
+      $("wtSelect").value = trigger.id;
+      void loadWorkflowTrigger(trigger.id);
+    });
+    row.appendChild(load);
+    host.appendChild(row);
+  }
+}
+
+async function loadWorkflowTrigger(id) {
+  const wf = wfState();
+  const payload = await api("GET", `/v1/workflow-triggers/${encodeURIComponent(id)}`);
+  const trigger = payload.trigger;
+  wf.selectedTriggerId = trigger.id;
+  wf.triggerDetail = payload;
+  $("wtSelect").value = trigger.id;
+  $("wtDetail").textContent =
+    `${trigger.name} · ${trigger.kind} · status ${trigger.status}` +
+    `${trigger.stopCondition ? ` · stop condition ${trigger.stopCondition}` : ""}` +
+    ` · service principal ${trigger.servicePrincipalId} · target deployment ${trigger.deploymentId}` +
+    ` · workflow ${trigger.workflowId} r${trigger.workflowRevision}` +
+    ` · active version ${trigger.currentVersion ? `v${trigger.currentVersion}` : "none"}` +
+    `${trigger.nextRunAt ? ` · next run ${trigger.nextRunAt}` : ""}`;
+  const versionHost = $("wtVersions");
+  versionHost.replaceChildren();
+  for (const version of payload.versions || []) {
+    const row = evalEl("div", "eval-revision-row");
+    row.dataset.version = String(version.version);
+    row.append(
+      evalEl("span", "", `v${version.version} · ${version.status}`),
+      evalEl(
+        "span",
+        "eval-rev-meta",
+        `${String(version.digest).slice(0, 16)}… · deployment ${version.deploymentId} · ${JSON.stringify(version.config)}`,
+      ),
+    );
+    versionHost.appendChild(row);
+  }
+  const versions = payload.versions || [];
+  const latest = versions[versions.length - 1];
+  if (latest) $("wtActivateVersion").value = String(latest.version);
+  $("wtConfig").value = JSON.stringify(trigger.config ?? {}, null, 2);
+  return payload;
+}
+
+async function refreshWorkflowTriggerConsole() {
+  const payload = await api("GET", "/v1/workflow-triggers");
+  wfState().triggers = payload.triggers || [];
+  renderWorkflowTriggerSelectors();
+  renderWorkflowTriggerList();
+}
+
+async function createWorkflowTriggerFromUi() {
+  const name = $("wtName").value.trim();
+  const deploymentId = $("wtDeploymentId").value.trim();
+  const workflowId = $("wtWorkflow").value;
+  const kind = $("wtKind").value === "event" ? "event" : "schedule";
+  const servicePrincipalId = $("wtServicePrincipal").value.trim();
+  let config;
+  try {
+    config = JSON.parse($("wtConfig").value || "{}");
+  } catch (error) {
+    $("wtStatus").textContent = `Could not parse config JSON: ${error.message}`;
+    return;
+  }
+  if (!name || !deploymentId || !workflowId || !servicePrincipalId) {
+    $("wtStatus").textContent = "Name, deployment id, workflow and service principal are required.";
+    return;
+  }
+  try {
+    const created = await api("POST", "/v1/workflow-triggers", {
+      name,
+      deploymentId,
+      workflowId,
+      kind,
+      config,
+      servicePrincipalId,
+    });
+    wfState().selectedTriggerId = created.trigger.id;
+    await refreshWorkflowTriggerConsole();
+    await loadWorkflowTrigger(created.trigger.id);
+    $("wtStatus").textContent = `Trigger draft created: ${created.trigger.name} (v${created.version.version}, draft).`;
+  } catch (error) {
+    $("wtStatus").textContent = `Trigger creation failed: ${error.code ? `${error.code}: ` : ""}${error.message}`;
+  }
+}
+
+async function createWorkflowTriggerVersionFromUi() {
+  const wf = wfState();
+  if (!wf.selectedTriggerId) {
+    $("wtStatus").textContent = "Load a trigger first.";
+    return;
+  }
+  let config;
+  try {
+    config = JSON.parse($("wtConfig").value || "{}");
+  } catch (error) {
+    $("wtStatus").textContent = `Could not parse config JSON: ${error.message}`;
+    return;
+  }
+  try {
+    const created = await api("POST", `/v1/workflow-triggers/${encodeURIComponent(wf.selectedTriggerId)}/versions`, { config });
+    await refreshWorkflowTriggerConsole();
+    await loadWorkflowTrigger(wf.selectedTriggerId);
+    $("wtActivateVersion").value = String(created.version.version);
+    $("wtStatus").textContent = `Created draft version v${created.version.version} · digest ${created.version.digest.slice(0, 16)}…`;
+  } catch (error) {
+    $("wtStatus").textContent = `Version creation failed: ${error.code ? `${error.code}: ` : ""}${error.message}`;
+  }
+}
+
+async function activateWorkflowTriggerFromUi() {
+  const wf = wfState();
+  if (!wf.selectedTriggerId) {
+    $("wtStatus").textContent = "Load a trigger first.";
+    return;
+  }
+  const version = Number($("wtActivateVersion").value);
+  if (!Number.isInteger(version) || version < 1) {
+    $("wtStatus").textContent = "Enter a positive version number to activate.";
+    return;
+  }
+  $("wtStatus").textContent = "Activating trigger version…";
+  try {
+    const payload = await api("POST", `/v1/workflow-triggers/${encodeURIComponent(wf.selectedTriggerId)}/activate`, {
+      version,
+    });
+    await refreshWorkflowTriggerConsole();
+    await loadWorkflowTrigger(wf.selectedTriggerId);
+    $("wtStatus").textContent =
+      `Activated version v${payload.version.version} · service principal ${payload.trigger.servicePrincipalId}` +
+      ` · target deployment ${payload.trigger.deploymentId} · workflow ${payload.trigger.workflowId} r${payload.trigger.workflowRevision}`;
+  } catch (error) {
+    $("wtStatus").textContent = `Activation blocked: ${error.code ? `${error.code}: ` : ""}${error.message}`;
+    $("wtDetail").textContent = "";
+  }
+}
+
+async function stopWorkflowTriggerFromUi() {
+  const wf = wfState();
+  if (!wf.selectedTriggerId) {
+    $("wtStatus").textContent = "Load a trigger first.";
+    return;
+  }
+  const condition = $("wtStopCondition").value.trim() || "manual_stop";
+  try {
+    const payload = await api("POST", `/v1/workflow-triggers/${encodeURIComponent(wf.selectedTriggerId)}/stop`, {
+      condition,
+      reason: "operator stop from console",
+    });
+    await refreshWorkflowTriggerConsole();
+    await loadWorkflowTrigger(wf.selectedTriggerId);
+    $("wtStatus").textContent = `Trigger stopped by condition "${condition}"${payload.cancelledRunIds?.length ? ` · cancelled runs ${payload.cancelledRunIds.join(", ")}` : ""}`;
+  } catch (error) {
+    $("wtStatus").textContent = `Stop failed: ${error.code ? `${error.code}: ` : ""}${error.message}`;
+  }
+}
+
+async function tickWorkflowTriggersFromUi() {
+  const now = $("wtTickNow").value.trim();
+  const body = {};
+  if (now) body.now = now;
+  try {
+    const payload = await api("POST", "/v1/workflow-triggers/tick", body);
+    const lines = [`Control clock ${payload.now}`];
+    if (!payload.invocations?.length) lines.push("No scheduled triggers were due.");
+    for (const invocation of payload.invocations || []) {
+      lines.push(
+        `${invocation.triggerId} v${invocation.triggerVersion} · ${invocation.status}` +
+          `${invocation.runId ? ` · run ${invocation.runId}` : ""} · ${JSON.stringify(invocation.detail)}`,
+      );
+    }
+    const output = $("wtTickOutput");
+    output.textContent = lines.join("\n");
+    output.hidden = false;
+    $("wtStatus").textContent = `Scheduler tick processed ${payload.invocations?.length || 0} invocation(s).`;
+    await refreshWorkflowTriggerConsole();
+    if (wfState().selectedTriggerId) {
+      await loadWorkflowTrigger(wfState().selectedTriggerId).catch(() => undefined);
+    }
+  } catch (error) {
+    $("wtStatus").textContent = `Scheduler tick failed: ${error.code ? `${error.code}: ` : ""}${error.message}`;
+  }
+}
+
+function bindWorkflowConsoleEvents() {
+  $("openWorkflows")?.addEventListener("click", () => void showWorkflowsView());
+  $("workflowsRefresh")?.addEventListener("click", () => void loadWorkflowConsole());
+  for (const button of document.querySelectorAll("[data-workflow-tab]")) {
+    button.addEventListener("click", () => showWorkflowTab(button.dataset.workflowTab));
+  }
+  $("wfLoad")?.addEventListener("click", () => {
+    const id = $("wfSelect").value;
+    if (!id) return;
+    void loadWorkflowResource(id).catch((error) => {
+      $("wfStatus").textContent = error.message;
+    });
+  });
+  $("wfNew")?.addEventListener("click", () => newWorkflowDraft());
+  $("wfSave")?.addEventListener("click", () => void saveWorkflowDraft());
+  $("wfValidate")?.addEventListener("click", () => void validateWorkflowEditor());
+  $("wfSimulate")?.addEventListener("click", () => void simulateWorkflowEditor());
+  $("wfPublish")?.addEventListener("click", () => void publishWorkflowEditor());
+  $("wtCreate")?.addEventListener("click", () => void createWorkflowTriggerFromUi());
+  $("wtLoad")?.addEventListener("click", () => {
+    const id = $("wtSelect").value;
+    if (!id) return;
+    void loadWorkflowTrigger(id).catch((error) => {
+      $("wtStatus").textContent = error.message;
+    });
+  });
+  $("wtCreateVersion")?.addEventListener("click", () => void createWorkflowTriggerVersionFromUi());
+  $("wtActivate")?.addEventListener("click", () => void activateWorkflowTriggerFromUi());
+  $("wtStop")?.addEventListener("click", () => void stopWorkflowTriggerFromUi());
+  $("wtTick")?.addEventListener("click", () => void tickWorkflowTriggersFromUi());
+}
+
+// ---------------------------------------------------------------------------
+// Input and approval inboxes (AGT-47): separate scoped pending queues using
+// the interactions and workflow-approval decision APIs. Denied users never
+// see confidential proposed values, stale tasks are detected without
+// resubmission, and custom host tasks keep a generic fallback form plus a
+// safe deep link to the host application.
+// ---------------------------------------------------------------------------
+
+function inboxState() {
+  if (!state.inboxes) {
+    state.inboxes = {
+      inputs: [],
+      approvals: [],
+      busy: new Set(),
+      drafts: new Map(),
+      focusInteractionId: null,
+      focusApprovalId: null,
+      loaded: false,
+    };
+  }
+  return state.inboxes;
+}
+
+function resetInboxesView() {
+  for (const id of ["inboxInputList", "inboxApprovalList"]) {
+    $(id)?.replaceChildren();
+  }
+  const status = $("inboxStatus");
+  if (status) status.textContent = "";
+  const error = $("inboxesError");
+  if (error) {
+    error.hidden = true;
+    error.textContent = "";
+  }
+  for (const id of ["inboxInputCount", "inboxApprovalCount"]) {
+    const node = $(id);
+    if (node) node.textContent = "0";
+  }
+  updateInboxBadge(0);
+}
+
+function activeInboxTab() {
+  const active = document.querySelector("[data-inbox-tab].active");
+  return active?.dataset.inboxTab || "inputs";
+}
+
+function showInboxTab(tab) {
+  const wanted = tab === "approvals" ? "approvals" : "inputs";
+  for (const button of document.querySelectorAll("[data-inbox-tab]")) {
+    const active = button.dataset.inboxTab === wanted;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+  }
+  for (const panel of document.querySelectorAll("[data-inbox-panel]")) {
+    panel.hidden = panel.dataset.inboxPanel !== wanted;
+  }
+}
+
+function updateInboxBadge(total) {
+  const badge = $("openInboxesBadge");
+  if (!badge) return;
+  badge.textContent = String(total);
+  badge.hidden = total === 0;
+}
+
+function focusInboxStatus() {
+  const status = $("inboxStatus");
+  if (!status) return;
+  status.setAttribute("tabindex", "-1");
+  status.focus({ preventScroll: true });
+}
+
+function showInboxesView({
+  updateLocation = true,
+  tab = null,
+  interactionId = null,
+  approvalId = null,
+} = {}) {
+  const inbox = inboxState();
+  state.view = "inboxes";
+  stopEvaluationStream();
+  stopWorkflowInspectorStream();
+  for (const id of [
+    "homeView",
+    "applicationsView",
+    "evaluationsView",
+    "workflowsView",
+    "developerView",
+    "agentHome",
+    "chatScroll",
+    "composerWrap",
+    "inlineApprovals",
+  ]) {
+    const node = $(id);
+    if (node) node.hidden = true;
+  }
+  $("inboxesView").hidden = false;
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes", "openDevelopers"]) {
+    $(id)?.removeAttribute("aria-current");
+  }
+  $("openInboxes")?.setAttribute("aria-current", "page");
+  if (tab) showInboxTab(tab);
+  if (interactionId) {
+    inbox.focusInteractionId = interactionId;
+    showInboxTab("inputs");
+  }
+  if (approvalId) {
+    inbox.focusApprovalId = approvalId;
+    showInboxTab("approvals");
+  }
+  if (updateLocation) {
+    updateUrl(null, {
+      view: "inboxes",
+      inboxTab: tab || activeInboxTab(),
+      interactionId: interactionId || inbox.focusInteractionId,
+      approvalId: approvalId || inbox.focusApprovalId,
+    });
+  }
+  renderHeaderTitle();
+  return loadInboxes({
+    focusInteractionId: interactionId,
+    focusApprovalId: approvalId,
+  });
+}
+
+async function loadInboxes({ focusInteractionId = null, focusApprovalId = null } = {}) {
+  const epoch = state.scopeEpoch;
+  const inbox = inboxState();
+  try {
+    const [inputPayload, approvalPayload] = await Promise.all([
+      api("GET", "/v1/interactions/pending"),
+      api("GET", "/v1/workflow-approvals?status=pending&limit=100"),
+    ]);
+    if (epoch !== state.scopeEpoch) return;
+    inbox.inputs = inputPayload.interactions || [];
+    inbox.approvals = approvalPayload.approvals || [];
+    inbox.loaded = true;
+    if (focusInteractionId) inbox.focusInteractionId = focusInteractionId;
+    if (focusApprovalId) inbox.focusApprovalId = focusApprovalId;
+    $("inboxesError").hidden = true;
+    renderInboxes();
+  } catch (error) {
+    if (epoch !== state.scopeEpoch) return;
+    $("inboxesError").hidden = false;
+    $("inboxesError").textContent =
+      `${error.message || "Inboxes unavailable."}${error.requestId ? ` Request ID: ${error.requestId}` : ""}`;
+  }
+}
+
+function renderInboxes() {
+  const inbox = inboxState();
+  const inputCount = $("inboxInputCount");
+  const approvalCount = $("inboxApprovalCount");
+  if (inputCount) inputCount.textContent = String(inbox.inputs.length);
+  if (approvalCount) approvalCount.textContent = String(inbox.approvals.length);
+  updateInboxBadge(inbox.inputs.length + inbox.approvals.length);
+  renderInputInbox();
+  renderApprovalInbox();
+}
+
+function appendInboxMeta(grid, label, value) {
+  const host = document.createElement("div");
+  host.appendChild(evalEl("dt", "", label));
+  host.appendChild(evalEl("dd", "", value === null || value === undefined || value === "" ? "—" : String(value)));
+  grid.appendChild(host);
+  return host;
+}
+
+function safeHostDeepLink(props) {
+  if (!props || typeof props !== "object" || Array.isArray(props)) return null;
+  for (const key of ["deepLink", "hostUrl", "url"]) {
+    const value = props[key];
+    if (typeof value !== "string" || !value.trim()) continue;
+    const trimmed = value.trim();
+    if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") return parsed.toString();
+    } catch {
+      // ignore malformed host link
+    }
+  }
+  return null;
+}
+
+function interactionDraft(interaction) {
+  const inbox = inboxState();
+  let draft = inbox.drafts.get(interaction.id);
+  if (!draft) {
+    draft = {};
+    inbox.drafts.set(interaction.id, draft);
+  }
+  return draft;
+}
+
+function buildInteractionCard(interaction) {
+  const inbox = inboxState();
+  const card = document.createElement("article");
+  card.className = "inbox-card";
+  card.dataset.interactionId = interaction.id;
+  card.dataset.interactionKind = interaction.kind;
+  if (inbox.focusInteractionId === interaction.id) card.classList.add("inbox-focus");
+
+  const head = evalEl("div", "inbox-card-head");
+  const title = evalEl(
+    "div",
+    "inbox-card-title",
+    interaction.prompt || `${interaction.kind === "selection" ? "Selection" : "Input"} requested`,
+  );
+  const pill = evalEl("span", "inbox-pill", interaction.kind || "input");
+  head.append(title, pill);
+  card.appendChild(head);
+
+  const meta = evalEl("dl", "inbox-meta-grid");
+  appendInboxMeta(meta, "Requester", interaction.createdByPrincipalId);
+  const targetParts = [];
+  if (interaction.sessionId) targetParts.push(`session ${interaction.sessionId}`);
+  if (interaction.runId) targetParts.push(`run ${interaction.runId}`);
+  appendInboxMeta(meta, "Business target", targetParts.join(" · ") || "host application");
+  appendInboxMeta(meta, "Deadline", interaction.deadlineAt || "no deadline");
+  appendInboxMeta(
+    meta,
+    "Policy",
+    `Responder-only visibility · revision ${interaction.revision} · one committed response`,
+  );
+  if (interaction.schemaSnapshot?.component) {
+    const component = interaction.schemaSnapshot.component;
+    appendInboxMeta(
+      meta,
+      "Component",
+      `${component.name} v${component.version}${component.custom ? " (custom host task)" : " (built-in)"}`,
+    );
+  }
+  card.appendChild(meta);
+
+  const draft = interactionDraft(interaction);
+  const form = document.createElement("form");
+  form.className = "inbox-form";
+  form.noValidate = true;
+  form.dataset.interactionForm = interaction.id;
+
+  const component = interaction.schemaSnapshot?.component;
+  if (component?.custom) {
+    const note = evalEl(
+      "div",
+      "inbox-custom-note",
+      `Custom task for host component "${component.name}" v${component.version}. Use the host application for its full UI, or use the approved generic fallback controls below.`,
+    );
+    const deepLink = safeHostDeepLink(component.props);
+    if (deepLink) {
+      const link = document.createElement("a");
+      link.href = deepLink;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.className = "btn secondary";
+      link.dataset.hostDeepLink = "true";
+      link.textContent = "Open in host application";
+      note.appendChild(link);
+    }
+    form.appendChild(note);
+  }
+
+  const fields = Array.isArray(interaction.schemaSnapshot?.fields) ? interaction.schemaSnapshot.fields : [];
+  if (fields.length === 0) {
+    const label = document.createElement("label");
+    label.className = "field";
+    const span = document.createElement("span");
+    span.textContent = "Response JSON (generic fallback)";
+    const area = document.createElement("textarea");
+    area.rows = 3;
+    area.className = "code";
+    area.name = "__json";
+    area.dataset.inboxField = "__json";
+    area.spellcheck = false;
+    area.placeholder = '{"response":"value"}';
+    area.value = typeof draft.__json === "string" ? draft.__json : "{}";
+    area.addEventListener("input", () => {
+      draft.__json = area.value;
+    });
+    label.append(span, area);
+    form.appendChild(label);
+  } else {
+    for (const field of fields) {
+      const label = document.createElement("label");
+      label.className = "field";
+      const span = document.createElement("span");
+      span.textContent = `${field.name}${field.required ? " *" : ""}`;
+      let control;
+      if (Array.isArray(field.options) && field.options.length > 0) {
+        control = document.createElement("select");
+        const blank = document.createElement("option");
+        blank.value = "";
+        blank.textContent = "Select…";
+        control.appendChild(blank);
+        for (const option of field.options) {
+          const node = document.createElement("option");
+          node.value = String(option);
+          node.textContent = String(option);
+          control.appendChild(node);
+        }
+      } else if (field.type === "boolean") {
+        control = document.createElement("select");
+        for (const [value, text] of [["", "Select…"], ["true", "true"], ["false", "false"]]) {
+          const node = document.createElement("option");
+          node.value = value;
+          node.textContent = text;
+          control.appendChild(node);
+        }
+      } else {
+        control = document.createElement("input");
+        control.type = field.type === "number" ? "number" : "text";
+        control.autocomplete = "off";
+      }
+      control.name = field.name;
+      control.dataset.inboxField = field.name;
+      if (field.required) control.required = true;
+      if (draft[field.name] !== undefined) control.value = String(draft[field.name]);
+      const sync = () => {
+        draft[field.name] = control.value;
+      };
+      control.addEventListener("input", sync);
+      control.addEventListener("change", sync);
+      label.append(span, control);
+      form.appendChild(label);
+    }
+  }
+
+  const errorNode = evalEl("p", "inbox-card-error");
+  errorNode.setAttribute("role", "alert");
+  errorNode.hidden = true;
+  form.appendChild(errorNode);
+
+  const actions = evalEl("div", "inbox-actions");
+  const submit = document.createElement("button");
+  submit.type = "submit";
+  submit.className = "btn primary";
+  submit.dataset.inboxSubmit = interaction.id;
+  submit.textContent = "Submit response";
+  actions.appendChild(submit);
+  form.appendChild(actions);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void submitInteractionResponse(interaction, form, errorNode);
+  });
+  card.appendChild(form);
+  return card;
+}
+
+function collectInteractionResponse(interaction, form) {
+  const fields = Array.isArray(interaction.schemaSnapshot?.fields) ? interaction.schemaSnapshot.fields : [];
+  if (fields.length === 0) {
+    const raw = form.querySelector('[data-inbox-field="__json"]')?.value ?? "{}";
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error("Response must be valid JSON.");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Response JSON must be an object.");
+    }
+    return parsed;
+  }
+  const response = {};
+  for (const field of fields) {
+    const control = form.querySelector(`[data-inbox-field="${field.name}"]`);
+    const raw = control?.value ?? "";
+    if (!raw) {
+      if (field.required) throw new Error(`Field "${field.name}" is required.`);
+      continue;
+    }
+    if (field.type === "number") response[field.name] = Number(raw);
+    else if (field.type === "boolean") response[field.name] = raw === "true";
+    else response[field.name] = raw;
+  }
+  return response;
+}
+
+function isStaleInboxError(error) {
+  const staleCodes = new Set([
+    "INTERACTION_ALREADY_RESPONDED",
+    "INTERACTION_NOT_PENDING",
+    "INTERACTION_EXPIRED",
+    "INTERACTION_CANCELLED",
+    "REVISION_CONFLICT",
+    "APPROVAL_ALREADY_DECIDED",
+    "APPROVAL_NOT_PENDING",
+    "APPROVAL_EXPIRED",
+    "APPROVAL_INVALIDATED",
+    "APPROVAL_STALE",
+    "APPROVAL_REVOKED",
+    "APPROVAL_CANCELLED",
+    "APPROVAL_WAIT_NOT_PENDING",
+    "APPROVAL_NOT_ACTIVE",
+    "RUN_TERMINAL",
+    "RUN_ALREADY_TERMINAL",
+    "WORKFLOW_CANCELLED",
+    "OPTED_OUT",
+    "NOT_ELIGIBLE",
+    "SELF_APPROVAL_FORBIDDEN",
+  ]);
+  return staleCodes.has(String(error?.code || "")) || error?.status === 409 || error?.status === 410;
+}
+
+async function submitInteractionResponse(interaction, form, errorNode) {
+  const inbox = inboxState();
+  if (inbox.busy.has(interaction.id)) return;
+  errorNode.hidden = true;
+  errorNode.textContent = "";
+  let response;
+  try {
+    response = collectInteractionResponse(interaction, form);
+  } catch (error) {
+    errorNode.textContent = error.message;
+    errorNode.hidden = false;
+    const firstInvalid = form.querySelector('[data-inbox-field]');
+    firstInvalid?.setAttribute("aria-invalid", "true");
+    firstInvalid?.focus();
+    return;
+  }
+  inbox.busy.add(interaction.id);
+  const controls = [...form.querySelectorAll("button, input, select, textarea")];
+  for (const node of controls) node.disabled = true;
+  const submit = form.querySelector("[data-inbox-submit]");
+  if (submit) submit.textContent = "Submitting…";
+  try {
+    await api("POST", `/v1/interactions/${encodeURIComponent(interaction.id)}/respond`, {
+      revision: interaction.revision,
+      response,
+    });
+    inbox.busy.delete(interaction.id);
+    inbox.drafts.delete(interaction.id);
+    $("inboxStatus").textContent = `Response committed for interaction ${interaction.id}.`;
+    focusInboxStatus();
+    await loadInboxes();
+  } catch (error) {
+    inbox.busy.delete(interaction.id);
+    if (isStaleInboxError(error)) {
+      inbox.drafts.delete(interaction.id);
+      $("inboxStatus").textContent =
+        `Task is stale (${error.code || "STALE"}): ${error.message}. Reloaded pending tasks without resubmission.`;
+      focusInboxStatus();
+      await loadInboxes();
+      return;
+    }
+    for (const node of controls) node.disabled = false;
+    if (submit) submit.textContent = "Submit response";
+    errorNode.textContent = `${error.code ? `${error.code}: ` : ""}${error.message}`;
+    errorNode.hidden = false;
+  }
+}
+
+function renderInputInbox() {
+  const inbox = inboxState();
+  const host = $("inboxInputList");
+  if (!host) return;
+  host.replaceChildren();
+  if (inbox.inputs.length === 0) {
+    host.appendChild(
+      evalEl("p", "inbox-empty", "No pending inputs assigned to you. Questions and slot selections from host apps appear here."),
+    );
+    return;
+  }
+  for (const interaction of inbox.inputs) {
+    host.appendChild(buildInteractionCard(interaction));
+  }
+  if (inbox.focusInteractionId) {
+    const card = host.querySelector(`[data-interaction-id="${inbox.focusInteractionId}"]`);
+    card?.scrollIntoView({ block: "nearest" });
+    inbox.focusInteractionId = null;
+  }
+}
+
+function buildWorkflowApprovalCard(approval) {
+  const inbox = inboxState();
+  const card = document.createElement("article");
+  card.className = "inbox-card inbox-approval";
+  card.dataset.approvalId = approval.id;
+  if (approval.confidentialWithheld) card.classList.add("inbox-confidential");
+  if (inbox.focusApprovalId === approval.id) card.classList.add("inbox-focus");
+
+  const head = evalEl("div", "inbox-card-head");
+  const title = evalEl("div", "inbox-card-title", approval.operation || approval.stepId || "Approval requested");
+  const pill = evalEl("span", "inbox-pill", approval.status || "pending");
+  head.append(title, pill);
+  card.appendChild(head);
+
+  const meta = evalEl("dl", "inbox-meta-grid");
+  appendInboxMeta(meta, "Requester", approval.requestedByPrincipalId);
+  appendInboxMeta(
+    meta,
+    "Business target",
+    `${approval.workflowId} r${approval.workflowRevision} · run ${approval.runId} · step ${approval.stepId}`,
+  );
+  appendInboxMeta(meta, "Deadline", approval.expiresAt || "no deadline");
+  appendInboxMeta(
+    meta,
+    "Policy",
+    `${approval.separationOfDuty ? "Separation of duty — requester cannot approve" : "Standard review"} · eligible: ${
+      Array.isArray(approval.eligibleResponders) ? approval.eligibleResponders.join(", ") : "—"
+    }`,
+  );
+  appendInboxMeta(
+    meta,
+    "Action digest",
+    approval.actionDigest ? `${String(approval.actionDigest).slice(0, 16)}…` : "—",
+  );
+  card.appendChild(meta);
+
+  if (approval.confidentialWithheld || !approval.actionSummary) {
+    card.appendChild(
+      evalEl(
+        "div",
+        "inbox-withheld",
+        approval.confidentialWithheld
+          ? "Proposed values withheld — your account is not an eligible approver for this action."
+          : "No proposed values were provided for this action.",
+      ),
+    );
+  } else {
+    const values = evalEl("div", "inbox-values");
+    values.appendChild(evalEl("h4", "", "Proposed values"));
+    const grid = document.createElement("dl");
+    const fields = approval.actionSummary?.fields;
+    if (fields && typeof fields === "object" && !Array.isArray(fields) && Object.keys(fields).length > 0) {
+      for (const [key, value] of Object.entries(fields)) {
+        grid.appendChild(evalEl("dt", "", key));
+        grid.appendChild(
+          evalEl("dd", "", typeof value === "string" ? value : JSON.stringify(value)),
+        );
+      }
+    } else {
+      grid.appendChild(evalEl("dt", "", "operation"));
+      grid.appendChild(evalEl("dd", "", String(approval.actionSummary?.operation ?? approval.operation)));
+    }
+    values.appendChild(grid);
+    card.appendChild(values);
+  }
+
+  const actions = evalEl("div", "inbox-actions");
+  if (approval.status !== "pending") {
+    actions.appendChild(evalEl("span", "meta", `Approval is ${approval.status}; no decision is available.`));
+  } else if (!approval.eligible) {
+    actions.appendChild(evalEl("span", "meta", "Not eligible to decide this approval."));
+  } else if (approval.selfApprovalBlocked) {
+    actions.appendChild(evalEl("span", "meta", "Self-approval is blocked by separation of duty; another eligible approver must decide."));
+  } else {
+    const reasonLabel = document.createElement("label");
+    reasonLabel.className = "field";
+    const reasonSpan = document.createElement("span");
+    reasonSpan.textContent = "Decision reason (optional)";
+    const reason = document.createElement("input");
+    reason.type = "text";
+    reason.autocomplete = "off";
+    reason.placeholder = "Note for the audit trail";
+    reason.dataset.approvalReason = approval.id;
+    reasonLabel.append(reasonSpan, reason);
+    const approve = document.createElement("button");
+    approve.type = "button";
+    approve.className = "btn primary";
+    approve.dataset.inboxApprovalDecision = "approved";
+    approve.textContent = "Approve";
+    const deny = document.createElement("button");
+    deny.type = "button";
+    deny.className = "btn secondary";
+    deny.dataset.inboxApprovalDecision = "denied";
+    deny.textContent = "Deny";
+    approve.addEventListener("click", () => void decideWorkflowApprovalFromUi(approval, true, reason, card));
+    deny.addEventListener("click", () => void decideWorkflowApprovalFromUi(approval, false, reason, card));
+    actions.append(reasonLabel, approve, deny);
+  }
+  card.appendChild(actions);
+  return card;
+}
+
+async function decideWorkflowApprovalFromUi(approval, approved, reasonInput, card) {
+  const inbox = inboxState();
+  if (inbox.busy.has(approval.id)) return;
+  inbox.busy.add(approval.id);
+  const controls = [...card.querySelectorAll("button, input, textarea, select")];
+  for (const node of controls) node.disabled = true;
+  const buttons = [...card.querySelectorAll("[data-inbox-approval-decision]")];
+  const active = buttons.find(
+    (button) => button.dataset.inboxApprovalDecision === (approved ? "approved" : "denied"),
+  );
+  const originalText = active?.textContent;
+  if (active) active.textContent = approved ? "Approving…" : "Denying…";
+  try {
+    await api("POST", `/v1/workflow-approvals/${encodeURIComponent(approval.id)}/decision`, {
+      approved,
+      ...(reasonInput?.value?.trim() ? { reason: reasonInput.value.trim() } : {}),
+      expectedDigest: approval.actionDigest,
+    });
+    inbox.busy.delete(approval.id);
+    $("inboxStatus").textContent =
+      `Approval ${approved ? "approved" : "denied"}: ${approval.operation || approval.stepId} (${approval.id}).`;
+    focusInboxStatus();
+    await loadInboxes();
+  } catch (error) {
+    inbox.busy.delete(approval.id);
+    for (const node of controls) node.disabled = false;
+    if (active && originalText) active.textContent = originalText;
+    if (isStaleInboxError(error)) {
+      $("inboxStatus").textContent =
+        `Task is stale (${error.code || "STALE"}): ${error.message}. Reloaded pending tasks without resubmission.`;
+      focusInboxStatus();
+      await loadInboxes();
+    } else {
+      $("inboxStatus").textContent =
+        `Decision failed: ${error.code ? `${error.code}: ` : ""}${error.message}`;
+      focusInboxStatus();
+    }
+  }
+}
+
+function renderApprovalInbox() {
+  const inbox = inboxState();
+  const host = $("inboxApprovalList");
+  if (!host) return;
+  host.replaceChildren();
+  if (inbox.approvals.length === 0) {
+    host.appendChild(evalEl("p", "inbox-empty", "No pending approvals for this scope."));
+    return;
+  }
+  for (const approval of inbox.approvals) {
+    host.appendChild(buildWorkflowApprovalCard(approval));
+  }
+  if (inbox.focusApprovalId) {
+    const card = host.querySelector(`[data-approval-id="${inbox.focusApprovalId}"]`);
+    card?.scrollIntoView({ block: "nearest" });
+    inbox.focusApprovalId = null;
+  }
+}
+
+function bindInboxConsoleEvents() {
+  $("openInboxes")?.addEventListener("click", () => void showInboxesView());
+  $("inboxesRefresh")?.addEventListener("click", () => void loadInboxes());
+  for (const button of document.querySelectorAll("[data-inbox-tab]")) {
+    button.addEventListener("click", () => {
+      const tab = button.dataset.inboxTab || "inputs";
+      showInboxTab(tab);
+      updateUrl(null, { view: "inboxes", inboxTab: tab });
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Run inspector (AGT-48): redacted run detail/timeline, failure lookup by
+// request ID, permitted recovery actions (cancel / reconcile uncertain tool
+// effects), redacted exports and a resumable live stream whose entries are
+// merged by stable group so reconnects and snapshots never duplicate rows.
+// ---------------------------------------------------------------------------
+
+let workflowInspectorStream = null;
+
+function inspectorState() {
+  if (!state.inspector) {
+    state.inspector = {
+      requestId: null,
+      timelineId: null,
+      timeline: null,
+      entriesByGroup: new Map(),
+      entries: [],
+      exportData: null,
+      busy: new Set(),
+      connected: false,
+    };
+  }
+  return state.inspector;
+}
+
+function stopWorkflowInspectorStream() {
+  if (workflowInspectorStream) {
+    try {
+      workflowInspectorStream.close();
+    } catch {
+      // ignore close errors
+    }
+    workflowInspectorStream = null;
+  }
+  if (state.inspector) state.inspector.connected = false;
+}
+
+function resetInspectorView() {
+  stopWorkflowInspectorStream();
+  for (const id of ["inspectorTimeline", "inspectorEffects", "inspectorFailures", "inspectorActions"]) {
+    $(id)?.replaceChildren();
+  }
+  const summary = $("inspectorSummary");
+  if (summary) summary.textContent = "";
+  const status = $("inspectorStatus");
+  if (status) status.textContent = "";
+  const error = $("inspectorError");
+  if (error) {
+    error.hidden = true;
+    error.textContent = "";
+  }
+  const output = $("inspectorExportOutput");
+  if (output) {
+    output.hidden = true;
+    output.textContent = "";
+  }
+  const input = $("inspectorRunId");
+  if (input) input.value = "";
+}
+
+function inspectorErrorMessage(error) {
+  return `${error.code ? `${error.code}: ` : ""}${error.message || "Inspector request failed."}${
+    error.requestId ? ` Request ID: ${error.requestId}` : ""
+  }`;
+}
+
+function setInspectorError(message) {
+  const node = $("inspectorError");
+  if (!node) return;
+  if (!message) {
+    node.hidden = true;
+    node.textContent = "";
+    return;
+  }
+  node.hidden = false;
+  node.textContent = message;
+}
+
+function mergeInspectorEntries(entries) {
+  const insp = inspectorState();
+  for (const entry of entries || []) {
+    if (!entry || typeof entry !== "object" || !entry.group) continue;
+    insp.entriesByGroup.set(entry.group, entry);
+  }
+  insp.entries = [...insp.entriesByGroup.values()].sort((a, b) => {
+    const ta = Date.parse(a.timestamp || "") || 0;
+    const tb = Date.parse(b.timestamp || "") || 0;
+    if (ta !== tb) return ta - tb;
+    return String(a.id).localeCompare(String(b.id));
+  });
+}
+
+function mergeInspectorStreamEntry(entry) {
+  const insp = inspectorState();
+  if (!entry || !entry.group) return;
+  const existing = insp.entriesByGroup.get(entry.group);
+  if (existing && existing.id === entry.id) return;
+  insp.entriesByGroup.set(entry.group, entry);
+  insp.entries = [...insp.entriesByGroup.values()].sort((a, b) => {
+    const ta = Date.parse(a.timestamp || "") || 0;
+    const tb = Date.parse(b.timestamp || "") || 0;
+    if (ta !== tb) return ta - tb;
+    return String(a.id).localeCompare(String(b.id));
+  });
+  if (entry.kind === "effect" && entry.data && insp.timeline) {
+    const effects = Array.isArray(insp.timeline.effects) ? insp.timeline.effects : [];
+    const index = effects.findIndex(
+      (effect) => effect.scope === entry.data.scope && effect.key === entry.data.key,
+    );
+    if (index >= 0) effects[index] = entry.data;
+    else effects.push(entry.data);
+    insp.timeline.effects = effects;
+    renderInspectorEffects();
+  }
+  if (entry.kind === "workflow.run" && entry.data && insp.timeline?.kind === "workflow") {
+    insp.timeline.workflowRun = entry.data;
+    renderInspectorSummary();
+  } else if (entry.kind === "run" && entry.data && insp.timeline?.kind !== "workflow") {
+    insp.timeline.run = entry.data;
+    renderInspectorSummary();
+  }
+  renderInspectorTimeline();
+}
+
+function renderInspectorSummary() {
+  const insp = inspectorState();
+  const summaryHost = $("inspectorSummary");
+  const actionsHost = $("inspectorActions");
+  const failuresHost = $("inspectorFailures");
+  if (!summaryHost || !actionsHost || !failuresHost) return;
+  actionsHost.replaceChildren();
+  failuresHost.replaceChildren();
+  const timeline = insp.timeline;
+  if (!timeline) {
+    summaryHost.textContent = "Enter a run or request ID to inspect the redacted timeline.";
+    return;
+  }
+  const info = timeline.kind === "workflow" ? timeline.workflowRun : timeline.run;
+  const status = info?.status ?? (timeline.runs?.length ? timeline.runs[timeline.runs.length - 1].status : "—");
+  const cost = timeline.cost || {};
+  const timing = timeline.timing || {};
+  const parts = [
+    `${timeline.kind} timeline`,
+    `id ${timeline.id}`,
+    `status ${status}`,
+    `cost $${Number(cost.totalUsd || 0).toFixed(4)}`,
+    `${Number(cost.toolCalls || 0)} tool effect(s)`,
+    `${Number(cost.tokens?.total || 0)} token(s)`,
+    timing.durationMs !== null && timing.durationMs !== undefined ? `duration ${timing.durationMs}ms` : null,
+    `${(timeline.sessions || []).length} session(s)`,
+    `${(timeline.waits || []).length} wait(s)`,
+    `${(timeline.approvals || []).length} approval(s)`,
+    `${(timeline.effects || []).length} effect(s)`,
+    `${(timeline.failures || []).length} failure(s)`,
+    `${Number(timeline.redactions?.hiddenTranscriptEntries || 0)} hidden transcript row(s) omitted`,
+    `reconcile ${timeline.permissions?.canReconcile ? "permitted" : "read-only"}`,
+  ].filter(Boolean);
+  summaryHost.textContent = parts.join(" · ");
+  for (const failure of timeline.failures || []) {
+    const row = evalEl("div", "inspector-entry failed");
+    row.setAttribute("role", "listitem");
+    row.dataset.failureCode = String(failure.code || "");
+    row.appendChild(
+      evalEl(
+        "div",
+        "inspector-entry-summary",
+        `${failure.source || "failure"} · ${failure.code || "FAILED"}: ${failure.message || ""}`,
+      ),
+    );
+    if (failure.effectKey) {
+      row.appendChild(evalEl("div", "meta", `effect ${failure.scope || ""}/${failure.effectKey}`));
+    }
+    failuresHost.appendChild(row);
+  }
+  if (timeline.permissions?.canCancel) {
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "btn secondary";
+    cancel.id = "inspectorCancelRun";
+    cancel.textContent = timeline.kind === "workflow" ? "Cancel workflow run" : "Cancel run";
+    cancel.addEventListener("click", () => void cancelInspectorRun());
+    actionsHost.appendChild(cancel);
+  }
+  if (timeline.permissions?.canReconcile) {
+    actionsHost.appendChild(
+      evalEl(
+        "span",
+        "meta",
+        `${Number(timeline.permissions.reconcileEffects || 0)} effect(s) can be reconciled with your tools:reconcile grant.`,
+      ),
+    );
+  }
+}
+
+function renderInspectorTimeline() {
+  const insp = inspectorState();
+  const host = $("inspectorTimeline");
+  if (!host) return;
+  host.replaceChildren();
+  if (!insp.timeline) return;
+  const entries = insp.entries.slice(-500);
+  if (entries.length === 0) {
+    host.appendChild(evalEl("p", "meta", "No timeline entries recorded."));
+    return;
+  }
+  for (const entry of entries) {
+    const row = document.createElement("div");
+    const failed =
+      String(entry.kind || "").includes("failure") ||
+      String(entry.title || "").toLowerCase().includes("failed") ||
+      (entry.kind === "effect" && entry.data && ["unknown", "failed"].includes(String(entry.data.status)));
+    row.className = `inspector-entry${failed ? " failed" : ""}`;
+    row.setAttribute("role", "listitem");
+    row.dataset.entryId = String(entry.id || "");
+    row.dataset.entryGroup = String(entry.group || "");
+    row.dataset.entryKind = String(entry.kind || "");
+    const head = evalEl("div", "inspector-entry-head");
+    const time = document.createElement("time");
+    time.dateTime = String(entry.timestamp || "");
+    time.textContent = entry.timestamp ? new Date(entry.timestamp).toLocaleString() : "—";
+    head.append(
+      evalEl("span", "inspector-entry-kind", String(entry.kind || "entry")),
+      evalEl("strong", "", String(entry.title || "Timeline entry")),
+      time,
+    );
+    row.appendChild(head);
+    if (entry.summary) row.appendChild(evalEl("div", "inspector-entry-summary", String(entry.summary)));
+    if (entry.data !== undefined) {
+      const details = document.createElement("details");
+      details.appendChild(evalEl("summary", "", "Details"));
+      const pre = document.createElement("pre");
+      pre.textContent = JSON.stringify(entry.data, null, 2);
+      details.appendChild(pre);
+      row.appendChild(details);
+    }
+    host.appendChild(row);
+  }
+}
+
+function inspectorJsonBlock(label, value) {
+  const details = document.createElement("details");
+  details.appendChild(evalEl("summary", "", label));
+  const pre = evalEl("pre", "inspector-effect-pre", JSON.stringify(value ?? null, null, 2));
+  details.appendChild(pre);
+  return details;
+}
+
+function renderInspectorEffects() {
+  const insp = inspectorState();
+  const host = $("inspectorEffects");
+  if (!host) return;
+  host.replaceChildren();
+  if (!insp.timeline) return;
+  const effects = Array.isArray(insp.timeline.effects) ? insp.timeline.effects : [];
+  if (effects.length === 0) {
+    host.appendChild(evalEl("p", "meta", "No tool effects recorded for this run."));
+    return;
+  }
+  for (const effect of effects) {
+    const status = String(effect.status || "unknown");
+    const card = document.createElement("article");
+    card.className = "inbox-card";
+    card.dataset.effectScope = String(effect.scope || "");
+    card.dataset.effectKey = String(effect.key || "");
+    card.dataset.effectStatus = status;
+    const head = evalEl("div", "inbox-card-head");
+    head.append(
+      evalEl("div", "inbox-card-title", `${effect.scope || "tool"} · ${status}`),
+      evalEl("span", "inbox-pill", status),
+    );
+    card.appendChild(head);
+
+    const meta = evalEl("dl", "inbox-meta-grid");
+    appendInboxMeta(meta, "Effect key", effect.key);
+    appendInboxMeta(meta, "Provider key", effect.providerKey);
+    appendInboxMeta(meta, "Contract", effect.contract);
+    appendInboxMeta(meta, "Attempts", effect.attempts);
+    appendInboxMeta(meta, "Reconciliation", effect.reconciliationState);
+    appendInboxMeta(meta, "Resolved by", effect.resolvedBy ? `${effect.resolvedBy}${effect.resolvedAt ? ` at ${effect.resolvedAt}` : ""}` : null);
+    appendInboxMeta(meta, "Resolution note", effect.resolutionNote);
+    card.appendChild(meta);
+
+    if (effect.receipt !== null && effect.receipt !== undefined && typeof effect.receipt === "object" && Object.keys(effect.receipt).length > 0) {
+      card.appendChild(inspectorJsonBlock("Provider receipt", effect.receipt));
+    }
+    if (effect.output !== null && effect.output !== undefined && typeof effect.output === "object" && Object.keys(effect.output).length > 0) {
+      card.appendChild(inspectorJsonBlock("Stored output", effect.output));
+    }
+    if (effect.input !== null && effect.input !== undefined && typeof effect.input === "object" && Object.keys(effect.input).length > 0) {
+      card.appendChild(inspectorJsonBlock("Input", effect.input));
+    }
+    if (effect.error) card.appendChild(inspectorJsonBlock("Failure", effect.error));
+
+    const recovery = effect.recovery || {};
+    if (recovery.note) {
+      card.appendChild(evalEl("p", "meta", String(recovery.note)));
+    }
+    if (recovery.reconcile) {
+      const recoveryWrap = evalEl("div", "inspector-recovery");
+      const busyKey = `${effect.scope}\u0000${effect.key}`;
+      let outputArea = null;
+      if (status === "unknown") {
+        const label = document.createElement("label");
+        label.className = "field";
+        const span = document.createElement("span");
+        span.textContent = "Provider receipt JSON (confirm completed)";
+        outputArea = document.createElement("textarea");
+        outputArea.rows = 3;
+        outputArea.className = "code";
+        outputArea.spellcheck = false;
+        outputArea.dataset.effectOutput = "";
+        outputArea.value = JSON.stringify(effect.receipt ?? effect.output ?? {}, null, 2);
+        label.append(span, outputArea);
+        recoveryWrap.appendChild(label);
+      }
+      const actions = evalEl("div", "inbox-actions");
+      if (recovery.confirmCompleted) {
+        const confirm = document.createElement("button");
+        confirm.type = "button";
+        confirm.className = "btn primary";
+        confirm.dataset.effectResolve = "completed";
+        confirm.textContent = "Confirm completed with receipt";
+        confirm.addEventListener("click", () =>
+          void resolveInspectorEffect(effect, "completed", outputArea, card),
+        );
+        actions.appendChild(confirm);
+      }
+      if (recovery.markFailed) {
+        const markFailed = document.createElement("button");
+        markFailed.type = "button";
+        markFailed.className = "btn secondary";
+        markFailed.dataset.effectResolve = "failed";
+        markFailed.textContent = "Mark failed (allows retry)";
+        markFailed.addEventListener("click", () =>
+          void resolveInspectorEffect(effect, "failed", outputArea, card),
+        );
+        actions.appendChild(markFailed);
+      }
+      if (recovery.retry) {
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "btn secondary";
+        retry.dataset.effectResolve = "retry";
+        retry.textContent = "Approve reconciliation retry";
+        retry.addEventListener("click", () =>
+          void resolveInspectorEffect(effect, "retry", outputArea, card),
+        );
+        actions.appendChild(retry);
+      }
+      if (insp.busy.has(busyKey)) {
+        for (const node of recoveryWrap.querySelectorAll("button, textarea")) node.disabled = true;
+      }
+      recoveryWrap.appendChild(actions);
+      card.appendChild(recoveryWrap);
+    } else if (["unknown", "failed"].includes(status)) {
+      card.appendChild(
+        evalEl("p", "meta", "Recovery requires an admin or tools:reconcile grant; no recovery action is offered."),
+      );
+    }
+    host.appendChild(card);
+  }
+}
+
+function renderWorkflowInspector() {
+  const insp = inspectorState();
+  renderInspectorSummary();
+  if (!insp.timeline) {
+    const timelineHost = $("inspectorTimeline");
+    if (timelineHost) timelineHost.replaceChildren();
+    renderInspectorEffects();
+    return;
+  }
+  renderInspectorTimeline();
+  renderInspectorEffects();
+}
+
+async function refreshInspectorTimeline() {
+  const insp = inspectorState();
+  if (!insp.timelineId) return;
+  try {
+    const payload = await api("GET", `/v1/run-timelines/${encodeURIComponent(insp.timelineId)}`);
+    insp.timeline = payload.timeline;
+    insp.entriesByGroup = new Map((payload.timeline.entries || []).map((entry) => [entry.group, entry]));
+    insp.entries = [];
+    mergeInspectorEntries(payload.timeline.entries || []);
+    setInspectorError("");
+    renderWorkflowInspector();
+  } catch (error) {
+    setInspectorError(inspectorErrorMessage(error));
+  }
+}
+
+function startWorkflowInspectorStream(timelineId) {
+  stopWorkflowInspectorStream();
+  if (typeof window.EventSource !== "function") return;
+  const insp = inspectorState();
+  const params = new URLSearchParams();
+  if (insp.entries.length > 0) {
+    params.set("after", String(insp.entries[insp.entries.length - 1].id));
+  }
+  if (state.scope?.projectId) params.set("projectId", state.scope.projectId);
+  if (state.scope?.environmentId) params.set("environmentId", state.scope.environmentId);
+  const query = params.toString();
+  const source = new window.EventSource(
+    `/ui/run-timelines/${encodeURIComponent(timelineId)}/stream${query ? `?${query}` : ""}`,
+  );
+  workflowInspectorStream = source;
+  insp.connected = true;
+  source.addEventListener("timeline", (message) => {
+    try {
+      mergeInspectorStreamEntry(JSON.parse(message.data));
+    } catch {
+      // ignore malformed timeline frames
+    }
+  });
+  source.addEventListener("error", () => {
+    if (state.inspector === insp) insp.connected = false;
+  });
+  source.addEventListener("open", () => {
+    if (state.inspector === insp) insp.connected = true;
+  });
+}
+
+async function inspectRunTimeline(rawRequestId) {
+  const term = String(rawRequestId ?? $("inspectorRunId")?.value ?? "").trim();
+  if (!term) {
+    $("inspectorStatus").textContent = "Enter a run or request ID to inspect.";
+    $("inspectorRunId")?.focus();
+    return;
+  }
+  stopWorkflowInspectorStream();
+  const insp = inspectorState();
+  setInspectorError("");
+  $("inspectorStatus").textContent = "Locating run timeline…";
+  const exportOutput = $("inspectorExportOutput");
+  if (exportOutput) {
+    exportOutput.hidden = true;
+    exportOutput.textContent = "";
+  }
+  try {
+    const lookup = await api(
+      "GET",
+      `/v1/run-timelines/lookup?requestId=${encodeURIComponent(term)}`,
+    );
+    if (!Array.isArray(lookup.matches) || lookup.matches.length === 0) {
+      insp.timeline = null;
+      insp.timelineId = null;
+      insp.requestId = null;
+      insp.entriesByGroup = new Map();
+      insp.entries = [];
+      renderWorkflowInspector();
+      $("inspectorStatus").textContent =
+        "No run or stalled effect found for this request ID in the active scope.";
+      return;
+    }
+    const match = lookup.matches[0];
+    const timelineId = String(match.timelineId);
+    const payload = await api("GET", `/v1/run-timelines/${encodeURIComponent(timelineId)}`);
+    insp.requestId = term;
+    insp.timelineId = timelineId;
+    insp.timeline = payload.timeline;
+    insp.entriesByGroup = new Map(
+      (payload.timeline.entries || []).map((entry) => [entry.group, entry]),
+    );
+    insp.entries = [];
+    mergeInspectorEntries(payload.timeline.entries || []);
+    if ($("inspectorRunId")) $("inspectorRunId").value = term;
+    renderWorkflowInspector();
+    const matchNote =
+      match.type === "tool_effect"
+        ? ` via effect ${match.effect?.scope || ""}/${match.effect?.key || ""} (${match.effect?.status || "unknown"})`
+        : "";
+    $("inspectorStatus").textContent =
+      `Loaded ${payload.timeline.kind} timeline ${timelineId}${matchNote} · ${insp.entries.length} timeline entr${insp.entries.length === 1 ? "y" : "ies"} · ${(payload.timeline.effects || []).length} effect(s).`;
+    startWorkflowInspectorStream(timelineId);
+    updateUrl(null, {
+      view: "workflows",
+      workflowId: wfState().selectedId,
+      workflowTab: "inspector",
+      runId: timelineId,
+    });
+  } catch (error) {
+    setInspectorError(inspectorErrorMessage(error));
+    $("inspectorStatus").textContent = "Run timeline lookup failed.";
+  }
+}
+
+async function resolveInspectorEffect(effect, resolution, outputArea, card) {
+  const insp = inspectorState();
+  const busyKey = `${effect.scope}\u0000${effect.key}`;
+  if (insp.busy.has(busyKey)) return;
+  setInspectorError("");
+  let output;
+  if (resolution === "completed") {
+    const raw = outputArea?.value ?? "{}";
+    try {
+      output = JSON.parse(raw);
+    } catch {
+      setInspectorError("Provider receipt must be valid JSON.");
+      return;
+    }
+    if (!output || typeof output !== "object" || Array.isArray(output)) {
+      setInspectorError("Provider receipt must be a JSON object.");
+      return;
+    }
+  }
+  insp.busy.add(busyKey);
+  for (const node of card.querySelectorAll("button, textarea, input")) node.disabled = true;
+  const active = card.querySelector(`[data-effect-resolve="${resolution}"]`);
+  const originalText = active?.textContent;
+  if (active) active.textContent = resolution === "completed" ? "Confirming…" : "Recording…";
+  try {
+    await api(
+      "POST",
+      `/v1/tool-effects/${encodeURIComponent(effect.scope)}/${encodeURIComponent(effect.key)}/resolve`,
+      {
+        resolution,
+        ...(resolution === "completed" ? { output } : {}),
+        note: "Resolved in the run inspector",
+      },
+    );
+    insp.busy.delete(busyKey);
+    $("inspectorStatus").textContent =
+      `Effect ${effect.scope}/${effect.key} resolved as ${resolution}. Reloading redacted timeline…`;
+    await refreshInspectorTimeline();
+  } catch (error) {
+    insp.busy.delete(busyKey);
+    for (const node of card.querySelectorAll("button, textarea, input")) node.disabled = false;
+    if (active && originalText) active.textContent = originalText;
+    setInspectorError(inspectorErrorMessage(error));
+  }
+}
+
+async function cancelInspectorRun() {
+  const insp = inspectorState();
+  if (!insp.timeline) return;
+  try {
+    const path =
+      insp.timeline.kind === "workflow"
+        ? `/v1/workflow-runs/${encodeURIComponent(insp.timelineId)}/cancel`
+        : `/v1/runs/${encodeURIComponent(insp.timelineId)}/cancel`;
+    await api("POST", path, { reason: "Cancelled from run inspector" });
+    $("inspectorStatus").textContent = "Cancellation recorded; refreshing timeline…";
+    await refreshInspectorTimeline();
+  } catch (error) {
+    setInspectorError(inspectorErrorMessage(error));
+  }
+}
+
+async function exportInspectorTimeline() {
+  const insp = inspectorState();
+  if (!insp.timelineId) {
+    $("inspectorStatus").textContent = "Inspect a run first before exporting.";
+    return;
+  }
+  setInspectorError("");
+  try {
+    const payload = await api(
+      "GET",
+      `/v1/run-timelines/${encodeURIComponent(insp.timelineId)}/export`,
+    );
+    insp.exportData = payload.export;
+    const output = $("inspectorExportOutput");
+    output.textContent = JSON.stringify(payload.export, null, 2);
+    output.hidden = false;
+    $("inspectorStatus").textContent =
+      "Redacted export generated; hidden tool output and hidden transcript rows are omitted.";
+  } catch (error) {
+    setInspectorError(inspectorErrorMessage(error));
+  }
+}
+
+function bindInspectorConsoleEvents() {
+  $("inspectorLookup")?.addEventListener("click", () => void inspectRunTimeline());
+  $("inspectorRefresh")?.addEventListener("click", () => {
+    const insp = inspectorState();
+    if (insp.timelineId) void refreshInspectorTimeline();
+  });
+  $("inspectorExport")?.addEventListener("click", () => void exportInspectorTimeline());
+  $("inspectorRunId")?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void inspectRunTimeline();
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Developers UI (AGT-60): webhook endpoint registration, signing key
+// rotation (secret revealed once), test delivery, filtered event metadata,
+// retry-budget visibility, delivery attempts, controlled dispatch and
+// audited replay. Replay resends stored events only; it never invokes the
+// underlying business tool.
+// ---------------------------------------------------------------------------
+
+function developerState() {
+  if (!state.developers) {
+    state.developers = {
+      endpoints: [],
+      eventTypes: [],
+      deliveries: [],
+      busy: new Set(),
+      secretVisible: false,
+    };
+  }
+  return state.developers;
+}
+
+function clearDeveloperSecret() {
+  const panel = $("whSecretPanel");
+  if (panel) panel.hidden = true;
+  for (const id of ["whNewSecret", "whNewKeyId"]) {
+    const node = $(id);
+    if (node) node.textContent = "";
+  }
+  if (state.developers) state.developers.secretVisible = false;
+}
+
+function resetDevelopersView() {
+  for (const id of ["whEndpointList", "whDeliveryList"]) $(id)?.replaceChildren();
+  const status = $("devStatus");
+  if (status) status.textContent = "";
+  const error = $("developersError");
+  if (error) {
+    error.hidden = true;
+    error.textContent = "";
+  }
+  clearDeveloperSecret();
+}
+
+function showDeveloperSecret(secret, keyId) {
+  const stateRef = developerState();
+  stateRef.secretVisible = true;
+  $("whSecretPanel").hidden = false;
+  $("whNewKeyId").textContent = String(keyId || "");
+  $("whNewSecret").textContent = String(secret || "");
+  $("whNewSecret").dataset.signingSecret = "true";
+}
+
+function setDeveloperError(message) {
+  const node = $("developersError");
+  if (!node) return;
+  if (!message) {
+    node.hidden = true;
+    node.textContent = "";
+    return;
+  }
+  node.hidden = false;
+  node.textContent = message;
+}
+
+function developerErrorText(error) {
+  return `${error.code ? `${error.code}: ` : ""}${error.message || "Developer request failed."}${
+    error.requestId ? ` Request ID: ${error.requestId}` : ""
+  }`;
+}
+
+function showDevelopersView({ updateLocation = true } = {}) {
+  state.view = "developers";
+  stopEvaluationStream();
+  stopWorkflowInspectorStream();
+  for (const id of [
+    "homeView",
+    "applicationsView",
+    "evaluationsView",
+    "workflowsView",
+    "inboxesView",
+    "agentHome",
+    "chatScroll",
+    "composerWrap",
+    "inlineApprovals",
+  ]) {
+    const node = $(id);
+    if (node) node.hidden = true;
+  }
+  $("developerView").hidden = false;
+  for (const id of ["openHome", "openApplications", "openEvaluations", "openWorkflows", "openInboxes", "openDevelopers"]) {
+    $(id)?.removeAttribute("aria-current");
+  }
+  $("openDevelopers")?.setAttribute("aria-current", "page");
+  renderHeaderTitle();
+  if (updateLocation) updateUrl(null, { view: "developers" });
+  return loadDevelopers();
+}
+
+async function loadDevelopers() {
+  const epoch = state.scopeEpoch;
+  const dev = developerState();
+  try {
+    const [endpointsPayload, deliveriesPayload] = await Promise.all([
+      api("GET", "/v1/webhook-endpoints"),
+      api("GET", "/v1/webhook-deliveries?limit=50"),
+    ]);
+    if (epoch !== state.scopeEpoch) return;
+    dev.endpoints = endpointsPayload.endpoints || [];
+    dev.eventTypes = endpointsPayload.eventTypes || [];
+    dev.deliveries = deliveriesPayload.deliveries || [];
+    setDeveloperError("");
+    renderDevelopers();
+  } catch (error) {
+    if (epoch !== state.scopeEpoch) return;
+    setDeveloperError(developerErrorText(error));
+  }
+}
+
+function renderDevelopers() {
+  const dev = developerState();
+  const eventHint = $("whEventFilters");
+  if (eventHint && !eventHint.value && dev.eventTypes.length > 0) {
+    eventHint.placeholder = dev.eventTypes.filter((type) => type !== "webhook.test").join(", ");
+  }
+  renderWebhookEndpoints();
+  renderWebhookDeliveries();
+}
+
+function renderWebhookEndpoints() {
+  const dev = developerState();
+  const host = $("whEndpointList");
+  if (!host) return;
+  host.replaceChildren();
+  if (dev.endpoints.length === 0) {
+    host.appendChild(evalEl("p", "inbox-empty", "No webhook endpoints registered in this scope."));
+    return;
+  }
+  for (const endpoint of dev.endpoints) {
+    const card = document.createElement("article");
+    card.className = "inbox-card";
+    card.dataset.webhookEndpointId = String(endpoint.id);
+    card.dataset.webhookStatus = String(endpoint.status);
+    const head = evalEl("div", "inbox-card-head");
+    head.append(
+      evalEl("div", "inbox-card-title", String(endpoint.name)),
+      evalEl("span", "inbox-pill", String(endpoint.status)),
+    );
+    card.appendChild(head);
+    const meta = evalEl("dl", "inbox-meta-grid");
+    appendInboxMeta(meta, "URL", endpoint.url);
+    appendInboxMeta(meta, "Event filters", (endpoint.eventFilters || []).join(", ") || "none (no events)");
+    appendInboxMeta(
+      meta,
+      "Retry budget",
+      `${endpoint.maxAttempts} attempt(s) · timeout ${endpoint.timeoutMs}ms · backoff ${endpoint.retryBackoffMs}ms`,
+    );
+    appendInboxMeta(meta, "Active signing key", endpoint.activeKeyId);
+    appendInboxMeta(
+      meta,
+      "Previous key",
+      endpoint.previousKeyId ? `${endpoint.previousKeyId} (grace until ${endpoint.previousKeyExpiresAt})` : "none",
+    );
+    appendInboxMeta(meta, "Last test", endpoint.lastTestedAt || "never");
+    if (endpoint.description) appendInboxMeta(meta, "Description", endpoint.description);
+    card.appendChild(meta);
+
+    const actions = evalEl("div", "inbox-actions");
+    const test = document.createElement("button");
+    test.type = "button";
+    test.className = "btn secondary";
+    test.dataset.whAction = "test";
+    test.textContent = "Send test delivery";
+    test.addEventListener("click", () => void webhookEndpointAction(endpoint.id, "test", card));
+    actions.appendChild(test);
+
+    const rotate = document.createElement("button");
+    rotate.type = "button";
+    rotate.className = "btn secondary";
+    rotate.dataset.whAction = "rotate";
+    rotate.textContent = "Rotate signing key";
+    rotate.addEventListener("click", () => void webhookEndpointAction(endpoint.id, "rotate", card));
+    actions.appendChild(rotate);
+
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "btn secondary";
+    toggle.dataset.whAction = endpoint.status === "active" ? "deactivate" : "activate";
+    toggle.textContent = endpoint.status === "active" ? "Deactivate" : "Activate";
+    toggle.addEventListener("click", () =>
+      void webhookEndpointAction(endpoint.id, endpoint.status === "active" ? "deactivate" : "activate", card),
+    );
+    actions.appendChild(toggle);
+    card.appendChild(actions);
+    host.appendChild(card);
+  }
+}
+
+async function webhookEndpointAction(endpointId, action, card) {
+  const dev = developerState();
+  if (dev.busy.has(endpointId)) return;
+  dev.busy.add(endpointId);
+  setDeveloperError("");
+  const controls = [...card.querySelectorAll("button")];
+  for (const node of controls) node.disabled = true;
+  try {
+    if (action === "test") {
+      const dispatchNow = $("whDispatchNow")?.value.trim();
+      const payload = await api(
+        "POST",
+        `/v1/webhook-endpoints/${encodeURIComponent(endpointId)}/test`,
+        dispatchNow ? { now: dispatchNow } : {},
+      );
+      const delivery = payload.delivery;
+      $("devStatus").textContent =
+        `Test delivery ${delivery.status}: event ${payload.event.id} · attempts ${delivery.attempts}/${delivery.maxAttempts}` +
+        `${delivery.nextAttemptAt && delivery.status === "retrying" ? ` · next attempt ${delivery.nextAttemptAt}` : ""}` +
+        `${delivery.lastError ? ` · ${delivery.lastError}` : ""}`;
+    } else if (action === "rotate") {
+      const payload = await api(
+        "POST",
+        `/v1/webhook-endpoints/${encodeURIComponent(endpointId)}/rotate-key`,
+        {},
+      );
+      showDeveloperSecret(payload.signingSecret, payload.signingKeyId);
+      $("devStatus").textContent =
+        `Rotated signing key to ${payload.signingKeyId}. Copy the new secret now; the previous key remains only for grace metadata.`;
+    } else if (action === "deactivate") {
+      await api("POST", `/v1/webhook-endpoints/${encodeURIComponent(endpointId)}/deactivate`, {});
+      clearDeveloperSecret();
+      $("devStatus").textContent = "Endpoint deactivated; pending and retrying deliveries were cancelled.";
+    } else {
+      await api("POST", `/v1/webhook-endpoints/${encodeURIComponent(endpointId)}/activate`, {});
+      $("devStatus").textContent = "Endpoint activated; new matching events will be delivered.";
+    }
+    await loadDevelopers();
+  } catch (error) {
+    setDeveloperError(developerErrorText(error));
+    for (const node of controls) node.disabled = false;
+  } finally {
+    dev.busy.delete(endpointId);
+  }
+}
+
+function parseNumberOrUndefined(value) {
+  if (value === undefined || value === null || String(value).trim() === "") return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+async function createWebhookEndpointFromUi() {
+  setDeveloperError("");
+  const name = $("whName").value.trim();
+  const url = $("whUrl").value.trim();
+  const allowedHosts = $("whAllowedHosts")
+    .value.split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  const eventFilters = $("whEventFilters")
+    .value.split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (!name || !url) {
+    setDeveloperError("Endpoint name and URL are required.");
+    return;
+  }
+  try {
+    const payload = await api("POST", "/v1/webhook-endpoints", {
+      name,
+      url,
+      ...(allowedHosts.length > 0 ? { allowedHosts } : {}),
+      eventFilters,
+      maxAttempts: parseNumberOrUndefined($("whMaxAttempts").value),
+      timeoutMs: parseNumberOrUndefined($("whTimeoutMs").value),
+      retryBackoffMs: parseNumberOrUndefined($("whRetryBackoffMs").value),
+      ...(($("whDescription")?.value || "").trim()
+        ? { description: $("whDescription").value.trim() }
+        : {}),
+    });
+    showDeveloperSecret(payload.signingSecret, payload.signingKeyId);
+    $("devStatus").textContent = `Webhook endpoint registered: ${payload.endpoint.name} · signing key ${payload.signingKeyId}.`;
+    await loadDevelopers();
+  } catch (error) {
+    setDeveloperError(developerErrorText(error));
+  }
+}
+
+async function dispatchWebhooksFromUi() {
+  setDeveloperError("");
+  const now = $("whDispatchNow")?.value.trim();
+  try {
+    const payload = await api(
+      "POST",
+      "/v1/webhook-deliveries/dispatch",
+      now ? { now } : {},
+    );
+    $("devStatus").textContent = `Dispatched ${payload.processed?.length || 0} due delivery attempt(s) at ${payload.now}.`;
+    await loadDevelopers();
+  } catch (error) {
+    setDeveloperError(developerErrorText(error));
+  }
+}
+
+function renderWebhookDeliveries() {
+  const dev = developerState();
+  const host = $("whDeliveryList");
+  if (!host) return;
+  host.replaceChildren();
+  if (dev.deliveries.length === 0) {
+    host.appendChild(evalEl("p", "inbox-empty", "No webhook deliveries yet."));
+    return;
+  }
+  for (const delivery of dev.deliveries) {
+    const card = document.createElement("article");
+    card.className = "inbox-card wh-delivery";
+    card.dataset.webhookDeliveryId = String(delivery.id);
+    card.dataset.eventId = String(delivery.eventId || "");
+    card.dataset.deliveryStatus = String(delivery.status || "");
+    const head = evalEl("div", "inbox-card-head");
+    head.append(
+      evalEl("div", "inbox-card-title", `${delivery.eventType || "event"} · ${delivery.endpointName || delivery.endpointId}`),
+      evalEl("span", "inbox-pill", String(delivery.status || "")),
+    );
+    card.appendChild(head);
+
+    const meta = evalEl("dl", "inbox-meta-grid");
+    appendInboxMeta(meta, "Event ID", delivery.eventId);
+    appendInboxMeta(meta, "Attempts", `${delivery.attempts}/${delivery.maxAttempts} · replays ${delivery.replayCount}`);
+    appendInboxMeta(meta, "Last attempt", delivery.lastAttemptAt || "never");
+    appendInboxMeta(
+      meta,
+      "Last result",
+      `${delivery.lastStatusCode !== null && delivery.lastStatusCode !== undefined ? `HTTP ${delivery.lastStatusCode}` : "no response"}${
+        delivery.lastError ? ` · ${delivery.lastError}` : ""
+      }`,
+    );
+    appendInboxMeta(meta, "Next attempt", delivery.nextAttemptAt);
+    appendInboxMeta(meta, "Delivered", delivery.deliveredAt || "—");
+    card.appendChild(meta);
+
+    if (Array.isArray(delivery.attemptLog) && delivery.attemptLog.length > 0) {
+      const log = evalEl("div", "wh-delivery-attempts");
+      for (const attempt of delivery.attemptLog) {
+        log.appendChild(
+          evalEl(
+            "span",
+            "",
+            `round ${attempt.replayRound} attempt ${attempt.attempt}: ${
+              attempt.statusCode ? `HTTP ${attempt.statusCode}` : "no acknowledgement"
+            }${attempt.error ? ` · ${attempt.error}` : ""}${attempt.signatureKeyId ? ` · key ${attempt.signatureKeyId}` : ""}`,
+          ),
+        );
+      }
+      card.appendChild(log);
+    }
+
+    const actions = evalEl("div", "inbox-actions");
+    const replay = document.createElement("button");
+    replay.type = "button";
+    replay.className = "btn secondary";
+    replay.dataset.whReplay = delivery.id;
+    replay.textContent = "Replay notification";
+    replay.disabled = delivery.status === "delivering";
+    replay.addEventListener("click", () => void replayWebhookDeliveryFromUi(delivery, replay));
+    actions.appendChild(replay);
+    card.appendChild(actions);
+    host.appendChild(card);
+  }
+}
+
+async function replayWebhookDeliveryFromUi(delivery, button) {
+  const dev = developerState();
+  const busyKey = `replay:${delivery.id}`;
+  if (dev.busy.has(busyKey)) return;
+  dev.busy.add(busyKey);
+  setDeveloperError("");
+  button.disabled = true;
+  const original = button.textContent;
+  button.textContent = "Replaying…";
+  try {
+    const now = $("whDispatchNow")?.value.trim();
+    const payload = await api(
+      "POST",
+      `/v1/webhook-deliveries/${encodeURIComponent(delivery.id)}/replay`,
+      now ? { now } : {},
+    );
+    $("devStatus").textContent =
+      `Replayed event ${payload.delivery.eventId}: ${payload.delivery.status} · attempts ${payload.delivery.attempts}/${payload.delivery.maxAttempts} · replay ${payload.delivery.replayCount}. This resent the stored notification only.`;
+    await loadDevelopers();
+  } catch (error) {
+    setDeveloperError(developerErrorText(error));
+    button.disabled = false;
+    button.textContent = original;
+  } finally {
+    dev.busy.delete(busyKey);
+  }
+}
+
+function bindDeveloperConsoleEvents() {
+  $("openDevelopers")?.addEventListener("click", () => void showDevelopersView());
+  $("developersRefresh")?.addEventListener("click", () => void loadDevelopers());
+  $("whCreate")?.addEventListener("click", () => void createWebhookEndpointFromUi());
+  $("whSecretDismiss")?.addEventListener("click", () => clearDeveloperSecret());
+  $("whDispatch")?.addEventListener("click", () => void dispatchWebhooksFromUi());
+}
+
+function bindEvaluationEvents() {
+  $("openEvaluations")?.addEventListener("click", () => void showEvaluationsView());
+  $("evaluationsRefresh")?.addEventListener("click", () => void loadEvaluations());
+  for (const button of document.querySelectorAll("[data-eval-tab]")) {
+    button.addEventListener("click", () => showEvaluationsTab(button.dataset.evalTab));
+  }
+  $("evalPreviewButton")?.addEventListener("click", () => void previewEvaluationStart());
+  $("evalStartButton")?.addEventListener("click", () => void startEvaluationRun());
+  for (const id of ["evalStartSuite", "evalStartAgent", "evalStartMode", "evalStartRepeat"]) {
+    $(id)?.addEventListener("change", () => invalidatePreviewIfChanged());
+  }
+  $("evalRunCancel")?.addEventListener("click", () => void cancelEvaluationRun());
+  $("evalRunRepeat")?.addEventListener("click", () => void repeatEvaluationRun());
+  $("evalQuickstart")?.addEventListener("click", () => void runEvaluationQuickstart());
+  $("evalAuthorKind")?.addEventListener("change", () => {
+    renderAuthorKindSelect();
+    const kinds = { suite: defaultAuthorPayload("suite"), dataset: defaultAuthorPayload("dataset"), grader: defaultAuthorPayload("grader") };
+    void kinds;
+  });
+  $("evalAuthorLoad")?.addEventListener("click", () => void loadAuthorResource().catch((error) => setAuthorStatus(error.message)));
+  $("evalAuthorNew")?.addEventListener("click", () => newAuthorDraft());
+  $("evalAuthorSync")?.addEventListener("click", () => syncAuthorYamlIntoForm());
+  $("evalAuthorValidate")?.addEventListener("click", () => void validateAuthorDraft());
+  $("evalAuthorSave")?.addEventListener("click", () => void saveAuthorDraft());
+  $("evalAuthorPublish")?.addEventListener("click", () => void publishAuthorDraft());
+  $("evalAuthorPayload")?.addEventListener("input", () => {
+    setAuthorStatus("YAML edited — choose “Sync YAML into form” or save to apply.");
+  });
+  $("evalCompareButton")?.addEventListener("click", () => void runComparison());
+  $("evalBaselineRefresh")?.addEventListener("click", () => void loadEvaluationBaseline().catch((error) => {
+    $("evalBaselineStatus").textContent = error.message;
+  }));
+  $("evalBaselinePromote")?.addEventListener("click", () => void promoteEvaluationBaseline());
+  $("evalBaselineSuite")?.addEventListener("change", () => {
+    renderBaselineRunSelect();
+    void loadEvaluationBaseline().catch(() => undefined);
+  });
+  $("evalBaselineRun")?.addEventListener("change", () => updateBaselinePromoteButton());
+  for (const id of ["evalCompareBaseline", "evalCompareCandidate", "evalCompareVariable"]) {
+    $(id)?.addEventListener("change", () => invalidateComparison());
+  }
+  $("evalStartRepeat")?.addEventListener("input", () => invalidatePreviewIfChanged());
+}
+
 function bindEvents() {
   bindModelMenus();
   $("loginForm").addEventListener("submit", emailLogin);
@@ -8589,6 +12986,11 @@ function bindEvents() {
     if (state.mcpDetailId) void deleteMcp(state.mcpDetailId);
   });
   bindUploadDropZone();
+  bindEvaluationEvents();
+  bindWorkflowConsoleEvents();
+  bindInboxConsoleEvents();
+  bindInspectorConsoleEvents();
+  bindDeveloperConsoleEvents();
 }
 
 bindEvents();

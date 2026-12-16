@@ -8,6 +8,8 @@ export interface EngineRunSessionClient {
   runSessionFail(lease: EngineLease, error: { code: string; message: string; retryable: boolean }): Promise<unknown>;
   runSessionSuspend(lease: EngineLease, opId: string, wait: JsonValue): Promise<unknown>;
   charge?(lease: EngineLease, tokens: number, costMicros: number): Promise<{ budget_exceeded?: boolean }>;
+  resolveWait?(id: string, waitId: string, resolution: JsonValue): Promise<unknown>;
+  signal?(id: string, name: string, payload: JsonValue): Promise<unknown>;
 }
 
 /**
@@ -56,6 +58,22 @@ export class EngineRunSession {
 
   async suspend(opId: string, wait: JsonValue): Promise<unknown> {
     return this.client.runSessionSuspend(this.lease, opId, wait);
+  }
+
+  /** Resolve an engine wait (used by durable workflow steps and approvals). */
+  async resolveWait(waitId: string, resolution: JsonValue): Promise<unknown> {
+    if (!this.client.resolveWait) {
+      throw new Error("engine run session client does not support wait resolution");
+    }
+    return this.client.resolveWait(this.executionId, waitId, resolution);
+  }
+
+  /** Deliver a named signal to an engine execution waiting on it. */
+  async signal(name: string, payload: JsonValue): Promise<unknown> {
+    if (!this.client.signal) {
+      throw new Error("engine run session client does not support signals");
+    }
+    return this.client.signal(this.executionId, name, payload);
   }
 
   async complete(output: JsonValue): Promise<unknown> {

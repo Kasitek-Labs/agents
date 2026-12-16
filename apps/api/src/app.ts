@@ -43,6 +43,122 @@ import {
   validateFrontendRegistration,
 } from "../../../packages/core/src/frontend-tools.js";
 import {
+  archiveCatalogResource,
+  commitEvaluationImport,
+  exportEvaluationSuite,
+  planEvaluationImport,
+  CatalogError,
+  createCatalogResource,
+  evaluationPayloadDigest,
+  getCatalogResource,
+  getCatalogRevision,
+  listCatalogResources,
+  publishCatalogRevision,
+  updateCatalogDraft,
+  suiteDependencies,
+  validateDatasetPayload,
+  validateGraderPayload,
+  validateSuitePayload,
+  type EvaluationResourceKind,
+  type EvaluationImportRemapping,
+  validateSuitePublication,
+} from "../../../packages/core/src/evaluations/catalog.js";
+import { previewEvaluation } from "../../../packages/core/src/evaluations/preview.js";
+import {
+  createWorkflow,
+  getWorkflow,
+  getWorkflowRevision,
+  listWorkflows,
+  publishWorkflow,
+  simulateWorkflowForScope,
+  updateWorkflowDraft,
+  validateWorkflowForScope,
+  WorkflowError,
+  type WorkflowScope,
+} from "../../../packages/core/src/workflows/store.js";
+import type { WorkflowFixture } from "../../../packages/core/src/workflows/contract.js";
+import {
+  WEBHOOK_EVENT_TYPES,
+  WebhookError,
+  activateWebhookEndpoint,
+  createWebhookEndpoint,
+  deactivateWebhookEndpoint,
+  dispatchWebhookDeliveries,
+  getWebhookDelivery,
+  getWebhookEndpoint,
+  listWebhookDeliveries,
+  listWebhookEndpoints,
+  replayWebhookDelivery,
+  rotateWebhookEndpointKey,
+  sendWebhookTestDelivery,
+} from "../../../packages/core/src/webhooks.js";
+import {
+  TimelineNotFoundError,
+  buildRunTimeline,
+  exportRunTimeline,
+  lookupRunTimeline,
+  timelineEntriesAfterCursor,
+  type TimelineEntry,
+} from "../../../packages/core/src/run-timeline.js";
+import {
+  activateWorkflowTriggerVersion,
+  createWorkflowTrigger,
+  createWorkflowTriggerVersion,
+  deliverWorkflowTriggerEvent,
+  getWorkflowTrigger,
+  listWorkflowTriggers,
+  stopTriggersForWorkflowRun,
+  stopWorkflowTrigger,
+  tickWorkflowTriggers,
+} from "../../../packages/core/src/workflows/triggers.js";
+import {
+  cancelWorkflowRun,
+  createWorkflowRun,
+  inspectWorkflowRun,
+  listWorkflowRuns,
+  runWorkflowWorker,
+  serializeWorkflowRun,
+  submitWorkflowSignal,
+  workflowModeDiscovery,
+  type WorkflowWorkerContext,
+} from "../../../packages/core/src/workflows/runtime.js";
+import {
+  decideWorkflowApproval,
+  getWorkflowApproval,
+  getWorkflowApprovalByPortalToken,
+  listWorkflowApprovals,
+  requestWorkflowChange,
+  revokeWorkflowApproval,
+  serializeWorkflowApproval,
+  updateWorkflowConsent,
+  type ApprovalCaller,
+} from "../../../packages/core/src/workflows/approvals.js";
+import {
+  computeEvaluationComparison,
+  createEvaluationExperiment,
+  listBaselines,
+  listExperiments,
+  loadExperiment,
+  promoteBaseline,
+  serializeExperiment,
+} from "../../../packages/core/src/evaluations/experiments.js";
+import {
+  cancelEvaluationRun,
+  claimNextEvaluationTrial,
+  createEvaluationRun,
+  evaluationRunPayloadHash,
+  expandEvaluationTrials,
+  finalizeEvaluationRunIfDone,
+  finalizeEvaluationTrial,
+  emitEvaluationRunEvent,
+  gradeLocalTrial,
+  listEvaluationRuns,
+  listEvaluationTrials,
+  loadEvaluationRun,
+  resumeInterruptedEvaluationRuns,
+  type ExpandedTrialSpec,
+} from "../../../packages/core/src/evaluations/runs.js";
+import {
   cancelInteraction,
   createInteraction,
   expireOverdueInteractions,
@@ -115,7 +231,7 @@ import {
   secretsKeyFor,
   testProviderConnection,
 } from "../../../packages/core/src/providers.js";
-import { buildAgentDefinition, createSessionPort, type ModelFactory } from "../../../packages/core/src/runtime.js";
+import { buildAgentDefinition, createSessionPort, type ModelFactory , createDeterministicModelFactory } from "../../../packages/core/src/runtime.js";
 import { PgAgentSessionStore } from "../../../packages/core/src/session-store.js";
 import { PgSessionTranscriptStore } from "../../../packages/core/src/session-transcript.js";
 import { WebSearchService } from "../../../packages/core/src/web-search/service.js";
@@ -156,7 +272,14 @@ import {
   type ServerSpan,
   type ServerTracer,
 } from "../../../packages/core/src/telemetry.js";
-import { PgToolEffectStore, toolEffectMetrics } from "../../../packages/core/src/tool-effects.js";
+import {
+  PgToolEffectStore,
+  ToolEffectResolutionError,
+  getToolEffect,
+  listToolEffects,
+  resolveToolEffect,
+  toolEffectMetrics,
+} from "../../../packages/core/src/tool-effects.js";
 import { providerMetrics } from "../../../packages/core/src/resilience.js";
 import { bindInlineToolsWithClient, bindToolsWithClient } from "../../../packages/core/src/app-bind.js";
 import { cancelDescendantSessions } from "../../../packages/core/src/cancellation.js";
@@ -444,6 +567,12 @@ const EMBEDDED_ROUTE_ALLOWLIST: Array<{ method: string; pattern: RegExp }> = [
   { method: "GET", pattern: /^\/v1\/interactions\/pending$/ },
   { method: "GET", pattern: /^\/v1\/interactions\/[^/]+$/ },
   { method: "POST", pattern: /^\/v1\/interactions\/[^/]+\/respond$/ },
+  { method: "GET", pattern: /^\/v1\/evaluations\/runs$/ },
+  { method: "GET", pattern: /^\/v1\/evaluations\/runs\/[^/]+$/ },
+  { method: "GET", pattern: /^\/v1\/evaluations\/runs\/[^/]+\/trials$/ },
+  { method: "GET", pattern: /^\/v1\/evaluations\/runs\/[^/]+\/trials\/[^/]+$/ },
+  { method: "GET", pattern: /^\/v1\/evaluations\/runs\/[^/]+\/evidence$/ },
+  { method: "GET", pattern: /^\/v1\/evaluations\/runs\/[^/]+\/events\/stream$/ },
 ];
 
 /**
@@ -755,6 +884,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     webSearch,
     logger: app.log,
   });
+  void resumeInterruptedEvaluationRuns(deps.db)
+    .then((ids) => {
+      for (const id of ids) void runEvaluationWorker(id);
+    })
+    .catch(() => undefined);
   const limiter: RateLimiter =
     (deps.config.rateLimitStore ?? "memory") === "postgres"
       ? new PgRateLimiter(deps.db)
@@ -905,13 +1039,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   const uiSecureCookies = deps.config.ui?.secureCookies ?? false;
   const sessionPayload = (
     session: { csrfToken: string; expiresAt: Date },
-    auth: { tenantId: string; principalId: string; role: "admin" | "user" },
+    auth: { tenantId: string; principalId: string; role: "admin" | "user"; grants?: readonly string[] },
     account?: { email: string; display_name: string | null },
   ) => ({
     authenticated: true,
     tenantId: auth.tenantId,
     principalId: auth.principalId,
     role: auth.role,
+    grants: auth.grants ?? [],
     ...(account ? { email: account.email, displayName: account.display_name } : {}),
     csrfToken: session.csrfToken,
     expiresAt: session.expiresAt.toISOString(),
@@ -1317,6 +1452,93 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return streamEvents(request, reply, deps.db, session.tenantId, "run_id", query.runId, metrics);
   });
 
+  app.get("/ui/evaluations/runs/:id/events/stream", async (request, reply) => {
+    const token = parseCookies(request.headers.cookie)[sessionCookieName()];
+    const session = token ? await uiSessions.verify(token) : undefined;
+    if (!session) {
+      reply.code(401);
+      return { error: { code: "UNAUTHORIZED", message: "No active UI session" } };
+    }
+    const { id } = request.params as { id: string };
+    const projectHeader = request.headers["x-project-id"];
+    const environmentHeader = request.headers["x-environment-id"];
+    const projectId = typeof projectHeader === "string" && projectHeader ? projectHeader : null;
+    const environmentId = typeof environmentHeader === "string" && environmentHeader ? environmentHeader : null;
+    const run = await deps.db.one<{ id: string }>(
+      `select id from evaluation_runs
+       where id = $1 and tenant_id = $2
+         and ($3::text is null or project_id = $3)
+         and ($4::text is null or environment_id = $4)`,
+      [id, session.tenantId, projectId, environmentId],
+    );
+    if (!run) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "evaluation run not found" } };
+    }
+    const query = request.query as { cursor?: string };
+    let lastId = Number(request.headers["last-event-id"] ?? query.cursor ?? 0);
+    if (!Number.isFinite(lastId) || lastId < 0) lastId = 0;
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    reply.raw.write(`retry: 1000\n\n`);
+    metrics.sseConnections += 1;
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
+      clearInterval(timer);
+      clearInterval(heartbeat);
+      reply.raw.end();
+    };
+    const send = async () => {
+      if (closed) return;
+      const events = await deps.db.query<{ id: string; type: string; data: unknown; created_at: Date }>(
+        `select id, type, data, created_at from evaluation_run_events
+         where tenant_id = $1 and run_id = $2 and id > $3 order by id asc limit 100`,
+        [session.tenantId, id, lastId],
+      );
+      for (const event of events) {
+        lastId = Number(event.id);
+        reply.raw.write(`id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      }
+    };
+    void send().catch(() => close());
+    const timer = setInterval(() => { void send().catch(() => close()); }, 250);
+    const heartbeat = setInterval(() => { if (!closed) reply.raw.write(": ping\n\n"); }, 15000);
+    request.raw.on("close", () => close());
+  });
+
+  app.get("/ui/run-timelines/:id/stream", async (request, reply) => {
+    const token = parseCookies(request.headers.cookie)[sessionCookieName()];
+    const session = token ? await uiSessions.verify(token) : undefined;
+    if (!session) {
+      reply.code(401);
+      return { error: { code: "UNAUTHORIZED", message: "No active UI session" } };
+    }
+    const { id } = request.params as { id: string };
+    const scope = await resolveScope(
+      deps.db,
+      {
+        tenantId: session.tenantId,
+        principalId: session.principalId,
+        role: session.role,
+        grants: session.grants,
+      },
+      "runs:read",
+      requestedScope(request),
+    );
+    return streamRunTimelineSse(request, reply, scope, {
+      principalId: session.principalId,
+      role: session.role,
+      grants: session.grants,
+    }, id);
+  });
+
   app.delete("/ui/session", async (request, reply) => {
     reply.header("cache-control", "no-store");
     const token = parseCookies(request.headers.cookie)[sessionCookieName()];
@@ -1496,6 +1718,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.addHook("preHandler", async (request, reply) => {
     if (request.url.startsWith("/v1/mcp/oauth/callback")) return;
+    if (request.url.startsWith("/v1/client-portal/")) return;
     if (!request.url.startsWith("/v1/")) return;
     await requireAuth(request, reply);
     if (!request.auth) return;
@@ -1563,6 +1786,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         enabledModes,
         engineConfigured: Boolean(deps.config.engine || deps.config.engines),
         queueConfigured: deps.config.executionMode === "queue",
+        capabilities: workflowModeDiscovery(deps.config).capabilities,
+        modes: workflowModeDiscovery(deps.config).modes,
       },
       resourceKinds: [
         "project",
@@ -4967,6 +5192,2616 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { expired };
   });
 
+
+  // ---------------------------------------------------------------------------
+  // Scoped evaluation catalog (AGT-61): suites, datasets and graders with
+  // immutable published revisions and optimistic draft edits.
+  // ---------------------------------------------------------------------------
+
+  const catalogScopeOf = (scope: Awaited<ReturnType<typeof resolveScope>>) => ({
+    tenantId: scope.tenantId,
+    projectId: scope.projectId,
+    environmentId: scope.environmentId,
+    legacyDefault: legacyDefaultAllowed(scope),
+  });
+
+  const catalogError = (error: unknown): never => {
+    if (error instanceof CatalogError) {
+      throw new ApiHttpError(error.status, error.code, error.message, {
+        fieldPath: error.fieldPath,
+        retryable: false,
+        details: error.details,
+      });
+    }
+    throw error;
+  };
+
+  const serializeCatalogRevision = (kind: EvaluationResourceKind, row: Record<string, unknown>) => ({
+    id: row.id,
+    resourceId: row[`${kind}_id`],
+    revision: Number(row.revision),
+    status: row.status,
+    payload: row.payload,
+    digest: row.digest,
+    dependencies: row.dependencies ?? {},
+    createdByPrincipalId: row.created_by_principal_id ?? null,
+    createdAt: isoOrNull(row.created_at),
+    publishedAt: isoOrNull(row.published_at),
+  });
+
+  const serializeCatalogResource = (row: Record<string, unknown>) => ({
+    id: row.id,
+    tenantId: row.tenant_id,
+    projectId: row.project_id ?? null,
+    environmentId: row.environment_id ?? null,
+    name: row.name,
+    archivedAt: isoOrNull(row.archived_at),
+    latestRevision: row.latest_revision !== null && row.latest_revision !== undefined ? Number(row.latest_revision) : null,
+    latestDigest: row.latest_digest ?? null,
+    latestStatus: row.latest_status ?? null,
+    createdByPrincipalId: row.created_by_principal_id ?? null,
+    createdAt: isoOrNull(row.created_at),
+    updatedAt: isoOrNull(row.updated_at),
+  });
+
+  const registerCatalogRoutes = (
+    kind: EvaluationResourceKind,
+    basePath: string,
+    validate: (payload: unknown) => Array<{ path: string; code: string; message: string }>,
+  ) => {
+    app.post(basePath, async (request, reply) => {
+      const auth = request.auth!;
+      const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+      const body = (request.body ?? {}) as { name?: unknown; payload?: unknown };
+      const issues = validate(body.payload);
+      if (issues.length > 0) {
+        throw new ApiHttpError(400, "INVALID_PAYLOAD", "payload failed validation", {
+          retryable: false,
+          details: { issues },
+        });
+      }
+      try {
+        const { resource, revision } = await createCatalogResource(deps.db, {
+          kind,
+          scope: catalogScopeOf(scope),
+          name: typeof body.name === "string" ? body.name : "",
+          payload: body.payload,
+          principalId: auth.principalId,
+        });
+        await audit(deps.db, auth, `evaluation_${kind}.create`, `evaluation_${kind}`, String(resource.id), {
+          name: resource.name,
+          revision: revision.revision,
+        });
+        reply.code(201);
+        return {
+          resource: serializeCatalogResource({ ...resource, latest_revision: revision.revision, latest_digest: revision.digest, latest_status: revision.status }),
+          revision: serializeCatalogRevision(kind, revision as unknown as Record<string, unknown>),
+        };
+      } catch (error) {
+        return catalogError(error);
+      }
+    });
+
+    app.get(basePath, async (request) => {
+      const auth = request.auth!;
+      const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+      const rows = await listCatalogResources(deps.db, kind, catalogScopeOf(scope));
+      return { resources: rows.map(serializeCatalogResource) };
+    });
+
+    app.get(`${basePath}/:id`, async (request) => {
+      const auth = request.auth!;
+      const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+      const { id } = request.params as { id: string };
+      try {
+        const { resource, revisions } = await getCatalogResource(deps.db, kind, catalogScopeOf(scope), id);
+        return {
+          resource: serializeCatalogResource(resource),
+          revisions: revisions.map((row) => serializeCatalogRevision(kind, row as unknown as Record<string, unknown>)),
+        };
+      } catch (error) {
+        return catalogError(error);
+      }
+    });
+
+    app.get(`${basePath}/:id/revisions/:revision`, async (request) => {
+      const auth = request.auth!;
+      const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+      const { id, revision } = request.params as { id: string; revision: string };
+      try {
+        const result = await getCatalogRevision(deps.db, kind, catalogScopeOf(scope), id, Number(revision));
+        return { revision: serializeCatalogRevision(kind, result.revision as unknown as Record<string, unknown>) };
+      } catch (error) {
+        return catalogError(error);
+      }
+    });
+
+    app.put(`${basePath}/:id/draft`, async (request) => {
+      const auth = request.auth!;
+      const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+      const { id } = request.params as { id: string };
+      const body = (request.body ?? {}) as { payload?: unknown; expectedRevision?: unknown };
+      if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+        throw new ApiHttpError(400, "REVISION_REQUIRED", "expectedRevision is required", {
+          fieldPath: "expectedRevision",
+          retryable: false,
+        });
+      }
+      const issues = validate(body.payload);
+      if (issues.length > 0) {
+        throw new ApiHttpError(400, "INVALID_PAYLOAD", "payload failed validation", {
+          retryable: false,
+          details: { issues },
+        });
+      }
+      try {
+        const revision = await updateCatalogDraft(deps.db, {
+          kind,
+          scope: catalogScopeOf(scope),
+          resourceId: id,
+          payload: body.payload,
+          expectedRevision: body.expectedRevision,
+          principalId: auth.principalId,
+        });
+        await audit(deps.db, auth, `evaluation_${kind}.update_draft`, `evaluation_${kind}`, id, {
+          revision: revision.revision,
+        });
+        return { revision: serializeCatalogRevision(kind, revision as unknown as Record<string, unknown>) };
+      } catch (error) {
+        return catalogError(error);
+      }
+    });
+
+    app.post(`${basePath}/:id/validate`, async (request) => {
+      const auth = request.auth!;
+      const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+      const { id } = request.params as { id: string };
+      const body = (request.body ?? {}) as { payload?: unknown };
+      let payload = body.payload;
+      if (payload === undefined) {
+        try {
+          payload = (await getCatalogRevision(deps.db, kind, catalogScopeOf(scope), id)).revision.payload;
+        } catch (error) {
+          return catalogError(error);
+        }
+      }
+      const issues = validate(payload);
+      return {
+        valid: issues.length === 0,
+        issues,
+        digest: evaluationPayloadDigest(payload),
+      };
+    });
+
+    app.post(`${basePath}/:id/publish`, async (request) => {
+      const auth = request.auth!;
+      const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+      const { id } = request.params as { id: string };
+      const body = (request.body ?? {}) as { expectedRevision?: unknown };
+      if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+        throw new ApiHttpError(400, "REVISION_REQUIRED", "expectedRevision is required", {
+          fieldPath: "expectedRevision",
+          retryable: false,
+        });
+      }
+      try {
+        if (kind === "suite") {
+          const latest = await getCatalogRevision(deps.db, "suite", catalogScopeOf(scope), id, body.expectedRevision);
+          const blockers = await validateSuitePublication(deps.db, catalogScopeOf(scope), latest.revision.payload);
+          if (blockers.length > 0) {
+            throw new ApiHttpError(400, "PUBLISH_BLOCKED", "suite references or graders must be resolved before publishing", {
+              retryable: false,
+              details: { blockers },
+            });
+          }
+        }
+        const revision = await publishCatalogRevision(deps.db, {
+          kind,
+          scope: catalogScopeOf(scope),
+          resourceId: id,
+          expectedRevision: body.expectedRevision,
+        });
+        await audit(deps.db, auth, `evaluation_${kind}.publish`, `evaluation_${kind}`, id, {
+          revision: revision.revision,
+          digest: revision.digest,
+        });
+        return { revision: serializeCatalogRevision(kind, revision as unknown as Record<string, unknown>) };
+      } catch (error) {
+        return catalogError(error);
+      }
+    });
+
+    app.post(`${basePath}/:id/archive`, async (request) => {
+      const auth = request.auth!;
+      const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+      const { id } = request.params as { id: string };
+      try {
+        const resource = await archiveCatalogResource(deps.db, {
+          kind,
+          scope: catalogScopeOf(scope),
+          resourceId: id,
+        });
+        await audit(deps.db, auth, `evaluation_${kind}.archive`, `evaluation_${kind}`, id, {});
+        return { resource: serializeCatalogResource(resource) };
+      } catch (error) {
+        return catalogError(error);
+      }
+    });
+  };
+
+  registerCatalogRoutes("suite", "/v1/evaluations/suites", validateSuitePayload);
+  registerCatalogRoutes("dataset", "/v1/evaluations/datasets", validateDatasetPayload);
+  registerCatalogRoutes("grader", "/v1/evaluations/graders", validateGraderPayload);
+
+
+  app.get("/v1/evaluations/suites/:id/export", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const revisionParam = (request.query as Record<string, unknown>).revision;
+    try {
+      const document = await exportEvaluationSuite(deps.db, {
+        scope: catalogScopeOf(scope),
+        suiteId: id,
+        revision: typeof revisionParam === "string" ? Number(revisionParam) : undefined,
+      });
+      return { document };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/imports/preview", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as { document?: unknown; remapping?: EvaluationImportRemapping };
+    try {
+      const plan = await planEvaluationImport(deps.db, {
+        scope: catalogScopeOf(scope),
+        document: body.document,
+        remapping: body.remapping,
+      });
+      return { plan };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/imports", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const body = (request.body ?? {}) as { document?: unknown; remapping?: EvaluationImportRemapping };
+    try {
+      const result = await commitEvaluationImport(deps.db, {
+        scope: catalogScopeOf(scope),
+        document: body.document,
+        remapping: body.remapping,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "evaluation_suite.import", "evaluation_suite", String(result.suite.id), {
+        sourceDigest: result.plan.sourceDigest,
+        suiteName: result.plan.suiteName,
+      });
+      reply.code(201);
+      return {
+        resource: serializeCatalogResource(result.suite),
+        revision: serializeCatalogRevision("suite", result.revision as unknown as Record<string, unknown>),
+        plan: result.plan,
+      };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+
+  app.post("/v1/evaluations/preview", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, any>;
+    const mode = body.mode === "sandbox" ? "sandbox" : body.mode === "mock" ? "mock" : null;
+    if (!mode) {
+      throw new ApiHttpError(400, "INVALID_PREVIEW", 'mode must be "mock" or "sandbox"', { fieldPath: "mode", retryable: false });
+    }
+    if (typeof body.suiteId !== "string" || !body.suiteId) {
+      throw new ApiHttpError(400, "INVALID_PREVIEW", "suiteId is required", { fieldPath: "suiteId", retryable: false });
+    }
+    try {
+      const preview = await previewEvaluation(deps.db, {
+        scope: catalogScopeOf(scope),
+        principalId: auth.principalId,
+        suiteId: body.suiteId,
+        revision: typeof body.revision === "number" ? body.revision : undefined,
+        mode,
+        target: {
+          agentId: typeof body.target?.agentId === "string" ? body.target.agentId : undefined,
+          deploymentId: typeof body.target?.deploymentId === "string" ? body.target.deploymentId : undefined,
+          versionId: typeof body.target?.versionId === "string" ? body.target.versionId : undefined,
+        },
+        repeat: typeof body.repeat === "number" ? body.repeat : undefined,
+        maxConcurrent: typeof body.maxConcurrent === "number" ? body.maxConcurrent : undefined,
+        budget: {
+          currency: typeof body.budget?.currency === "string" ? body.budget.currency : undefined,
+          limitMinor: typeof body.budget?.limitMinor === "number" ? body.budget.limitMinor : undefined,
+          limitUsd: typeof body.budget?.limitUsd === "number" ? body.budget.limitUsd : undefined,
+          hardLimit: body.budget?.hardLimit === true,
+        },
+      });
+      return { preview };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Customer evaluation runs (AGT-64): bounded worker over the run/trial
+  // ledger, executing trials against an isolated sandbox deployment.
+  // Mock mode swaps in the deterministic model factory; sandbox mode uses
+  // the server executor. Admission recomputes the preview and verifies the
+  // digest before anything is dispatched.
+  // ---------------------------------------------------------------------------
+
+  const mockExecutor = new LocalRunExecutor({
+    db: deps.db,
+    config: deps.config,
+    modelFactory: createDeterministicModelFactory(),
+    knowledge,
+    mcp,
+    webSearch,
+    logger: app.log,
+  });
+  const evaluationWorkersRunning = new Set<string>();
+
+  const serializeEvaluationRun = (row: Record<string, unknown>) => ({
+    id: row.id,
+    tenantId: row.tenant_id,
+    projectId: row.project_id ?? null,
+    environmentId: row.environment_id ?? null,
+    suiteId: row.suite_id,
+    suiteRevision: Number(row.suite_revision),
+    suiteDigest: row.suite_digest,
+    candidate: row.candidate ?? {},
+    mode: row.mode,
+    status: row.status,
+    previewDigest: row.preview_digest ?? null,
+    repeatOfRunId: row.repeat_of_run_id ?? null,
+    sandboxDeploymentId: row.sandbox_deployment_id ?? null,
+    repeat: Number(row.repeat_count),
+    maxConcurrent: Number(row.max_concurrent),
+    budget: row.budget ?? {},
+    totalTrials: Number(row.total_trials),
+    completedTrials: Number(row.completed_trials),
+    passedTrials: Number(row.passed_trials ?? 0),
+    failedTrials: Number(row.failed_trials),
+    cancelledTrials: Number(row.cancelled_trials),
+    costUsd: Number(row.cost_usd ?? 0),
+    createdByPrincipalId: row.created_by_principal_id ?? null,
+    createdAt: isoOrNull(row.created_at),
+    updatedAt: isoOrNull(row.updated_at),
+    completedAt: isoOrNull(row.completed_at),
+    cancelledAt: isoOrNull(row.cancelled_at),
+    statusUrl: `/v1/evaluations/runs/${row.id}`,
+  });
+
+  const serializeEvaluationTrial = (row: Record<string, unknown>) => ({
+    id: row.id,
+    runId: row.run_id,
+    trialId: row.trial_id,
+    taskId: row.task_id,
+    trial: Number(row.trial),
+    datasetRowId: row.dataset_row_id ?? null,
+    status: row.status,
+    score: row.score !== null && row.score !== undefined ? Number(row.score) : null,
+    passed: row.passed ?? null,
+    grades: row.grades ?? [],
+    executionSummary: row.execution_summary ?? {},
+    error: row.error ?? null,
+    createdAt: isoOrNull(row.created_at),
+    updatedAt: isoOrNull(row.updated_at),
+    completedAt: isoOrNull(row.completed_at),
+  });
+
+  async function loadTrialSpecs(run: Record<string, unknown>) {
+    const scope = {
+      tenantId: String(run.tenant_id),
+      projectId: (run.project_id as string | null) ?? null,
+      environmentId: (run.environment_id as string | null) ?? null,
+      legacyDefault: false,
+    };
+    const { revision } = await getCatalogRevision(deps.db, "suite", scope, String(run.suite_id), Number(run.suite_revision));
+    const depsMap = suiteDependencies(revision.payload);
+    const datasetsByName = new Map<string, { rows: Array<Record<string, any>> }>();
+    for (const dep of depsMap.datasets) {
+      const found = await deps.db.one<{ payload: { rows?: Array<Record<string, any>> } }>(
+        `select r.payload from evaluation_datasets d
+         join evaluation_dataset_revisions r on r.dataset_id = d.id
+         where d.tenant_id = $1 and coalesce(d.project_id, '') = $2 and coalesce(d.environment_id, '') = $3
+           and d.name = $4 and d.archived_at is null
+         order by (r.status = 'published') desc, r.revision desc limit 1`,
+        [scope.tenantId, scope.projectId ?? "", scope.environmentId ?? "", dep.name],
+      );
+      if (found) datasetsByName.set(dep.name, { rows: found.payload?.rows ?? [] });
+    }
+    return new Map(
+      expandEvaluationTrials({
+        suitePayload: revision.payload,
+        datasetsByName,
+        repeat: Number(run.repeat_count),
+      }).map((spec) => [spec.trialId, spec]),
+    );
+  }
+
+  async function executeEvaluationTrial(
+    run: Record<string, unknown>,
+    trialRow: Record<string, unknown>,
+    spec: ExpandedTrialSpec,
+  ): Promise<void> {
+    const tenantId = String(run.tenant_id);
+    const candidate = (run.candidate ?? {}) as { agentId?: string; versionId?: string };
+    const agentId = String(candidate.agentId ?? "");
+    const sessionId = randomUUID();
+    const agentRunIds: string[] = [];
+    let error: string | null = null;
+    let finalOutput = "";
+    let assistantTranscript = "";
+    const toolCalls: Array<{ name: string; arguments?: Record<string, unknown>; status?: string }> = [];
+    let costUsd = 0;
+    let totalTokens = 0;
+    try {
+      const transcriptStore = new PgSessionTranscriptStore(deps.db, tenantId);
+      await transcriptStore.createRootSession({
+        sessionId,
+        deploymentId: run.sandbox_deployment_id ? String(run.sandbox_deployment_id) : null,
+        activeAgentId: agentId,
+        model: null,
+        title: `Evaluation ${String(run.id).slice(0, 8)}:${spec.trialId}`,
+        projectId: (run.project_id as string | null) ?? null,
+        environmentId: (run.environment_id as string | null) ?? null,
+      });
+      const trialExecutor = run.mode === "mock" ? mockExecutor : executor;
+      for (const turn of spec.turns.length ? spec.turns : [{ content: "" }]) {
+        await checkQuota(deps.db, tenantId, "runs");
+        const turnRunId = randomUUID();
+        agentRunIds.push(turnRunId);
+        await deps.db.tx(async (client) => {
+          await client.query(
+            `insert into runs(id, tenant_id, principal_id, session_id, agent_id, agent_version_id, status, input, project_id, environment_id)
+             values ($1, $2, $3, $4, $5, $6, 'accepted', $7::jsonb, $8, $9)`,
+            [
+              turnRunId,
+              tenantId,
+              String(run.created_by_principal_id),
+              sessionId,
+              agentId,
+              String(candidate.versionId),
+              JSON.stringify({ prompt: turn.content, evaluationRunId: run.id, evaluationTrialId: spec.trialId }),
+              run.project_id ?? null,
+              run.environment_id ?? null,
+            ],
+          );
+          const prompt = await transcriptStore.appendUserPrompt(client, {
+            sessionId,
+            runId: turnRunId,
+            messageId: `message:${turnRunId}:user`,
+            content: turn.content,
+            agentId,
+          });
+          await client.query(`update runs set base_sequence = $2 where id = $1`, [turnRunId, prompt.sequence]);
+          await client.query(`insert into outbox_jobs(tenant_id, run_id) values ($1, $2)`, [tenantId, turnRunId]);
+        });
+        await trialExecutor.executeRun(turnRunId);
+        const turnRow = await deps.db.one<{ status: string; output: Record<string, any> | null }>(
+          `select status, output from runs where id = $1`,
+          [turnRunId],
+        );
+        if (turnRow?.status === "failed") {
+          error = `agent run failed on turn: ${JSON.stringify(turnRow.output ?? {}).slice(0, 300)}`;
+          break;
+        }
+        const counters = (turnRow?.output?.counters ?? {}) as Record<string, unknown>;
+        costUsd += Number(counters.costUsd ?? 0) || 0;
+        totalTokens += Number(counters.totalTokens ?? 0) || 0;
+        if (typeof turnRow?.output?.output === "string") finalOutput = turnRow.output.output;
+      }
+      const messages = await deps.db.query<{ payload: Record<string, any> }>(
+        `select payload from session_messages where session_id = $1 order by sequence asc`,
+        [sessionId],
+      );
+      const assistantTexts: string[] = [];
+      for (const message of messages) {
+        const payload = message.payload ?? {};
+        if (payload.role === "assistant") {
+          if (typeof payload.content === "string" && payload.content) assistantTexts.push(payload.content);
+          for (const call of payload.toolCalls ?? []) {
+            toolCalls.push({ name: String(call.name), arguments: call.arguments ?? {}, status: "ok" });
+          }
+        }
+        if (payload.role === "tool") {
+          const existing = toolCalls.find((c) => c.name === payload.toolName && c.status === "ok");
+          if (existing && payload.isError) existing.status = "error";
+        }
+      }
+      assistantTranscript = assistantTexts.join("\n");
+      if (!finalOutput && assistantTexts.length) finalOutput = assistantTexts[assistantTexts.length - 1] ?? "";
+    } catch (caught) {
+      error =
+        caught instanceof QuotaExceededError
+          ? `QUOTA_EXCEEDED: ${caught.message}`
+          : caught instanceof Error
+            ? caught.message
+            : String(caught);
+    }
+
+    if (error) {
+      await finalizeEvaluationTrial(deps.db, {
+        tenantId,
+        trialRowId: String(trialRow.id),
+        status: "failed",
+        score: null,
+        passed: false,
+        grades: [],
+        executionSummary: { costUsd, finalOutput: redactSecrets(finalOutput).slice(0, 2000), toolCalls: toolCalls.map((c) => ({ name: c.name, status: c.status ?? "ok" })) },
+        error: redactSecrets(error).slice(0, 500),
+        agentSessionId: sessionId,
+        agentRunIds,
+        costUsd,
+      });
+      return;
+    }
+    const graded = gradeLocalTrial({
+      graders: spec.graders,
+      finalOutput,
+      assistantTranscript,
+      toolCalls,
+      outcomeState: {},
+      metrics: { costUsd, totalTokens },
+    });
+    await finalizeEvaluationTrial(deps.db, {
+      tenantId,
+      trialRowId: String(trialRow.id),
+      status: "completed",
+      score: graded.score,
+      passed: graded.passed,
+      grades: graded.grades,
+      executionSummary: {
+        costUsd,
+        totalTokens,
+        finalOutput: redactSecrets(finalOutput).slice(0, 2000),
+        toolCalls: toolCalls.map((c) => ({ name: c.name, status: c.status ?? "ok" })),
+      },
+      error: null,
+      agentSessionId: sessionId,
+      agentRunIds,
+      costUsd,
+    });
+  }
+
+  async function runEvaluationWorker(runId: string): Promise<void> {
+    if (evaluationWorkersRunning.has(runId)) return;
+    evaluationWorkersRunning.add(runId);
+    try {
+      const run = await deps.db.one<Record<string, unknown>>(
+        `select * from evaluation_runs where id = $1`,
+        [runId],
+      );
+      if (!run) return;
+      await deps.db.query(`update evaluation_runs set status = 'running', updated_at = now() where id = $1 and status = 'queued'`, [runId]);
+      const specs = await loadTrialSpecs(run);
+      const slots = Math.max(1, Number(run.max_concurrent ?? 1));
+      const slot = async () => {
+        for (;;) {
+          const claimed = await claimNextEvaluationTrial(deps.db, runId);
+          if (!claimed) return;
+          await emitEvaluationRunEvent(deps.db, {
+            tenantId: String(run.tenant_id),
+            runId,
+            type: "trial.started",
+            data: { trialId: String(claimed.trial_id), trialRowId: String(claimed.id) },
+          }).catch(() => undefined);
+          const spec = specs.get(String(claimed.trial_id));
+          if (!spec) {
+            await finalizeEvaluationTrial(deps.db, {
+              tenantId: String(run.tenant_id),
+              trialRowId: String(claimed.id),
+              status: "failed",
+              score: null,
+              passed: false,
+              grades: [],
+              executionSummary: {},
+              error: "trial spec not found in frozen expansion",
+              agentSessionId: null,
+              agentRunIds: [],
+              costUsd: 0,
+            });
+            continue;
+          }
+          await executeEvaluationTrial(run, claimed, spec);
+        }
+      };
+      await Promise.all(Array.from({ length: slots }, () => slot()));
+    } catch (error) {
+      app.log.error({ error: redactSecrets(error instanceof Error ? error.message : String(error)), runId }, "evaluation worker failed");
+    } finally {
+      evaluationWorkersRunning.delete(runId);
+      await finalizeEvaluationRunIfDone(deps.db, runId).catch(() => undefined);
+    }
+  }
+
+  app.post("/v1/evaluations/runs", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    try {
+      await checkQuota(deps.db, scope.tenantId, "runs");
+    } catch (error) {
+      if (error instanceof QuotaExceededError) return quotaRejected(reply, error);
+      throw error;
+    }
+    const body = (request.body ?? {}) as Record<string, any>;
+    const mode = body.mode === "sandbox" ? "sandbox" : body.mode === "mock" ? "mock" : null;
+    if (!mode) {
+      throw new ApiHttpError(400, "INVALID_EVALUATION_RUN", 'mode must be "mock" or "sandbox"', { fieldPath: "mode", retryable: false });
+    }
+    if (typeof body.suiteId !== "string" || !body.suiteId) {
+      throw new ApiHttpError(400, "INVALID_EVALUATION_RUN", "suiteId is required", { fieldPath: "suiteId", retryable: false });
+    }
+    const preview = await previewEvaluation(deps.db, {
+      scope: catalogScopeOf(scope),
+      principalId: auth.principalId,
+      suiteId: body.suiteId,
+      revision: typeof body.revision === "number" ? body.revision : undefined,
+      mode,
+      target: {
+        agentId: typeof body.target?.agentId === "string" ? body.target.agentId : undefined,
+        deploymentId: typeof body.target?.deploymentId === "string" ? body.target.deploymentId : undefined,
+        versionId: typeof body.target?.versionId === "string" ? body.target.versionId : undefined,
+      },
+      repeat: typeof body.repeat === "number" ? body.repeat : undefined,
+      maxConcurrent: typeof body.maxConcurrent === "number" ? body.maxConcurrent : undefined,
+      budget: {
+        currency: typeof body.budget?.currency === "string" ? body.budget.currency : undefined,
+        limitMinor: typeof body.budget?.limitMinor === "number" ? body.budget.limitMinor : undefined,
+        limitUsd: typeof body.budget?.limitUsd === "number" ? body.budget.limitUsd : undefined,
+        hardLimit: body.budget?.hardLimit === true,
+      },
+    }).catch((error) => catalogError(error));
+    if (preview!.blockers.length > 0) {
+      throw new ApiHttpError(409, "EVALUATION_BLOCKED", "evaluation preview has blockers; admission refused", {
+        retryable: false,
+        details: { blockers: preview!.blockers },
+      });
+    }
+    if (!preview!.candidate) {
+      throw new ApiHttpError(409, "EVALUATION_BLOCKED", "execution requires a bound candidate version", {
+        retryable: false,
+        details: { blockers: [{ path: "/target", code: "TARGET_REQUIRED", message: "execution requires target agent/version" }] },
+      });
+    }
+    if (typeof body.previewExpiresAt === "string") {
+      const expiresMs = Date.parse(body.previewExpiresAt);
+      if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+        throw new ApiHttpError(409, "PREVIEW_EXPIRED", "the preview has expired; review the plan again before starting a run", {
+          retryable: true,
+          details: { previewExpiresAt: body.previewExpiresAt },
+        });
+      }
+    }
+    if (typeof body.previewDigest === "string" && body.previewDigest !== preview!.previewDigest) {
+      throw new ApiHttpError(409, "STALE_PREVIEW", "preview digest no longer matches current bindings; re-preview before admission", {
+        retryable: true,
+        details: { expectedPreviewDigest: body.previewDigest, actualPreviewDigest: preview!.previewDigest },
+      });
+    }
+    const admissionPayload = {
+      suiteId: body.suiteId,
+      revision: preview!.suite.revision,
+      mode,
+      target: body.target ?? null,
+      repeat: preview!.repeat,
+      maxConcurrent: preview!.maxConcurrent,
+      budget: body.budget ?? null,
+    };
+    const payloadHash = evaluationRunPayloadHash(admissionPayload);
+    const idempotencyKey =
+      typeof body.idempotencyKey === "string" && body.idempotencyKey
+        ? body.idempotencyKey
+        : typeof request.headers["idempotency-key"] === "string"
+          ? request.headers["idempotency-key"]
+          : null;
+    const scopeForRun = catalogScopeOf(scope);
+    // Expand trials from the frozen revision + catalog datasets.
+    const { revision } = await getCatalogRevision(deps.db, "suite", scopeForRun, body.suiteId, preview!.suite.revision);
+    const depsMap = suiteDependencies(revision.payload);
+    const datasetsByName = new Map<string, { rows: Array<Record<string, any>> }>();
+    for (const dep of depsMap.datasets) {
+      const found = await deps.db.one<{ payload: { rows?: Array<Record<string, any>> } }>(
+        `select r.payload from evaluation_datasets d
+         join evaluation_dataset_revisions r on r.dataset_id = d.id
+         where d.tenant_id = $1 and coalesce(d.project_id, '') = $2 and coalesce(d.environment_id, '') = $3
+           and d.name = $4 and d.archived_at is null
+         order by (r.status = 'published') desc, r.revision desc limit 1`,
+        [scope.tenantId, scope.projectId ?? "", scope.environmentId ?? "", dep.name],
+      );
+      if (found) datasetsByName.set(dep.name, { rows: found.payload?.rows ?? [] });
+    }
+    const trials = expandEvaluationTrials({
+      suitePayload: revision.payload,
+      datasetsByName,
+      repeat: preview!.repeat,
+    });
+    const candidate = preview!.candidate!;
+    // Mock runs execute the deterministic adapter without touching deployment
+    // state; only sandbox runs create an isolated, unactivated test deployment.
+    const sandboxDeploymentId = mode === "sandbox" ? randomUUID() : null;
+    if (sandboxDeploymentId) {
+      await deps.db.tx(async (client) => {
+        await client.query(
+          `insert into deployments(id, tenant_id, agent_id, version_id, name, project_id, environment_id)
+           values ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            sandboxDeploymentId,
+            scope.tenantId,
+            candidate.agentId,
+            candidate.versionId,
+            `eval-${sandboxDeploymentId.slice(0, 8)}`,
+            scope.projectId,
+            scope.environmentId,
+          ],
+        );
+        await client.query(
+          `insert into ownership_links(resource_type, resource_id, owning_tenant_id, project_id, environment_id, created_by_tenant_id, created_by_principal_id)
+           values ('deployment', $1, $2, $3, $4, $5, $6)
+           on conflict (resource_type, resource_id) do nothing`,
+          [sandboxDeploymentId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
+        );
+      });
+    }
+    let createdRun: Record<string, unknown>;
+    let deduplicated: boolean;
+    try {
+      const created = await createEvaluationRun(deps.db, {
+        scope: scopeForRun,
+        suiteId: body.suiteId,
+        suiteRevision: preview!.suite.revision,
+        suiteDigest: preview!.suite.digest,
+        candidate: {
+          agentId: candidate.agentId,
+          agentName: candidate.agentName,
+          versionId: candidate.versionId,
+          version: candidate.version,
+        },
+        mode,
+        previewDigest: preview!.previewDigest,
+        payloadHash,
+        idempotencyKey,
+        repeatOfRunId: null,
+        sandboxDeploymentId,
+        repeatCount: preview!.repeat,
+        maxConcurrent: preview!.maxConcurrent,
+        budget: {
+          currency: preview!.budget.currency,
+          limitMinor: preview!.budget.limitMinor,
+          limitUsd: preview!.budget.limitUsd,
+          hardLimit: preview!.budget.hardLimit,
+        },
+        principalId: auth.principalId,
+        trials,
+      });
+      createdRun = created.run;
+      deduplicated = created.deduplicated;
+    } catch (error) {
+      if (sandboxDeploymentId) {
+        await deps.db.query(`delete from deployments where id = $1`, [sandboxDeploymentId]).catch(() => undefined);
+      }
+      return catalogError(error);
+    }
+    if (deduplicated) {
+      if (sandboxDeploymentId) {
+        await deps.db.query(`delete from deployments where id = $1`, [sandboxDeploymentId]).catch(() => undefined);
+      }
+      reply.code(200);
+      return { run: serializeEvaluationRun(createdRun), deduplicated: true };
+    }
+    await audit(deps.db, auth, "evaluation_run.create", "evaluation_run", String(createdRun.id), {
+      suiteId: body.suiteId,
+      mode,
+      previewDigest: preview!.previewDigest,
+    });
+    void runEvaluationWorker(String(createdRun.id));
+    reply.code(202);
+    return { run: serializeEvaluationRun(createdRun), deduplicated: false };
+  });
+
+  app.get("/v1/evaluations/runs", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const rows = await listEvaluationRuns(deps.db, catalogScopeOf(scope), {
+      suiteId: typeof query.suiteId === "string" ? query.suiteId : undefined,
+      status: typeof query.status === "string" ? query.status : undefined,
+      limit: typeof query.limit === "string" ? Number(query.limit) : undefined,
+    });
+    return { runs: rows.map(serializeEvaluationRun) };
+  });
+
+  app.get("/v1/evaluations/runs/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const run = await loadEvaluationRun(deps.db, catalogScopeOf(scope), id);
+    if (!run) {
+      throw new ApiHttpError(404, "NOT_FOUND", "evaluation run not found", { retryable: false });
+    }
+    return { run: serializeEvaluationRun(run) };
+  });
+
+  const canViewEvaluationTrace = (auth: AuthContext): boolean =>
+    auth.role === "admin" || grantsSatisfy(auth.grants, ["evaluations:trace"]);
+
+  const serializeSafeEvaluationTrial = (row: Record<string, unknown>) => {
+    const full = serializeEvaluationTrial(row);
+    const summary = (full.executionSummary ?? {}) as Record<string, any>;
+    return {
+      ...full,
+      grades: ((full.grades ?? []) as Array<Record<string, unknown>>).map((g) => ({
+        type: g.type,
+        status: g.status,
+        passed: g.passed,
+      })),
+      executionSummary: {
+        costUsd: summary.costUsd ?? 0,
+        totalTokens: summary.totalTokens ?? 0,
+        toolCalls: Array.isArray(summary.toolCalls)
+          ? summary.toolCalls.map((c: any) => ({ name: c?.name, status: c?.status }))
+          : [],
+      },
+    };
+  };
+
+  app.get("/v1/evaluations/runs/:id/trials", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const query = request.query as Record<string, unknown>;
+    try {
+      let trials = await listEvaluationTrials(deps.db, catalogScopeOf(scope), id);
+      if (typeof query.status === "string" && query.status) {
+        trials = trials.filter((t) => t.status === query.status);
+      }
+      if (query.passed === "true" || query.passed === "false") {
+        const wanted = query.passed === "true";
+        trials = trials.filter((t) => t.passed === wanted);
+      }
+      if (typeof query.taskId === "string" && query.taskId) {
+        trials = trials.filter((t) => t.task_id === query.taskId);
+      }
+      const trace = canViewEvaluationTrace(auth);
+      return {
+        trials: trials.map((row) =>
+          trace ? serializeEvaluationTrial(row) : serializeSafeEvaluationTrial(row),
+        ),
+        traceVisible: trace,
+      };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.get("/v1/evaluations/runs/:id/trials/:trialId", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id, trialId } = request.params as { id: string; trialId: string };
+    try {
+      const trials = await listEvaluationTrials(deps.db, catalogScopeOf(scope), id);
+      const row = trials.find((t) => t.trial_id === trialId);
+      if (!row) {
+        throw new ApiHttpError(404, "NOT_FOUND", "evaluation trial not found", { retryable: false });
+      }
+      const trace = canViewEvaluationTrace(auth);
+      return {
+        trial: trace ? serializeEvaluationTrial(row) : serializeSafeEvaluationTrial(row),
+        traceVisible: trace,
+      };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.get("/v1/evaluations/runs/:id/events/stream", async (request: FastifyRequest, reply: FastifyReply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const run = await loadEvaluationRun(deps.db, catalogScopeOf(scope), id);
+    if (!run) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "evaluation run not found" } };
+    }
+    const query = request.query as { cursor?: string; after?: string };
+    let lastId = Number(request.headers["last-event-id"] ?? query.cursor ?? query.after ?? 0);
+    if (!Number.isFinite(lastId) || lastId < 0) lastId = 0;
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    reply.raw.write(`retry: 1000\n\n`);
+    metrics.sseConnections += 1;
+    let closed = false;
+    const close = (notify = false) => {
+      if (closed) return;
+      closed = true;
+      metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
+      clearInterval(timer);
+      clearInterval(heartbeat);
+      if (notify) {
+        reply.raw.write(`event: closed\ndata: ${JSON.stringify({ reason: "authorization_lost" })}\n\n`);
+      }
+      reply.raw.end();
+    };
+    const reauthorize = async (): Promise<boolean> => {
+      if (auth.embedded) {
+        const row = await deps.db.one<{ ok: boolean }>(
+          `select (revoked_at is null and expires_at > now()) as ok from browser_sessions where id = $1`,
+          [auth.embedded.sessionId],
+        );
+        if (!row?.ok) return false;
+      }
+      const principal = await deps.db.one<{ id: string }>(
+        `select id from principals where id = $1 and tenant_id = $2`,
+        [auth.principalId, auth.tenantId],
+      );
+      return Boolean(principal);
+    };
+    const send = async () => {
+      if (closed) return;
+      if (!(await reauthorize())) {
+        close(true);
+        return;
+      }
+      const events = await deps.db.query<{ id: string; type: string; data: unknown; created_at: Date }>(
+        `select id, type, data, created_at from evaluation_run_events
+         where tenant_id = $1 and run_id = $2 and id > $3 order by id asc limit 100`,
+        [scope.tenantId, id, lastId],
+      );
+      for (const event of events) {
+        lastId = Number(event.id);
+        reply.raw.write(`id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      }
+    };
+    const connect = async () => {
+      if (lastId > 0) {
+        const bounds = await deps.db.one<{ min_id: string | null; max_id: string | null }>(
+          `select min(id)::text as min_id, max(id)::text as max_id from evaluation_run_events
+           where tenant_id = $1 and run_id = $2`,
+          [scope.tenantId, id],
+        );
+        const head = bounds?.max_id ? Number(bounds.max_id) : 0;
+        const oldest = bounds?.min_id ? Number(bounds.min_id) : null;
+        if (lastId > head || (oldest !== null && lastId < oldest - 1)) {
+          const fresh = await loadEvaluationRun(deps.db, catalogScopeOf(scope), id);
+          const trials = await listEvaluationTrials(deps.db, catalogScopeOf(scope), id).catch(() => []);
+          reply.raw.write(
+            `id: ${head}\nevent: snapshot\ndata: ${JSON.stringify({
+              headCursor: head,
+              run: fresh ? serializeEvaluationRun(fresh) : null,
+              trials: trials.map((t) => ({ trialId: t.trial_id, status: t.status, passed: t.passed ?? null, score: t.score !== null && t.score !== undefined ? Number(t.score) : null })),
+            })}\n\n`,
+          );
+          lastId = head;
+        }
+      }
+      await send();
+    };
+    void connect().catch(() => close(false));
+    const timer = setInterval(() => { void send().catch(() => close(false)); }, 250);
+    const heartbeat = setInterval(() => { if (!closed) reply.raw.write(": ping\n\n"); }, 15000);
+    request.raw.on("close", () => close(false));
+  });
+
+  app.get("/v1/evaluations/runs/:id/evidence", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const run = await loadEvaluationRun(deps.db, catalogScopeOf(scope), id);
+    if (!run) {
+      throw new ApiHttpError(404, "NOT_FOUND", "evaluation run not found", { retryable: false });
+    }
+    const trials = await listEvaluationTrials(deps.db, catalogScopeOf(scope), id);
+    const passedTrials = trials.filter((t) => t.passed === true).length;
+    const scored = trials.filter((t) => t.score !== null && t.score !== undefined);
+    return {
+      evidence: {
+        runId: run.id,
+        status: run.status,
+        mode: run.mode,
+        suiteId: run.suite_id,
+        suiteRevision: Number(run.suite_revision),
+        suiteDigest: run.suite_digest,
+        previewDigest: run.preview_digest ?? null,
+        candidate: run.candidate ?? {},
+        totalTrials: Number(run.total_trials),
+        completedTrials: Number(run.completed_trials),
+        failedTrials: Number(run.failed_trials),
+        cancelledTrials: Number(run.cancelled_trials),
+        passedTrials,
+        passAt1: trials.length ? passedTrials / trials.length : 0,
+        meanScore: scored.length ? Number((scored.reduce((sum, t) => sum + Number(t.score), 0) / scored.length).toFixed(6)) : 0,
+        costUsd: Number(run.cost_usd ?? 0),
+        createdAt: isoOrNull(run.created_at),
+        completedAt: isoOrNull(run.completed_at),
+        links: {
+          trials: `/v1/evaluations/runs/${run.id}/trials`,
+          stream: `/v1/evaluations/runs/${run.id}/events/stream`,
+        },
+        trials: trials.map((t) => ({
+          trialId: t.trial_id,
+          taskId: t.task_id,
+          status: t.status,
+          passed: t.passed ?? null,
+          score: t.score !== null && t.score !== undefined ? Number(t.score) : null,
+          grades: t.grades ?? [],
+        })),
+      },
+    };
+  });
+
+  app.post("/v1/evaluations/runs/:id/cancel", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const run = await cancelEvaluationRun(deps.db, catalogScopeOf(scope), id);
+      await audit(deps.db, auth, "evaluation_run.cancel", "evaluation_run", id, {});
+      void runEvaluationWorker(id);
+      return { run: serializeEvaluationRun(run) };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/runs/:id/repeat", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    try {
+      await checkQuota(deps.db, scope.tenantId, "runs");
+    } catch (error) {
+      if (error instanceof QuotaExceededError) return quotaRejected(reply, error);
+      throw error;
+    }
+    const { id } = request.params as { id: string };
+    const original = await loadEvaluationRun(deps.db, catalogScopeOf(scope), id);
+    if (!original) {
+      throw new ApiHttpError(404, "NOT_FOUND", "evaluation run not found", { retryable: false });
+    }
+    const candidate = (original.candidate ?? {}) as { agentId?: string; versionId?: string };
+    const body = (request.body ?? {}) as Record<string, any>;
+    const preview = await previewEvaluation(deps.db, {
+      scope: catalogScopeOf(scope),
+      principalId: auth.principalId,
+      suiteId: String(original.suite_id),
+      revision: Number(original.suite_revision),
+      mode: original.mode as "mock" | "sandbox",
+      target: { versionId: candidate.versionId, agentId: candidate.agentId },
+      repeat: Number(original.repeat_count),
+      maxConcurrent: Number(original.max_concurrent),
+      budget: {
+        currency: typeof (original.budget as any)?.currency === "string" ? (original.budget as any).currency : undefined,
+        limitMinor: typeof (original.budget as any)?.limitMinor === "number" ? (original.budget as any).limitMinor : undefined,
+        limitUsd: typeof (original.budget as any)?.limitUsd === "number" ? (original.budget as any).limitUsd : undefined,
+        hardLimit: (original.budget as any)?.hardLimit === true,
+      },
+    }).catch((error) => catalogError(error));
+    if (preview!.blockers.length > 0 || !preview!.candidate) {
+      throw new ApiHttpError(409, "EVALUATION_BLOCKED", "repeat preview has blockers; admission refused", {
+        retryable: false,
+        details: { blockers: preview!.blockers },
+      });
+    }
+    const { revision } = await getCatalogRevision(deps.db, "suite", catalogScopeOf(scope), String(original.suite_id), preview!.suite.revision);
+    const depsMap = suiteDependencies(revision.payload);
+    const datasetsByName = new Map<string, { rows: Array<Record<string, any>> }>();
+    for (const dep of depsMap.datasets) {
+      const found = await deps.db.one<{ payload: { rows?: Array<Record<string, any>> } }>(
+        `select r.payload from evaluation_datasets d
+         join evaluation_dataset_revisions r on r.dataset_id = d.id
+         where d.tenant_id = $1 and coalesce(d.project_id, '') = $2 and coalesce(d.environment_id, '') = $3
+           and d.name = $4 and d.archived_at is null
+         order by (r.status = 'published') desc, r.revision desc limit 1`,
+        [scope.tenantId, scope.projectId ?? "", scope.environmentId ?? "", dep.name],
+      );
+      if (found) datasetsByName.set(dep.name, { rows: found.payload?.rows ?? [] });
+    }
+    const trials = expandEvaluationTrials({
+      suitePayload: revision.payload,
+      datasetsByName,
+      repeat: preview!.repeat,
+    });
+    const sandboxDeploymentId = original.mode === "sandbox" ? randomUUID() : null;
+    if (sandboxDeploymentId) {
+      await deps.db.tx(async (client) => {
+        await client.query(
+          `insert into deployments(id, tenant_id, agent_id, version_id, name, project_id, environment_id)
+           values ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            sandboxDeploymentId,
+            scope.tenantId,
+            preview!.candidate!.agentId,
+            preview!.candidate!.versionId,
+            `eval-${sandboxDeploymentId.slice(0, 8)}`,
+            scope.projectId,
+            scope.environmentId,
+          ],
+        );
+        await client.query(
+          `insert into ownership_links(resource_type, resource_id, owning_tenant_id, project_id, environment_id, created_by_tenant_id, created_by_principal_id)
+           values ('deployment', $1, $2, $3, $4, $5, $6)
+           on conflict (resource_type, resource_id) do nothing`,
+          [sandboxDeploymentId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
+        );
+      });
+    }
+    const created = await createEvaluationRun(deps.db, {
+      scope: catalogScopeOf(scope),
+      suiteId: String(original.suite_id),
+      suiteRevision: preview!.suite.revision,
+      suiteDigest: preview!.suite.digest,
+      candidate: {
+        agentId: preview!.candidate!.agentId,
+        agentName: preview!.candidate!.agentName,
+        versionId: preview!.candidate!.versionId,
+        version: preview!.candidate!.version,
+      },
+      mode: original.mode as "mock" | "sandbox",
+      previewDigest: preview!.previewDigest,
+      payloadHash: evaluationRunPayloadHash({ repeatOf: id, previewDigest: preview!.previewDigest }),
+      idempotencyKey: typeof body.idempotencyKey === "string" ? body.idempotencyKey : null,
+      repeatOfRunId: id,
+      sandboxDeploymentId,
+      repeatCount: preview!.repeat,
+      maxConcurrent: preview!.maxConcurrent,
+      budget: {
+        currency: preview!.budget.currency,
+        limitMinor: preview!.budget.limitMinor,
+        limitUsd: preview!.budget.limitUsd,
+        hardLimit: preview!.budget.hardLimit,
+      },
+      principalId: auth.principalId,
+      trials,
+    });
+    if (created.deduplicated) {
+      if (sandboxDeploymentId) {
+        await deps.db.query(`delete from deployments where id = $1`, [sandboxDeploymentId]).catch(() => undefined);
+      }
+      reply.code(200);
+      return { run: serializeEvaluationRun(created.run), deduplicated: true };
+    }
+    await audit(deps.db, auth, "evaluation_run.repeat", "evaluation_run", String(created.run.id), { repeatOfRunId: id });
+    void runEvaluationWorker(String(created.run.id));
+    reply.code(201);
+    return { run: serializeEvaluationRun(created.run), deduplicated: false };
+  });
+
+  // ---------------------------------------------------------------------------
+  // Paired evaluation experiments, comparison and scoped baselines (AGT-66)
+  // ---------------------------------------------------------------------------
+
+  const canPromoteBaseline = (auth: AuthContext): boolean =>
+    auth.role === "admin" || grantsSatisfy(auth.grants, ["evaluations:baseline"]);
+
+  app.post("/v1/evaluations/experiments", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, any>;
+    try {
+      const experiment = await createEvaluationExperiment(deps.db, {
+        scope: catalogScopeOf(scope),
+        principalId: auth.principalId,
+        experiment: {
+          name: typeof body.name === "string" ? body.name : "",
+          description: typeof body.description === "string" ? body.description : undefined,
+          baselineRunId: String(body.baselineRunId ?? ""),
+          candidateRunId: String(body.candidateRunId ?? ""),
+          variable: body.variable,
+          taskIds: Array.isArray(body.taskIds) ? body.taskIds : undefined,
+          fixtureRef: typeof body.fixtureRef === "string" ? body.fixtureRef : undefined,
+        },
+      });
+      await audit(deps.db, auth, "evaluation_experiment.create", "evaluation_experiment", String(experiment.id), {
+        baselineRunId: body.baselineRunId,
+        candidateRunId: body.candidateRunId,
+        variable: experiment.variable,
+      });
+      reply.code(201);
+      return { experiment: serializeExperiment(experiment) };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.get("/v1/evaluations/experiments", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const rows = await listExperiments(deps.db, catalogScopeOf(scope), typeof query.limit === "string" ? Number(query.limit) : undefined);
+    return { experiments: rows.map(serializeExperiment) };
+  });
+
+  app.get("/v1/evaluations/experiments/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const experiment = await loadExperiment(deps.db, catalogScopeOf(scope), id);
+      const comparison = await computeEvaluationComparison(deps.db, catalogScopeOf(scope), {
+        baselineRunId: String(experiment.baseline_run_id),
+        candidateRunId: String(experiment.candidate_run_id),
+        variable: String(experiment.variable),
+        taskIds: (experiment.task_ids as string[] | null) ?? null,
+      });
+      return { experiment: serializeExperiment(experiment), comparison };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.get("/v1/evaluations/experiments/:id/comparison", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const experiment = await loadExperiment(deps.db, catalogScopeOf(scope), id);
+      const comparison = await computeEvaluationComparison(deps.db, catalogScopeOf(scope), {
+        baselineRunId: String(experiment.baseline_run_id),
+        candidateRunId: String(experiment.candidate_run_id),
+        variable: String(experiment.variable),
+        taskIds: (experiment.task_ids as string[] | null) ?? null,
+      });
+      return { comparison };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.post("/v1/evaluations/comparisons", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, any>;
+    if (typeof body.baselineRunId !== "string" || typeof body.candidateRunId !== "string") {
+      throw new ApiHttpError(400, "INVALID_COMPARISON", "baselineRunId and candidateRunId are required", { retryable: false });
+    }
+    try {
+      const comparison = await computeEvaluationComparison(deps.db, catalogScopeOf(scope), {
+        baselineRunId: body.baselineRunId,
+        candidateRunId: body.candidateRunId,
+        variable: typeof body.variable === "string" ? body.variable : null,
+        taskIds: Array.isArray(body.taskIds) ? body.taskIds.filter((id: unknown): id is string => typeof id === "string") : null,
+      });
+      return { comparison };
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+  app.get("/v1/evaluations/baselines", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const suiteId = typeof query.suiteId === "string" ? query.suiteId : "";
+    if (!suiteId) {
+      throw new ApiHttpError(400, "INVALID_REQUEST", "suiteId is required", { fieldPath: "suiteId", retryable: false });
+    }
+    const result = await listBaselines(deps.db, catalogScopeOf(scope), {
+      suiteId,
+      agentId: typeof query.agentId === "string" && query.agentId ? query.agentId : null,
+    });
+    return result;
+  });
+
+  app.post("/v1/evaluations/baselines", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    if (!canPromoteBaseline(auth)) {
+      throw new ApiHttpError(403, "FORBIDDEN", "baseline promotion requires the evaluations:baseline grant or admin role", {
+        retryable: false,
+      });
+    }
+    const body = (request.body ?? {}) as Record<string, any>;
+    if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "expectedRevision (integer) is required", {
+        fieldPath: "expectedRevision",
+        retryable: false,
+      });
+    }
+    try {
+      const result = await promoteBaseline(deps.db, {
+        scope: catalogScopeOf(scope),
+        suiteId: String(body.suiteId ?? ""),
+        agentId: typeof body.agentId === "string" && body.agentId ? body.agentId : null,
+        runId: String(body.runId ?? ""),
+        label: typeof body.label === "string" ? body.label : undefined,
+        note: typeof body.note === "string" ? body.note : undefined,
+        expectedRevision: body.expectedRevision,
+        approvedByPrincipalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "evaluation_baseline.promote", "evaluation_baseline", String(result.baseline.id), {
+        suiteId: body.suiteId,
+        runId: body.runId,
+        revision: result.baseline.revision,
+      });
+      reply.code(201);
+      return result;
+    } catch (error) {
+      return catalogError(error);
+    }
+  });
+
+
+  // ---------------------------------------------------------------------------
+  // Durable workflows (AGT-32): versioned workflow definitions with static
+  // validation, immutable published revisions and a fixture simulator.
+  // ---------------------------------------------------------------------------
+
+  const workflowScopeOf = (scope: Awaited<ReturnType<typeof resolveScope>>): WorkflowScope => ({
+    tenantId: scope.tenantId,
+    projectId: scope.projectId,
+    environmentId: scope.environmentId,
+    legacyDefault: legacyDefaultAllowed(scope),
+  });
+
+  const workflowError = (error: unknown): never => {
+    if (error instanceof WorkflowError) {
+      throw new ApiHttpError(error.status, error.code, error.message, {
+        ...(error.fieldPath ? { fieldPath: error.fieldPath } : {}),
+        retryable: false,
+        details: error.details,
+      });
+    }
+    throw error;
+  };
+
+  app.post("/v1/workflows", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const result = await createWorkflow(deps.db, {
+        scope: workflowScopeOf(scope),
+        name: typeof body.name === "string" ? body.name : "",
+        description: typeof body.description === "string" ? body.description : undefined,
+        definition: body.definition,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow.create", "workflow", String(result.workflow.id), {
+        revision: result.revision.revision,
+        digest: result.revision.digest,
+      });
+      reply.code(201);
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.get("/v1/workflows", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const workflows = await listWorkflows(
+      deps.db,
+      workflowScopeOf(scope),
+      typeof query.limit === "string" ? Number(query.limit) : undefined,
+    );
+    return { workflows };
+  });
+
+  app.post("/v1/workflows/validate", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const validation = await validateWorkflowForScope(deps.db, workflowScopeOf(scope), body.definition);
+    return { validation };
+  });
+
+  app.post("/v1/workflows/simulate", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const fixtures = Array.isArray(body.fixtures) ? (body.fixtures as WorkflowFixture[]) : undefined;
+    const result = await simulateWorkflowForScope(deps.db, workflowScopeOf(scope), body.definition, fixtures);
+    return { validation: result, simulation: result.simulation };
+  });
+
+  app.get("/v1/workflows/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      return await getWorkflow(deps.db, workflowScopeOf(scope), id);
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.get("/v1/workflows/:id/revisions/:revision", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id, revision } = request.params as { id: string; revision: string };
+    try {
+      return await getWorkflowRevision(deps.db, workflowScopeOf(scope), id, Number(revision));
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.put("/v1/workflows/:id/draft", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "expectedRevision (integer) is required", {
+        fieldPath: "expectedRevision",
+        retryable: false,
+      });
+    }
+    try {
+      const result = await updateWorkflowDraft(deps.db, {
+        scope: workflowScopeOf(scope),
+        workflowId: id,
+        definition: body.definition,
+        expectedRevision: body.expectedRevision,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow.update_draft", "workflow", id, {
+        revision: result.revision.revision,
+        digest: result.revision.digest,
+      });
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflows/:id/validate", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      let definition: unknown = body.definition;
+      if (definition === undefined) {
+        const revision =
+          typeof body.revision === "number" ? body.revision : undefined;
+        const loaded = await getWorkflowRevision(deps.db, workflowScopeOf(scope), id, revision);
+        definition = loaded.revision.definition;
+      }
+      const validation = await validateWorkflowForScope(deps.db, workflowScopeOf(scope), definition);
+      return { validation };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflows/:id/publish", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "expectedRevision (integer) is required", {
+        fieldPath: "expectedRevision",
+        retryable: false,
+      });
+    }
+    try {
+      const result = await publishWorkflow(deps.db, {
+        scope: workflowScopeOf(scope),
+        workflowId: id,
+        expectedRevision: body.expectedRevision,
+      });
+      await audit(deps.db, auth, "workflow.publish", "workflow", id, {
+        revision: result.revision.revision,
+        digest: result.revision.digest,
+      });
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflows/:id/simulate", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      let definition: unknown = body.definition;
+      if (definition === undefined) {
+        const revision = typeof body.revision === "number" ? body.revision : undefined;
+        const loaded = await getWorkflowRevision(deps.db, workflowScopeOf(scope), id, revision);
+        definition = loaded.revision.definition;
+      }
+      const fixtures = Array.isArray(body.fixtures) ? (body.fixtures as WorkflowFixture[]) : undefined;
+      const result = await simulateWorkflowForScope(deps.db, workflowScopeOf(scope), definition, fixtures);
+      return { validation: result, simulation: result.simulation };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Durable workflow runs (AGT-35): pinned transitions, durable waits,
+  // response/outbox persistence and reconciliation.
+  // ---------------------------------------------------------------------------
+
+  const workflowWorkerContext = (): WorkflowWorkerContext => ({
+    db: deps.db,
+    config: deps.config,
+    modelFactory: deps.modelFactory,
+    workerId: deps.config.workerId,
+  });
+
+  app.post("/v1/workflow-runs", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.workflowId !== "string" || !body.workflowId) {
+      throw new ApiHttpError(400, "INVALID_WORKFLOW_RUN", "workflowId is required", {
+        fieldPath: "workflowId",
+        retryable: false,
+      });
+    }
+    try {
+      const run = await createWorkflowRun(deps.db, {
+        scope: workflowScopeOf(scope),
+        workflowId: body.workflowId,
+        revision: typeof body.revision === "number" ? body.revision : undefined,
+        input: body.input && typeof body.input === "object" && !Array.isArray(body.input)
+          ? (body.input as Record<string, unknown>)
+          : {},
+        facts: body.facts && typeof body.facts === "object" && !Array.isArray(body.facts)
+          ? (body.facts as Record<string, unknown>)
+          : {},
+        principalId: auth.principalId,
+        principalGrants: auth.grants,
+        config: deps.config,
+      });
+      await audit(deps.db, auth, "workflow_run.create", "workflow_run", String(run.id), {
+        workflowId: body.workflowId,
+        revision: run.workflowRevision,
+      });
+      void runWorkflowWorker(workflowWorkerContext(), String(run.id)).catch((error) => {
+        app.log.error({ error: error instanceof Error ? error.message : String(error), runId: run.id }, "workflow worker failed");
+      });
+      reply.code(202);
+      return { run };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.get("/v1/workflow-runs", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const rows = await listWorkflowRuns(deps.db, workflowScopeOf(scope), {
+      workflowId: typeof query.workflowId === "string" ? query.workflowId : undefined,
+      status: typeof query.status === "string" ? query.status : undefined,
+      limit: typeof query.limit === "string" ? Number(query.limit) : undefined,
+    });
+    return {
+      runs: rows.map((row) => serializeWorkflowRun(row)),
+    };
+  });
+
+  app.get("/v1/workflow-runs/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const run = await inspectWorkflowRun(workflowWorkerContext(), workflowScopeOf(scope), id);
+      return { run };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-runs/:id/signal", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (!("response" in body) && !("payload" in body)) {
+      throw new ApiHttpError(400, "INVALID_WORKFLOW_SIGNAL", "response is required", {
+        fieldPath: "response",
+        retryable: false,
+      });
+    }
+    try {
+      const result = await submitWorkflowSignal(deps.db, {
+        scope: workflowScopeOf(scope),
+        runId: id,
+        waitId: typeof body.waitId === "string" ? body.waitId : undefined,
+        stepId: typeof body.stepId === "string" ? body.stepId : undefined,
+        response: body.response !== undefined ? body.response : body.payload,
+        idempotencyKey: typeof body.idempotencyKey === "string" ? body.idempotencyKey : undefined,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow_run.signal", "workflow_run", id, {
+        waitId: result.waitId,
+        queued: result.queued,
+        ...(result.duplicate ? { duplicate: true } : {}),
+      });
+      if (!result.duplicate) {
+        void runWorkflowWorker(workflowWorkerContext(), id).catch((error) => {
+          app.log.error({ error: error instanceof Error ? error.message : String(error), runId: id }, "workflow worker failed");
+        });
+      }
+      reply.code(202);
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-runs/:id/cancel", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const run = await cancelWorkflowRun(deps.db, workflowScopeOf(scope), id, {
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow_run.cancel", "workflow_run", id, {
+        reason: typeof body.reason === "string" ? body.reason : null,
+      });
+      return { run };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Workflow action approvals (AGT-36): digest-bound approvals with eligible
+  // responders, separation of duty, expiry, consent/opt-out and portal review.
+  // ---------------------------------------------------------------------------
+
+  const approvalCallerOf = (auth: {
+    principalId: string;
+    role: "admin" | "user";
+    grants?: readonly string[];
+  }): ApprovalCaller => ({
+    principalId: auth.principalId,
+    role: auth.role,
+    grants: auth.grants ?? [],
+  });
+
+  const workflowApprovalFailure = (outcome: Record<string, any>): never => {
+    throw new ApiHttpError(Number(outcome.status ?? 400), String(outcome.code ?? "WORKFLOW_APPROVAL_ERROR"), String(outcome.message ?? "workflow approval error"), {
+      retryable: false,
+      ...(outcome.details ? { details: outcome.details } : {}),
+    });
+  };
+
+  app.get("/v1/workflow-approvals", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const approvals = await listWorkflowApprovals(deps.db, workflowScopeOf(scope), {
+      status: typeof query.status === "string" ? query.status : undefined,
+      runId: typeof query.runId === "string" ? query.runId : undefined,
+      limit: typeof query.limit === "string" ? Number(query.limit) : undefined,
+      caller: approvalCallerOf(auth),
+    });
+    return { approvals };
+  });
+
+  app.get("/v1/workflow-approvals/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const approval = await getWorkflowApproval(deps.db, workflowScopeOf(scope), id, approvalCallerOf(auth));
+      return { approval };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-approvals/:id/decision", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.approved !== "boolean") {
+      throw new ApiHttpError(400, "INVALID_DECISION", "approved must be boolean", {
+        fieldPath: "approved",
+        retryable: false,
+      });
+    }
+    try {
+      const outcome = await decideWorkflowApproval(deps.db, {
+        scope: workflowScopeOf(scope),
+        approvalId: id,
+        approved: body.approved,
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+        expectedDigest: typeof body.expectedDigest === "string" ? body.expectedDigest : undefined,
+        responder: {
+          kind: "principal",
+          principalId: auth.principalId,
+          role: auth.role,
+          grants: auth.grants ?? [],
+        },
+      });
+      if (!outcome.ok) return workflowApprovalFailure(outcome);
+      await audit(deps.db, auth, "workflow_approval.decide", "workflow_approval", id, {
+        approved: body.approved,
+        runId: outcome.runId,
+      });
+      void runWorkflowWorker(workflowWorkerContext(), String(outcome.runId)).catch((error) => {
+        app.log.error({ error: error instanceof Error ? error.message : String(error), runId: outcome.runId }, "workflow worker failed");
+      });
+      return {
+        approval: outcome.approval,
+        decision: {
+          runId: outcome.runId,
+          waitId: outcome.waitId,
+          responseId: outcome.responseId,
+          approved: outcome.approved,
+        },
+      };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-approvals/:id/revoke", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const outcome = await revokeWorkflowApproval(deps.db, {
+        scope: workflowScopeOf(scope),
+        approvalId: id,
+        actor: approvalCallerOf(auth),
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+      });
+      if (!outcome.ok) return workflowApprovalFailure(outcome);
+      await audit(deps.db, auth, "workflow_approval.revoke", "workflow_approval", id, {
+        runId: outcome.runId,
+      });
+      if (outcome.runId) {
+        void runWorkflowWorker(workflowWorkerContext(), String(outcome.runId)).catch(() => undefined);
+      }
+      return {
+        approval: outcome.approval,
+        ...(outcome.alreadyRevoked ? { alreadyRevoked: true } : {}),
+      };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-runs/:id/changes", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (!body.changes || typeof body.changes !== "object" || Array.isArray(body.changes)) {
+      throw new ApiHttpError(400, "INVALID_CHANGE_REQUEST", "changes (object) is required", {
+        fieldPath: "changes",
+        retryable: false,
+      });
+    }
+    try {
+      const result = await requestWorkflowChange(deps.db, {
+        scope: workflowScopeOf(scope),
+        runId: id,
+        changes: body.changes as Record<string, unknown>,
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow_run.change_request", "workflow_run", id, {
+        changedFacts: result.changedFacts,
+        invalidatedApprovals: (result.invalidatedApprovals as unknown[]).length,
+      });
+      if ((result.invalidatedApprovals as Array<{ approvalId: string }>).length > 0) {
+        void runWorkflowWorker(workflowWorkerContext(), id).catch(() => undefined);
+      }
+      return {
+        run: serializeWorkflowRun(result.run as never),
+        invalidatedApprovals: result.invalidatedApprovals,
+      };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-runs/:id/consent", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const result = await updateWorkflowConsent(deps.db, {
+        scope: workflowScopeOf(scope),
+        runId: id,
+        principalId: auth.principalId,
+        ...(typeof body.granted === "boolean" ? { granted: body.granted } : {}),
+        ...(typeof body.optOut === "boolean" ? { optOut: body.optOut } : {}),
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+      });
+      await audit(deps.db, auth, "workflow_run.consent", "workflow_run", id, {
+        granted: body.granted ?? null,
+        optOut: body.optOut ?? null,
+        invalidatedApprovals: (result.invalidatedApprovalIds as unknown[]).length,
+      });
+      if ((result.invalidatedApprovalIds as string[]).length > 0) {
+        void runWorkflowWorker(workflowWorkerContext(), id).catch(() => undefined);
+      }
+      let stoppedTriggerIds: string[] = [];
+      if (body.optOut === true || body.granted === false) {
+        stoppedTriggerIds = await stopTriggersForWorkflowRun(deps.db, {
+          runId: id,
+          condition: "opt_out",
+          reason: "client withdrew consent",
+          principalId: auth.principalId,
+        }).catch(() => []);
+      }
+      return {
+        run: serializeWorkflowRun(result.run as never),
+        consent: result.consent,
+        invalidatedApprovalIds: result.invalidatedApprovalIds,
+        ...(stoppedTriggerIds.length > 0 ? { stoppedTriggerIds } : {}),
+      };
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.get("/v1/client-portal/approvals/:token", async (request, reply) => {
+    const { token } = request.params as { token: string };
+    const approval = await getWorkflowApprovalByPortalToken(deps.db, token);
+    if (!approval) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "portal approval not found" } };
+    }
+    const serialized = serializeWorkflowApproval(approval, { portal: true });
+    return { approval: { ...serialized, eligible: true, portal: true } };
+  });
+
+  app.post("/v1/client-portal/approvals/:token/decision", async (request, reply) => {
+    const { token } = request.params as { token: string };
+    const approval = await getWorkflowApprovalByPortalToken(deps.db, token);
+    if (!approval) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "portal approval not found" } };
+    }
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.approved !== "boolean") {
+      throw new ApiHttpError(400, "INVALID_DECISION", "approved must be boolean", {
+        fieldPath: "approved",
+        retryable: false,
+      });
+    }
+    const portalEntry = approval.eligible_responders.find((entry) => entry.startsWith("portal:") || entry === "portal");
+    const outcome = await decideWorkflowApproval(deps.db, {
+      scope: {
+        tenantId: approval.tenant_id,
+        projectId: approval.project_id ?? null,
+        environmentId: approval.environment_id ?? null,
+        legacyDefault: approval.project_id === null && approval.environment_id === null,
+      },
+      approvalId: approval.id,
+      approved: body.approved,
+      reason: typeof body.reason === "string" ? body.reason : undefined,
+      expectedDigest: typeof body.expectedDigest === "string" ? body.expectedDigest : undefined,
+      responder: {
+        kind: "portal",
+        token,
+        label: portalEntry?.startsWith("portal:") ? portalEntry.slice("portal:".length) : "client-portal",
+      },
+    });
+    if (!outcome.ok) return workflowApprovalFailure(outcome);
+    void runWorkflowWorker(workflowWorkerContext(), String(outcome.runId)).catch(() => undefined);
+    return {
+      approval: outcome.approval,
+      decision: {
+        runId: outcome.runId,
+        waitId: outcome.waitId,
+        responseId: outcome.responseId,
+        approved: outcome.approved,
+      },
+    };
+  });
+
+  // ---------------------------------------------------------------------------
+  // Tool effect ledger diagnostics and audited operator reconciliation (AGT-37)
+  // ---------------------------------------------------------------------------
+
+  app.get("/v1/tool-effects", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const effects = await listToolEffects(deps.db, scope.tenantId, {
+      scope: typeof query.scope === "string" ? query.scope : undefined,
+      key: typeof query.key === "string" ? query.key : undefined,
+      status: typeof query.status === "string" ? query.status : undefined,
+      limit: typeof query.limit === "string" ? Number(query.limit) : undefined,
+    });
+    return { effects };
+  });
+
+  app.get("/v1/tool-effects/:scope/:key", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { scope: effectScope, key } = request.params as { scope: string; key: string };
+    const effect = await getToolEffect(deps.db, scope.tenantId, effectScope, key);
+    if (!effect) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "tool effect not found" } };
+    }
+    return { effect };
+  });
+
+  app.post("/v1/tool-effects/:scope/:key/resolve", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    if (auth.role !== "admin" && !grantsSatisfy(auth.grants, ["tools:reconcile"])) {
+      throw new ApiHttpError(403, "FORBIDDEN", "tool effect reconciliation requires admin or tools:reconcile grant", {
+        retryable: false,
+      });
+    }
+    const { scope: effectScope, key } = request.params as { scope: string; key: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (!["completed", "failed", "retry"].includes(String(body.resolution))) {
+      throw new ApiHttpError(400, "INVALID_RESOLUTION", "resolution must be completed, failed or retry", {
+        fieldPath: "resolution",
+        retryable: false,
+      });
+    }
+    try {
+      const effect = await resolveToolEffect(deps.db, scope.tenantId, {
+        scope: effectScope,
+        key,
+        resolution: body.resolution as "completed" | "failed" | "retry",
+        ...(body.output !== undefined ? { output: body.output as never } : {}),
+        ...(typeof body.note === "string" ? { note: body.note } : {}),
+        resolvedBy: auth.principalId,
+      });
+      await audit(deps.db, auth, "tool_effect.resolve", "tool_effect", `${effectScope}/${key}`, {
+        resolution: body.resolution,
+        status: effect.status,
+        reconciliationState: effect.reconciliationState,
+      });
+      return { effect };
+    } catch (error) {
+      if (error instanceof ToolEffectResolutionError) {
+        throw new ApiHttpError(error.status, error.code, error.message, {
+          retryable: false,
+          details: error.details,
+        });
+      }
+      throw error;
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Versioned workflow triggers (AGT-38): schedule/event bindings with time
+  // zones, duplicate suppression, pause/stop conditions and bounded concurrency.
+  // ---------------------------------------------------------------------------
+
+  app.post("/v1/workflow-triggers", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const result = await createWorkflowTrigger(deps.db, {
+        scope: workflowScopeOf(scope),
+        name: typeof body.name === "string" ? body.name : "",
+        deploymentId: typeof body.deploymentId === "string" ? body.deploymentId : "",
+        workflowId: typeof body.workflowId === "string" ? body.workflowId : "",
+        ...(typeof body.workflowRevision === "number" ? { workflowRevision: body.workflowRevision } : {}),
+        kind: body.kind === "event" ? "event" : "schedule",
+        config: body.config && typeof body.config === "object" && !Array.isArray(body.config)
+          ? (body.config as Record<string, unknown>)
+          : {},
+        servicePrincipalId: typeof body.servicePrincipalId === "string" ? body.servicePrincipalId : "",
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow_trigger.create", "workflow_trigger", String(result.trigger.id), {
+        kind: result.trigger.kind,
+        deploymentId: result.trigger.deploymentId,
+        workflowId: result.trigger.workflowId,
+      });
+      reply.code(201);
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.get("/v1/workflow-triggers", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    return { triggers: await listWorkflowTriggers(deps.db, workflowScopeOf(scope)) };
+  });
+
+  app.get("/v1/workflow-triggers/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      return await getWorkflowTrigger(deps.db, workflowScopeOf(scope), id);
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-triggers/:id/versions", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const result = await createWorkflowTriggerVersion(deps.db, {
+        scope: workflowScopeOf(scope),
+        triggerId: id,
+        ...(typeof body.deploymentId === "string" ? { deploymentId: body.deploymentId } : {}),
+        ...(typeof body.workflowId === "string" ? { workflowId: body.workflowId } : {}),
+        ...(typeof body.workflowRevision === "number" ? { workflowRevision: body.workflowRevision } : {}),
+        ...(body.kind === "schedule" || body.kind === "event" ? { kind: body.kind } : {}),
+        ...(body.config && typeof body.config === "object" && !Array.isArray(body.config)
+          ? { config: body.config as Record<string, unknown> }
+          : {}),
+        ...(typeof body.servicePrincipalId === "string" ? { servicePrincipalId: body.servicePrincipalId } : {}),
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow_trigger.version_create", "workflow_trigger", id, {
+        version: result.version.version,
+      });
+      reply.code(201);
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-triggers/:id/activate", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.version !== "number" || !Number.isInteger(body.version)) {
+      throw new ApiHttpError(400, "VERSION_REQUIRED", "version (integer) is required", {
+        fieldPath: "version",
+        retryable: false,
+      });
+    }
+    try {
+      const result = await activateWorkflowTriggerVersion(deps.db, {
+        scope: workflowScopeOf(scope),
+        triggerId: id,
+        version: body.version,
+        principalId: auth.principalId,
+        config: deps.config,
+      });
+      await audit(deps.db, auth, "workflow_trigger.activate", "workflow_trigger", id, {
+        version: body.version,
+        deploymentId: result.trigger.deploymentId,
+      });
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-triggers/:id/stop", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const result = await stopWorkflowTrigger(deps.db, {
+        scope: workflowScopeOf(scope),
+        triggerId: id,
+        condition: typeof body.condition === "string" && body.condition ? body.condition : "manual_stop",
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow_trigger.stop", "workflow_trigger", id, {
+        condition: body.condition ?? "manual_stop",
+        cancelledRunIds: result.cancelledRunIds,
+      });
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-triggers/tick", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    let now = new Date();
+    if (body.now !== undefined) {
+      const parsed = typeof body.now === "string" ? new Date(body.now) : new Date(NaN);
+      if (Number.isNaN(parsed.getTime())) {
+        throw new ApiHttpError(400, "INVALID_CLOCK", "now must be an ISO timestamp", {
+          fieldPath: "now",
+          retryable: false,
+        });
+      }
+      now = parsed;
+    }
+    try {
+      const result = await tickWorkflowTriggers(deps.db, {
+        scope: workflowScopeOf(scope),
+        now,
+        config: deps.config,
+      });
+      for (const invocation of result.invocations) {
+        if (invocation.status === "started" && typeof invocation.runId === "string") {
+          void runWorkflowWorker(workflowWorkerContext(), invocation.runId).catch(() => undefined);
+        }
+      }
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  app.post("/v1/workflow-trigger-events/:eventName", async (request, reply) => {
+    const auth = request.auth!;
+    if (auth.role !== "admin" && !grantsSatisfy(auth.grants, ["workflows:trigger"])) {
+      throw new ApiHttpError(403, "FORBIDDEN", "event delivery requires admin or workflows:trigger grant", {
+        retryable: false,
+      });
+    }
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    const { eventName } = request.params as { eventName: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.eventId !== "string" || !body.eventId.trim()) {
+      throw new ApiHttpError(400, "EVENT_ID_REQUIRED", "eventId is required for duplicate suppression", {
+        fieldPath: "eventId",
+        retryable: false,
+      });
+    }
+    const payload = body.payload && typeof body.payload === "object" && !Array.isArray(body.payload)
+      ? (body.payload as Record<string, unknown>)
+      : {};
+    try {
+      const result = await deliverWorkflowTriggerEvent(deps.db, {
+        scope: workflowScopeOf(scope),
+        eventName,
+        eventId: body.eventId,
+        payload,
+        ...(body.scope && typeof body.scope === "object" && !Array.isArray(body.scope)
+          ? { scopeClaim: body.scope as Record<string, unknown> }
+          : {}),
+        config: deps.config,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "workflow_trigger.event", "workflow_trigger", eventName, {
+        eventId: body.eventId,
+        invocationId: (result.invocation as Record<string, unknown>)?.id ?? null,
+        duplicate: result.duplicate === true,
+      });
+      if (result.error) {
+        reply.code(403);
+        return { error: result.error, invocation: result.invocation };
+      }
+      if (!result.duplicate && typeof result.runId === "string") {
+        void runWorkflowWorker(workflowWorkerContext(), result.runId).catch(() => undefined);
+      }
+      reply.code(202);
+      return result;
+    } catch (error) {
+      return workflowError(error);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Signed outbound webhooks and audited replay (AGT-60)
+  // ---------------------------------------------------------------------------
+
+  const webhookScopeOf = (scope: Awaited<ReturnType<typeof resolveScope>>) => ({
+    tenantId: scope.tenantId,
+    projectId: scope.projectId,
+    environmentId: scope.environmentId,
+    legacyDefault: legacyDefaultAllowed(scope),
+  });
+
+  const webhookError = (error: unknown): never => {
+    if (error instanceof WebhookError) {
+      throw new ApiHttpError(error.status, error.code, error.message, {
+        retryable: false,
+        details: error.details,
+        ...(error.fieldPath ? { fieldPath: error.fieldPath } : {}),
+      });
+    }
+    throw error;
+  };
+
+  const requireWebhookManager = (auth: {
+    role: "admin" | "user";
+    grants?: readonly string[];
+  }) => {
+    if (auth.role !== "admin" && !grantsSatisfy(auth.grants ?? [], ["webhooks:manage"])) {
+      throw new ApiHttpError(403, "FORBIDDEN", "webhook management requires admin or webhooks:manage grant", {
+        retryable: false,
+      });
+    }
+  };
+
+  app.post("/v1/webhook-endpoints", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWebhookManager(auth);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const result = await createWebhookEndpoint(deps.db, secretsKeyFor(deps.config), {
+        scope: webhookScopeOf(scope),
+        name: typeof body.name === "string" ? body.name : "",
+        description: typeof body.description === "string" ? body.description : undefined,
+        url: typeof body.url === "string" ? body.url : "",
+        allowedHosts: body.allowedHosts,
+        eventFilters: body.eventFilters,
+        maxAttempts: body.maxAttempts,
+        timeoutMs: body.timeoutMs,
+        retryBackoffMs: body.retryBackoffMs,
+        principalId: auth.principalId,
+      });
+      await audit(deps.db, auth, "webhook_endpoint.create", "webhook_endpoint", String(result.endpoint.id), {
+        name: body.name,
+        eventFilters: body.eventFilters ?? [],
+        signingKeyId: result.signingKeyId,
+      });
+      reply.code(201);
+      return result;
+    } catch (error) {
+      return webhookError(error);
+    }
+  });
+
+  app.get("/v1/webhook-endpoints", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const endpoints = await listWebhookEndpoints(deps.db, webhookScopeOf(scope));
+    return { endpoints, eventTypes: WEBHOOK_EVENT_TYPES };
+  });
+
+  app.get("/v1/webhook-endpoints/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const endpoint = await getWebhookEndpoint(deps.db, webhookScopeOf(scope), id);
+      return { endpoint, eventTypes: WEBHOOK_EVENT_TYPES };
+    } catch (error) {
+      return webhookError(error);
+    }
+  });
+
+  app.post("/v1/webhook-endpoints/:id/test", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWebhookManager(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const now = typeof body.now === "string" ? new Date(body.now) : new Date();
+    try {
+      const result = await sendWebhookTestDelivery(
+        deps.db,
+        secretsKeyFor(deps.config),
+        webhookScopeOf(scope),
+        id,
+        { principalId: auth.principalId, ...(Number.isNaN(now.getTime()) ? {} : { now }) },
+      );
+      await audit(deps.db, auth, "webhook_endpoint.test", "webhook_endpoint", id, {
+        eventId: result.event.id,
+      });
+      return result;
+    } catch (error) {
+      return webhookError(error);
+    }
+  });
+
+  app.post("/v1/webhook-endpoints/:id/rotate-key", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWebhookManager(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const result = await rotateWebhookEndpointKey(
+        deps.db,
+        secretsKeyFor(deps.config),
+        webhookScopeOf(scope),
+        id,
+        typeof body.graceSeconds === "number" ? { graceSeconds: body.graceSeconds } : {},
+      );
+      await audit(deps.db, auth, "webhook_endpoint.rotate_key", "webhook_endpoint", id, {
+        signingKeyId: result.signingKeyId,
+      });
+      return result;
+    } catch (error) {
+      return webhookError(error);
+    }
+  });
+
+  app.post("/v1/webhook-endpoints/:id/deactivate", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWebhookManager(auth);
+    const { id } = request.params as { id: string };
+    try {
+      const endpoint = await deactivateWebhookEndpoint(deps.db, webhookScopeOf(scope), id);
+      await audit(deps.db, auth, "webhook_endpoint.deactivate", "webhook_endpoint", id, {});
+      return { endpoint };
+    } catch (error) {
+      return webhookError(error);
+    }
+  });
+
+  app.post("/v1/webhook-endpoints/:id/activate", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWebhookManager(auth);
+    const { id } = request.params as { id: string };
+    try {
+      const endpoint = await activateWebhookEndpoint(deps.db, webhookScopeOf(scope), id);
+      await audit(deps.db, auth, "webhook_endpoint.activate", "webhook_endpoint", id, {});
+      return { endpoint };
+    } catch (error) {
+      return webhookError(error);
+    }
+  });
+
+  app.post("/v1/webhook-deliveries/dispatch", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWebhookManager(auth);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    let now = new Date();
+    if (body.now !== undefined) {
+      const parsed = typeof body.now === "string" ? new Date(body.now) : new Date(NaN);
+      if (Number.isNaN(parsed.getTime())) {
+        throw new ApiHttpError(400, "INVALID_CLOCK", "now must be an ISO timestamp", {
+          fieldPath: "now",
+          retryable: false,
+        });
+      }
+      now = parsed;
+    }
+    const result = await dispatchWebhookDeliveries(deps.db, secretsKeyFor(deps.config), {
+      tenantId: scope.tenantId,
+      projectId: scope.projectId,
+      environmentId: scope.environmentId,
+      legacyDefault: legacyDefaultAllowed(scope),
+      now,
+      limit: typeof body.limit === "number" ? body.limit : undefined,
+      owner: `api:${deps.config.workerId}`,
+    });
+    return result;
+  });
+
+  app.get("/v1/webhook-deliveries", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const deliveries = await listWebhookDeliveries(deps.db, webhookScopeOf(scope), {
+      endpointId: typeof query.endpointId === "string" ? query.endpointId : undefined,
+      status: typeof query.status === "string" ? query.status : undefined,
+      limit: typeof query.limit === "string" ? Number(query.limit) : undefined,
+    });
+    return { deliveries };
+  });
+
+  app.get("/v1/webhook-deliveries/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const delivery = await getWebhookDelivery(deps.db, webhookScopeOf(scope), id);
+      return { delivery };
+    } catch (error) {
+      return webhookError(error);
+    }
+  });
+
+  app.post("/v1/webhook-deliveries/:id/replay", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWebhookManager(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    let now = new Date();
+    if (body.now !== undefined) {
+      const parsed = typeof body.now === "string" ? new Date(body.now) : new Date(NaN);
+      if (Number.isNaN(parsed.getTime())) {
+        throw new ApiHttpError(400, "INVALID_CLOCK", "now must be an ISO timestamp", {
+          fieldPath: "now",
+          retryable: false,
+        });
+      }
+      now = parsed;
+    }
+    try {
+      const result = await replayWebhookDelivery(
+        deps.db,
+        secretsKeyFor(deps.config),
+        webhookScopeOf(scope),
+        id,
+        { principalId: auth.principalId, now },
+      );
+      await audit(deps.db, auth, "webhook_delivery.replay", "webhook_delivery", id, {
+        eventId: result.delivery.eventId,
+        attempts: result.delivery.attempts,
+        replayCount: result.delivery.replayCount,
+      });
+      return result;
+    } catch (error) {
+      return webhookError(error);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Redacted run timelines and controlled reconciliation (AGT-48)
+  // ---------------------------------------------------------------------------
+
+  const timelineScopeOf = (scope: Awaited<ReturnType<typeof resolveScope>>) => ({
+    tenantId: scope.tenantId,
+    projectId: scope.projectId,
+    environmentId: scope.environmentId,
+    legacyDefault: legacyDefaultAllowed(scope),
+  });
+
+  const timelineViewerOf = (auth: {
+    principalId: string;
+    role: "admin" | "user";
+    grants?: readonly string[];
+  }) => ({
+    principalId: auth.principalId,
+    role: auth.role,
+    grants: auth.grants ?? [],
+  });
+
+  const timelineError = (error: unknown): never => {
+    if (error instanceof TimelineNotFoundError) {
+      throw new ApiHttpError(404, "NOT_FOUND", error.message, { retryable: false });
+    }
+    throw error;
+  };
+
+  const streamRunTimelineSse = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    scope: Awaited<ReturnType<typeof resolveScope>>,
+    viewer: ReturnType<typeof timelineViewerOf>,
+    id: string,
+  ) => {
+    let initial: Record<string, unknown>;
+    try {
+      initial = await buildRunTimeline(deps.db, timelineScopeOf(scope), viewer, id);
+    } catch (error) {
+      return timelineError(error);
+    }
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    reply.raw.write("retry: 1000\n\n");
+    metrics.sseConnections += 1;
+    let closed = false;
+    const sent = new Set<string>();
+    const query = request.query as { after?: string };
+    const cursor =
+      typeof request.headers["last-event-id"] === "string" && request.headers["last-event-id"]
+        ? request.headers["last-event-id"]
+        : typeof query.after === "string" && query.after
+          ? query.after
+          : null;
+    const initialEntries = (Array.isArray(initial.entries) ? initial.entries : []) as TimelineEntry[];
+    if (cursor) {
+      const cursorIndex = initialEntries.findIndex((entry) => entry.id === cursor);
+      if (cursorIndex >= 0) {
+        for (const entry of initialEntries.slice(0, cursorIndex + 1)) sent.add(entry.id);
+      }
+    }
+    const emit = (entry: TimelineEntry) => {
+      if (closed || sent.has(entry.id)) return;
+      sent.add(entry.id);
+      const safeId = String(entry.id).replace(/[\r\n]/g, "");
+      reply.raw.write(`id: ${safeId}\nevent: timeline\ndata: ${JSON.stringify(entry)}\n\n`);
+    };
+    for (const entry of timelineEntriesAfterCursor(initialEntries, cursor)) emit(entry);
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
+      clearInterval(timer);
+      clearInterval(heartbeat);
+      if (!reply.raw.writableEnded) reply.raw.end();
+    };
+    const send = async () => {
+      if (closed) return;
+      try {
+        const timeline = await buildRunTimeline(deps.db, timelineScopeOf(scope), viewer, id);
+        const entries = (Array.isArray(timeline.entries) ? timeline.entries : []) as TimelineEntry[];
+        for (const entry of entries) emit(entry);
+      } catch {
+        close();
+      }
+    };
+    const timer = setInterval(() => { void send(); }, 300);
+    const heartbeat = setInterval(() => { if (!closed) reply.raw.write(": ping\n\n"); }, 15000);
+    request.raw.on("close", () => close());
+    return reply;
+  };
+
+  app.get("/v1/run-timelines/lookup", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
+    const query = request.query as Record<string, unknown>;
+    const requestId = typeof query.requestId === "string" ? query.requestId.trim() : "";
+    if (!requestId) {
+      throw new ApiHttpError(400, "REQUEST_ID_REQUIRED", "requestId is required", {
+        fieldPath: "requestId",
+        retryable: false,
+      });
+    }
+    return lookupRunTimeline(deps.db, timelineScopeOf(scope), requestId);
+  });
+
+  app.get("/v1/run-timelines/:id", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const timeline = await buildRunTimeline(
+        deps.db,
+        timelineScopeOf(scope),
+        timelineViewerOf(auth),
+        id,
+      );
+      return { timeline };
+    } catch (error) {
+      return timelineError(error);
+    }
+  });
+
+  app.get("/v1/run-timelines/:id/export", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    try {
+      const exported = await exportRunTimeline(
+        deps.db,
+        timelineScopeOf(scope),
+        timelineViewerOf(auth),
+        id,
+      );
+      await audit(deps.db, auth, "run_timeline.export", "run_timeline", id, {
+        format: "redacted-run-timeline-v1",
+      });
+      reply.header("content-disposition", `attachment; filename="run-timeline-${id}.json"`);
+      return exported;
+    } catch (error) {
+      return timelineError(error);
+    }
+  });
+
+  app.get("/v1/run-timelines/:id/stream", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    return streamRunTimelineSse(request, reply, scope, timelineViewerOf(auth), id);
+  });
 
   app.post("/v1/agents/:id/activate", async (request, reply) => {
     const auth = request.auth!;
