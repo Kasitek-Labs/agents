@@ -457,6 +457,11 @@ import {
   registerMemoryStore,
   testMemoryStore,
 } from "../../../packages/core/src/memory/control-plane.js";
+import {
+  assertMemoryPermission,
+  memoryActivityMetadata,
+  type MemoryPermission,
+} from "../../../packages/core/src/memory/auth.js";
 
 export interface AppDependencies {
   db: Database;
@@ -18766,10 +18771,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   // ---------------------------------------------------------------------------
   const memoryScopeFor = async (
     request: FastifyRequest,
-    permission: "memory:read" | "memory:write",
+    permission: MemoryPermission,
   ) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, permission, requestedScope(request));
+    assertMemoryPermission(auth, permission);
     return {
       auth,
       scope: {
@@ -18782,13 +18788,16 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/memory/stores", async (request, reply) => {
     try {
-      const { auth, scope } = await memoryScopeFor(request, "memory:write");
+      const { auth, scope } = await memoryScopeFor(request, "memory:manage");
       const store = await registerMemoryStore(deps.db, scope, request.body, auth.principalId);
-      await audit(deps.db, auth, "memory_store.create", "memory_store", store.id, {
-        name: store.name,
-        kind: store.kind,
-        modes: store.modes,
-      });
+      await audit(
+        deps.db,
+        auth,
+        "memory_store.create",
+        "memory_store",
+        store.id,
+        memoryActivityMetadata({ storeId: store.id, categoryId: store.kind, mode: store.modes.join(",") }),
+      );
       reply.code(201);
       return { store };
     } catch (error) {
@@ -18798,7 +18807,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/memory/stores", async (request, reply) => {
     try {
-      const { scope } = await memoryScopeFor(request, "memory:read");
+      const { scope } = await memoryScopeFor(request, "memory:manage");
       return { stores: await listMemoryStores(deps.db, scope) };
     } catch (error) {
       return memoryControlError(reply, error);
@@ -18807,7 +18816,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/memory/stores/:id/test", async (request, reply) => {
     try {
-      const { auth, scope } = await memoryScopeFor(request, "memory:read");
+      const { auth, scope } = await memoryScopeFor(request, "memory:manage");
       const { id } = request.params as { id: string };
       // Ensure the store belongs to the caller's resolved scope.
       const stores = await listMemoryStores(deps.db, scope);
@@ -18816,9 +18825,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         return { error: { code: "MEMORY_STORE_NOT_FOUND", message: "memory store not found" } };
       }
       const health = await testMemoryStore(deps.db, auth.tenantId, id);
-      await audit(deps.db, auth, "memory_store.test", "memory_store", id, {
-        status: health.status,
-      });
+      await audit(
+        deps.db,
+        auth,
+        "memory_store.test",
+        "memory_store",
+        id,
+        memoryActivityMetadata({ storeId: id, status: health.status }),
+      );
       return { health };
     } catch (error) {
       return memoryControlError(reply, error);
@@ -18827,7 +18841,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/memory/categories", async (request, reply) => {
     try {
-      const { auth, scope } = await memoryScopeFor(request, "memory:write");
+      const { auth, scope } = await memoryScopeFor(request, "memory:manage");
       const category = await publishMemoryCategory(
         deps.db,
         scope.tenantId,
@@ -18840,7 +18854,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         "memory_category.publish",
         "memory_category",
         category.id,
-        { categoryId: category.categoryId, version: category.version, digest: category.digest },
+        memoryActivityMetadata({
+          categoryId: category.categoryId,
+          categoryVersion: category.version,
+        }),
       );
       reply.code(201);
       return { category };
@@ -18851,7 +18868,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/memory/categories", async (request, reply) => {
     try {
-      const { scope } = await memoryScopeFor(request, "memory:read");
+      const { scope } = await memoryScopeFor(request, "memory:manage");
       return { categories: await listMemoryCategories(deps.db, scope.tenantId) };
     } catch (error) {
       return memoryControlError(reply, error);
@@ -18860,7 +18877,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/memory/categories/:id/versions", async (request, reply) => {
     try {
-      const { scope } = await memoryScopeFor(request, "memory:read");
+      const { scope } = await memoryScopeFor(request, "memory:manage");
       const { id } = request.params as { id: string };
       return {
         categoryId: id,
@@ -18873,7 +18890,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/memory/bindings/preview", async (request, reply) => {
     try {
-      const { scope } = await memoryScopeFor(request, "memory:read");
+      const { scope } = await memoryScopeFor(request, "memory:manage");
       const preview = await previewMemoryBinding(deps.db, scope, request.body);
       return { preview };
     } catch (error) {
@@ -18883,18 +18900,25 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/memory/bindings", async (request, reply) => {
     try {
-      const { auth, scope } = await memoryScopeFor(request, "memory:write");
+      const { auth, scope } = await memoryScopeFor(request, "memory:manage");
       const binding = await createMemoryBinding(
         deps.db,
         scope,
         request.body,
         auth.principalId,
       );
-      await audit(deps.db, auth, "memory_binding.create", "memory_binding", binding.id, {
-        name: binding.name,
-        storeId: binding.storeId,
-        modes: binding.allowedModes,
-      });
+      await audit(
+        deps.db,
+        auth,
+        "memory_binding.create",
+        "memory_binding",
+        binding.id,
+        memoryActivityMetadata({
+          bindingId: binding.id,
+          storeId: binding.storeId,
+          mode: binding.allowedModes.join(","),
+        }),
+      );
       reply.code(201);
       return { binding };
     } catch (error) {
@@ -18904,7 +18928,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/memory/bindings", async (request, reply) => {
     try {
-      const { scope } = await memoryScopeFor(request, "memory:read");
+      const { scope } = await memoryScopeFor(request, "memory:manage");
       return { bindings: await listMemoryBindings(deps.db, scope) };
     } catch (error) {
       return memoryControlError(reply, error);
@@ -18913,7 +18937,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/memory/bindings/:id", async (request, reply) => {
     try {
-      const { auth, scope } = await memoryScopeFor(request, "memory:read");
+      const { auth, scope } = await memoryScopeFor(request, "memory:manage");
       const { id } = request.params as { id: string };
       const binding = await getMemoryBinding(deps.db, auth.tenantId, id);
       if (
