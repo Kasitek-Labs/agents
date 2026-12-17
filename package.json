@@ -32,6 +32,8 @@
     "generate:sdk": "node scripts/generate-sdk.mjs",
     "lint": "eslint .",
     "backup:check": "./scripts/backup-restore-check.sh",
+    "restore:reconcile": "tsx scripts/restore-reconcile.ts",
+    "rehearse:upgrade": "./scripts/upgrade-rehearsal.sh",
     "generate:openapi": "node scripts/generate-openapi.mjs",
     "dev:engine-supervisor": "tsx apps/worker/src/engine-supervisor-main.ts",
     "start:engine-supervisor": "node dist/apps/worker/src/engine-supervisor-main.js",

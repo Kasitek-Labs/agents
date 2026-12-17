@@ -43,7 +43,12 @@ import {
   type RunExecutor,
 } from "./run-executor.js";
 import type { ServerTracer } from "./telemetry.js";
-import { recordUsageCosts, workspaceSpendUsd, type UsageCostRecordInput } from "./usage.js";
+import { recordUsageCosts, type UsageCostRecordInput } from "./usage.js";
+import {
+  BudgetExhaustedError,
+  assertTenantBudgetAvailable,
+  recordOperationMetricSample,
+} from "./operations.js";
 import { invokeFrontendToolViaDb } from "./frontend-tools.js";
 import { requestInteractionViaDb } from "./interactions.js";
 import { redactSecrets } from "./security.js";
@@ -76,6 +81,7 @@ import type { ApprovalPolicy as RuntimeApprovalPolicy, ToolDefinition as Runtime
 import { PgSessionTranscriptStore } from "./session-transcript.js";
 import type { WebSearchServicePort } from "./web-search/contracts.js";
 import { isToolSandboxSafe } from "./evaluations/isolation.js";
+import { assertOutboundEffectsAllowed } from "./quarantine.js";
 
 interface ExecutorOptions {
   db: Database;
@@ -258,7 +264,7 @@ async function resolveManagedHttpTool(
   const url = !rawUrl ? connection.base_url : absolute ? rawUrl : new URL(rawUrl.replace(/^\//, ""), base).toString();
   let authToken = tool.authToken;
   if (!authToken && connection.auth_secret_ref_id) {
-    authToken = await resolveStoredSecret(db, tenantId, connection.auth_secret_ref_id).catch(() => undefined);
+    authToken = await resolveStoredSecret(db, tenantId, connection.auth_secret_ref_id);
   }
   // The approved connection origin is the allowlist entry for this tool.
   const allowedHosts = [...new Set([...(tool.allowedHosts ?? []), new URL(url).hostname])];
@@ -807,6 +813,7 @@ export class LocalRunExecutor implements RunExecutor {
     executionAdapter?: ExecutionAdapter,
     options: ExecuteRunOptions = {},
   ): Promise<void> {
+    assertOutboundEffectsAllowed(this.options.config);
     const row = await this.options.db.one<{
       session_id: string | null;
       parent_run_id?: string | null;
@@ -839,12 +846,72 @@ export class LocalRunExecutor implements RunExecutor {
   }
 
   private async assertWorkspaceBudget(run: RunRow): Promise<void> {
-    const budget = this.options.config.model.workspaceBudgetUsd;
-    if (budget === undefined) return;
-    const spend = await workspaceSpendUsd(this.options.db, run.tenant_id, 30);
-    if (spend >= budget) {
-      throw new Error(`workspace budget exhausted (${spend.toFixed(2)} >= ${budget} USD over 30 days)`);
+    try {
+      const scopedRun = run as RunRow & { project_id?: string | null; environment_id?: string | null };
+      await assertTenantBudgetAvailable(this.options.db, this.options.config, run.tenant_id, {
+        ...(scopedRun.project_id ? { projectId: scopedRun.project_id } : {}),
+        ...(scopedRun.environment_id ? { environmentId: scopedRun.environment_id } : {}),
+      });
+    } catch (error) {
+      if (error instanceof BudgetExhaustedError) {
+        await recordOperationMetricSample(this.options.db, {
+          tenantId: run.tenant_id,
+          operation: "run.execute",
+          mode: this.modelMetricMode(),
+          resultClass: "budget_exhausted",
+          value: 1,
+        }).catch(() => undefined);
+      }
+      throw error;
     }
+  }
+
+  private modelMetricMode(): string {
+    return this.options.config.model.mode === "deterministic"
+      ? "deterministic"
+      : this.options.config.executionMode;
+  }
+
+  private meterModel<T extends ModelProviderPort>(model: T, tenantId: string): T {
+    const record = (resultClass: string, startedAt: number) => {
+      void recordOperationMetricSample(this.options.db, {
+        tenantId,
+        operation: "provider.generate",
+        mode: this.modelMetricMode(),
+        resultClass,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      }).catch(() => undefined);
+    };
+    const originalGenerate = model.generate.bind(model);
+    (model as { generate: ModelProviderPort["generate"] }).generate = async (request, options) => {
+      const startedAt = Date.now();
+      try {
+        const response = await originalGenerate(request, options);
+        record("ok", startedAt);
+        return response;
+      } catch (error) {
+        const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+        record(/timeout|deadline|abort/.test(message) ? "timeout" : "error", startedAt);
+        throw error;
+      }
+    };
+    const originalPrimary = (model as { generatePrimary?: ModelProviderPort["generate"] }).generatePrimary;
+    if (typeof originalPrimary === "function") {
+      const boundPrimary = originalPrimary.bind(model);
+      (model as { generatePrimary?: ModelProviderPort["generate"] }).generatePrimary = async (request, options) => {
+        const startedAt = Date.now();
+        try {
+          const response = await boundPrimary(request, options);
+          record("ok", startedAt);
+          return response;
+        } catch (error) {
+          const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+          record(/timeout|deadline|abort/.test(message) ? "timeout" : "error", startedAt);
+          throw error;
+        }
+      };
+    }
+    return model;
   }
 
   private frontendToolInvoker(run: RunRow) {
@@ -1138,7 +1205,7 @@ export class LocalRunExecutor implements RunExecutor {
         if (target) targetConfigs.set(delegate.agentId, target);
       }
 
-      const model = await this.options.modelFactory(version.config, run.tenant_id);
+      const model = this.meterModel(await this.options.modelFactory(version.config, run.tenant_id), run.tenant_id);
       if (model instanceof ResilientModelProvider) {
         model.setBudgetGuard(async () => {
           const row = await db.one<{ state: { counters?: Record<string, number> } | null }>(
@@ -1207,7 +1274,7 @@ export class LocalRunExecutor implements RunExecutor {
           agentId,
           ...(run.session_id ? { sessionId: run.session_id } : {}),
         });
-        const targetModel = await this.options.modelFactory(target.config, run.tenant_id);
+        const targetModel = this.meterModel(await this.options.modelFactory(target.config, run.tenant_id), run.tenant_id);
         targetDefinitions[agentId] = this.wrapAgentWithAccessGate(
           run,
           accessControls,
@@ -1521,6 +1588,7 @@ export class LocalRunExecutor implements RunExecutor {
     runId: string,
     decision: ApprovalDecision | readonly ApprovalDecision[],
   ): Promise<void> {
+    assertOutboundEffectsAllowed(this.options.config);
     const row = await this.options.db.one<{
       session_id: string | null;
       parent_run_id?: string | null;
@@ -1607,7 +1675,7 @@ export class LocalRunExecutor implements RunExecutor {
             [resumeDeployment.deployment_id, run.tenant_id],
           ))?.source_package_ref ?? null
         : null;
-      const model = await this.options.modelFactory(version.config, run.tenant_id);
+      const model = this.meterModel(await this.options.modelFactory(version.config, run.tenant_id), run.tenant_id);
       const resumeKnowledge: AgentKnowledgeResolution = resumeIsolated
         ? {}
         : await this.knowledgeFor(
@@ -1811,7 +1879,7 @@ export class LocalRunExecutor implements RunExecutor {
     const fallback = fallbackSessionTitle(userText);
     let title: string;
     try {
-      const model = await this.options.modelFactory(config, run.tenant_id);
+      const model = this.meterModel(await this.options.modelFactory(config, run.tenant_id), run.tenant_id);
       const controller = new AbortController();
       const timer = setTimeout(
         () => controller.abort(new Error("title generation timeout")),

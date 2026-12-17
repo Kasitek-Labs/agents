@@ -289,3 +289,75 @@ automatically; no manual purge is normally needed.
 - **Judge connections:** optional calibrated judges live under `/v1/evaluations/judge-connections`; API keys are write-only. Changing provider, model, base URL, permissions or budget invalidates prior calibrations. A disabled or unqualified judge never passes a mandatory rubric.
 - **Evaluation worker health:** `GET /v1/evaluations/worker/health` exposes queue depth, active/stale leases, cleanup pending/failed, reservations and limits. `PUT /v1/evaluations/worker/limits` updates per-tenant limits or pauses admissions while keeping evidence readable. The worker process periodically runs `reconcileEvaluationWorker` to reclaim expired leases, settle reservations and clean up sandbox deployments.
 - **Disable-and-drain procedure:** pause admissions with `PUT /v1/evaluations/worker/limits { "paused": true }` or `POST /v1/evaluations/worker/drain`; drain clears in-flight tenant leases and resets running trials to pending without altering terminal runs or retained evidence. Run `POST /v1/evaluations/worker/reconcile` until `cleanupPending`, `cleanupFailed`, `staleLeases` and active reservations settle; quarantined cleanups (for example pointer-active deployments) require operator review before resuming admissions.
+
+## Quarantined restore and self-hosted upgrade rehearsal (Plan 7)
+
+### Restore into a disposable environment
+
+Use `scripts/backup-restore-check.sh` (wrapped by `pnpm backup:check`) against a disposable restore database while the source database remains online:
+
+1. The script exports restore fences from the source (`connection_revocations`, completed/unknown `tool_effects` receipts, `idempotency_receipts`, `run_idempotency`, terminal wait responses) into a mode-0600 JSON bundle.
+2. It dumps the source with a matching `pg_dump` client, restores into `RESTORE_DB`, applies all migrations plus `scope_backfill`, and runs `restore-reconcile apply|verify|validate`.
+3. `verify` fails when a revocation tombstone is missing, a completed/unknown effect receipt was downgraded or lost, or an idempotency fence is missing. `validate` fails on unscoped resources, missing default scopes, unresolved `scope_backfill_mismatches`, missing/invalid binding snapshots, dangling deployment pointers, orphaned waits/approvals, or active credential rows older than a revocation tombstone.
+4. With `WITH_STACK=true` the script starts a disposable API with `OUTBOUND_EFFECTS_DISABLED=true` and `UI_ENABLED` set to `true` or `false`, verifies `/health`, `/ready`, `/ui` (200 or 404 as configured), and confirms an effectful `POST /v1/agents` returns `503 OUTBOUND_EFFECTS_DISABLED`.
+5. The summary line records `tables`, `scope_mismatches`, revocation/effect/idempotency counts, wait counts, console mode, and measured restore/migrate/reconcile/downtime seconds.
+
+**Restoring older state:** the restore fence bundle is authoritative for newer revocations, completed/unknown effect receipts and idempotency responses. Re-applying fences blocks restored old credentials (providers, web-search, MCP, HTTP connections, secret refs) at use sites because their timestamps predate the revocation tombstone, and keeps completed provider writes from being re-executed. Explicitly save a fresh credential after a revocation when rotation is intended. Keep `OUTBOUND_EFFECTS_DISABLED=true` until validation passes; clear quarantine only after reconciling current revocations, operation keys and resuming at most one waiting run.
+
+### Pre-scope upgrade and console modes
+
+Run `scripts/upgrade-rehearsal.sh` to prove the Community stack upgrades from a pre-scope snapshot (`schema_migrations` up to `0029`) to current head:
+
+- The script builds a disposable pre-scope database, restores it, runs migrations (including `0030_projects_environments` through current head) and scope backfill, and validates default scopes, ownership links, zero unscoped rows and mismatch reporting.
+- It starts the stack with `UI_ENABLED=true` and `UI_ENABLED=false` (API-only clean-install path); `/ui` returns 200 when enabled and 404 when disabled while `/health` and `/ready` stay 200.
+- A failed migration rolls back its single transaction; if `runScopeBackfill` fails after migrations, inspect `scope_backfill_checkpoints` and `scope_backfill_mismatches`, resume `pnpm migrate` idempotently from the checkpoint, or restore the pre-upgrade dump and redeploy the previously pinned image (`KASITEK_AGENTS_VERSION`). Never run old workers against the new schema or point new workers at a partially validated restore.
+- Record measured downtime and the restore/reconcile summary JSON with the release evidence.
+
+### Quarantine flag
+
+Set `OUTBOUND_EFFECTS_DISABLED=true` on API and worker processes during restore validation. The API rejects non-GET/HEAD/OPTIONS `/v1/*` mutations with `503 OUTBOUND_EFFECTS_DISABLED`, workers claim no jobs, model/tool/webhook/approval/workflow/evaluation effects are disabled, and `/v1/operations/health`/`/v1/system` report the quarantine state. `/health`, `/ready`, `/ui` login and read-only UI/API reads remain available for validation. Remove the flag only after the restore checklist is complete.
+
+## Operations health, metrics, budgets and incident drill-down (Plan 7)
+
+- `GET /v1/operations/health` returns the caller tenant/project/environment scoped snapshot: agent/workflow/evaluation/knowledge/webhook queues, outbox lag, expired leases, approvals, human waits (separate from worker processing age; timer waits excluded), tool effects, provider latency, spend/budget, cancellations and live worker capacity. It never includes prompts, payloads, URLs or secrets.
+- `GET /v1/operations/metrics` returns the bounded structured metrics snapshot; `GET /metrics` (bearer auth) renders Prometheus text where every sample line carries `tenant="..."` and only bounded labels (`operation`, `mode`, `result_class`, `status`, `kind`). Scrape with the intended `x-project-id`/`x-environment-id` headers to get that scope.
+- `GET /v1/operations/incidents` lists structured incidents (dead jobs, expired leases, stalled workflows, unresolved tool effects, pending human waits, stuck approvals, evaluation cleanup/lease failures, dead webhooks, budget exhaustion) with safe resource ids, correlation ids (`requestId`, `runId`, `workflowRunId`, `stepId`, `approvalId`, `effectKey`) and links to filtered views/timelines. `GET /v1/operations/incidents/lookup?q=...` resolves a request/run/step/approval/provider-key/effect identifier inside the caller scope only.
+- The console **Operations** view renders health cards, human waits, worker capacity, provider latency, incident lists and correlation lookup; incident alert links navigate to the filtered operations view and timeline deep links.
+- Request admission stores sanitized `x-request-id` values (or generates one, echoed on the response) and the trace ID from `traceparent` on runs, workflow runs and evaluation runs so incidents can be traced across API, workers and engine steps.
+- Worker heartbeats: API (`<worker-id>-api`) and worker (`<worker-id>`) processes heartbeat every 10s and report `state="stopped"` on shutdown; stale heartbeats (>30s) are shown separately from live capacity. During `OUTBOUND_EFFECTS_DISABLED=true`, workers report `mode=quarantined`/stopped and do not execute effects.
+- Budgets: set `maxSpendUsd` and `spendWindowDays` via `PUT /v1/quotas` (or `WORKSPACE_BUDGET_USD` as fallback). Once spend in the window reaches the limit, new session messages, workflow runs, evaluation runs and activation/resume model work fail with `402 BUDGET_EXHAUSTED`; existing queued work rechecks budget before starting. Leave the limit unset for unlimited usage.
+
+## Private application connectivity pilot (Plan 7)
+
+Enable with `PRIVATE_CONNECTIVITY_ENABLED=true` on the API (disabled by default; capabilities report `privateConnectivity.enabled`). The pilot supports only two Field Manager capabilities: `field-manager/availability` (read) and `field-manager/create_job` (write). Connectors are outbound-only; no customer endpoint URL is stored or accepted, and invocation only reads/writes PostgreSQL. There is no direct HTTP/MCP fallback.
+
+Admin lifecycle (admin bearer key; scope headers apply):
+
+1. `POST /v1/private-connectors` with `name`, optional `hostLabel`, `allowedServices`, `capabilities` (defaults to both allowlisted capabilities). The response reveals the one-time `pce_...` enrollment token (24h expiry). Save it on the connector host immediately; hashes are never returned.
+2. `POST /v1/private-connectors/{id}/rotate-enrollment` issues a new enrollment token and revokes active connector sessions. `GET /v1/private-connectors`/`{id}` list sanitized state; `PATCH /v1/private-connectors/{id}` uses `expectedRevision` CAS for name/host/capability updates.
+3. On the connector host, `POST /v1/connector/exchange` with `{connectorId, enrollmentToken, ttlSeconds?}` (no principal API key) returns a short-lived `pcs_...` session token (default 600s, clamped 60–3600s). Use `Authorization: Bearer pcs_...` on host calls:
+   - `GET /v1/connector/session` validates the session and returns granted capabilities.
+   - `POST /v1/connector/session/renew` rotates the `pcs_` token and extends expiry (old token stops working).
+   - `POST /v1/connector/heartbeat` updates liveness/capabilities.
+   - `POST /v1/connector/invocations/claim` leases pending allowlisted invocations (`limit`, `leaseSeconds`); only registered/granted capabilities are eligible.
+   - `POST /v1/connector/invocations/{id}/heartbeat` renews a claimed lease; `POST /v1/connector/invocations/{id}/complete` stores exactly one `result` or `error` (up to 256 KiB JSON). Identical replays return the stored receipt; conflicting or late completions return 409/410 and fail closed.
+4. Callers trigger a capability with `POST /v1/private-connectors/{id}/invoke` (`capability`, `arguments`, optional `toolName`/`runId`/`sessionId`/`idempotencyKey`/`timeoutMs`). The helper holds the request in PostgreSQL until a host claims/completes it; timeout/lease expiry marks the invocation expired with `outcomeUnknown` for claimed writes. Reusing a completed `idempotencyKey` returns the stored result without redelivery.
+5. Rotation/support: rotate enrollment, have the host re-enroll, then update capabilities with CAS. `POST /v1/private-connectors/{id}/disconnect` fails closed (disabled); `.../enable` restores active while retaining the capability grant; `.../revoke` is terminal, revokes sessions, expires pending/claimed invocations with unknown-write markers, and writes a `connector` revocation tombstone that survives restores. Revoked/disabled connectors, unregistered destinations/capabilities and tenant mismatches return 4xx and never attempt network fallback.
+
+## Enterprise identity and external secret resolvers (Plan 7)
+
+Both adapters are optional and disabled by default; Community remains independently runnable without configuring either dependency.
+
+### Federated identity provider (`ENTERPRISE_IDENTITY_ENABLED=true`)
+
+- Admin routes: `GET|POST /v1/enterprise/identity-providers`, `GET|PATCH /v1/enterprise/identity-providers/{id}`, `POST .../{id}/status`, `GET .../{id}/revisions`, `POST .../{id}/rollback`, `GET|POST .../{id}/group-mappings`, `PATCH|DELETE /v1/enterprise/group-mappings/{id}`, `POST .../{id}/reconcile`. Client secrets are encrypted with `SECRETS_KEY` and never returned (`hasClientSecret` only).
+- Create explicit exact-group mappings to `admin` or `user` roles with grant arrays (no wildcard group mapping). Unmapped group claims fail `403 IDENTITY_NOT_MAPPED`; provider errors/timeouts return `503 IDENTITY_PROVIDER_UNAVAILABLE` and never widen access or create a local fallback account.
+- Login exchange: `POST /v1/enterprise/identity-providers/{id}/exchange` (unauthenticated login step) accepts `{code, redirectUri?}`, exchanges at the provider token/userinfo endpoints, creates/updates the federated principal and issues a `fed_...` bearer token (`GET /v1/auth/me` shows live role/grants). `POST .../{id}/reconcile` with `{subject, groups}` updates a principal's groups immediately; mapped roles/grants take effect on the next request and losing all mappings revokes the federated sessions/API keys without redeploying any agent. `.../status` disabled revokes all sessions and blocks login; `.../rollback` restores a sanitized provider/mapping revision while preserving the current client secret.
+- Provider rollback and mapping updates require admin; `audit_log` records redacted actions. The local admin/key path is untouched by provider outages or disable.
+
+### External secret resolver (`ENTERPRISE_SECRET_RESOLVERS_ENABLED=true`)
+
+- Admin routes: `GET|POST /v1/secret-resolvers`, `GET|PATCH /v1/secret-resolvers/{id}`, `POST .../{id}/rotate`, `POST .../{id}/test`, `POST .../{id}/status`, `GET .../{id}/revisions`, `POST .../{id}/rollback`. Providers are `http` (GET `{baseUrl}/{encodeURIComponent(reference)}` returning `{value, expiresAt?}`) or `vault` (KV v1/v2 path with configurable `mount`, `kvVersion`, `field`), optionally authenticated with an env/file `authSecretRefId`. Resolver creation/rotation snapshots immutable revisions with canonical digests.
+- Create external secret references with `POST /v1/secret-refs` (`resolverId`, `provider` matching the resolver or `external`, optional `projectId`/`environmentId` scope). Legacy `env`/`file`/`vault` references keep their existing behavior when no resolver is selected.
+- `POST .../test` resolves `reference` or `config.testReference` and records `active`/`needs_test`/`unavailable` plus sanitized error code/latency; it never returns the secret value. Every use resolves live (no persistent caching), rejects expired values (`410 SECRET_EXPIRED`), disabled/revoked resolvers (`409`), unavailable providers (`503 SECRET_RESOLVER_UNAVAILABLE`) and scope mismatches (`403 SECRET_SCOPE_DENIED`). There is no fallback to global `VAULT_*`, env/file providers or cached values: an outage or expiry fails closed rather than widening access.
+- Rotation: `PATCH`/`rotate` with `expectedRevision` CAS changes `baseUrl`/`config`/`authSecretRefId` and adds a revision; `status` supports `active`/`disabled`/`revoked` (revoked terminal); `rollback` restores a prior provider/baseUrl/config revision with CAS. When the external resolver is disabled, the Community baseline still runs with legacy secret references only.

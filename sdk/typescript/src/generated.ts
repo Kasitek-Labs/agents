@@ -1750,6 +1750,216 @@ export const openapiOperations = [
     "method": "GET",
     "path": "/v1/evaluations/gate-decisions",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/operations/health",
+    "description": "Returns queue, human wait, lease, effect, provider latency, budget, evaluation, webhook and worker capacity health for the caller scope. Never includes prompts, payloads or secrets."
+  },
+  {
+    "method": "GET",
+    "path": "/v1/operations/metrics",
+    "description": "Structured bounded metrics snapshot for the caller tenant/project/environment scope."
+  },
+  {
+    "method": "GET",
+    "path": "/v1/operations/incidents",
+    "description": "Structured incidents with safe resource ids, correlation ids and links to filtered operations views or run timelines."
+  },
+  {
+    "method": "GET",
+    "path": "/v1/operations/incidents/lookup",
+    "description": "Matches a run, workflow run, wait, approval, outbox job, evaluation run or tool effect inside the caller scope."
+  },
+  {
+    "method": "GET",
+    "path": "/v1/private-connectors",
+    "description": "Lists outbound private connector registrations in the caller scope. Token hashes are never returned."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/private-connectors",
+    "description": "Creates an outbound private connector and reveals its one-time enrollment token."
+  },
+  {
+    "method": "GET",
+    "path": "/v1/private-connectors/{id}",
+    "description": null
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/private-connectors/{id}",
+    "description": "Optimistic revision update for name, host label, allowed services and capability grants."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/private-connectors/{id}/rotate-enrollment",
+    "description": "Reveals a new one-time enrollment token and revokes existing connector sessions."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/private-connectors/{id}/disconnect",
+    "description": "Connector disconnect/enable/revoke lifecycle transition; revoked is terminal and fails closed."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/private-connectors/{id}/enable",
+    "description": "Connector disconnect/enable/revoke lifecycle transition; revoked is terminal and fails closed."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/private-connectors/{id}/revoke",
+    "description": "Connector disconnect/enable/revoke lifecycle transition; revoked is terminal and fails closed."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/private-connectors/{id}/invoke",
+    "description": "Bridges one allowlisted capability through the outbound connector host using persisted invocations. No direct network fallback occurs."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/connector/exchange",
+    "description": "Host-only unauthenticated enrollment step: exchanges a one-time enrollment token for a short-lived pcs_ session token."
+  },
+  {
+    "method": "GET",
+    "path": "/v1/connector/session",
+    "description": "Validates a pcs_ connector session token and returns its connector capabilities."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/connector/session/renew",
+    "description": "Rotates the pcs_ session token and extends its TTL."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/connector/heartbeat",
+    "description": "Records connector/session liveness and returns granted capabilities."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/connector/invocations/claim",
+    "description": "Claims pending allowlisted invocations for this connector host with lease fencing."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/connector/invocations/{id}/heartbeat",
+    "description": "Extends a claimed invocation lease held by this connector session."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/connector/invocations/{id}/complete",
+    "description": "Stores a result or error for a claimed invocation. Identical replays are idempotent; conflicts and late completions fail closed."
+  },
+  {
+    "method": "GET",
+    "path": "/v1/enterprise/identity-providers",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/enterprise/identity-providers",
+    "description": "Creates an explicit federated OIDC identity provider. Client secrets are encrypted and never returned."
+  },
+  {
+    "method": "GET",
+    "path": "/v1/enterprise/identity-providers/{id}",
+    "description": null
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/enterprise/identity-providers/{id}",
+    "description": "Optimistic revision update for provider fields; snapshots a new revision."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/enterprise/identity-providers/{id}/status",
+    "description": "Disabling revokes existing federated sessions and API keys; no local fallback is created."
+  },
+  {
+    "method": "GET",
+    "path": "/v1/enterprise/identity-providers/{id}/revisions",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/enterprise/identity-providers/{id}/rollback",
+    "description": "Restores sanitized provider fields and mappings from a prior revision while preserving the current encrypted client secret."
+  },
+  {
+    "method": "GET",
+    "path": "/v1/enterprise/identity-providers/{id}/group-mappings",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/enterprise/identity-providers/{id}/group-mappings",
+    "description": "Explicit exact group allow-list mapping to a role and grant set; recomputes current federated principals immediately."
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/enterprise/group-mappings/{id}",
+    "description": "Updates group mapping and recomputes federated principal authority."
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/enterprise/group-mappings/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/enterprise/identity-providers/{id}/exchange",
+    "description": "Unauthenticated login step: exchanges an authorization code with the configured IdP, maps exact groups, and issues a federated session token. Outages and unmapped identities fail closed."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/enterprise/identity-providers/{id}/reconcile",
+    "description": "Updates a federated principal's groups and immediately recomputes role/grants or revokes sessions when unmapped."
+  },
+  {
+    "method": "GET",
+    "path": "/v1/secret-resolvers",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/secret-resolvers",
+    "description": "Creates an optional customer-managed vault or HTTP secret resolver with immutable revision snapshots."
+  },
+  {
+    "method": "GET",
+    "path": "/v1/secret-resolvers/{id}",
+    "description": null
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/secret-resolvers/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/secret-resolvers/{id}/rotate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/secret-resolvers/{id}/test",
+    "description": "Resolves a reference without returning its value and records availability/needs_test status."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/secret-resolvers/{id}/status",
+    "description": "Revocation is terminal; disabled/revoked resolvers fail closed for secret resolution."
+  },
+  {
+    "method": "GET",
+    "path": "/v1/secret-resolvers/{id}/revisions",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/secret-resolvers/{id}/rollback",
+    "description": null
   }
 ] as const;
 

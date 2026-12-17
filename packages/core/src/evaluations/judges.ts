@@ -1846,6 +1846,7 @@ export function applyJudgeGrade(
 
   const updated: Array<Record<string, any>> = grades.map((rawGrade) => {
     const grade = { ...(rawGrade as unknown as Record<string, any>) } as Record<string, any>;
+    if (grade.required === undefined) grade.required = true;
     const type = String(grade.type ?? "");
     const status = String(grade.status ?? "");
     const replaceable = type === "llm_rubric" && (status === "unsupported" || status === "pending");
@@ -1872,6 +1873,7 @@ export function applyJudgeGrade(
   let deterministicFailure = false;
   let allPassed = true;
   for (const grade of updated) {
+    if (grade.required === false && grade.type === "llm_rubric") continue;
     const gradePassed = grade.passed === true && grade.status === "passed";
     if (!gradePassed) {
       allPassed = false;
@@ -1884,7 +1886,9 @@ export function applyJudgeGrade(
       ? Math.max(0, Math.trunc(hardGateViolationsRaw))
       : 0;
   const passed = hardGateViolations === 0 && !deterministicFailure && allPassed;
-  const passedCount = updated.filter((grade) => grade.passed === true && grade.status === "passed").length;
-  const score = updated.length === 0 ? 0 : passedCount / updated.length;
+  const requiredGrades = updated.filter((grade) => grade.required !== false);
+  const scoredGrades = requiredGrades.length > 0 ? requiredGrades : updated;
+  const passedCount = scoredGrades.filter((grade) => grade.passed === true && grade.status === "passed").length;
+  const score = scoredGrades.length === 0 ? 0 : passedCount / scoredGrades.length;
   return { grades: updated as unknown as LocalGrade[], score, passed, hardGateViolations };
 }

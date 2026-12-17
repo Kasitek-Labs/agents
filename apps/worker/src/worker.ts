@@ -16,6 +16,7 @@ export class LocalWorker {
     private readonly executor: LocalRunExecutor,
     private readonly workerId: string,
     private readonly tracer?: ServerTracer,
+    private readonly disabled = false,
   ) {}
 
   /**
@@ -26,6 +27,7 @@ export class LocalWorker {
    * public run state moves to `retrying` so callers can observe the retry.
    */
   async reclaimExpiredLeases(): Promise<number> {
+    if (this.disabled) return 0;
     const rows = await this.db.query<{ run_id: string; attempts: number }>(
       `update outbox_jobs
        set status = 'pending', lease_owner = null, lease_expires_at = null,
@@ -52,8 +54,12 @@ export class LocalWorker {
     return rows.length;
   }
 
+  isBusy(): boolean {
+    return this.active !== undefined;
+  }
+
   async runOnce(): Promise<boolean> {
-    if (this.stopping) return false;
+    if (this.stopping || this.disabled) return false;
     const active = this.doRunOnce();
     this.active = active;
     try {

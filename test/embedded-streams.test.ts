@@ -52,7 +52,7 @@ async function sseConnectionCount(): Promise<number> {
     headers: { authorization: "Bearer test-key" },
   });
   const text = await response.text();
-  const match = text.match(/kasitek_sse_connections (\d+)/);
+  const match = text.match(/kasitek_sse_connections\{tenant="tenant-a"\} (\d+)/);
   return match ? Number(match[1]) : -1;
 }
 

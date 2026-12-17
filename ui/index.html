@@ -112,6 +112,9 @@
             <span>Inboxes</span>
             <span id="openInboxesBadge" class="approvals-badge" hidden>0</span>
           </button>
+          <button id="openOperations" class="home-nav" type="button">
+            <span>Operations</span>
+          </button>
           <button id="openDevelopers" class="home-nav" type="button">
             <span>Developers</span>
           </button>
@@ -708,6 +711,44 @@
             <div id="inboxApprovalList" class="inbox-list"></div>
           </section>
         </div>
+      </section>
+
+      <section id="operationsView" class="home-view" aria-labelledby="operationsTitle" hidden>
+        <div class="home-head">
+          <div>
+            <h2 id="operationsTitle">Operations</h2>
+            <p id="operationsScopeSummary" class="home-sub"></p>
+          </div>
+          <button id="operationsRefresh" class="btn secondary" type="button">Refresh</button>
+        </div>
+        <div id="operationsError" class="home-card home-error" role="alert" hidden></div>
+        <section class="home-card" aria-labelledby="operationsHealthTitle">
+          <h3 id="operationsHealthTitle">Health, queues and budgets</h3>
+          <p id="operationsSummary" class="meta"></p>
+          <div id="operationsMetrics" class="metric-grid"></div>
+          <h4>Human waits</h4>
+          <div id="operationsHumanWait" class="meta"></div>
+          <h4>Worker capacity</h4>
+          <div id="operationsWorkers" class="eval-revision-list"></div>
+          <h4>Provider latency by result class</h4>
+          <div id="operationsLatency" class="eval-revision-list"></div>
+        </section>
+        <section class="home-card" aria-labelledby="operationsIncidentsTitle">
+          <h3 id="operationsIncidentsTitle">Incidents and correlation lookup</h3>
+          <p class="meta">Alerts link to a filtered operations view. Payloads, prompts and secrets are never included.</p>
+          <div class="eval-form-grid">
+            <label class="field"><span>Operation</span><input id="operationsOperationFilter" autocomplete="off" placeholder="agent, workflow, evaluation..." /></label>
+            <label class="field"><span>Incident type</span><input id="operationsTypeFilter" autocomplete="off" placeholder="dead_job, stalled_workflow..." /></label>
+            <label class="field"><span>Lookup request, run, step, approval or effect</span><input id="operationsLookupQuery" autocomplete="off" placeholder="request or resource id" /></label>
+          </div>
+          <div class="button-row">
+            <button id="operationsApplyFilter" class="btn secondary" type="button">Apply incident filters</button>
+            <button id="operationsLookup" class="btn secondary" type="button">Lookup correlation</button>
+          </div>
+          <div id="operationsLookupResults" class="eval-revision-list"></div>
+          <h4>Current incidents</h4>
+          <div id="operationsIncidents" class="eval-revision-list"></div>
+        </section>
       </section>
 
       <section id="workflowsView" class="home-view" aria-labelledby="workflowsTitle" hidden>

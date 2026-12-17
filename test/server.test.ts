@@ -1332,10 +1332,10 @@ describe("agent server", () => {
       headers: { authorization: "Bearer test-key" },
     });
     expect(response.statusCode).toBe(200);
-    expect(response.body).toContain("kasitek_runs_total{status=\"completed\"} 1");
-    expect(response.body).toContain("kasitek_root_sessions 1");
-    expect(response.body).toContain("kasitek_queue_oldest_pending_seconds");
-    expect(response.body).toContain("kasitek_pending_approvals 0");
+    expect(response.body).toContain('kasitek_runs_total{tenant="tenant-a",status="completed"} 1');
+    expect(response.body).toContain('kasitek_root_sessions{tenant="tenant-a"} 1');
+    expect(response.body).toContain('kasitek_queue_oldest_pending_seconds{tenant="tenant-a"}');
+    expect(response.body).toContain('kasitek_pending_approvals{tenant="tenant-a"} 0');
 
   });
 
@@ -2070,7 +2070,7 @@ describe("agent server", () => {
       url: "/metrics",
       headers: { authorization: "Bearer test-key" },
     });
-    expect(first.body).toContain("kasitek_sse_connections 1");
+    expect(first.body).toContain('kasitek_sse_connections{tenant="tenant-a"} 1');
     controller.abort();
     await new Promise((resolve) => setTimeout(resolve, 100));
     const second = await app.inject({
@@ -2078,7 +2078,7 @@ describe("agent server", () => {
       url: "/metrics",
       headers: { authorization: "Bearer test-key" },
     });
-    expect(second.body).toContain("kasitek_sse_connections 0");
+    expect(second.body).toContain('kasitek_sse_connections{tenant="tenant-a"} 0');
   });
 
   it("runs the UI flow in a real browser", async () => {

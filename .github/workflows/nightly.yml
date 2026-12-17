@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: mirror.gcr.io/pgvector/pgvector:pg16
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -43,25 +43,23 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/kasitek_agent_server_test
         run: pnpm migrate
-      - name: Backup/restore drill
+      - name: Backup/restore and upgrade drill
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/kasitek_agent_server_test
-        # Run the drill inside a postgres:16 client container: the runner's
-        # apt postgresql-client is v18, whose psql emits
-        # `SET transaction_timeout` that a PG16 server rejects.
+        # Use postgres:16 client containers: the runner's apt client is v18,
+        # whose pg_dump emits `SET transaction_timeout` that a PG16 server rejects.
         run: |
-          docker run --rm --network host -e DATABASE_URL="$DATABASE_URL" postgres:16 bash -c '
-            set -euo pipefail
-            RESTORE_DB=kasitek_agent_server_restore_check
-            BASE_URL="${DATABASE_URL%/*}/postgres"
-            RESTORE_URL="${DATABASE_URL%/*}/$RESTORE_DB"
-            psql "$BASE_URL" -v ON_ERROR_STOP=1 -c "drop database if exists $RESTORE_DB" >/dev/null
-            psql "$BASE_URL" -v ON_ERROR_STOP=1 -c "create database $RESTORE_DB" >/dev/null
-            pg_dump "$DATABASE_URL" --no-owner --no-acl > /tmp/agent-server-backup.sql
-            psql "$RESTORE_URL" -v ON_ERROR_STOP=1 < /tmp/agent-server-backup.sql >/dev/null
-            COUNT=$(psql "$RESTORE_URL" -tAc "select count(*) from pg_tables where schemaname = current_schema();")
-            echo "backup_restore_ok tables=$COUNT"
-          '
+          cat > /tmp/psql16 <<'EOF'
+          #!/usr/bin/env bash
+          exec docker run --rm -i --network host mirror.gcr.io/library/postgres:16 psql "$@"
+          EOF
+          cat > /tmp/pg_dump16 <<'EOF'
+          #!/usr/bin/env bash
+          exec docker run --rm --network host mirror.gcr.io/library/postgres:16 pg_dump "$@"
+          EOF
+          chmod +x /tmp/psql16 /tmp/pg_dump16
+          PSQL=/tmp/psql16 PG_DUMP=/tmp/pg_dump16 WITH_STACK=true UI_ENABLED=false pnpm backup:check
+          PSQL=/tmp/psql16 PG_DUMP=/tmp/pg_dump16 pnpm rehearse:upgrade
       - name: Load smoke
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/kasitek_agent_server_test

@@ -696,7 +696,9 @@ describe("Plan 6 calibrated judge runtime (AGT-77)", () => {
         return ["completed", "failed", "cancelled"].includes(current.body.run?.status);
       });
       const trials2 = await request("GET", `/v1/evaluations/runs/${runId2}/trials`);
-      expect(trials2.body.trials[0].passed).toBe(false);
+      // Optional rubric is ignored for deterministic pass/fail but remains
+      // visibly unavailable; required rubrics still fail closed.
+      expect(trials2.body.trials[0].passed).toBe(true);
       expect(trials2.body.trials[0].grades[0]).toMatchObject({ type: "llm_rubric", status: "unsupported", passed: false });
       expect(judgeRequests).toHaveLength(1);
     } finally {

@@ -526,8 +526,17 @@ export async function testUnifiedConnection(
   try {
     const headers: Record<string, string> = {};
     if (row.auth_secret_ref_id) {
-      const value = await resolveStoredSecret(db, tenantId, row.auth_secret_ref_id).catch(() => undefined);
-      if (value) headers.authorization = `Bearer ${value}`;
+      try {
+        const value = await resolveStoredSecret(db, tenantId, row.auth_secret_ref_id);
+        if (value) headers.authorization = `Bearer ${value}`;
+      } catch {
+        await db.query(
+          `update http_connections set status = 'needs_auth', last_health_at = now(), last_error_code = 'CREDENTIAL_UNAVAILABLE', updated_at = now()
+           where id = $1 and tenant_id = $2`,
+          [row.id, tenantId],
+        );
+        return done(false, "needs_auth", "HTTP connection credential could not be resolved.");
+      }
     }
     const url = new URL(row.health_path || "/health", row.base_url).toString();
     const response = await fetch(url, { headers, signal: controller.signal });
