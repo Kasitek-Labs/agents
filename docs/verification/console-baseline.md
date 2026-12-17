@@ -107,3 +107,25 @@ Enforced on the procedure above; a regression beyond budget blocks merge unless 
 | Duplicate/missed events after reconnect | not measured yet | 0 / 0 |
 
 Legacy asset comparison target for cutover: initial JS+CSS+vendor transfer no larger than legacy gzip equivalent (197,327 B) and zero extra round trips for critical assets. Current prototype is already below that (122,564 B gzip, 3 requests); Phase 2 will confirm real server compression/caching and Phase 6 will re-measure on production-like hardware.
+
+## Phase 6 comparison — integrated production build (2026-12-17)
+
+After root integration and route-level lazy loading (`React.lazy` for non-core screens), the default React build serves from Fastify `/ui` with authentication and real data requests.
+
+| Asset | Raw bytes | Gzip bytes |
+| --- | ---: | ---: |
+| `dist/index.html` | 786 | 493 |
+| `assets/index-*.js` (initial) | 362,212 | 107,256 |
+| `assets/index-*.css` (initial) | 29,615 | 6,185 |
+| **Initial total** | **392,613** | **113,934** |
+| Lazy route chunks (8 chunks, loaded on demand) | 266,603 | 66,173 |
+| **All console assets** | **659,216** | **180,107** |
+
+- Initial JS gzip fell from the Phase 1 116,216 B single bundle to 107,256 B plus on-demand route chunks (`ApprovalsScreen` 5,029 B, `ApplicationsScreen` 10,261 B, `ResourceScreens` 20,134 B, `ActivityScreen` 6,863 B, `SettingsScreen` 12,706 B, `DevelopersScreen` 10,500 B, plus two shared helper chunks).
+- Both initial JS (107,256 B ≤ 150,000 B) and CSS (6,185 B ≤ 15,000 B) remain within the Phase 0 budgets; initial total gzip (113,934 B) is 42% below the retired legacy console static baseline (197,327 B).
+- Live authenticated directory cold load (local Fastify + Chromium, fresh contexts, open-registration operator with empty workspace, 5 runs): first usable directory = 165, 147, 141, 149, 139 ms → **median 147 ms**; `loadEventEnd` 43–53 ms; 17 requests (document, hashed JS/CSS, `/ui/auth/config`, `/ui/session`, `/v1/auth/me`, and 11 workspace data calls). This is within the ≤ 300 ms budget, though the authenticated app naturally performs more requests than the fixture prototype. Further reducing bootstrap calls (load per-screen lists on demand instead of on sign-in) is a follow-up optimization if budgets tighten.
+- Run inspector establishes the shared stream with up to 3 reconnects, Last-Event-ID resume, cross-reconnect ID dedupe and 401 revocation stop; stream unit test covers chunk splitting, replay dedupe and cancellation.
+- Re-run the Phase 0 procedure against the fixture build (`VITE_CONSOLE_FIXTURES=1 pnpm run build:console`) to compare 250-agent directory timings; live 250-agent behavior is bounded by server pagination/keyset inventory (limit=200 in this console slice).
+
+
+Legacy `ui/` assets referenced in the Phase 0 baseline table were purged in Phase 6; the final build contains only `apps/console/dist`.

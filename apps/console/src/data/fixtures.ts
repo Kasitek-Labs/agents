@@ -28,6 +28,26 @@ export interface AgentFixture {
   blocker?: string;
   lastRun?: { status: string; at: string; duration: string };
   versions: AgentVersionFixture[];
+  // Live workspace lifecycle metadata (optional; absent in fixture-only mode)
+  projectId?: string | null;
+  draftId?: string | null;
+  draftRevision?: number;
+  configHash?: string | null;
+  versionIds?: Record<number, string>;
+  pointerRevision?: number;
+  paused?: boolean;
+  can?: {
+    read: boolean;
+    author: boolean;
+    test: boolean;
+    deploy: boolean;
+    invoke: boolean;
+  };
+  rawConfig?: Record<string, unknown>;
+  history?: Array<Record<string, unknown>>;
+  staleBase?: boolean;
+  testStale?: boolean;
+  lastTestRun?: { id: string; status: string; output?: string; createdAt?: string } | null;
 }
 
 export interface ApplicationFixture {
@@ -40,6 +60,7 @@ export interface ApplicationFixture {
   permissions: string[];
   usedBy: string[];
   kind: "Field service" | "Productivity" | "CRM";
+  connectionId?: string | null;
 }
 
 export interface ApiKeyFixture {
@@ -49,6 +70,9 @@ export interface ApiKeyFixture {
   scope: string;
   created: string;
   lastUsed: string;
+  hash?: string;
+  grants?: string[];
+  projectId?: string | null;
 }
 
 export interface WebhookEndpointFixture {
@@ -59,6 +83,7 @@ export interface WebhookEndpointFixture {
   status: "active" | "paused";
   signingKey: string;
   createdAt: string;
+  activeKeyId?: string;
 }
 
 export interface DeliveryFixture {
@@ -69,6 +94,11 @@ export interface DeliveryFixture {
   attempts: number;
   at: string;
   detail: string;
+  lastError?: string | null;
+  replayCount?: number;
+  eventId?: string;
+  eventType?: string;
+  eventPayload?: unknown;
 }
 
 export interface ApprovalFixture {
@@ -82,6 +112,11 @@ export interface ApprovalFixture {
   summary: string;
   impact: string;
   status: "pending" | "approved" | "rejected";
+  digest?: string;
+  eligible?: boolean;
+  selfApprovalBlocked?: boolean;
+  interactionRevision?: number;
+  fields?: Array<{ name: string; type?: string; required?: boolean; options?: string[] }>;
 }
 
 export interface RunStepFixture {

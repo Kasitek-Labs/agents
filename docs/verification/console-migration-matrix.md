@@ -1,6 +1,6 @@
 # Console migration matrix and contract gaps (#126 Phase 0)
 
-> Status: Phase 0/1 inventory for the React console rebuild · Baseline inspected at `origin/main` `a81b6b3` on 2026-12-17 · Legacy surface: `ui/index.html`, `ui/app.js`, `ui/styles.css`, `ui/vendor/`. Cross-checked against [`ui-parity.md`](ui-parity.md), [`headless-parity.md`](headless-parity.md), `test/*ui*.test.ts` and the local #124/#125 implementation branches listed under [Contract gaps](#contract-gaps).
+> Status: Phase 0/1 inventory for the React console rebuild · Baseline inspected at `origin/main` `a81b6b3` on 2026-12-17 · Historical legacy surface was `ui/index.html`, `ui/app.js`, `ui/styles.css`, `ui/vendor/`; all of it was purged in Phase 6 (`docs/verification/console-cutover.md`). Cross-checked against [`ui-parity.md`](ui-parity.md), [`headless-parity.md`](headless-parity.md) and the #124/#125 contracts; legacy action rows remain as the migration contract.
 
 This matrix is the migration contract for replacing the legacy `ui/` console. It lists every current user action, including nested tabs, dialogs, streams, admin-only controls and feature-gated/disabled controls. Dispositions are:
 

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -8,10 +8,54 @@ import {
   XCircle,
 } from "lucide-react";
 import { useConsole } from "../app/store";
+import { apiV1, errorMessage } from "../app/api";
 import type { ApprovalFixture } from "../data/fixtures";
-import { Badge, Button, EmptyState, Modal, cx } from "../components/ui";
+import { Badge, Button, EmptyState, Field, Modal, cx } from "../components/ui";
 
 type ApprovalFilter = "pending" | "all" | "resolved";
+
+function InteractionFields({
+  fields,
+  values,
+  onChange,
+}: {
+  fields: NonNullable<ApprovalFixture["fields"]>;
+  values: Record<string, string>;
+  onChange: (name: string, value: string) => void;
+}) {
+  return (
+    <>
+      {fields.map((field) => (
+        <label key={field.name} className="field">
+          <span className="field-label">
+            {field.name}
+            {field.required ? <span className="field-optional">Required</span> : null}
+          </span>
+          {field.options && field.options.length > 0 ? (
+            <select
+              className="select-input"
+              style={{ width: "100%" }}
+              value={values[field.name] ?? ""}
+              onChange={(event) => onChange(field.name, event.target.value)}
+            >
+              <option value="">Choose…</option>
+              {field.options.map((option) => (
+                <option key={option} value={option}>{option}</option>
+              ))}
+            </select>
+          ) : (
+            <input
+              className="text-input"
+              value={values[field.name] ?? ""}
+              onChange={(event) => onChange(field.name, event.target.value)}
+              placeholder={`Enter ${field.name}`}
+            />
+          )}
+        </label>
+      ))}
+    </>
+  );
+}
 
 function approvalStatusBadge(status: ApprovalFixture["status"]) {
   if (status === "approved") return <Badge tone="success">Approved</Badge>;
@@ -20,13 +64,27 @@ function approvalStatusBadge(status: ApprovalFixture["status"]) {
 }
 
 export function ApprovalsScreen() {
-  const { approvals, allAgents, role, decideApproval, navigate, pushToast, fixtureMode } = useConsole();
+  const {
+    approvals,
+    allAgents,
+    role,
+    decideApproval,
+    navigate,
+    pushToast,
+    fixtureMode,
+    runtimeMode,
+    permissions,
+    refresh,
+  } = useConsole();
   const [filter, setFilter] = useState<ApprovalFilter>("pending");
   const [decisionTarget, setDecisionTarget] = useState<{
     approval: ApprovalFixture;
     decision: "approved" | "rejected";
   } | null>(null);
-  const canDecide = role !== "member";
+  const [decisionBusy, setDecisionBusy] = useState(false);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
+  const [interactionValues, setInteractionValues] = useState<Record<string, string>>({});
+  const canDecide = runtimeMode === "fixture" ? role !== "member" : permissions.approve;
 
   const pending = useMemo(() => approvals.filter((approval) => approval.status === "pending"), [approvals]);
   const resolved = useMemo(() => approvals.filter((approval) => approval.status !== "pending"), [approvals]);
@@ -63,6 +121,8 @@ export function ApprovalsScreen() {
           <div>Your current role can inspect approvals but cannot approve or reject them.</div>
         </div>
       ) : null}
+
+      {runtimeMode === "live" ? <ApprovalPolicyCard /> : null}
 
       <div className="filters-bar">
         <div className="subtabs" style={{ marginBottom: 0 }} aria-label="Filter approvals">
@@ -169,29 +229,64 @@ export function ApprovalsScreen() {
                 </dl>
 
                 {isPending ? (
-                  <div className="row wrap" style={{ marginTop: 14, alignItems: "center" }}>
-                    <Button
-                      variant="primary"
-                      disabled={!canDecide}
-                      title={!canDecide ? "Operator access is required to decide approvals" : undefined}
-                      onClick={() => setDecisionTarget({ approval, decision: "approved" })}
-                    >
-                      <CheckCircle2 size={15} /> Approve
-                    </Button>
-                    <Button
-                      variant="secondary"
-                      disabled={!canDecide}
-                      title={!canDecide ? "Operator access is required to decide approvals" : undefined}
-                      onClick={() => setDecisionTarget({ approval, decision: "rejected" })}
-                    >
-                      <XCircle size={15} /> Reject
-                    </Button>
-                    <span className="field-hint">
-                      {canDecide
-                        ? "You will review the impact once more before confirming."
-                        : "View-only role: ask an operator or owner to decide."}
-                    </span>
-                  </div>
+                  (() => {
+                    const eligible =
+                      canDecide &&
+                      approval.eligible !== false &&
+                      !approval.selfApprovalBlocked &&
+                      (approval.kind !== "interaction" || (approval.fields?.length ?? 0) >= 0);
+                    const reason = !canDecide
+                      ? "View-only role: ask an operator or owner to decide."
+                      : approval.selfApprovalBlocked
+                        ? "You requested this action; another eligible approver must decide."
+                        : approval.eligible === false
+                          ? "Your principal is not an eligible responder for this request."
+                          : approval.kind === "interaction"
+                            ? "You will review and submit the response once; repeat submissions are ignored."
+                            : "You will review the impact once more before confirming.";
+                    return (
+                      <div className="row wrap" style={{ marginTop: 14, alignItems: "center" }}>
+                        <Button
+                          variant="primary"
+                          disabled={!eligible}
+                          title={!eligible ? reason : undefined}
+                          onClick={() => {
+                            setDecisionError(null);
+                            setDecisionTarget({ approval, decision: "approved" });
+                            const defaults: Record<string, string> = {};
+                            for (const field of approval.fields ?? []) {
+                              defaults[field.name] = field.options?.[0] ?? "";
+                            }
+                            setInteractionValues(defaults);
+                          }}
+                        >
+                          {approval.kind === "interaction" ? (
+                            <>
+                              <CheckCircle2 size={15} /> Respond
+                            </>
+                          ) : (
+                            <>
+                              <CheckCircle2 size={15} /> Approve
+                            </>
+                          )}
+                        </Button>
+                        {approval.kind === "workflow" ? (
+                          <Button
+                            variant="secondary"
+                            disabled={!eligible}
+                            title={!eligible ? reason : undefined}
+                            onClick={() => {
+                              setDecisionError(null);
+                              setDecisionTarget({ approval, decision: "rejected" });
+                            }}
+                          >
+                            <XCircle size={15} /> Reject
+                          </Button>
+                        ) : null}
+                        <span className="field-hint">{reason}</span>
+                      </div>
+                    );
+                  })()
                 ) : (
                   <div className="callout callout-info" style={{ marginTop: 14 }}>
                     <Info size={16} />
@@ -210,36 +305,104 @@ export function ApprovalsScreen() {
 
       <Modal
         open={decisionTarget !== null}
-        title={decisionTarget?.decision === "approved" ? "Approve this request?" : "Reject this request?"}
+        title={
+          decisionTarget
+            ? decisionTarget.approval.kind === "interaction"
+              ? "Submit human input?"
+              : decisionTarget.decision === "approved"
+                ? "Approve this request?"
+                : "Reject this request?"
+            : "Decision"
+        }
         description="This decision is final and recorded in the audit log."
-        onClose={() => setDecisionTarget(null)}
+        onClose={() => {
+          if (decisionBusy) return;
+          setDecisionTarget(null);
+          setDecisionError(null);
+        }}
         size="sm"
         footer={
           <>
-            <Button variant="secondary" onClick={() => setDecisionTarget(null)}>
+            <Button variant="secondary" onClick={() => setDecisionTarget(null)} disabled={decisionBusy}>
               Cancel
             </Button>
             <Button
               variant={decisionTarget?.decision === "approved" ? "primary" : "danger"}
+              disabled={decisionBusy}
               onClick={() => {
-                if (!decisionTarget) return;
+                if (!decisionTarget || decisionBusy) return;
                 const { approval, decision } = decisionTarget;
-                decideApproval(approval.id, decision);
-                setDecisionTarget(null);
-                pushToast(
-                  decision === "approved"
-                    ? `“${approval.title}” approved. The waiting step can continue.`
-                    : `“${approval.title}” rejected. No external action will run.`,
-                );
+                if (approval.kind === "interaction") {
+                  const missing = (approval.fields ?? []).filter(
+                    (field) => field.required && !(interactionValues[field.name] ?? "").trim(),
+                  );
+                  if (missing.length > 0) {
+                    setDecisionError(`Fill required field${missing.length === 1 ? "" : "s"}: ${missing.map((field) => field.name).join(", ")}`);
+                    return;
+                  }
+                }
+                const response =
+                  approval.kind === "interaction"
+                    ? Object.fromEntries(
+                        Object.entries(interactionValues).filter(([, value]) => value.trim() !== ""),
+                      )
+                    : undefined;
+                setDecisionBusy(true);
+                setDecisionError(null);
+                void decideApproval(approval.id, decision, response).then(async (result) => {
+                  setDecisionBusy(false);
+                  if (result.ok) {
+                    setDecisionTarget(null);
+                    pushToast(
+                      approval.kind === "interaction"
+                        ? `Response committed for “${approval.title}”.`
+                        : decision === "approved"
+                          ? `“${approval.title}” approved. The waiting step can continue.`
+                          : `“${approval.title}” rejected. No external action will run.`,
+                    );
+                    return;
+                  }
+                  if (result.code && /STALE|CONFLICT|GONE|EXPIRED|ALREADY|NOT_FOUND/.test(result.code)) {
+                    setDecisionTarget(null);
+                    pushToast(result.message, "danger");
+                    await refresh();
+                    return;
+                  }
+                  setDecisionError(result.message);
+                });
               }}
             >
-              {decisionTarget?.decision === "approved" ? "Approve request" : "Reject request"}
+              {decisionBusy
+                ? "Submitting…"
+                : decisionTarget?.approval.kind === "interaction"
+                  ? "Submit response"
+                  : decisionTarget?.decision === "approved"
+                    ? "Approve request"
+                    : "Reject request"}
             </Button>
           </>
         }
       >
         {decisionTarget ? (
           <>
+            {decisionError ? (
+              <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+                <AlertTriangle size={16} />
+                <div>{decisionError}</div>
+              </div>
+            ) : null}
+            {decisionTarget.approval.kind === "interaction" && (decisionTarget.approval.fields?.length ?? 0) > 0 ? (
+              <p className="field-hint" style={{ marginBottom: 10 }}>
+                The run is waiting for these fields. Submission commits this response once.
+              </p>
+            ) : null}
+            {decisionTarget.approval.kind === "interaction" && (decisionTarget.approval.fields?.length ?? 0) > 0 ? (
+              <InteractionFields
+                fields={decisionTarget.approval.fields ?? []}
+                values={interactionValues}
+                onChange={(name, value) => setInteractionValues((current) => ({ ...current, [name]: value }))}
+              />
+            ) : null}
             <div className="muted-box" style={{ marginBottom: 12 }}>
               <div className="cell-title">{decisionTarget.approval.title}</div>
               <div className="cell-sub">
@@ -262,16 +425,213 @@ export function ApprovalsScreen() {
                 <ShieldCheck size={16} />
               )}
               <div>
-                {decisionTarget.decision === "approved"
-                  ? decisionTarget.approval.kind === "workflow"
+                {decisionTarget.approval.kind === "interaction"
+                  ? "Submitting commits this human input once. Duplicate submissions from another device are ignored or rejected as stale."
+                  : decisionTarget.decision === "approved"
                     ? "Approval lets the waiting workflow step continue with the impact above. It does not approve any other step."
-                    : "Approval commits this human input once. Repeat submissions from another device are ignored."
-                  : "Rejection stops this request. The agent may continue with a safe fallback, but the external action will not run."}
+                    : "Rejection stops this request. The agent may continue with a safe fallback, but the external action will not run."}
               </div>
             </div>
           </>
         ) : null}
       </Modal>
     </>
+  );
+}
+
+
+function ApprovalPolicyCard() {
+  const { session, isAdmin, pushToast } = useConsole();
+  const [policies, setPolicies] = useState<Array<Record<string, unknown>>>([]);
+  const [mode, setMode] = useState("ask");
+  const [rulesText, setRulesText] = useState("[]");
+  const [locked, setLocked] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(false);
+
+  const applyPolicy = (policy: Record<string, unknown> | undefined) => {
+    setMode(typeof policy?.mode === "string" ? policy.mode : "ask");
+    setRulesText(JSON.stringify(Array.isArray(policy?.rules) ? policy.rules : [], null, 2));
+    setLocked(Boolean(policy?.locked));
+  };
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const payload = await apiV1<{ policies?: Array<Record<string, unknown>> }>("GET", "/v1/approval-policies");
+      const rows = payload.policies ?? [];
+      setPolicies(rows);
+      const org = rows.find((row) => row.scope_type === "org" || row.scopeType === "org");
+      applyPolicy(org);
+      setError(null);
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const save = async () => {
+    if (saving || !session) return;
+    let parsedRules: unknown;
+    try {
+      parsedRules = JSON.parse(rulesText || "[]");
+    } catch {
+      setError("Rules must be valid JSON.");
+      return;
+    }
+    if (!Array.isArray(parsedRules)) {
+      setError("Rules must be a JSON array.");
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      await apiV1("PUT", "/v1/approval-policies", {
+        scopeType: "org",
+        scopeId: session.tenantId,
+        mode,
+        rules: parsedRules,
+        locked,
+        autoReview: null,
+        escalation: null,
+      });
+      await load();
+      pushToast(`Organization approval policy saved (${mode}).`);
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const orgPolicy = policies.find((row) => row.scope_type === "org" || row.scopeType === "org");
+  const agentPolicies = policies.filter((row) => (row.scope_type ?? row.scopeType) === "agent");
+  const modeLabel: Record<string, string> = {
+    ask: "Ask before every tool call",
+    auto: "Auto-approve low-risk reads; ask for writes",
+    full: "Auto-approve all tool calls",
+    custom: "Custom rules",
+  };
+
+  return (
+    <section className="card card-pad" style={{ marginBottom: 16 }}>
+      <div className="row-between wrap" style={{ alignItems: "flex-start" }}>
+        <div>
+          <div className="row wrap" style={{ gap: 8 }}>
+            <h2 className="card-title">Approval policy</h2>
+            <Badge tone={orgPolicy ? "success" : "neutral"}>{orgPolicy ? modeLabel[String(orgPolicy.mode)] ?? String(orgPolicy.mode) : "Server default"}</Badge>
+            {orgPolicy?.locked === true ? <Badge tone="warning">Locked for agents</Badge> : null}
+          </div>
+          <p className="card-subtitle">
+            Organization-wide default used by the server when evaluating tool and workflow approval requirements.
+          </p>
+        </div>
+        <div className="row wrap">
+          <Button size="sm" variant="ghost" onClick={() => setExpanded((value) => !value)}>
+            {expanded ? "Hide policy editor" : "Edit org policy"}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => void load()} disabled={loading}>
+            Refresh
+          </Button>
+        </div>
+      </div>
+      {error ? (
+        <div className="callout callout-warning" style={{ marginTop: 10 }}>
+          <AlertTriangle size={16} />
+          <div>{error}</div>
+        </div>
+      ) : null}
+      {expanded ? (
+        <>
+          {!isAdmin ? (
+            <div className="callout callout-info" style={{ marginTop: 10 }}>
+              <ShieldCheck size={16} />
+              <div>Only workspace admins can change the organization approval policy.</div>
+            </div>
+          ) : null}
+          <div className="section-grid" style={{ marginTop: 12 }}>
+            <Field label="Mode" hint="Policy precedence: session → agent → organization → server default.">
+              <select
+                className="select-input"
+                style={{ width: "100%" }}
+                value={mode}
+                disabled={!isAdmin || saving}
+                onChange={(event) => setMode(event.target.value)}
+              >
+                <option value="ask">ask · ask before every tool call</option>
+                <option value="auto">auto · auto-approve low-risk reads, ask for writes</option>
+                <option value="full">full · auto-approve all tool calls</option>
+                <option value="custom">custom · evaluate rules below</option>
+              </select>
+            </Field>
+            <div className="field">
+              <span className="field-label">Lock organization policy</span>
+              <label className="row" style={{ gap: 8, paddingTop: 8, fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  checked={locked}
+                  disabled={!isAdmin || saving}
+                  onChange={(event) => setLocked(event.target.checked)}
+                />
+                Prevent agent/session policies from weakening this organization policy
+              </label>
+              <span className="field-hint">Locked organization policy wins over agent and session overrides.</span>
+            </div>
+          </div>
+          <Field
+            label="Rules (JSON array)"
+            hint='Each rule needs id, match and action (ask/deny/auto). Example: [{"id":"deny-destructive","match":{"risk":"destructive"},"action":"deny"}]'
+          >
+            <textarea
+              className="textarea-input"
+              style={{ minHeight: 150, fontFamily: "var(--font-mono)", fontSize: 12 }}
+              value={rulesText}
+              disabled={!isAdmin || saving}
+              onChange={(event) => setRulesText(event.target.value)}
+              spellCheck={false}
+            />
+          </Field>
+          <div className="row wrap" style={{ marginTop: 10 }}>
+            <Button variant="primary" onClick={() => void save()} disabled={!isAdmin || saving}>
+              {saving ? "Saving…" : "Save organization policy"}
+            </Button>
+            <Button
+              variant="ghost"
+              disabled={!isAdmin || saving}
+              onClick={() => applyPolicy(orgPolicy)}
+            >
+              Reset to saved
+            </Button>
+          </div>
+        </>
+      ) : (
+        <div className="row wrap" style={{ marginTop: 10 }}>
+          <span className="field-hint">
+            {orgPolicy
+              ? `${Array.isArray(orgPolicy.rules) ? orgPolicy.rules.length : 0} custom rule(s) · ${agentPolicies.length} agent-scoped override(s).`
+              : "No organization policy row exists yet; the server default applies."}
+          </span>
+        </div>
+      )}
+      {agentPolicies.length > 0 && expanded ? (
+        <div className="muted-box" style={{ marginTop: 12 }}>
+          <div className="field-label" style={{ marginBottom: 6 }}>Agent-scoped overrides</div>
+          <ul className="plain-list">
+            {agentPolicies.slice(0, 8).map((policy) => (
+              <li key={String(policy.id)} style={{ fontSize: 12.5 }}>
+                <span className="mono">{String(policy.scope_id ?? policy.scopeId ?? "")}</span> · {String(policy.mode ?? "ask")}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+    </section>
   );
 }

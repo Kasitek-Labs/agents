@@ -8,8 +8,6 @@ const files = [
   "packages/core/src/approval-dispatcher.ts",
   "packages/core/src/approvals/store.ts",
   "packages/core/src/approvals/policy.ts",
-  "ui/app.js",
-  "ui/index.html",
 ];
 
 describe("approval legacy guard", () => {

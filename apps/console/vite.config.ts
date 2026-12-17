@@ -1,11 +1,27 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
+const root = fileURLToPath(new URL(".", import.meta.url));
+const devApi = process.env.CONSOLE_DEV_API ?? "http://127.0.0.1:3100";
+
 export default defineConfig({
+  root,
   plugins: [react()],
-  base: "./",
+  base: "/ui/",
   build: {
     outDir: "dist",
+    emptyOutDir: true,
     sourcemap: true,
+  },
+  server: {
+    proxy: {
+      // Local development proxies auth, account, API, OAuth and stream endpoints
+      // to the real Fastify server while Vite serves the React entrypoint.
+      "^/ui/(api|session|login|register|auth|account|activity|run-events|run-timelines|evaluations/runs|oauth)": {
+        target: devApi,
+        changeOrigin: false,
+      },
+    },
   },
 });

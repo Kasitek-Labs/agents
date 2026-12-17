@@ -5,41 +5,23 @@ export default tseslint.config(
   {
     ignores: [
       "dist/**",
+      "**/dist/**",
       "node_modules/**",
       "sdk/typescript/dist/**",
       "coverage/**",
-      "ui/vendor/**",
       "docker/**",
-      // Standalone React console prototype (#126). Linted by its own toolchain
-      // once root integration lands in Phase 2.
-      "apps/console/**",
     ],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
-    files: ["ui/app.js"],
-    languageOptions: {
-      globals: {
-        document: "readonly",
-        fetch: "readonly",
-        setTimeout: "readonly",
-        clearTimeout: "readonly",
-        setInterval: "readonly",
-        clearInterval: "readonly",
-        window: "readonly",
-        URL: "readonly",
-        URLSearchParams: "readonly",
-        location: "readonly",
-        history: "readonly",
-        structuredClone: "readonly",
-        navigator: "readonly",
-        console: "readonly",
-      },
-    },
-  },
-  {
-    files: ["scripts/**/*.mjs", "sdk/typescript/test/**/*.mjs", "reference/**/*.mjs", "examples/**/*.mjs"],
+    files: [
+      "scripts/**/*.mjs",
+      "sdk/typescript/test/**/*.mjs",
+      "reference/**/*.mjs",
+      "examples/**/*.mjs",
+      "apps/console/scripts/**/*.cjs",
+    ],
     languageOptions: {
       globals: {
         console: "readonly",
@@ -55,7 +37,39 @@ export default tseslint.config(
         Buffer: "readonly",
         AbortController: "readonly",
         AbortSignal: "readonly",
+        require: "readonly",
+        module: "readonly",
+        exports: "readonly",
+        __dirname: "readonly",
+        __filename: "readonly",
+        window: "readonly",
+        document: "readonly",
+        navigator: "readonly",
+        MutationObserver: "readonly",
       },
+    },
+  },
+  {
+    files: ["apps/console/src/**/*.{ts,tsx}", "apps/console/vite.config.ts"],
+    languageOptions: {
+      parserOptions: {
+        ecmaFeatures: { jsx: true },
+      },
+      globals: {
+        window: "readonly",
+        document: "readonly",
+        navigator: "readonly",
+        URL: "readonly",
+        URLSearchParams: "readonly",
+        console: "readonly",
+        fetch: "readonly",
+        setTimeout: "readonly",
+        clearTimeout: "readonly",
+        requestAnimationFrame: "readonly",
+      },
+    },
+    rules: {
+      "no-undef": "off",
     },
   },
   {

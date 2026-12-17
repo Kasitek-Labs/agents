@@ -157,7 +157,7 @@ See [`examples/growth-workspace`](../../examples/growth-workspace/README.md) for
 ## Verification
 
 - `test/workspace-agent-lifecycle.test.ts` — reference journey, ungrouped/draft-only `AGENT_NOT_DEPLOYED` with zero side effects, restricted-key overrides, least-privilege grants, key rotation, group move/remove, pinned sessions, rollback/pause, race/idempotency/gate rollback, upgrade inventory and tenant isolation.
-- `test/headless-parity.test.ts`, `test/openapi-contract.test.ts`, `test/sdk-contract.test.ts`, `test/ui-sdk-parity.test.ts` — contract/SDK/parity coverage.
+- `test/headless-parity.test.ts`, `test/openapi-contract.test.ts`, `test/sdk-contract.test.ts`, `test/react-console-parity.test.ts` — contract/SDK/console parity coverage.
 - `test/scopes-api.test.ts`, `test/agent-drafts.test.ts`, `test/deployment-activation.test.ts`, `test/server.test.ts` — legacy compatibility path.
 - `pnpm --dir sdk/typescript build && pnpm --dir sdk/typescript test`, `pnpm lint`, `pnpm typecheck`, `pnpm build`, `pnpm test`.
 

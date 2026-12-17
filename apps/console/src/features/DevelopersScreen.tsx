@@ -19,6 +19,7 @@ import {
   Webhook,
 } from "lucide-react";
 import { useConsole } from "../app/store";
+import { apiV1, errorMessage } from "../app/api";
 import type { ApiKeyFixture, DeliveryFixture } from "../data/fixtures";
 import { Badge, Button, Drawer, EmptyState, Field, Modal, cx } from "../components/ui";
 
@@ -304,16 +305,22 @@ function defaultKeyPermissions(): Record<string, boolean> {
 }
 
 function ApiKeysView() {
-  const { apiKeys, projects, role, addApiKey, revokeApiKey, pushToast } = useConsole();
+  const { apiKeys, projects, role, addApiKey, revokeApiKey, pushToast, runtimeMode, isAdmin, refresh } = useConsole();
   const [createOpen, setCreateOpen] = useState(false);
   const [label, setLabel] = useState("");
   const [projectChoice, setProjectChoice] = useState("all");
   const [permissions, setPermissions] = useState<Record<string, boolean>>(() => defaultKeyPermissions());
   const [labelError, setLabelError] = useState("");
   const [permissionError, setPermissionError] = useState("");
+  const [createError, setCreateError] = useState("");
+  const [creating, setCreating] = useState(false);
   const [createdSecret, setCreatedSecret] = useState<{ label: string; secret: string } | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<ApiKeyFixture | null>(null);
-  const canManage = role !== "member";
+  const [revoking, setRevoking] = useState(false);
+  const [rotateTarget, setRotateTarget] = useState<ApiKeyFixture | null>(null);
+  const [rotating, setRotating] = useState(false);
+  const [rotateError, setRotateError] = useState<string | null>(null);
+  const canManage = runtimeMode === "fixture" ? role !== "member" : isAdmin;
 
   const openCreate = () => {
     if (!canManage) {
@@ -325,10 +332,12 @@ function ApiKeysView() {
     setPermissions(defaultKeyPermissions());
     setLabelError("");
     setPermissionError("");
+    setCreateError("");
     setCreateOpen(true);
   };
 
-  const submitCreate = () => {
+  const submitCreate = async () => {
+    if (creating) return;
     const selected = apiKeyPermissions.filter((permission) => permissions[permission.id]);
     if (!label.trim()) {
       setLabelError("Give this key a label so you can recognize it later.");
@@ -338,13 +347,24 @@ function ApiKeysView() {
       setPermissionError("Choose at least one permission.");
       return;
     }
-    const scope = `${projectChoice === "all" ? "All projects" : `${projectChoice} project`} · ${selected
-      .map((permission) => permission.id)
-      .join(", ")}`;
-    const result = addApiKey(label.trim(), scope);
-    setCreatedSecret({ label: result.key.label, secret: result.secret });
-    setCreateOpen(false);
-    pushToast("API key created. Copy the secret now — it will not be shown again.");
+    setCreating(true);
+    setCreateError("");
+    try {
+      const projectId =
+        projectChoice === "all" ? null : projects.find((project) => project.name === projectChoice)?.id ?? null;
+      const result = await addApiKey({
+        label: label.trim(),
+        grants: selected.map((permission) => permission.id),
+        projectId,
+      });
+      setCreatedSecret({ label: result.key.label, secret: result.secret });
+      setCreateOpen(false);
+      pushToast("API key created. Copy the secret now — it will not be shown again.");
+    } catch (error) {
+      setCreateError(errorMessage(error));
+    } finally {
+      setCreating(false);
+    }
   };
 
   return (
@@ -429,6 +449,17 @@ function ApiKeysView() {
                         size="sm"
                         variant="ghost"
                         disabled={!canManage}
+                        onClick={() => {
+                          setRotateError(null);
+                          setRotateTarget(key);
+                        }}
+                      >
+                        <RefreshCw size={14} /> Rotate
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={!canManage}
                         onClick={() => setRevokeTarget(key)}
                       >
                         <Trash2 size={14} /> Revoke
@@ -449,15 +480,21 @@ function ApiKeysView() {
         onClose={() => setCreateOpen(false)}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setCreateOpen(false)}>
+            <Button variant="secondary" onClick={() => setCreateOpen(false)} disabled={creating}>
               Cancel
             </Button>
-            <Button variant="primary" onClick={submitCreate}>
-              Create key
+            <Button variant="primary" onClick={() => void submitCreate()} disabled={creating}>
+              {creating ? "Creating…" : "Create key"}
             </Button>
           </>
         }
       >
+        {createError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{createError}</div>
+          </div>
+        ) : null}
         <Field label="Label" error={labelError} hint="Use a name you will recognize, such as “Growth backend”.">
           <input
             className="text-input"
@@ -520,19 +557,28 @@ function ApiKeysView() {
         size="sm"
         footer={
           <>
-            <Button variant="secondary" onClick={() => setRevokeTarget(null)}>
+            <Button variant="secondary" onClick={() => setRevokeTarget(null)} disabled={revoking}>
               Cancel
             </Button>
             <Button
               variant="danger"
+              disabled={revoking}
               onClick={() => {
-                if (!revokeTarget) return;
-                revokeApiKey(revokeTarget.id);
-                pushToast(`“${revokeTarget.label}” revoked. Integrations using it will receive 401 responses.`);
-                setRevokeTarget(null);
+                if (!revokeTarget || revoking) return;
+                setRevoking(true);
+                const target = revokeTarget;
+                void revokeApiKey(target.id).then((result) => {
+                  setRevoking(false);
+                  if (result.ok) {
+                    pushToast(`“${target.label}” revoked. Integrations using it will receive 401 responses.`);
+                    setRevokeTarget(null);
+                  } else {
+                    pushToast(result.message, "danger");
+                  }
+                });
               }}
             >
-              Revoke key
+              {revoking ? "Revoking…" : "Revoke key"}
             </Button>
           </>
         }
@@ -545,38 +591,116 @@ function ApiKeysView() {
           </div>
         </div>
       </Modal>
+
+      <Modal
+        open={rotateTarget !== null}
+        title={`Rotate “${rotateTarget?.label ?? ""}”?`}
+        description="The server issues a replacement key with the same label, scope and project restrictions, then revokes the old key."
+        onClose={() => {
+          if (!rotating) setRotateTarget(null);
+        }}
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setRotateTarget(null)} disabled={rotating}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              disabled={rotating || runtimeMode !== "live"}
+              onClick={() => {
+                if (!rotateTarget || rotating || runtimeMode !== "live") return;
+                const target = rotateTarget;
+                const keyHash = encodeURIComponent(target.hash ?? target.id);
+                setRotating(true);
+                setRotateError(null);
+                void apiV1<{ key?: string; label?: string }>(
+                  "POST",
+                  `/v1/api-keys/${keyHash}/rotate`,
+                  {},
+                )
+                  .then(async (response) => {
+                    const secret = String(response.key ?? "");
+                    if (!secret) throw new Error("The server did not return the replacement key.");
+                    setCreatedSecret({ label: `${target.label} (rotated)`, secret });
+                    setRotateTarget(null);
+                    pushToast(`“${target.label}” rotated. Copy the replacement key now — the old key is revoked.`);
+                    await refresh();
+                  })
+                  .catch((error) => setRotateError(errorMessage(error)))
+                  .finally(() => setRotating(false));
+              }}
+            >
+              <RefreshCw size={14} /> {rotating ? "Rotating…" : "Rotate key"}
+            </Button>
+          </>
+        }
+      >
+        {rotateError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{rotateError}</div>
+          </div>
+        ) : null}
+        <div className="callout callout-warning">
+          <AlertTriangle size={16} />
+          <div>
+            <strong>Immediate cutover.</strong> Integrations using <span className="mono">{rotateTarget?.prefix}</span>{" "}
+            must switch to the new key immediately; the old key stops working.
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }
-
-const webhookEvents = [
-  { id: "run.completed", label: "Run completed" },
-  { id: "run.failed", label: "Run failed" },
-  { id: "approval.requested", label: "Approval requested" },
-  { id: "approval.resolved", label: "Approval resolved" },
-];
 
 function WebhooksView() {
   const {
     webhooks,
     deliveries,
+    webhookEventTypes,
     role,
+    session,
+    runtimeMode,
+    isAdmin,
     addWebhook,
     toggleWebhookStatus,
     replayDelivery,
     pushToast,
+    refresh,
   } = useConsole();
+  const eventLabels: Record<string, string> = {
+    "run.completed": "Run completed",
+    "run.failed": "Run failed",
+    "approval.requested": "Approval requested",
+    "approval.resolved": "Approval resolved",
+    "workflow.run.completed": "Workflow run completed",
+    "workflow.run.failed": "Workflow run failed",
+    "workflow.run.cancelled": "Workflow run cancelled",
+    "workflow.approval.decided": "Workflow approval decided",
+    "workflow.approval.invalidated": "Workflow approval invalidated",
+    "tool_effect.resolved": "Tool effect resolved",
+    "webhook.test": "Webhook test event",
+  };
+  const eventOptions = webhookEventTypes.map((id) => ({ id, label: eventLabels[id] ?? id }));
   const [section, setSection] = useState<"endpoints" | "deliveries">("endpoints");
   const [addOpen, setAddOpen] = useState(false);
   const [url, setUrl] = useState("");
   const [description, setDescription] = useState("");
-  const [events, setEvents] = useState<Record<string, boolean>>({ "run.failed": true });
+  const [events, setEvents] = useState<Record<string, boolean>>({});
   const [urlError, setUrlError] = useState("");
   const [eventError, setEventError] = useState("");
+  const [addError, setAddError] = useState("");
+  const [addBusy, setAddBusy] = useState(false);
   const [createdWebhook, setCreatedWebhook] = useState<{ name: string; secret: string } | null>(null);
   const [selectedDeliveryId, setSelectedDeliveryId] = useState<string | null>(null);
   const [replayTarget, setReplayTarget] = useState<DeliveryFixture | null>(null);
-  const canManage = role !== "member";
+  const [replayBusy, setReplayBusy] = useState(false);
+  const [replayError, setReplayError] = useState<string | null>(null);
+  const [dispatchNow, setDispatchNow] = useState("");
+  const [dispatchBusy, setDispatchBusy] = useState(false);
+  const [dispatchStatus, setDispatchStatus] = useState<string | null>(null);
+  const canManage = runtimeMode === "fixture" ? role !== "member" : isAdmin || Boolean(session?.grants.includes("webhooks:manage"));
 
   const endpointName = (endpointId: string) =>
     webhooks.find((endpoint) => endpoint.id === endpointId)?.name ?? "Unknown endpoint";
@@ -592,15 +716,21 @@ function WebhooksView() {
     }
     setUrl("");
     setDescription("");
-    setEvents({ "run.failed": true });
+    const defaultEvent =
+      eventOptions.find((event) => event.id === "workflow.run.failed")?.id ??
+      eventOptions.find((event) => event.id === "run.failed")?.id ??
+      eventOptions[0]?.id;
+    setEvents(defaultEvent ? { [defaultEvent]: true } : {});
     setUrlError("");
     setEventError("");
+    setAddError("");
     setAddOpen(true);
   };
 
-  const submitAdd = () => {
+  const submitAdd = async () => {
+    if (addBusy) return;
     const trimmed = url.trim();
-    let parsed: URL | null = null;
+    let parsed: URL | null;
     try {
       parsed = new URL(trimmed);
     } catch {
@@ -610,21 +740,29 @@ function WebhooksView() {
       setUrlError("Enter a complete http(s) URL, for example https://hooks.example.com/agents.");
       return;
     }
-    const chosen = webhookEvents.filter((event) => events[event.id]);
+    const chosen = eventOptions.filter((event) => events[event.id]);
     if (chosen.length === 0) {
       setEventError("Choose at least one event to deliver.");
       return;
     }
     const name = description.trim() || parsed.hostname || "Webhook endpoint";
-    const result = addWebhook({
-      name,
-      url: trimmed,
-      events: chosen.map((event) => event.id),
-    });
-    setCreatedWebhook({ name: result.endpoint.name, secret: result.signingSecret });
-    setAddOpen(false);
-    setSection("endpoints");
-    pushToast(`Endpoint “${result.endpoint.name}” added. Copy its signing secret now.`);
+    setAddBusy(true);
+    setAddError("");
+    try {
+      const result = await addWebhook({
+        name,
+        url: trimmed,
+        events: chosen.map((event) => event.id),
+      });
+      setCreatedWebhook({ name: result.endpoint.name, secret: result.signingSecret });
+      setAddOpen(false);
+      setSection("endpoints");
+      pushToast(`Endpoint “${result.endpoint.name}” added. Copy its signing secret now.`);
+    } catch (error) {
+      setAddError(errorMessage(error));
+    } finally {
+      setAddBusy(false);
+    }
   };
 
   return (
@@ -688,6 +826,86 @@ function WebhooksView() {
           }
         />
 
+        {runtimeMode === "live" ? (
+          <section className="muted-box" style={{ marginBottom: 16 }}>
+            <div className="row-between wrap" style={{ alignItems: "flex-start", marginBottom: 10 }}>
+              <div>
+                <div className="cell-title">Delivery diagnostics</div>
+                <div className="cell-sub">
+                  Process due retries now with an optional controlled clock. Replays resend stored notification events
+                  only; no agent tools run.
+                </div>
+              </div>
+              <Badge tone={canManage ? "info" : "neutral"}>{canManage ? "Webhook manager" : "Read only"}</Badge>
+            </div>
+            {dispatchStatus ? (
+              <div className="callout callout-info" role="status" style={{ marginBottom: 10 }}>
+                <Info size={16} />
+                <div>{dispatchStatus}</div>
+              </div>
+            ) : null}
+            <div className="section-grid">
+              <Field
+                label="Controlled clock (ISO 8601)"
+                optional
+                hint="Leave blank to use the server's current time. Applies to test deliveries, dispatches and replays on this page."
+              >
+                <input
+                  className="text-input"
+                  value={dispatchNow}
+                  onChange={(event) => setDispatchNow(event.target.value)}
+                  placeholder="e.g. 2026-12-18T00:00:00Z"
+                  disabled={dispatchBusy}
+                />
+              </Field>
+              <div className="field">
+                <span className="field-label">Actions</span>
+                <div className="row wrap" style={{ paddingTop: 4 }}>
+                  <Button
+                    variant="secondary"
+                    disabled={!canManage || dispatchBusy}
+                    onClick={() => {
+                      setDispatchBusy(true);
+                      setDispatchStatus(null);
+                      void apiV1<{ now?: string; processed?: unknown[]; failed?: unknown[] }>(
+                        "POST",
+                        "/v1/webhook-deliveries/dispatch",
+                        { ...(dispatchNow.trim() ? { now: dispatchNow.trim() } : {}) },
+                      )
+                        .then(async (result) => {
+                          const summary = `Dispatched ${result.processed?.length ?? 0} due delivery attempt(s) at ${result.now ?? "server time"}.`;
+                          setDispatchStatus(summary);
+                          await refresh();
+                          pushToast(summary);
+                        })
+                        .catch((error) => {
+                          setDispatchStatus(null);
+                          pushToast(errorMessage(error), "danger");
+                        })
+                        .finally(() => setDispatchBusy(false));
+                    }}
+                  >
+                    <RefreshCw size={13} /> {dispatchBusy ? "Dispatching…" : "Dispatch due deliveries"}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    disabled={dispatchBusy}
+                    onClick={() => {
+                      setDispatchNow("");
+                      setDispatchStatus(null);
+                    }}
+                  >
+                    Clear clock
+                  </Button>
+                </div>
+                <span className="field-hint">
+                  Uses the bounded outbox retry budget. Controlled clocks must be valid ISO timestamps.
+                </span>
+              </div>
+            </div>
+          </section>
+        ) : null}
+
         {section === "endpoints" ? (
           webhooks.length === 0 ? (
             <EmptyState
@@ -727,12 +945,48 @@ function WebhooksView() {
                         variant="secondary"
                         disabled={!canManage}
                         onClick={() => {
-                          toggleWebhookStatus(endpoint.id);
-                          pushToast(
-                            endpoint.status === "active"
-                              ? `${endpoint.name} paused. New events will not be delivered.`
-                              : `${endpoint.name} resumed. Queued events will deliver on the next pass.`,
-                          );
+                          if (runtimeMode === "live") {
+                            void apiV1<{ signingSecret?: string; signingKeyId?: string }>(
+                              "POST",
+                              `/v1/webhook-endpoints/${encodeURIComponent(endpoint.id)}/rotate-key`,
+                              {},
+                            )
+                              .then(async (result) => {
+                                if (result.signingSecret) {
+                                  setCreatedWebhook({ name: endpoint.name, secret: result.signingSecret });
+                                }
+                                await refresh();
+                                pushToast(`Signing key rotated for ${endpoint.name}. Copy the new secret now.`);
+                              })
+                              .catch((cause) => pushToast(errorMessage(cause), "danger"));
+                          } else {
+                            setCreatedWebhook({
+                              name: endpoint.name,
+                              secret: `whsec_${Math.random().toString(36).slice(2, 12)}${Math.random().toString(36).slice(2, 20)}`,
+                            });
+                            pushToast(`Signing key rotated for ${endpoint.name}. Copy the new secret now.`);
+                          }
+                        }}
+                      >
+                        <RefreshCw size={13} /> Rotate signing key
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={!canManage}
+                        onClick={() => {
+                          const wasActive = endpoint.status === "active";
+                          void toggleWebhookStatus(endpoint.id).then((result) => {
+                            if (result.ok) {
+                              pushToast(
+                                wasActive
+                                  ? `${endpoint.name} paused. New events will not be delivered.`
+                                  : `${endpoint.name} resumed. Queued events will deliver on the next pass.`,
+                              );
+                            } else {
+                              pushToast(result.message, "danger");
+                            }
+                          });
                         }}
                       >
                         {endpoint.status === "active" ? <Pause size={13} /> : <Play size={13} />}
@@ -762,7 +1016,24 @@ function WebhooksView() {
                         size="sm"
                         variant="secondary"
                         disabled={!canManage}
-                        onClick={() => pushToast(`Test event queued for ${endpoint.name}. Delivery appears in logs.`)}
+                        onClick={() => {
+                          if (runtimeMode === "live") {
+                            void apiV1<{ delivery?: { status?: string } }>(
+                              "POST",
+                              `/v1/webhook-endpoints/${encodeURIComponent(endpoint.id)}/test`,
+                              { ...(dispatchNow.trim() ? { now: dispatchNow.trim() } : {}) },
+                            )
+                              .then(async (result) => {
+                                await refresh();
+                                pushToast(
+                                  `Test delivery ${result.delivery?.status ?? "queued"} for ${endpoint.name}. Delivery appears in logs.`,
+                                );
+                              })
+                              .catch((cause) => pushToast(errorMessage(cause), "danger"));
+                          } else {
+                            pushToast(`Test event queued for ${endpoint.name}. Delivery appears in logs.`);
+                          }
+                        }}
                       >
                         <RefreshCw size={13} /> Send test event
                       </Button>
@@ -861,15 +1132,21 @@ function WebhooksView() {
         onClose={() => setAddOpen(false)}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setAddOpen(false)}>
+            <Button variant="secondary" onClick={() => setAddOpen(false)} disabled={addBusy}>
               Cancel
             </Button>
-            <Button variant="primary" onClick={submitAdd}>
-              Add endpoint
+            <Button variant="primary" onClick={() => void submitAdd()} disabled={addBusy}>
+              {addBusy ? "Adding…" : "Add endpoint"}
             </Button>
           </>
         }
       >
+        {addError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{addError}</div>
+          </div>
+        ) : null}
         <Field
           label="Endpoint URL"
           error={urlError}
@@ -901,7 +1178,7 @@ function WebhooksView() {
         <div className="field" style={{ marginBottom: 6 }}>
           <span className="field-label">Events</span>
           <div className="muted-box" style={{ padding: "6px 12px" }}>
-            {webhookEvents.map((event) => (
+            {eventOptions.map((event) => (
               <label key={event.id} className="checkbox-row">
                 <input
                   type="checkbox"
@@ -972,20 +1249,20 @@ function WebhooksView() {
 
             <div>
               <div className="field-label" style={{ marginBottom: 6 }}>Stored delivery preview (redacted)</div>
-              <pre className="code-block">{`POST ${endpointName(selectedDelivery.endpointId)}
+              <pre className="code-block">{`POST ${endpointName(selectedDelivery.endpointId)} (${webhooks.find((item) => item.id === selectedDelivery.endpointId)?.url ?? "endpoint URL"})
 x-kasitek-signature: <computed over raw body>
-x-kasitek-signature-key: key_••••4d2a
+x-kasitek-signature-key: ${webhooks.find((item) => item.id === selectedDelivery.endpointId)?.activeKeyId ?? "active signing key"}
 content-type: application/json
 
-{
-  "id": "${selectedDelivery.id}",
-  "type": "${selectedDelivery.event.split(" · ")[0]}",
-  "createdAt": "2026-12-17T10:43:00Z",
-  "data": {
-    "runId": "run_8492",
-    "agentId": "ag_campaign_strategist"
-  }
-}`}</pre>
+${JSON.stringify(
+  {
+    id: selectedDelivery.eventId ?? selectedDelivery.id,
+    type: selectedDelivery.eventType ?? selectedDelivery.event.split(" · ")[0],
+    payload: selectedDelivery.eventPayload ?? { deliveryId: selectedDelivery.id, redacted: true },
+  },
+  null,
+  2,
+)}`}</pre>
             </div>
 
             {selectedDelivery.status === "failed" ? (
@@ -1011,7 +1288,10 @@ content-type: application/json
               {selectedDelivery.status === "failed" ? (
                 <Button
                   variant="primary"
-                  onClick={() => setReplayTarget(selectedDelivery)}
+                  onClick={() => {
+                    setReplayError(null);
+                    setReplayTarget(selectedDelivery);
+                  }}
                   disabled={!canManage}
                   title={!canManage ? "Owner or webhook manage access is required to replay" : undefined}
                 >
@@ -1034,25 +1314,41 @@ content-type: application/json
         size="sm"
         footer={
           <>
-            <Button variant="secondary" onClick={() => setReplayTarget(null)}>
+            <Button variant="secondary" onClick={() => setReplayTarget(null)} disabled={replayBusy}>
               Cancel
             </Button>
             <Button
               variant="primary"
+              disabled={replayBusy}
               onClick={() => {
-                if (!replayTarget) return;
-                replayDelivery(replayTarget.id);
-                pushToast(
-                  `${replayTarget.id} queued for replay to ${endpointName(replayTarget.endpointId)}. Audit entry recorded.`,
-                );
-                setReplayTarget(null);
+                if (!replayTarget || replayBusy) return;
+                const target = replayTarget;
+                setReplayBusy(true);
+                setReplayError(null);
+                void replayDelivery(target.id, { ...(dispatchNow.trim() ? { now: dispatchNow.trim() } : {}) }).then((result) => {
+                  setReplayBusy(false);
+                  if (result.ok) {
+                    pushToast(
+                      `${target.id} queued for replay to ${endpointName(target.endpointId)}. Audit entry recorded.`,
+                    );
+                    setReplayTarget(null);
+                  } else {
+                    setReplayError(result.message);
+                  }
+                });
               }}
             >
-              <RefreshCw size={14} /> Replay delivery
+              <RefreshCw size={14} /> {replayBusy ? "Replaying…" : "Replay delivery"}
             </Button>
           </>
         }
       >
+        {replayError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{replayError}</div>
+          </div>
+        ) : null}
         <div className="callout callout-warning" style={{ marginBottom: 12 }}>
           <AlertTriangle size={16} />
           <div>
