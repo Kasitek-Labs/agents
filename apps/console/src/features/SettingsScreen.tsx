@@ -621,6 +621,8 @@ function TeamPanel() {
         </div>
       </section>
 
+      {runtimeMode === "live" ? <IdentityProvidersCard /> : null}
+
       <Modal
         open={inviteOpen}
         title="Invite a teammate"
@@ -1646,4 +1648,338 @@ function SystemPanel() {
 
 function asHealthObject(payload: { health?: Record<string, unknown> }): Record<string, unknown> | null {
   return payload && typeof payload.health === "object" ? payload.health : null;
+}
+
+
+interface IdentityProviderRow {
+  id: string;
+  name?: string;
+  status?: string;
+  protocol?: string;
+  issuer?: string | null;
+  tokenEndpoint?: string;
+  userinfoEndpoint?: string;
+  authorizationEndpoint?: string | null;
+  jwksUri?: string | null;
+  clientId?: string;
+  scopes?: string[];
+  groupClaim?: string;
+  hasClientSecret?: boolean;
+  revision?: number;
+}
+
+function IdentityProvidersCard() {
+  const { isAdmin, pushToast } = useConsole();
+  const [providers, setProviders] = useState<IdentityProviderRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [featureError, setFeatureError] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [formError, setFormError] = useState("");
+  const [form, setForm] = useState({
+    name: "",
+    issuer: "",
+    authorizationEndpoint: "",
+    tokenEndpoint: "",
+    userinfoEndpoint: "",
+    jwksUri: "",
+    clientId: "",
+    clientSecret: "",
+    scopes: "openid profile email",
+    groupClaim: "groups",
+  });
+
+  const load = async () => {
+    if (!isAdmin) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    try {
+      const payload = await apiV1<{ providers?: IdentityProviderRow[] }>(
+        "GET",
+        "/v1/enterprise/identity-providers",
+      );
+      setProviders(payload.providers ?? []);
+      setFeatureError(null);
+    } catch (error) {
+      setProviders([]);
+      setFeatureError(errorMessage(error));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, [isAdmin]);
+
+  const createProvider = async () => {
+    if (busy) return;
+    const name = form.name.trim();
+    const tokenEndpoint = form.tokenEndpoint.trim();
+    const userinfoEndpoint = form.userinfoEndpoint.trim();
+    const clientId = form.clientId.trim();
+    if (!name || !tokenEndpoint || !userinfoEndpoint || !clientId) {
+      setFormError("Name, token endpoint, userinfo endpoint and client ID are required.");
+      return;
+    }
+    const scopes = form.scopes
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    setBusy("create");
+    setFormError("");
+    try {
+      await apiV1("POST", "/v1/enterprise/identity-providers", {
+        name,
+        protocol: "oidc",
+        ...(form.issuer.trim() ? { issuer: form.issuer.trim() } : {}),
+        ...(form.authorizationEndpoint.trim() ? { authorizationEndpoint: form.authorizationEndpoint.trim() } : {}),
+        tokenEndpoint,
+        userinfoEndpoint,
+        ...(form.jwksUri.trim() ? { jwksUri: form.jwksUri.trim() } : {}),
+        clientId,
+        ...(form.clientSecret ? { clientSecret: form.clientSecret } : {}),
+        ...(scopes.length > 0 ? { scopes } : {}),
+        ...(form.groupClaim.trim() ? { groupClaim: form.groupClaim.trim() } : {}),
+      });
+      await load();
+      setCreateOpen(false);
+      setForm((current) => ({ ...current, name: "", clientSecret: "" }));
+      pushToast(`Identity provider “${name}” created.`);
+    } catch (error) {
+      setFormError(errorMessage(error));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const toggleStatus = async (provider: IdentityProviderRow) => {
+    if (busy) return;
+    const nextStatus = provider.status === "disabled" ? "active" : "disabled";
+    setBusy(provider.id);
+    try {
+      await apiV1("POST", `/v1/enterprise/identity-providers/${encodeURIComponent(provider.id)}/status`, {
+        status: nextStatus,
+      });
+      await load();
+      pushToast(
+        nextStatus === "disabled"
+          ? `“${provider.name ?? provider.id}” disabled. Existing federated sessions and keys are revoked.`
+          : `“${provider.name ?? provider.id}” enabled.`,
+      );
+    } catch (error) {
+      pushToast(errorMessage(error), "danger");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <section className="card card-pad">
+      <div className="card-head">
+        <div>
+          <h2 className="card-title">Single sign-on (OIDC)</h2>
+          <p className="card-subtitle">
+            Federated enterprise identity providers. Client secrets are encrypted server-side and never returned to
+            the browser. Unmapped groups fail closed with no local fallback.
+          </p>
+        </div>
+        <div className="row wrap">
+          <Button size="sm" variant="ghost" onClick={() => void load()} disabled={loading || !isAdmin}>
+            Refresh
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={!isAdmin || Boolean(featureError)}
+            title={
+              featureError
+                ? "Enterprise identity federation is disabled on this server (ENTERPRISE_IDENTITY_ENABLED)"
+                : !isAdmin
+                  ? "Only workspace admins can configure identity providers"
+                  : undefined
+            }
+            onClick={() => {
+              setFormError("");
+              setCreateOpen(true);
+            }}
+          >
+            Add identity provider
+          </Button>
+        </div>
+      </div>
+      {!isAdmin ? (
+        <div className="callout callout-info">
+          <ShieldCheck size={16} />
+          <div>Identity provider configuration requires workspace admin access.</div>
+        </div>
+      ) : loading ? (
+        <p className="muted" style={{ fontSize: 12.5 }}>Loading identity providers…</p>
+      ) : featureError ? (
+        <div className="callout callout-warning">
+          <AlertTriangle size={16} />
+          <div>
+            <strong>Enterprise identity federation is not available on this server.</strong> {featureError}
+            <div className="cell-sub" style={{ marginTop: 4 }}>
+              Set <span className="mono">ENTERPRISE_IDENTITY_ENABLED=true</span> and configure the identity adapter on the
+              server to manage OIDC providers here.
+            </div>
+          </div>
+        </div>
+      ) : providers.length === 0 ? (
+        <p className="muted" style={{ fontSize: 12.5 }}>
+          No identity providers configured yet. Add an explicit OIDC provider, then map its groups to workspace roles
+          and grants through the API.
+        </p>
+      ) : (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Provider</th><th>Protocol</th><th>Status</th><th>Revision</th><th>Client secret</th><th aria-label="Actions" /></tr>
+            </thead>
+            <tbody>
+              {providers.map((provider) => (
+                <tr key={provider.id}>
+                  <td>
+                    <div className="cell-title">{provider.name ?? provider.id}</div>
+                    <div className="cell-sub mono">{provider.id}</div>
+                  </td>
+                  <td>{provider.protocol ?? "oidc"}</td>
+                  <td>
+                    <Badge tone={provider.status === "disabled" ? "neutral" : "success"}>
+                      {provider.status ?? "active"}
+                    </Badge>
+                  </td>
+                  <td>{provider.revision ?? "—"}</td>
+                  <td>{provider.hasClientSecret ? "Stored (encrypted)" : "Not set"}</td>
+                  <td style={{ textAlign: "right" }}>
+                    <Button
+                      size="sm"
+                      variant={provider.status === "disabled" ? "secondary" : "ghost"}
+                      disabled={busy === provider.id}
+                      onClick={() => void toggleStatus(provider)}
+                    >
+                      {busy === provider.id ? "Working…" : provider.status === "disabled" ? "Enable" : "Disable"}
+                    </Button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <Modal
+        open={createOpen}
+        title="Add OIDC identity provider"
+        description="Explicit federated provider configuration. The client secret is encrypted at rest and never shown again."
+        onClose={() => setCreateOpen(false)}
+        size="lg"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setCreateOpen(false)} disabled={busy === "create"}>
+              Cancel
+            </Button>
+            <Button variant="primary" onClick={() => void createProvider()} disabled={busy === "create"}>
+              {busy === "create" ? "Creating…" : "Create provider"}
+            </Button>
+          </>
+        }
+      >
+        {formError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{formError}</div>
+          </div>
+        ) : null}
+        <Field label="Provider name">
+          <input
+            className="text-input"
+            value={form.name}
+            onChange={(event) => setForm({ ...form, name: event.target.value })}
+            placeholder="e.g. Corporate Okta"
+            autoFocus
+          />
+        </Field>
+        <Field label="Issuer" optional hint="Expected OIDC issuer URL used to validate tokens.">
+          <input
+            className="text-input"
+            value={form.issuer}
+            onChange={(event) => setForm({ ...form, issuer: event.target.value })}
+            placeholder="https://idp.example.com"
+          />
+        </Field>
+        <div className="section-grid">
+          <Field label="Authorization endpoint" optional>
+            <input
+              className="text-input"
+              value={form.authorizationEndpoint}
+              onChange={(event) => setForm({ ...form, authorizationEndpoint: event.target.value })}
+              placeholder="https://idp.example.com/authorize"
+            />
+          </Field>
+          <Field label="Token endpoint">
+            <input
+              className="text-input"
+              value={form.tokenEndpoint}
+              onChange={(event) => setForm({ ...form, tokenEndpoint: event.target.value })}
+              placeholder="https://idp.example.com/oauth/token"
+            />
+          </Field>
+          <Field label="Userinfo endpoint">
+            <input
+              className="text-input"
+              value={form.userinfoEndpoint}
+              onChange={(event) => setForm({ ...form, userinfoEndpoint: event.target.value })}
+              placeholder="https://idp.example.com/userinfo"
+            />
+          </Field>
+          <Field label="JWKS URI" optional>
+            <input
+              className="text-input"
+              value={form.jwksUri}
+              onChange={(event) => setForm({ ...form, jwksUri: event.target.value })}
+              placeholder="https://idp.example.com/.well-known/jwks.json"
+            />
+          </Field>
+          <Field label="Client ID">
+            <input
+              className="text-input"
+              value={form.clientId}
+              onChange={(event) => setForm({ ...form, clientId: event.target.value })}
+              placeholder="kasitek-agents"
+            />
+          </Field>
+          <Field label="Client secret" optional hint="Encrypted server-side; never returned after creation.">
+            <input
+              className="text-input"
+              type="password"
+              value={form.clientSecret}
+              onChange={(event) => setForm({ ...form, clientSecret: event.target.value })}
+              autoComplete="new-password"
+              placeholder="Paste the client secret"
+            />
+          </Field>
+          <Field label="Scopes" optional hint="Comma-separated; defaults to openid profile email.">
+            <input
+              className="text-input"
+              value={form.scopes}
+              onChange={(event) => setForm({ ...form, scopes: event.target.value })}
+              placeholder="openid profile email"
+            />
+          </Field>
+          <Field label="Group claim" optional hint="Claim name used for explicit group mappings.">
+            <input
+              className="text-input"
+              value={form.groupClaim}
+              onChange={(event) => setForm({ ...form, groupClaim: event.target.value })}
+              placeholder="groups"
+            />
+          </Field>
+        </div>
+      </Modal>
+    </section>
+  );
 }

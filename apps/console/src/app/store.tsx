@@ -463,7 +463,7 @@ function mapProject(raw: Record<string, unknown>): ProjectFixture {
 function mapApplication(raw: Record<string, unknown>): ApplicationFixture {
   const statusRaw = String(raw.credentialStatus ?? raw.status ?? raw.health ?? "needs_setup").toLowerCase();
   const credentialStatus: ApplicationFixture["credentialStatus"] =
-    statusRaw === "connected" || statusRaw === "active" || statusRaw === "healthy" || statusRaw === "ready"
+    statusRaw === "connected" || statusRaw === "active" || statusRaw === "healthy" || statusRaw === "ready" || statusRaw === "available"
       ? "connected"
       : statusRaw === "expired" || statusRaw === "needs_auth" || statusRaw === "invalid"
         ? "expired"

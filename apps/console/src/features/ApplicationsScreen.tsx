@@ -700,13 +700,49 @@ export function ApplicationsScreen() {
 }
 
 export function ApplicationDetail({ applicationId }: { applicationId: string }) {
-  const { applications, allAgents, navigate, role, pushToast, reconnectApplication, runtimeMode, isAdmin } = useConsole();
+  const { applications, allAgents, navigate, role, pushToast, reconnectApplication, runtimeMode, isAdmin, refresh } = useConsole();
   const application = applications.find((item) => item.id === applicationId);
   const [credentialDialog, setCredentialDialog] = useState<"reconnect" | "rotate" | null>(null);
   const [credentialBusy, setCredentialBusy] = useState(false);
   const [credentialError, setCredentialError] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
+  const [liveDetail, setLiveDetail] = useState<Record<string, unknown> | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [rotations, setRotations] = useState<Array<Record<string, unknown>>>([]);
+  const [revokeOpen, setRevokeOpen] = useState(false);
+  const [revokeReason, setRevokeReason] = useState("");
+  const [revokeBusy, setRevokeBusy] = useState(false);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
+
+  const loadConnection = async () => {
+    if (runtimeMode !== "live" || !applicationId) return;
+    try {
+      const payload = await apiV1<{ connection?: Record<string, unknown> }>(
+        "GET",
+        `/v1/connections/${encodeURIComponent(applicationId)}`,
+      );
+      setLiveDetail(payload.connection ?? null);
+      setDetailError(null);
+      if (isAdmin) {
+        try {
+          const history = await apiV1<{ rotations?: Array<Record<string, unknown>> }>(
+            "GET",
+            `/v1/connections/${encodeURIComponent(applicationId)}/rotations`,
+          );
+          setRotations(history.rotations ?? []);
+        } catch {
+          setRotations([]);
+        }
+      }
+    } catch (error) {
+      setDetailError(errorMessage(error));
+    }
+  };
+
+  useEffect(() => {
+    void loadConnection();
+  }, [applicationId, runtimeMode, isAdmin]);
 
   if (!application) {
     return (
@@ -728,6 +764,55 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
     .filter((agent): agent is NonNullable<typeof agent> => Boolean(agent));
   const isConnected = application.credentialStatus === "connected";
   const canManage = runtimeMode === "fixture" ? role !== "member" : isAdmin;
+  const liveKind = application.id.includes(":") ? application.id.split(":")[0]! : "";
+  const credentialVersion =
+    typeof liveDetail?.credentialVersion === "number" ? liveDetail.credentialVersion : 0;
+
+  const rotateLiveCredential = async (payload: {
+    apiKey?: string;
+    token?: string;
+    secretRefId?: string;
+    reference?: string;
+  }) => {
+    setCredentialBusy(true);
+    setCredentialError(null);
+    try {
+      const result = await apiV1<{ rotationId?: string; credentialVersion?: number }>(
+        "POST",
+        `/v1/connections/${encodeURIComponent(application.id)}/rotate`,
+        { expectedVersion: credentialVersion, ...payload },
+      );
+      setCredentialDialog(null);
+      await loadConnection();
+      await refresh();
+      pushToast(
+        `${application.name} credential rotated to version ${result.credentialVersion ?? credentialVersion + 1}. Staged validation passed.`,
+      );
+    } catch (error) {
+      setCredentialError(errorMessage(error));
+    } finally {
+      setCredentialBusy(false);
+    }
+  };
+
+  const revokeLiveCredential = async () => {
+    setRevokeBusy(true);
+    setRevokeError(null);
+    try {
+      await apiV1("POST", `/v1/connections/${encodeURIComponent(application.id)}/revoke`, {
+        ...(revokeReason.trim() ? { reason: revokeReason.trim() } : {}),
+      });
+      setRevokeOpen(false);
+      setRevokeReason("");
+      await loadConnection();
+      await refresh();
+      pushToast(`${application.name} credential revoked. Dependent tools will report needs_auth until reconnected.`);
+    } catch (error) {
+      setRevokeError(errorMessage(error));
+    } finally {
+      setRevokeBusy(false);
+    }
+  };
 
   return (
     <>
@@ -745,6 +830,7 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
             <Badge tone={credentialTone(application.credentialStatus)}>
               {credentialLabel(application.credentialStatus)}
             </Badge>
+            {runtimeMode === "live" && liveKind ? <Badge tone="neutral">{liveKind} connection</Badge> : null}
           </div>
           <p className="page-subtitle">{application.description}</p>
         </div>
@@ -781,31 +867,6 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
           <Button variant="secondary" onClick={() => navigate("/applications")}>
             <ArrowLeft size={14} /> All applications
           </Button>
-          {isConnected ? (
-            <Button
-              variant="secondary"
-              disabled={!canManage}
-              title={!canManage ? "Owner or admin access is required" : undefined}
-              onClick={() => {
-                setCredentialError(null);
-                setCredentialDialog("rotate");
-              }}
-            >
-              <KeyRound size={14} /> Rotate credential
-            </Button>
-          ) : (
-            <Button
-              variant="primary"
-              disabled={!canManage}
-              title={!canManage ? "Owner or admin access is required" : undefined}
-              onClick={() => {
-                setCredentialError(null);
-                setCredentialDialog("reconnect");
-              }}
-            >
-              <KeyRound size={14} /> Reconnect credential
-            </Button>
-          )}
         </div>
       </div>
 
@@ -815,176 +876,210 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
           <div>{testResult}</div>
         </div>
       ) : null}
+      {detailError ? (
+        <div className="callout callout-warning" style={{ marginBottom: 16 }}>
+          <AlertTriangle size={16} />
+          <div>Connection detail could not be refreshed: {detailError}</div>
+        </div>
+      ) : null}
 
       {!isConnected ? (
         <div className="callout callout-danger" style={{ marginBottom: 16 }}>
           <AlertTriangle size={16} />
           <div>
-            <strong>Credential expired.</strong> Runs and deployments that use {application.name} are blocked until the
-            connection is restored.
-            {affectedAgents.length > 0 ? (
-              <>
-                {" "}
-                Affected: {affectedAgents.map((agent) => agent.name).join(", ")}.
-              </>
+            <strong>Credential needs attention.</strong> Connected tools can fail until this connection is reconnected.
+            {affectedAgents.length > 0
+              ? ` Agents using it: ${affectedAgents.map((agent) => agent.name).join(", ")}.`
+              : ""}
+          </div>
+        </div>
+      ) : null}
+
+      <div className="section-grid" style={{ marginBottom: 16 }}>
+        <section className="card card-pad">
+          <div className="card-head">
+            <div>
+              <h2 className="card-title">Connection details</h2>
+              <p className="card-subtitle">Workspace-shared credential and health metadata.</p>
+            </div>
+            <Plug size={18} color="var(--muted)" />
+          </div>
+          <div className="kv-list">
+            <div className="kv-row">
+              <span className="kv-key">Connection ID</span>
+              <span className="kv-val mono">{application.id}</span>
+            </div>
+            <div className="kv-row">
+              <span className="kv-key">Authentication</span>
+              <span className="kv-val">{application.auth}</span>
+            </div>
+            <div className="kv-row">
+              <span className="kv-key">Credential version</span>
+              <span className="kv-val">{runtimeMode === "live" ? `v${credentialVersion}` : "v1"}</span>
+            </div>
+            <div className="kv-row">
+              <span className="kv-key">Last checked</span>
+              <span className="kv-val">{application.lastChecked}</span>
+            </div>
+            {runtimeMode === "live" && liveDetail?.status ? (
+              <div className="kv-row">
+                <span className="kv-key">Server status</span>
+                <span className="kv-val">{String(liveDetail.status)}</span>
+              </div>
             ) : null}
           </div>
-        </div>
-      ) : null}
+        </section>
 
-      {!canManage ? (
-        <div className="callout callout-info" style={{ marginBottom: 16 }}>
-          <ShieldCheck size={16} />
-          <div>Your current role can inspect this application but cannot change its credential.</div>
-        </div>
-      ) : null}
-
-      <div className="split-view">
-        <div className="stack">
-          <section className="card card-pad">
-            <div className="card-head">
-              <div>
-                <h2 className="card-title">Permissions</h2>
-                <p className="card-subtitle">
-                  What agents can ask this application to do. Writes and external actions still follow approval rules.
-                </p>
-              </div>
-              <Badge tone="neutral">{application.permissions.length} scopes</Badge>
+        <section className="card card-pad">
+          <div className="card-head">
+            <div>
+              <h2 className="card-title">Credential controls</h2>
+              <p className="card-subtitle">
+                Rotation stages the new credential and validates it before switching atomically.
+              </p>
             </div>
-            <ul className="permission-list">
-              {application.permissions.map((permission) => (
-                <li key={permission}>
-                  <CheckCircle2 size={14} />
-                  <span>{permission}</span>
-                </li>
-              ))}
-            </ul>
-          </section>
-
-          <section className="card card-pad">
-            <div className="card-head">
-              <div>
-                <h2 className="card-title">Agents using {application.name}</h2>
-                <p className="card-subtitle">These agents may request its tools at execution time.</p>
-              </div>
-            </div>
-            {affectedAgents.length === 0 ? (
-              <div className="muted-box">
-                <p className="muted" style={{ fontSize: 12.5 }}>
-                  No agents use this application yet. Attach its tools to an agent from Configure, or reference them
-                  through the SDK.
-                </p>
-              </div>
-            ) : (
-              <div className="stack" style={{ gap: 8 }}>
-                {affectedAgents.map((agent) => (
-                  <div key={agent.id} className="muted-box row-between">
-                    <div>
-                      <div className="cell-title">{agent.name}</div>
-                      <div className="cell-sub">
-                        {agent.project ?? "Ungrouped"} ·{" "}
-                        {agent.liveVersion ? `Live v${agent.liveVersion}` : "Draft only"}
-                        {agent.blocker ? " · Blocked" : ""}
-                      </div>
-                    </div>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() => navigate(`/agents/${agent.id}/overview`)}
-                    >
-                      Open agent
-                    </Button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-        </div>
-
-        <div className="stack">
-          <section className="card card-pad">
-            <div className="card-head">
-              <div>
-                <h2 className="card-title">Credential</h2>
-                <p className="card-subtitle">Managed by the workspace, never exposed to the model.</p>
-              </div>
-              <Badge tone={credentialTone(application.credentialStatus)}>
-                {credentialLabel(application.credentialStatus)}
-              </Badge>
-            </div>
-            <div className="kv-list">
-              <div className="kv-row">
-                <span className="kv-key">Authentication</span>
-                <span className="kv-val">{application.auth}</span>
-              </div>
-              <div className="kv-row">
-                <span className="kv-key">Account</span>
-                <span className="kv-val">Workspace managed connection</span>
-              </div>
-              <div className="kv-row">
-                <span className="kv-key">Last checked</span>
-                <span className="kv-val">{application.lastChecked}</span>
-              </div>
-              <div className="kv-row">
-                <span className="kv-key">Used by</span>
-                <span className="kv-val">
-                  {application.usedBy.length} agent{application.usedBy.length === 1 ? "" : "s"}
-                </span>
-              </div>
-            </div>
-          </section>
-
-          <section className="card card-pad">
-            <h2 className="card-title" style={{ marginBottom: 4 }}>Change impact</h2>
-            <p className="card-subtitle" style={{ marginBottom: 10 }}>
-              Review what changes before rotating or reconnecting a credential.
+            <ShieldCheck size={18} color="var(--muted)" />
+          </div>
+          <div className="stack" style={{ gap: 10 }}>
+            <Button
+              variant="primary"
+              disabled={!canManage || runtimeMode !== "live"}
+              title={
+                runtimeMode !== "live"
+                  ? "Credential rotation is available on live server connections"
+                  : !canManage
+                    ? "Owner or admin access is required"
+                    : undefined
+              }
+              onClick={() => {
+                setCredentialError(null);
+                setCredentialDialog("rotate");
+              }}
+            >
+              <KeyRound size={14} /> Rotate credential
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={!canManage || runtimeMode !== "live"}
+              title={!canManage ? "Owner or admin access is required" : undefined}
+              onClick={() => {
+                setCredentialError(null);
+                setCredentialDialog("reconnect");
+              }}
+            >
+              Reconnect / review permissions
+            </Button>
+            <Button
+              variant="danger"
+              disabled={!canManage || runtimeMode !== "live"}
+              title={
+                runtimeMode !== "live"
+                  ? "Credential revocation is available on live server connections"
+                  : !canManage
+                    ? "Owner or admin access is required"
+                    : undefined
+              }
+              onClick={() => {
+                setRevokeReason("");
+                setRevokeError(null);
+                setRevokeOpen(true);
+              }}
+            >
+              Revoke credential
+            </Button>
+            <p className="field-hint">
+              Revoking keeps the connection record but clears stored secrets; dependent tools fail closed until a new
+              credential is supplied.
             </p>
-            <ul className="diff-list">
-              <li className="changed">
-                Updates the credential for {application.name} only.
-              </li>
-              <li className="added">
-                {affectedAgents.length > 0
-                  ? `${affectedAgents.length} agent${affectedAgents.length === 1 ? "" : "s"} ${
-                      affectedAgents.length === 1 ? "regains" : "regain"
-                    } access: ${affectedAgents.map((agent) => agent.name).join(", ")}.`
-                  : "No agents are affected until this application is attached."}
-              </li>
-              <li className="warning">
-                Does not deploy, edit or roll back any agent version or draft.
-              </li>
-            </ul>
-            <div className="row wrap" style={{ marginTop: 12 }}>
-              <Button
-                variant={isConnected ? "secondary" : "primary"}
-                disabled={!canManage}
-                onClick={() => {
-                  setCredentialError(null);
-                  setCredentialDialog(isConnected ? "rotate" : "reconnect");
-                }}
-              >
-                <KeyRound size={14} /> {isConnected ? "Rotate credential" : "Reconnect credential"}
-              </Button>
-            </div>
-          </section>
-        </div>
+          </div>
+        </section>
       </div>
 
-      {applicationId === "app_field_manager" && application.credentialStatus === "connected" ? (
-        <div className="callout callout-success" style={{ marginTop: 16 }}>
-          <CheckCircle2 size={16} />
-          <div>
-            <strong>Field Manager is reconnected.</strong> Appointment Recovery’s draft can now be reviewed and
-            deployed.{" "}
-            <button
-              type="button"
-              className="chip-btn"
-              onClick={() => navigate("/agents/ag_appointment_recovery/overview")}
-            >
-              Open Appointment Recovery
-            </button>
+      <div className="section-grid" style={{ marginBottom: 16 }}>
+        <section className="card card-pad">
+          <h2 className="card-title" style={{ marginBottom: 10 }}>Permission scopes</h2>
+          <ul className="plain-list">
+            {application.permissions.map((permission) => (
+              <li key={permission} className="row" style={{ fontSize: 12.5 }}>
+                <CheckCircle2 size={14} color="var(--success)" />
+                <span>{permission}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+        <section className="card card-pad">
+          <h2 className="card-title" style={{ marginBottom: 10 }}>Affected agents</h2>
+          {affectedAgents.length === 0 ? (
+            <p className="muted" style={{ fontSize: 12.5 }}>
+              No agents reference this connection yet. Attach its tools from an agent&apos;s Configure tab.
+            </p>
+          ) : (
+            <div className="stack" style={{ gap: 8 }}>
+              {affectedAgents.map((agent) => (
+                <button
+                  key={agent.id}
+                  type="button"
+                  className="muted-box row-between"
+                  style={{ width: "100%", textAlign: "left", cursor: "pointer" }}
+                  onClick={() => navigate(`/agents/${agent.id}/overview`)}
+                >
+                  <span>
+                    <span className="cell-title" style={{ display: "block" }}>{agent.name}</span>
+                    <span className="cell-sub">{agent.status.replace(/_/g, " ")}</span>
+                  </span>
+                  <ChevronRight size={14} />
+                </button>
+              ))}
+              <div className="callout callout-info" style={{ marginTop: 4 }}>
+                <ShieldCheck size={16} />
+                <div>
+                  Rotating or revoking a credential does not change agent config hashes or deployed versions. The next
+                  tool call uses the connection&apos;s current credential state.
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
+
+      {runtimeMode === "live" && isAdmin ? (
+        <section className="card card-pad">
+          <div className="card-head">
+            <div>
+              <h2 className="card-title">Rotation history</h2>
+              <p className="card-subtitle">Staged and failed rotations stay audited; secret values are never shown.</p>
+            </div>
+            <Button size="sm" variant="ghost" onClick={() => void loadConnection()}>
+              Refresh
+            </Button>
           </div>
-        </div>
+          {rotations.length === 0 ? (
+            <p className="muted" style={{ fontSize: 12.5 }}>No credential rotations recorded yet.</p>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Rotation</th><th>Status</th><th>Expected version</th><th>Created</th><th>Completed</th></tr>
+                </thead>
+                <tbody>
+                  {rotations.slice(0, 10).map((rotation) => (
+                    <tr key={String(rotation.id)}>
+                      <td className="mono">{String(rotation.id ?? "").slice(0, 16)}</td>
+                      <td>
+                        <Badge tone={rotation.status === "succeeded" ? "success" : rotation.status === "failed" ? "danger" : "warning"}>
+                          {String(rotation.status ?? "staged")}
+                        </Badge>
+                      </td>
+                      <td>{String(rotation.expectedVersion ?? rotation.expected_version ?? "—")}</td>
+                      <td>{String(rotation.createdAt ?? rotation.created_at ?? "—")}</td>
+                      <td>{String(rotation.completedAt ?? rotation.completed_at ?? "—")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
       ) : null}
 
       <CredentialDialog
@@ -994,16 +1089,31 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
         submitting={credentialBusy}
         error={credentialError}
         affectedAgents={affectedAgents.map((agent) => agent.name)}
+        liveKind={runtimeMode === "live" ? liveKind : undefined}
+        credentialVersion={credentialVersion}
         onClose={() => {
           if (credentialBusy) return;
           setCredentialDialog(null);
           setCredentialError(null);
         }}
-        onConfirm={() => {
+        onConfirm={(payload) => {
           if (!credentialDialog || credentialBusy) return;
+          const mode = credentialDialog;
+          if (runtimeMode === "live") {
+            if (mode === "reconnect") {
+              if (payload && Object.values(payload).some((value) => String(value ?? "").trim() !== "")) {
+                void rotateLiveCredential(payload);
+              } else {
+                setCredentialDialog(null);
+                pushToast("Review the credential controls to rotate or revoke this connection.", "info");
+              }
+              return;
+            }
+            void rotateLiveCredential(payload ?? {});
+            return;
+          }
           setCredentialBusy(true);
           setCredentialError(null);
-          const mode = credentialDialog;
           void reconnectApplication(application.id).then((result) => {
             setCredentialBusy(false);
             if (!result.ok) {
@@ -1021,6 +1131,51 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
           });
         }}
       />
+
+      <Modal
+        open={revokeOpen}
+        title={`Revoke credential for ${application.name}?`}
+        description="Stored secrets are cleared and dependent tools fail closed until reconnected. This cannot be undone from the browser."
+        onClose={() => {
+          if (revokeBusy) return;
+          setRevokeOpen(false);
+          setRevokeError(null);
+        }}
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setRevokeOpen(false)} disabled={revokeBusy}>
+              Cancel
+            </Button>
+            <Button variant="danger" onClick={() => void revokeLiveCredential()} disabled={revokeBusy}>
+              {revokeBusy ? "Revoking…" : "Revoke credential"}
+            </Button>
+          </>
+        }
+      >
+        {revokeError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{revokeError}</div>
+          </div>
+        ) : null}
+        <div className="callout callout-warning" style={{ marginBottom: 12 }}>
+          <AlertTriangle size={16} />
+          <div>
+            <strong>Live impact.</strong> Any agent tool bound to <span className="mono">{application.id}</span> will
+            fail closed with an authentication/credential error until the connection has a new credential.
+          </div>
+        </div>
+        <Field label="Reason" optional hint="Recorded in the audit log.">
+          <input
+            className="text-input"
+            value={revokeReason}
+            onChange={(event) => setRevokeReason(event.target.value)}
+            placeholder="e.g. suspected key exposure"
+            disabled={revokeBusy}
+          />
+        </Field>
+      </Modal>
     </>
   );
 }
@@ -1031,6 +1186,8 @@ function CredentialDialog({
   submitting,
   error,
   affectedAgents,
+  liveKind,
+  credentialVersion,
   onClose,
   onConfirm,
 }: {
@@ -1039,18 +1196,59 @@ function CredentialDialog({
   submitting: boolean;
   error: string | null;
   affectedAgents: string[];
+  liveKind?: string;
+  credentialVersion?: number;
   onClose: () => void;
-  onConfirm: () => void;
+  onConfirm: (payload?: { apiKey?: string; token?: string; secretRefId?: string; reference?: string }) => void;
 }) {
   const usesToken = application.auth.toLowerCase().includes("api token");
   const [method, setMethod] = useState<"oauth" | "token">(usesToken ? "token" : "oauth");
   const [token, setToken] = useState("");
   const [tokenError, setTokenError] = useState("");
+  const [secretField, setSecretField] = useState("");
 
   const open = mode !== null;
+  const isLive = Boolean(liveKind);
   const actionLabel = mode === "rotate" ? "Rotate credential" : "Reconnect credential";
+  const kindLabel: Record<string, string> = {
+    provider: "Model provider API key",
+    "web-search": "Web search provider API key",
+    mcp: "MCP bearer token",
+    http: "HTTP connection secret reference ID",
+    "secret-ref": "Secret reference value",
+  };
+  const liveFieldLabel = liveKind ? kindLabel[liveKind] ?? "Credential value" : "Credential value";
+  const liveFieldId =
+    liveKind === "http" ? "connection-secret-ref-id" : liveKind === "secret-ref" ? "connection-reference" : "connection-api-key";
 
   const submit = () => {
+    if (isLive) {
+      const trimmed = secretField.trim();
+      if (liveKind !== "reconnect" && !trimmed) {
+        setTokenError(
+          liveKind === "secret-ref"
+            ? "Enter the new secret reference value."
+            : liveKind === "http"
+              ? "Enter the secret reference ID to bind."
+              : "Paste the new credential value.",
+        );
+        return;
+      }
+      setTokenError("");
+      const payload =
+        !trimmed
+          ? {}
+          : liveKind === "http"
+            ? { secretRefId: trimmed }
+            : liveKind === "secret-ref"
+              ? { reference: trimmed }
+              : liveKind === "mcp"
+                ? { token: trimmed }
+                : { apiKey: trimmed };
+      setSecretField("");
+      onConfirm(payload);
+      return;
+    }
     if (method === "token" && !token.trim()) {
       setTokenError("Enter the new API token from the provider.");
       return;
@@ -1065,12 +1263,17 @@ function CredentialDialog({
       open={open}
       title={`${actionLabel} for ${application.name}`}
       description={
-        usesToken
-          ? "Paste a fresh credential from the provider. It is stored server-side and never shown to agents."
-          : "Review the permissions and affected agents before reconnecting."
+        isLive
+          ? liveKind === "mcp"
+            ? "OAuth MCP connections require reauthorization; bearer connections can rotate their token here. Staged validation runs before switching."
+            : "The new credential is validated against the provider and switched atomically. It is stored server-side and never shown to agents."
+          : usesToken
+            ? "Paste a fresh credential from the provider. It is stored server-side and never shown to agents."
+            : "Review the permissions and affected agents before reconnecting."
       }
       onClose={() => {
         setToken("");
+        setSecretField("");
         setTokenError("");
         onClose();
       }}
@@ -1081,6 +1284,7 @@ function CredentialDialog({
             disabled={submitting}
             onClick={() => {
               setToken("");
+              setSecretField("");
               setTokenError("");
               onClose();
             }}
@@ -1099,7 +1303,70 @@ function CredentialDialog({
           <div>{error}</div>
         </div>
       ) : null}
-      {usesToken ? (
+      {isLive ? (
+        <>
+          <div className="callout callout-info" style={{ marginBottom: 12 }}>
+            <KeyRound size={16} />
+            <div>
+              Connection <span className="mono">{application.id}</span> · current credential version{" "}
+              <strong>v{credentialVersion ?? 0}</strong>. The expected version is sent with the rotation so concurrent
+              rotations cannot silently overwrite each other.
+            </div>
+          </div>
+          {liveKind === "mcp" ? (
+            <div className="callout callout-warning" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>
+                Bearer token rotation is supported here. OAuth MCP servers must be reauthorized; the server returns
+                <span className="mono"> OAUTH_REAUTHORIZATION_REQUIRED</span> if token replacement is not allowed.
+              </div>
+            </div>
+          ) : null}
+          {liveKind === "provider" ? (
+            <div className="callout callout-info" style={{ marginBottom: 12 }}>
+              <KeyRound size={16} />
+              <div>The provider key is tested against the configured base URL and model before the switch is committed.</div>
+            </div>
+          ) : null}
+          {mode === "reconnect" && liveKind ? (
+            <div className="callout callout-warning" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>
+                To reconnect this connection, enter a fresh credential below. To clear the credential and mark it
+                revoked, close this dialog and use <strong>Revoke credential</strong>.
+              </div>
+            </div>
+          ) : null}
+          <PasswordField
+            key={`${application.id}-${liveKind}`}
+            id={liveFieldId}
+            label={liveFieldLabel}
+            value={secretField}
+            onChange={(value) => {
+              setSecretField(value);
+              if (tokenError) setTokenError("");
+            }}
+            autoComplete="off"
+            placeholder={
+              liveKind === "http"
+                ? "secret_refs.id to bind"
+                : liveKind === "secret-ref"
+                  ? "New reference (e.g. path or env reference)"
+                  : "Paste the new credential"
+            }
+            error={tokenError || undefined}
+            hint="Shown only while you enter it. After rotation, the raw value is never returned to the browser."
+          />
+          {affectedAgents.length > 0 ? (
+            <div className="muted-box">
+              <div className="field-label" style={{ marginBottom: 4 }}>Affected agents</div>
+              <div className="cell-sub">
+                {affectedAgents.join(", ")} · config hashes and deployed versions stay unchanged.
+              </div>
+            </div>
+          ) : null}
+        </>
+      ) : usesToken ? (
         <>
           <div className="subtabs" role="radiogroup" aria-label="Credential method">
             <button
@@ -1132,51 +1399,43 @@ function CredentialDialog({
                 if (tokenError) setTokenError("");
               }}
               autoComplete="off"
-              placeholder="Paste the provider token"
-              error={tokenError}
-              hint="Only the credential reference is stored; the raw token stays on the server."
+              placeholder="Paste the token from the provider"
+              error={tokenError || undefined}
+              hint="Shown only while you paste. Stored server-side after rotation."
             />
           ) : (
-            <div className="callout callout-info" style={{ marginBottom: 12 }}>
+            <div className="callout callout-info">
               <ShieldCheck size={16} />
               <div>
-                You will approve access in a secure browser window. The same permission scopes are requested again.
+                Your browser will be sent to the provider to approve the connection. The token is never stored in this
+                page.
               </div>
             </div>
           )}
+          <div className="muted-box" style={{ marginTop: 12 }}>
+            <div className="field-label" style={{ marginBottom: 4 }}>Affected agents</div>
+            <div className="cell-sub">
+              {affectedAgents.length > 0 ? affectedAgents.join(", ") : "No agents currently reference this application."}
+            </div>
+          </div>
         </>
       ) : (
         <>
-          <div className="muted-box" style={{ marginBottom: 12 }}>
-            <div className="field-label" style={{ marginBottom: 4 }}>Scopes to reconnect</div>
-            <ul className="permission-list" style={{ marginTop: 8 }}>
-              {application.permissions.map((permission) => (
-                <li key={permission}>
-                  <CheckCircle2 size={14} />
-                  <span>{permission}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
           <div className="callout callout-info" style={{ marginBottom: 12 }}>
             <ShieldCheck size={16} />
             <div>
-              You will approve access in a secure browser window. The same permission scopes are requested again.
+              You will be sent to the provider to approve access. Resulting permissions and affected agents are listed
+              before you continue.
+            </div>
+          </div>
+          <div className="muted-box">
+            <div className="field-label" style={{ marginBottom: 4 }}>Affected agents</div>
+            <div className="cell-sub">
+              {affectedAgents.length > 0 ? affectedAgents.join(", ") : "No agents currently reference this application."}
             </div>
           </div>
         </>
       )}
-
-      <div className="muted-box">
-        <div className="field-label" style={{ marginBottom: 5 }}>Impact preview</div>
-        <p style={{ fontSize: 12.5, color: "var(--ink-2)" }}>
-          This updates the shared credential for {application.name}.{" "}
-          {affectedAgents.length > 0
-            ? `${affectedAgents.join(", ")} ${affectedAgents.length === 1 ? "is" : "are"} affected.`
-            : "No agents currently use this application."}{" "}
-          Agent versions, drafts and permission scopes do not change.
-        </p>
-      </div>
     </Modal>
   );
 }

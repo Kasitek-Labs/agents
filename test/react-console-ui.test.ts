@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { createServer } from "node:http";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 import type { FastifyInstance } from "fastify";
@@ -767,4 +768,77 @@ describe("React console live acceptance journeys", () => {
       await context.close();
     }
   }, 60_000);
+
+  it("rotates and revokes a live connection credential and saves an organization approval policy", async () => {
+    const mockServer = createServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/models" || url.pathname === "/health") {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify(url.pathname === "/models" ? { data: [{ id: "mock-model" }] } : { ok: true }));
+        return;
+      }
+      response.writeHead(404, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: "not found" }));
+    });
+    await new Promise<void>((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+    const mockPort = (mockServer.address() as { port: number }).port;
+    const mockBaseUrl = `http://127.0.0.1:${mockPort}`;
+    const provider = await api("PUT", "/v1/providers", {
+      provider: "openai",
+      baseUrl: mockBaseUrl,
+      model: "mock-model",
+      apiKey: "sk_initial_provider_key",
+    });
+    expect(provider.status, JSON.stringify(provider.body)).toBe(200);
+
+    const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+    try {
+      await newAccountContext(context, "connections@example.com");
+      const page = await pageWithSession(context, "/ui/applications/provider%3Adefault");
+      await page.getByRole("heading", { level: 1 }).waitFor({ timeout: 10_000 });
+      await page.getByRole("button", { name: "Test connection" }).waitFor();
+      await page.getByRole("button", { name: "Test connection" }).click();
+      await page.locator(".toast", { hasText: "Test succeeded" }).waitFor({ timeout: 10_000 });
+
+      await page.getByRole("button", { name: "Rotate credential" }).click();
+      let dialog = await openDialog(page);
+      await dialog.locator("#connection-api-key").fill("sk_rotated_provider_key_1");
+      await dialog.getByRole("button", { name: "Rotate credential" }).click();
+      await page.locator(".toast", { hasText: "credential rotated to version 1" }).waitFor({ timeout: 10_000 });
+      const rotated = await api("GET", "/v1/connections/provider%3Adefault");
+      expect(rotated.body.connection.credentialVersion).toBe(1);
+      expect(await page.locator("body").innerText()).not.toContain("sk_rotated_provider_key_1");
+      const history = await api("GET", "/v1/connections/provider%3Adefault/rotations");
+      expect(history.body.rotations.some((entry: any) => entry.status === "succeeded")).toBe(true);
+
+      await page.getByRole("button", { name: "Revoke credential" }).click();
+      dialog = await openDialog(page);
+      await dialog.locator('input[placeholder="e.g. suspected key exposure"]').fill("ui rotation test");
+      await dialog.getByRole("button", { name: "Revoke credential" }).click();
+      await page.locator(".toast", { hasText: "credential revoked" }).waitFor({ timeout: 10_000 });
+      const afterRevoke = await api("GET", "/v1/connections/provider%3Adefault");
+      expect(afterRevoke.status).toBe(404);
+      const connectionsAfter = await api("GET", "/v1/connections?limit=50");
+      expect((connectionsAfter.body.connections ?? []).some((entry: any) => entry.id === "provider:default")).toBe(false);
+
+      // Approval policy editor writes the organization policy through the admin API.
+      await page.goto(`${baseUrl}/ui/approvals`, { waitUntil: "domcontentloaded" });
+      await page.getByRole("heading", { level: 1, name: "Approvals" }).waitFor({ timeout: 10_000 });
+      await page.getByRole("button", { name: "Edit org policy" }).click();
+      await page.locator("select.select-input").selectOption("custom");
+      await page.locator("textarea.textarea-input").fill(
+        JSON.stringify([{ id: "deny-destructive", match: { risk: "destructive" }, action: "deny" }], null, 2),
+      );
+      await page.getByLabel("Prevent agent/session policies from weakening this organization policy").check();
+      await page.getByRole("button", { name: "Save organization policy" }).click();
+      await page.locator(".toast", { hasText: "Organization approval policy saved (custom)" }).waitFor({ timeout: 10_000 });
+      const policies = await api("GET", "/v1/approval-policies");
+      const orgPolicy = policies.body.policies.find((entry: any) => entry.scope_type === "org");
+      expect(orgPolicy).toMatchObject({ mode: "custom", locked: true, scope_id: "tenant-a" });
+      expect(orgPolicy.rules).toHaveLength(1);
+    } finally {
+      await context.close();
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    }
+  }, 90_000);
 });

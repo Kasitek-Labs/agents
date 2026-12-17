@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -8,8 +8,9 @@ import {
   XCircle,
 } from "lucide-react";
 import { useConsole } from "../app/store";
+import { apiV1, errorMessage } from "../app/api";
 import type { ApprovalFixture } from "../data/fixtures";
-import { Badge, Button, EmptyState, Modal, cx } from "../components/ui";
+import { Badge, Button, EmptyState, Field, Modal, cx } from "../components/ui";
 
 type ApprovalFilter = "pending" | "all" | "resolved";
 
@@ -120,6 +121,8 @@ export function ApprovalsScreen() {
           <div>Your current role can inspect approvals but cannot approve or reject them.</div>
         </div>
       ) : null}
+
+      {runtimeMode === "live" ? <ApprovalPolicyCard /> : null}
 
       <div className="filters-bar">
         <div className="subtabs" style={{ marginBottom: 0 }} aria-label="Filter approvals">
@@ -433,5 +436,202 @@ export function ApprovalsScreen() {
         ) : null}
       </Modal>
     </>
+  );
+}
+
+
+function ApprovalPolicyCard() {
+  const { session, isAdmin, pushToast } = useConsole();
+  const [policies, setPolicies] = useState<Array<Record<string, unknown>>>([]);
+  const [mode, setMode] = useState("ask");
+  const [rulesText, setRulesText] = useState("[]");
+  const [locked, setLocked] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(false);
+
+  const applyPolicy = (policy: Record<string, unknown> | undefined) => {
+    setMode(typeof policy?.mode === "string" ? policy.mode : "ask");
+    setRulesText(JSON.stringify(Array.isArray(policy?.rules) ? policy.rules : [], null, 2));
+    setLocked(Boolean(policy?.locked));
+  };
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const payload = await apiV1<{ policies?: Array<Record<string, unknown>> }>("GET", "/v1/approval-policies");
+      const rows = payload.policies ?? [];
+      setPolicies(rows);
+      const org = rows.find((row) => row.scope_type === "org" || row.scopeType === "org");
+      applyPolicy(org);
+      setError(null);
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const save = async () => {
+    if (saving || !session) return;
+    let parsedRules: unknown;
+    try {
+      parsedRules = JSON.parse(rulesText || "[]");
+    } catch {
+      setError("Rules must be valid JSON.");
+      return;
+    }
+    if (!Array.isArray(parsedRules)) {
+      setError("Rules must be a JSON array.");
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      await apiV1("PUT", "/v1/approval-policies", {
+        scopeType: "org",
+        scopeId: session.tenantId,
+        mode,
+        rules: parsedRules,
+        locked,
+        autoReview: null,
+        escalation: null,
+      });
+      await load();
+      pushToast(`Organization approval policy saved (${mode}).`);
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const orgPolicy = policies.find((row) => row.scope_type === "org" || row.scopeType === "org");
+  const agentPolicies = policies.filter((row) => (row.scope_type ?? row.scopeType) === "agent");
+  const modeLabel: Record<string, string> = {
+    ask: "Ask before every tool call",
+    auto: "Auto-approve low-risk reads; ask for writes",
+    full: "Auto-approve all tool calls",
+    custom: "Custom rules",
+  };
+
+  return (
+    <section className="card card-pad" style={{ marginBottom: 16 }}>
+      <div className="row-between wrap" style={{ alignItems: "flex-start" }}>
+        <div>
+          <div className="row wrap" style={{ gap: 8 }}>
+            <h2 className="card-title">Approval policy</h2>
+            <Badge tone={orgPolicy ? "success" : "neutral"}>{orgPolicy ? modeLabel[String(orgPolicy.mode)] ?? String(orgPolicy.mode) : "Server default"}</Badge>
+            {orgPolicy?.locked === true ? <Badge tone="warning">Locked for agents</Badge> : null}
+          </div>
+          <p className="card-subtitle">
+            Organization-wide default used by the server when evaluating tool and workflow approval requirements.
+          </p>
+        </div>
+        <div className="row wrap">
+          <Button size="sm" variant="ghost" onClick={() => setExpanded((value) => !value)}>
+            {expanded ? "Hide policy editor" : "Edit org policy"}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => void load()} disabled={loading}>
+            Refresh
+          </Button>
+        </div>
+      </div>
+      {error ? (
+        <div className="callout callout-warning" style={{ marginTop: 10 }}>
+          <AlertTriangle size={16} />
+          <div>{error}</div>
+        </div>
+      ) : null}
+      {expanded ? (
+        <>
+          {!isAdmin ? (
+            <div className="callout callout-info" style={{ marginTop: 10 }}>
+              <ShieldCheck size={16} />
+              <div>Only workspace admins can change the organization approval policy.</div>
+            </div>
+          ) : null}
+          <div className="section-grid" style={{ marginTop: 12 }}>
+            <Field label="Mode" hint="Policy precedence: session → agent → organization → server default.">
+              <select
+                className="select-input"
+                style={{ width: "100%" }}
+                value={mode}
+                disabled={!isAdmin || saving}
+                onChange={(event) => setMode(event.target.value)}
+              >
+                <option value="ask">ask · ask before every tool call</option>
+                <option value="auto">auto · auto-approve low-risk reads, ask for writes</option>
+                <option value="full">full · auto-approve all tool calls</option>
+                <option value="custom">custom · evaluate rules below</option>
+              </select>
+            </Field>
+            <div className="field">
+              <span className="field-label">Lock organization policy</span>
+              <label className="row" style={{ gap: 8, paddingTop: 8, fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  checked={locked}
+                  disabled={!isAdmin || saving}
+                  onChange={(event) => setLocked(event.target.checked)}
+                />
+                Prevent agent/session policies from weakening this organization policy
+              </label>
+              <span className="field-hint">Locked organization policy wins over agent and session overrides.</span>
+            </div>
+          </div>
+          <Field
+            label="Rules (JSON array)"
+            hint='Each rule needs id, match and action (ask/deny/auto). Example: [{"id":"deny-destructive","match":{"risk":"destructive"},"action":"deny"}]'
+          >
+            <textarea
+              className="textarea-input"
+              style={{ minHeight: 150, fontFamily: "var(--font-mono)", fontSize: 12 }}
+              value={rulesText}
+              disabled={!isAdmin || saving}
+              onChange={(event) => setRulesText(event.target.value)}
+              spellCheck={false}
+            />
+          </Field>
+          <div className="row wrap" style={{ marginTop: 10 }}>
+            <Button variant="primary" onClick={() => void save()} disabled={!isAdmin || saving}>
+              {saving ? "Saving…" : "Save organization policy"}
+            </Button>
+            <Button
+              variant="ghost"
+              disabled={!isAdmin || saving}
+              onClick={() => applyPolicy(orgPolicy)}
+            >
+              Reset to saved
+            </Button>
+          </div>
+        </>
+      ) : (
+        <div className="row wrap" style={{ marginTop: 10 }}>
+          <span className="field-hint">
+            {orgPolicy
+              ? `${Array.isArray(orgPolicy.rules) ? orgPolicy.rules.length : 0} custom rule(s) · ${agentPolicies.length} agent-scoped override(s).`
+              : "No organization policy row exists yet; the server default applies."}
+          </span>
+        </div>
+      )}
+      {agentPolicies.length > 0 && expanded ? (
+        <div className="muted-box" style={{ marginTop: 12 }}>
+          <div className="field-label" style={{ marginBottom: 6 }}>Agent-scoped overrides</div>
+          <ul className="plain-list">
+            {agentPolicies.slice(0, 8).map((policy) => (
+              <li key={String(policy.id)} style={{ fontSize: 12.5 }}>
+                <span className="mono">{String(policy.scope_id ?? policy.scopeId ?? "")}</span> · {String(policy.mode ?? "ask")}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+    </section>
   );
 }
