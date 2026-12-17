@@ -3,6 +3,7 @@
 - Date: 2026-12-17
 - Owner: Agents platform delivery
 - Status: implementation complete and verified on `feat/c12-expand-evidence`; migration `0060_plan8_ecosystem.sql` included.
+- Pull request: [https://github.com/Kasitek-Labs/agents/pull/122](https://github.com/Kasitek-Labs/agents/pull/122)
 - Wave: Plan 8 of 8 · C12 · Expansion validation (AGT-55, AGT-56, AGT-57)
 
 ## Scope delivered
