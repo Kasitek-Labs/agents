@@ -984,6 +984,8 @@ function GovernancePanel() {
   const [maxAgeInput, setMaxAgeInput] = useState("");
   const [policyError, setPolicyError] = useState<string | null>(null);
   const [policyBusy, setPolicyBusy] = useState(false);
+  const [auditEntries, setAuditEntries] = useState<Array<Record<string, unknown>>>([]);
+  const [auditError, setAuditError] = useState<string | null>(null);
   const canManage = runtimeMode === "fixture" ? role !== "member" : isAdmin;
 
   useEffect(() => {
@@ -1002,6 +1004,23 @@ function GovernancePanel() {
       })
       .catch((error) => {
         if (!cancelled) setPolicyError(errorMessage(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [runtimeMode]);
+
+  useEffect(() => {
+    if (runtimeMode !== "live") return;
+    let cancelled = false;
+    void apiV1<{ entries?: Array<Record<string, unknown>> }>("GET", "/v1/audit?limit=25")
+      .then((payload) => {
+        if (cancelled) return;
+        setAuditEntries(payload.entries ?? []);
+        setAuditError(null);
+      })
+      .catch((error) => {
+        if (!cancelled) setAuditError(errorMessage(error));
       });
     return () => {
       cancelled = true;
@@ -1164,6 +1183,44 @@ function GovernancePanel() {
           </div>
         </section>
       )}
+
+      {runtimeMode === "live" ? (
+        <section className="card card-pad">
+          <div className="card-head">
+            <div>
+              <h2 className="card-title">Recent audit events</h2>
+              <p className="card-subtitle">Redacted, bounded audit history for this workspace.</p>
+            </div>
+            <ShieldCheck size={18} color="var(--muted)" />
+          </div>
+          {auditError ? (
+            <div className="callout callout-warning" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>Audit log could not be loaded: {auditError}</div>
+            </div>
+          ) : auditEntries.length === 0 ? (
+            <p className="muted" style={{ fontSize: 12.5 }}>No audit events recorded yet.</p>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Action</th><th>Target</th><th>Actor</th><th>Time</th></tr>
+                </thead>
+                <tbody>
+                  {auditEntries.slice(0, 15).map((entry, index) => (
+                    <tr key={String(entry.id ?? index)}>
+                      <td className="mono">{String(entry.action ?? "event")}</td>
+                      <td>{String(entry.targetType ?? entry.target_type ?? "—")}</td>
+                      <td>{String(entry.principalId ?? entry.principal_id ?? entry.actor ?? "—")}</td>
+                      <td>{String(entry.createdAt ?? entry.created_at ?? "—")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      ) : null}
 
       <section className="card card-pad">
         <div className="card-head">

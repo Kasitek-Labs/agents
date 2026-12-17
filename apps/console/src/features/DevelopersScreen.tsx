@@ -789,6 +789,36 @@ function WebhooksView() {
                         variant="secondary"
                         disabled={!canManage}
                         onClick={() => {
+                          if (runtimeMode === "live") {
+                            void apiV1<{ signingSecret?: string; signingKeyId?: string }>(
+                              "POST",
+                              `/v1/webhook-endpoints/${encodeURIComponent(endpoint.id)}/rotate-key`,
+                              {},
+                            )
+                              .then(async (result) => {
+                                if (result.signingSecret) {
+                                  setCreatedWebhook({ name: endpoint.name, secret: result.signingSecret });
+                                }
+                                await refresh();
+                                pushToast(`Signing key rotated for ${endpoint.name}. Copy the new secret now.`);
+                              })
+                              .catch((cause) => pushToast(errorMessage(cause), "danger"));
+                          } else {
+                            setCreatedWebhook({
+                              name: endpoint.name,
+                              secret: `whsec_${Math.random().toString(36).slice(2, 12)}${Math.random().toString(36).slice(2, 20)}`,
+                            });
+                            pushToast(`Signing key rotated for ${endpoint.name}. Copy the new secret now.`);
+                          }
+                        }}
+                      >
+                        <RefreshCw size={13} /> Rotate signing key
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={!canManage}
+                        onClick={() => {
                           const wasActive = endpoint.status === "active";
                           void toggleWebhookStatus(endpoint.id).then((result) => {
                             if (result.ok) {

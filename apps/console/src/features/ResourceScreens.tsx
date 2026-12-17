@@ -477,11 +477,47 @@ interface LiveWorkflowRow {
   updatedAt: string;
 }
 
+const workflowTemplate = `{
+  "schemaVersion": "1.0",
+  "id": "new-workflow",
+  "title": "New workflow",
+  "entry": "start",
+  "steps": [
+    { "id": "start", "kind": "complete", "result": { "ok": true } }
+  ],
+  "edges": []
+}`;
+
 export function WorkflowsScreen() {
-  const { fixtureMode, navigate, runtimeMode } = useConsole();
+  const { fixtureMode, navigate, runtimeMode, permissions, pushToast } = useConsole();
   const [workflows, setWorkflows] = useState<LiveWorkflowRow[]>([]);
   const [liveError, setLiveError] = useState<string | null>(null);
   const [loading, setLoading] = useState(runtimeMode === "live");
+  const [newOpen, setNewOpen] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [definitionText, setDefinitionText] = useState(workflowTemplate);
+  const [formError, setFormError] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [publishingId, setPublishingId] = useState<string | null>(null);
+  const canManage = runtimeMode === "fixture" ? true : permissions.author;
+
+  const loadWorkflows = async () => {
+    const payload = await apiV1<{ workflows?: Array<Record<string, unknown>> }>("GET", "/v1/workflows");
+    setWorkflows(
+      (payload.workflows ?? []).map((entry) => {
+        const object = entry as Record<string, unknown>;
+        const publishedRevision = Number(object.publishedRevision ?? 0);
+        const explicitStatus = typeof object.status === "string" ? object.status : "";
+        return {
+          id: String(object.id ?? ""),
+          name: String(object.name ?? "Workflow"),
+          status: publishedRevision > 0 || explicitStatus === "published" ? "published" : "draft",
+          revision: Number(object.latestRevision ?? object.revision ?? 1),
+          updatedAt: String(object.updatedAt ?? ""),
+        };
+      }),
+    );
+  };
 
   useEffect(() => {
     if (runtimeMode !== "live") return;
@@ -492,11 +528,13 @@ export function WorkflowsScreen() {
         setWorkflows(
           (payload.workflows ?? []).map((entry) => {
             const object = entry as Record<string, unknown>;
+            const publishedRevision = Number(object.publishedRevision ?? 0);
+            const explicitStatus = typeof object.status === "string" ? object.status : "";
             return {
               id: String(object.id ?? ""),
               name: String(object.name ?? "Workflow"),
-              status: String(object.status ?? "draft"),
-              revision: Number(object.revision ?? object.latestRevision ?? 0),
+              status: publishedRevision > 0 || explicitStatus === "published" ? "published" : "draft",
+              revision: Number(object.latestRevision ?? object.revision ?? 1),
               updatedAt: String(object.updatedAt ?? ""),
             };
           }),
@@ -513,6 +551,51 @@ export function WorkflowsScreen() {
     };
   }, [runtimeMode]);
 
+  const createWorkflow = async () => {
+    if (creating) return;
+    const name = newName.trim();
+    if (!name) {
+      setFormError("Enter a workflow name.");
+      return;
+    }
+    let definition: unknown;
+    try {
+      definition = JSON.parse(definitionText);
+    } catch {
+      setFormError("Definition must be valid JSON.");
+      return;
+    }
+    setCreating(true);
+    setFormError("");
+    try {
+      await apiV1("POST", "/v1/workflows", { name, definition });
+      await loadWorkflows();
+      setNewOpen(false);
+      setNewName("");
+      pushToast(`Workflow “${name}” created as a draft.`);
+    } catch (error) {
+      setFormError(errorMessage(error));
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const publishWorkflow = async (workflow: LiveWorkflowRow) => {
+    if (publishingId) return;
+    setPublishingId(workflow.id);
+    try {
+      await apiV1("POST", `/v1/workflows/${encodeURIComponent(workflow.id)}/publish`, {
+        expectedRevision: workflow.revision,
+      });
+      await loadWorkflows();
+      pushToast(`Workflow “${workflow.name}” published.`);
+    } catch (error) {
+      pushToast(errorMessage(error), "danger");
+    } finally {
+      setPublishingId(null);
+    }
+  };
+
   if (runtimeMode === "live") {
     return (
       <>
@@ -526,6 +609,19 @@ export function WorkflowsScreen() {
           </div>
           <div className="page-actions">
             <Button variant="secondary" onClick={() => navigate("/approvals")}>Open Approvals</Button>
+            <Button
+              variant="primary"
+              disabled={!canManage}
+              title={!canManage ? "Author access is required to create workflows" : undefined}
+              onClick={() => {
+                setNewName("");
+                setDefinitionText(workflowTemplate);
+                setFormError("");
+                setNewOpen(true);
+              }}
+            >
+              New workflow
+            </Button>
           </div>
         </div>
         {liveError ? (
@@ -551,7 +647,7 @@ export function WorkflowsScreen() {
           <div className="table-wrap">
             <table>
               <thead>
-                <tr><th>Workflow</th><th>Status</th><th>Revision</th><th>Updated</th></tr>
+                <tr><th>Workflow</th><th>Status</th><th>Revision</th><th>Updated</th><th aria-label="Actions" /></tr>
               </thead>
               <tbody>
                 {workflows.map((workflow) => (
@@ -563,12 +659,66 @@ export function WorkflowsScreen() {
                     <td><Badge tone={workflow.status === "published" ? "success" : "warning"}>{workflow.status}</Badge></td>
                     <td>{workflow.revision || "—"}</td>
                     <td>{workflow.updatedAt || "—"}</td>
+                    <td style={{ textAlign: "right" }}>
+                      {workflow.status !== "published" ? (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={!canManage || publishingId === workflow.id}
+                          onClick={() => void publishWorkflow(workflow)}
+                        >
+                          {publishingId === workflow.id ? "Publishing…" : "Publish"}
+                        </Button>
+                      ) : (
+                        <span className="faint" style={{ fontSize: 12 }}>Published</span>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
         )}
+        <Modal
+          open={newOpen}
+          title="New workflow"
+          description="Author the workflow definition as JSON. Validate and publish explicitly; raw configuration stays in this advanced editor."
+          onClose={() => setNewOpen(false)}
+          size="lg"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setNewOpen(false)} disabled={creating}>Cancel</Button>
+              <Button variant="primary" onClick={() => void createWorkflow()} disabled={creating}>
+                {creating ? "Creating…" : "Create draft"}
+              </Button>
+            </>
+          }
+        >
+          {formError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{formError}</div>
+            </div>
+          ) : null}
+          <Field label="Name">
+            <input
+              className="text-input"
+              value={newName}
+              onChange={(event) => setNewName(event.target.value)}
+              placeholder="e.g. Weekly campaign report"
+              autoFocus
+            />
+          </Field>
+          <Field label="Definition (JSON)" hint="The server validates steps, edges and timeout branches before saving/publishing.">
+            <textarea
+              className="textarea-input"
+              style={{ minHeight: 260, fontFamily: "var(--font-mono)", fontSize: 12 }}
+              value={definitionText}
+              onChange={(event) => setDefinitionText(event.target.value)}
+              spellCheck={false}
+            />
+          </Field>
+        </Modal>
       </>
     );
   }
