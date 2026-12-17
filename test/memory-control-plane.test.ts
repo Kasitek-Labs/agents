@@ -32,7 +32,7 @@ async function request(method: string, url: string, payload?: unknown, key = "te
     ...(payload !== undefined ? { payload: payload as object } : {}),
     headers: { authorization: `Bearer ${key}` },
   });
-  let body: Record<string, any> = {};
+  let body: Record<string, any>;
   try {
     body = response.json() as Record<string, any>;
   } catch {
