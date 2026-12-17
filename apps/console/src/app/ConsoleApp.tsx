@@ -34,7 +34,7 @@ import { useConsole, type FixtureMode, type ViewRole } from "./store";
 import { Avatar, cx } from "../components/ui";
 import { AgentsDirectory } from "../features/AgentsDirectory";
 import { AgentDetail } from "../features/AgentDetail";
-import { AuthScreen, LoadingScreen, OfflineScreen } from "../features/AuthScreen";
+import { AuthScreen, LoadingScreen, OfflineScreen, ResetPasswordScreen } from "../features/AuthScreen";
 import { KasitekMark } from "../components/KasitekMark";
 import type { DeveloperTab } from "../features/DevelopersScreen";
 import type { SettingsTab } from "../features/SettingsScreen";
@@ -432,6 +432,9 @@ export function ConsoleApp() {
   }
   if (runtimeMode === "live" && connectionState === "offline") {
     return <OfflineScreen message={loadError} onRetry={() => void bootstrap()} />;
+  }
+  if (runtimeMode === "live" && path === "/reset-password") {
+    return <ResetPasswordScreen />;
   }
   if (runtimeMode === "live" && connectionState === "unauthenticated") {
     return <AuthScreen />;

@@ -336,9 +336,6 @@ function AccountPanel() {
               <Button type="submit" variant="primary" disabled={passwordState.kind === "saving"}>
                 {passwordState.kind === "saving" ? "Changing password…" : "Change password"}
               </Button>
-              <span className="field-hint">
-                No password reset link is shown here; operators recover accounts with the local reset command.
-              </span>
             </div>
           </form>
         </section>
@@ -1638,8 +1635,8 @@ function SystemPanel() {
       <div className="callout callout-info">
         <ShieldCheck size={16} />
         <div>
-          Account recovery for operators is a local server command. The console never shows a nonfunctional
-          forgot-password link.
+          Signed-out users can request a password reset from the sign-in screen when email delivery is configured.
+          Operators can also reset accounts with the local server command.
         </div>
       </div>
     </>

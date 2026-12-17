@@ -16,9 +16,9 @@ This matrix records every route registered by `apps/api/src/app.ts` against the 
 
 | Measure | Count |
 |---|---:|
-| Unique registered method/path pairs (GET/POST/PUT/PATCH/DELETE) | 418 |
+| Unique registered method/path pairs (GET/POST/PUT/PATCH/DELETE) | 420 |
 | Documented OpenAPI operations | 397 |
-| Reviewed non-public exceptions | 21 |
+| Reviewed non-public exceptions | 23 |
 | Registered public operations missing from OpenAPI | 0 |
 | Documented operations missing from the live router | 0 |
 | Console `api()` calls that do not map to a documented operation | 0 |
@@ -43,13 +43,13 @@ These were the eleven candidates identified in the planning baseline. Each exist
 
 ## Reviewed non-public routes
 
-The reviewed baseline is [`headless-parity-baseline.json`](headless-parity-baseline.json). It contains 21 method/path pairs in three categories:
+The reviewed baseline is [`headless-parity-baseline.json`](headless-parity-baseline.json). It contains 23 method/path pairs in three categories:
 
 | Disposition | Count | Routes |
 |---|---:|---|
 | `internal` | 1 | `GET /metrics` |
 | `transport` | 2 | `POST /oauth/token`, `POST /oauth/revoke` |
-| `browser-adapter` | 16 | `GET /ui/activity/stream`, `GET /ui/run-events/stream`, `GET /ui/`, `GET /ui/assets/{file}`, `GET /ui/auth/config`, `POST /ui/login`, `POST /ui/register`, `GET /ui/oauth/authorize`, `GET /ui/oauth/login.js`, `GET /ui/oauth/styles.css`, and `GET/POST/PUT/PATCH/DELETE /ui/api/*` |
+| `browser-adapter` | 20 | `GET /ui/activity/stream`, `GET /ui/run-events/stream`, `GET /ui/evaluations/runs/{id}/events/stream`, `GET /ui/run-timelines/{id}/stream`, `GET /ui/`, `GET /ui/assets/{file}`, `GET /ui/auth/config`, `POST /ui/login`, `POST /ui/register`, `POST /ui/account/password`, `POST /ui/account/forgot-password`, `POST /ui/account/reset-password`, `GET /ui/oauth/authorize`, `GET /ui/oauth/login.js`, `GET /ui/oauth/styles.css`, and `GET/POST/PUT/PATCH/DELETE /ui/api/*` |
 
 Owners: `internal` → `agents-ops`; `transport` → `agents-oauth`; `browser-adapter` → `agents-console`.
 
@@ -86,7 +86,7 @@ Documented in `docs/openapi.source.json` and the generated SDK operation list:
 * Enterprise identity: `/v1/enterprise/identity-providers*` provider/revision/status/rollback/group-mapping/exchange/reconcile routes
 * Secret resolvers: `/v1/secret-resolvers*` resolver/revision/rotate/test/status/rollback routes; `/v1/secret-refs` accepts optional resolver/scope fields
 
-The reviewed baseline stays at 21 non-public routes (`GET /metrics` remains an internal Prometheus scrape adapter, now scoped and tenant-labelled). The federated code exchange route is the only unauthenticated `/v1` enterprise path; it is documented in OpenAPI and guarded by the enterprise identity feature flag plus provider/revision/mapping checks.
+The reviewed baseline stays at 23 non-public routes (`GET /metrics` remains an internal Prometheus scrape adapter, now scoped and tenant-labelled). The federated code exchange route is the only unauthenticated `/v1` enterprise path; it is documented in OpenAPI and guarded by the enterprise identity feature flag plus provider/revision/mapping checks.
 
 ## Plan 8 ecosystem and package surfaces
 

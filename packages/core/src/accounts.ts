@@ -345,6 +345,161 @@ export async function changeAccountPassword(
   });
 }
 
+export interface PasswordResetRequestResult {
+  account: UserAccount;
+  token: string;
+  expiresAt: Date;
+}
+
+function hashPasswordResetToken(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+/**
+ * Create a single-use password reset token for an active email/password
+ * account. Returns null for unknown/inactive/invalid emails so callers can
+ * respond generically without account enumeration.
+ */
+export async function createPasswordResetRequest(
+  db: Database,
+  input: { tenantId: string; email: string; ttlSeconds: number; now?: Date },
+): Promise<PasswordResetRequestResult | null> {
+  const email = normalizeEmail(input.email);
+  if (!EMAIL_PATTERN.test(email)) return null;
+  const now = input.now ?? new Date();
+  const expiresAt = new Date(now.getTime() + input.ttlSeconds * 1000);
+  const token = randomBytes(32).toString("base64url");
+  const tokenHash = hashPasswordResetToken(token);
+  return db.tx(async (client) => {
+    const accounts = await client.query<UserAccount>(
+      `select id, tenant_id, principal_id, email, display_name, role, status,
+              last_login_at, created_at, updated_at
+       from user_accounts
+       where tenant_id = $1 and lower(email) = lower($2) and status = 'active'
+       for update`,
+      [input.tenantId, email],
+    );
+    const account = accounts.rows[0];
+    if (!account) return null;
+    // Invalidate outstanding reset links for this account when a new one is requested.
+    await client.query(
+      `update password_reset_tokens
+       set used_at = now()
+       where tenant_id = $1 and account_id = $2 and used_at is null`,
+      [account.tenant_id, account.id],
+    );
+    await client.query(
+      `delete from password_reset_tokens
+       where tenant_id = $1 and (expires_at < now() - interval '1 day' or used_at < now() - interval '1 day')`,
+      [account.tenant_id],
+    );
+    await client.query(
+      `insert into password_reset_tokens(id, tenant_id, account_id, token_hash, expires_at)
+       values ($1, $2, $3, $4, $5)`,
+      [randomUUID(), account.tenant_id, account.id, tokenHash, expiresAt],
+    );
+    return { account, token, expiresAt };
+  });
+}
+
+/**
+ * Complete a password reset from a single-use token. Replaces the password,
+ * revokes every browser session and ui-login key, and records an audit event
+ * without password material. Programmatic/OAuth API keys are not revoked.
+ */
+export async function resetPasswordWithToken(
+  db: Database,
+  input: { tenantId: string; token: string; newPassword: string; now?: Date },
+): Promise<PasswordChangeResult> {
+  const token = input.token.trim();
+  if (!token) {
+    throw new AccountError("INVALID_RESET_TOKEN", "This password reset link is invalid or has expired");
+  }
+  const newPasswordHash = await hashPassword(input.newPassword);
+  const tokenHash = hashPasswordResetToken(token);
+  const now = input.now ?? new Date();
+  return db.tx(async (client) => {
+    const tokens = await client.query<{
+      id: string;
+      tenant_id: string;
+      account_id: string;
+      expires_at: Date;
+      used_at: Date | null;
+    }>(
+      `select id, tenant_id, account_id, expires_at, used_at
+       from password_reset_tokens
+       where token_hash = $1 and tenant_id = $2
+       for update`,
+      [tokenHash, input.tenantId],
+    );
+    const resetToken = tokens.rows[0];
+    if (
+      !resetToken ||
+      resetToken.used_at !== null ||
+      new Date(resetToken.expires_at).getTime() <= now.getTime()
+    ) {
+      throw new AccountError("INVALID_RESET_TOKEN", "This password reset link is invalid or has expired");
+    }
+    const accounts = await client.query<AccountWithPassword>(
+      `select ${ACCOUNT_COLUMNS}
+       from user_accounts
+       where id = $1 and tenant_id = $2
+       for update`,
+      [resetToken.account_id, input.tenantId],
+    );
+    const account = accounts.rows[0];
+    if (!account) {
+      throw new AccountError("INVALID_RESET_TOKEN", "This password reset link is invalid or has expired");
+    }
+    if (account.status !== "active") {
+      throw new AccountError("ACCOUNT_INACTIVE", "This account is not active");
+    }
+    if (await verifyPassword(input.newPassword, account.password_hash)) {
+      throw new AccountError("PASSWORD_UNCHANGED", "Choose a new password that differs from the current password");
+    }
+    await client.query(
+      `update user_accounts
+       set password_hash = $1, updated_at = now()
+       where id = $2 and tenant_id = $3`,
+      [newPasswordHash, account.id, account.tenant_id],
+    );
+    await client.query(`update password_reset_tokens set used_at = now() where id = $1`, [resetToken.id]);
+    await client.query(
+      `delete from password_reset_tokens
+       where tenant_id = $1 and account_id = $2 and id <> $3 and used_at is null`,
+      [account.tenant_id, account.id, resetToken.id],
+    );
+    const sessions = await client.query<{ id: string }>(
+      `delete from ui_sessions
+       where tenant_id = $1 and principal_id = $2
+       returning id`,
+      [account.tenant_id, account.principal_id],
+    );
+    const loginKeys = await client.query<{ key_hash: string }>(
+      `update api_keys
+       set revoked_at = now()
+       where tenant_id = $1 and principal_id = $2 and label = 'ui-login' and revoked_at is null
+       returning key_hash`,
+      [account.tenant_id, account.principal_id],
+    );
+    await client.query(
+      `insert into audit_log(tenant_id, principal_id, action, resource_type, resource_id, metadata)
+       values ($1, $2, 'user.password.reset', 'user_account', $3, $4::jsonb)`,
+      [
+        account.tenant_id,
+        account.principal_id,
+        account.id,
+        JSON.stringify({
+          source: "email_link",
+          revokedSessions: sessions.rows.length,
+          revokedLoginKeys: loginKeys.rows.length,
+        }),
+      ],
+    );
+    return passwordResult(account, sessions.rows.length, loginKeys.rows.length);
+  });
+}
+
 export async function findAccountByEmail(
   db: Database,
   tenantId: string,

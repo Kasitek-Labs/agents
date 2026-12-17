@@ -99,12 +99,46 @@ revoked counts.
 Exit codes: `0` success; `1` unexpected or database error; `2` invalid
 arguments, input or weak password; `3` account not found/ambiguous.
 
-## Deferred: email password reset
+## Reset a forgotten password by email
 
-A public “Forgot password?” flow, SMTP delivery and reset-token emails are
-intentionally deferred until a real mail transport exists. Do not deploy a
-dead reset link. Any future email flow must use single-use hashed tokens,
-short expiry, rate limits and responses that do not enumerate accounts.
+The sign-in screen has a **Forgot password?** action. It sends a single-use
+reset link by email when mail delivery is configured; the link opens the
+console's `/ui/reset-password` screen where the user chooses a new password.
+
+Configure delivery on the API server:
+
+```bash
+SMTP_URL=smtps://user:password@smtp.example.com:465
+MAIL_FROM="KasiTek Agents <no-reply@your-company.com>"
+PUBLIC_BASE_URL=https://agents.your-company.com
+PASSWORD_RESET_TTL_SECONDS=1800   # optional; default 1800 (30 minutes)
+```
+
+`SMTP_URL` is a Nodemailer SMTP connection URL. `PUBLIC_BASE_URL` is used to
+build the link in the email so Host headers cannot redirect it. Without
+`SMTP_URL` the sign-in reset action reports that password reset is not
+configured on the server; the operator CLI below still works. For local
+development without an SMTP server, set
+`PASSWORD_RESET_DEBUG_RETURN_LINK=true` to return the reset link from
+`POST /ui/account/forgot-password` and show it in the console. That flag is
+rejected when `NODE_ENV=production`.
+
+The flow is `POST /ui/account/forgot-password` followed by
+`POST /ui/account/reset-password`:
+
+- Both routes are rate limited. The request route records a
+  `user.password.reset_requested` audit event for active accounts.
+- The forgot-password response is generic (`{ "sent": true }`) whether or not
+  the email matches an active account, preventing account enumeration.
+- Reset tokens are 32 random bytes, stored only as SHA-256 hashes in
+  `password_reset_tokens`, expire after `PASSWORD_RESET_TTL_SECONDS`, and are
+  single-use. Requesting a new link invalidates earlier unused links.
+- Completing a reset applies the scrypt password policy, rejects an unchanged
+  password, revokes every browser session and `ui-login` key for the account,
+  and records a `user.password.reset` audit event with `source: "email_link"`.
+  Programmatic and OAuth API keys are not revoked.
+- Reset links, tokens and passwords are never logged or stored in audit
+  metadata.
 
 ## API key fallback
 

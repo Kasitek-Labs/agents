@@ -83,7 +83,21 @@
       "path": "/ui/account/password",
       "disposition": "browser-adapter",
       "owner": "agents-console",
-      "reason": "Cookie-session self-service password change adapter with CSRF protection and rate limiting; no unauthenticated reset endpoint."
+      "reason": "Cookie-session self-service password change adapter with CSRF protection and rate limiting."
+    },
+    {
+      "method": "POST",
+      "path": "/ui/account/forgot-password",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Console sign-in password reset request adapter; rate-limited, enumeration-safe response, token delivery by configured SMTP transport."
+    },
+    {
+      "method": "POST",
+      "path": "/ui/account/reset-password",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Console password reset completion adapter; consumes a single-use hashed reset token and revokes UI sessions and ui-login keys."
     },
     {
       "method": "GET",

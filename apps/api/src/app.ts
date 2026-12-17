@@ -350,12 +350,18 @@ import {
   createAccount,
   createInvitation,
   createLoginKey,
+  createPasswordResetRequest,
   findAccountByEmail,
   findAccountByPrincipal,
   listAccounts,
   listPendingInvitations,
+  resetPasswordWithToken,
   verifyPassword,
 } from "../../../packages/core/src/accounts.js";
+import {
+  createSmtpPasswordResetMailer,
+  type PasswordResetMailer,
+} from "./password-reset-mailer.js";
 import {
   getMaskedProvider,
   getProviderCredential,
@@ -490,6 +496,8 @@ export interface AppDependencies {
   onRoute?: (route: { method: string | string[]; url: string }) => void;
   /** Plan 7: deterministic model factory for mock evaluation runs (defaults to built-in deterministic adapter). */
   evaluationMockModelFactory?: ModelFactory;
+  /** Optional password-reset mailer override (tests or custom transports). Defaults to SMTP_URL. */
+  passwordResetMailer?: PasswordResetMailer;
 }
 
 interface AgentBody {
@@ -1163,6 +1171,17 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       ? new PgRateLimiter(deps.db)
       : new FixedWindowRateLimiter();
   const uiLoginLimiter = new FixedWindowRateLimiter();
+  const passwordResetMailer =
+    deps.passwordResetMailer ??
+    (deps.config.smtpUrl
+      ? createSmtpPasswordResetMailer({
+          smtpUrl: deps.config.smtpUrl,
+          ...(deps.config.mailFrom ? { from: deps.config.mailFrom } : {}),
+        })
+      : undefined);
+  const passwordResetEnabled = Boolean(
+    passwordResetMailer || deps.config.passwordResetDebugReturnLink,
+  );
   const approvalDecisionLimiter = new FixedWindowRateLimiter();
   const maxConcurrentRequests = deps.config.maxConcurrentRequests ?? 200;
   let activeRequests = 0;
@@ -1573,6 +1592,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       registrationOpen: mode === "open",
       setupRequired: mode === "setup" && accountCount === 0,
       bootstrapAvailable: Boolean(deps.config.bootstrapAdminEmail),
+      passwordResetEnabled,
     };
   });
 
@@ -1772,6 +1792,113 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
               ? 404
               : 400;
         return uiError(reply, status, error.code, error.message);
+      }
+      throw error;
+    }
+  });
+
+  app.post("/ui/account/forgot-password", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!passwordResetEnabled) {
+      return uiError(
+        reply,
+        503,
+        "PASSWORD_RESET_UNAVAILABLE",
+        "Password reset is not available on this server",
+      );
+    }
+    const ipLimit = uiLoginLimiter.check(`forgot-password:ip:${request.ip}`, 20, 60_000);
+    if (!ipLimit.allowed) {
+      reply.header("retry-after", String(ipLimit.retryAfterSeconds));
+      return uiError(reply, 429, "RATE_LIMITED", "Too many password reset requests");
+    }
+    const body = (request.body ?? {}) as { email?: unknown };
+    const email = typeof body.email === "string" ? body.email.trim() : "";
+    if (!email) {
+      return uiError(reply, 400, "INVALID_EMAIL", "Enter your email address");
+    }
+    const emailLimit = uiLoginLimiter.check(
+      `forgot-password:email:${email.toLowerCase()}`,
+      5,
+      60_000,
+    );
+    if (!emailLimit.allowed) {
+      reply.header("retry-after", String(emailLimit.retryAfterSeconds));
+      return uiError(reply, 429, "RATE_LIMITED", "Too many password reset requests");
+    }
+    const ttlSeconds = deps.config.passwordResetTtlSeconds ?? 1_800;
+    const resetRequest = await createPasswordResetRequest(deps.db, {
+      tenantId: deps.config.tenantId,
+      email,
+      ttlSeconds,
+    });
+    if (!resetRequest) return { sent: true };
+    const baseUrl = (deps.config.publicBaseUrl ?? `http://localhost:${deps.config.port}`).replace(/\/+$/, "");
+    const resetUrl = `${baseUrl}/ui/reset-password?token=${encodeURIComponent(resetRequest.token)}`;
+    await audit(
+      deps.db,
+      { tenantId: resetRequest.account.tenant_id, principalId: resetRequest.account.principal_id },
+      "user.password.reset_requested",
+      "user_account",
+      resetRequest.account.id,
+      { source: "email_link" },
+    );
+    if (passwordResetMailer) {
+      try {
+        await passwordResetMailer.sendPasswordReset({
+          to: resetRequest.account.email,
+          resetUrl,
+          expiresInMinutes: Math.max(1, Math.ceil(ttlSeconds / 60)),
+          displayName: resetRequest.account.display_name,
+        });
+      } catch (error) {
+        request.log.error(
+          { error: error instanceof Error ? error.message : String(error) },
+          "password reset email failed",
+        );
+      }
+    }
+    return deps.config.passwordResetDebugReturnLink
+      ? { sent: true, debugResetUrl: resetUrl }
+      : { sent: true };
+  });
+
+  app.post("/ui/account/reset-password", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!passwordResetEnabled) {
+      return uiError(
+        reply,
+        503,
+        "PASSWORD_RESET_UNAVAILABLE",
+        "Password reset is not available on this server",
+      );
+    }
+    const limit = uiLoginLimiter.check(`reset-password:${request.ip}`, 10, 60_000);
+    if (!limit.allowed) {
+      reply.header("retry-after", String(limit.retryAfterSeconds));
+      return uiError(reply, 429, "RATE_LIMITED", "Too many password reset attempts");
+    }
+    const body = (request.body ?? {}) as { token?: unknown; newPassword?: unknown };
+    const token = typeof body.token === "string" ? body.token.trim() : "";
+    const newPassword = typeof body.newPassword === "string" ? body.newPassword : "";
+    if (!token || !newPassword) {
+      return uiError(
+        reply,
+        400,
+        "INVALID_PASSWORD_RESET",
+        "Reset token and new password are required",
+      );
+    }
+    try {
+      await resetPasswordWithToken(deps.db, {
+        tenantId: deps.config.tenantId,
+        token,
+        newPassword,
+      });
+      return { reset: true };
+    } catch (error) {
+      if (error instanceof AccountError) {
+        return uiError(reply, 400, error.code, error.message);
       }
       throw error;
     }
