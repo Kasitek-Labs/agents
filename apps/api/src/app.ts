@@ -5589,14 +5589,15 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   };
 
   const requireDeployAuthority = (
-    auth: { grants: readonly string[]; role: string },
+    auth: { grants: readonly string[]; role: string; scopedGrants?: boolean },
     scope: Awaited<ReturnType<typeof resolveScope>>,
   ) => {
     if (scope.via !== "member") return;
+    const unscopedAdmin = auth.role === "admin" && !auth.scopedGrants;
     if (
+      !unscopedAdmin &&
       !grantsSatisfy(auth.grants, ["agents:write"]) &&
-      !grantsSatisfy(auth.grants, ["agents:deploy"]) &&
-      auth.role !== "admin"
+      !grantsSatisfy(auth.grants, ["agents:deploy"])
     ) {
       throw new ApiHttpError(403, "FORBIDDEN", "agents:deploy (or agents:write) grant is required to change deployments", {
         retryable: false,

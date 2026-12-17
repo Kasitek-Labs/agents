@@ -162,6 +162,8 @@ describe("agent-centric workspace lifecycle (issue #125)", () => {
     const afterTest = await admin.getWorkspaceAgent(created.id);
     expect(afterTest.live).toBeNull();
     expect(afterTest.agent.changeStatus).toBe("draft_only");
+    expect(afterTest.draft!.testStale).toBe(false);
+    expect((afterTest.draft as any).lastTestRun.id).toBe(tested.testRun.id);
 
     const editedConfig = agentConfig("Draft instructions v2 with newer edits.");
     const saved = await admin.updateWorkspaceAgentDraft(created.id, {
@@ -171,7 +173,7 @@ describe("agent-centric workspace lifecycle (issue #125)", () => {
     });
     expect(saved.revision).toBe(2);
     const detail = await admin.getWorkspaceAgent(created.id);
-    expect(detail.draft).toMatchObject({ revision: 2, staleBase: false });
+    expect(detail.draft).toMatchObject({ revision: 2, staleBase: false, testStale: true });
     expect((detail.draft!.config as any).instructions).toBe("Draft instructions v2 with newer edits.");
     expect(detail.live).toBeNull();
 
