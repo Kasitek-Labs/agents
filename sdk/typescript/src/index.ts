@@ -3948,7 +3948,12 @@ export class AgentServerClient {
 
   async createSession(
     deploymentId: string,
-    options: { model?: string; title?: string } & ScopeOptions = {},
+    options: {
+      model?: string;
+      title?: string;
+      memorySubject?: { type: string; id: string };
+      memoryTemporary?: boolean;
+    } & ScopeOptions = {},
   ) {
     return this.request<Session & { sessionId: string }>(
       "POST",
@@ -3957,6 +3962,8 @@ export class AgentServerClient {
         deploymentId,
         ...(options.model ? { model: options.model } : {}),
         ...(options.title ? { title: options.title } : {}),
+        ...(options.memorySubject ? { memorySubject: options.memorySubject } : {}),
+        ...(options.memoryTemporary ? { memoryTemporary: true } : {}),
       },
       { headers: this.scopeHeaders(options) },
     );
@@ -3964,7 +3971,12 @@ export class AgentServerClient {
 
   async createAgentSession(
     agentId: string,
-    options: { model?: string; title?: string } & ScopeOptions = {},
+    options: {
+      model?: string;
+      title?: string;
+      memorySubject?: { type: string; id: string };
+      memoryTemporary?: boolean;
+    } & ScopeOptions = {},
   ) {
     return this.request<Session & { sessionId: string }>(
       "POST",
@@ -3973,6 +3985,8 @@ export class AgentServerClient {
         agentId,
         ...(options.model ? { model: options.model } : {}),
         ...(options.title ? { title: options.title } : {}),
+        ...(options.memorySubject ? { memorySubject: options.memorySubject } : {}),
+        ...(options.memoryTemporary ? { memoryTemporary: true } : {}),
       },
       { headers: this.scopeHeaders(options) },
     );

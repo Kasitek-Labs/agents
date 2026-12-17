@@ -65,3 +65,18 @@ For an installation with pre-cutover rows in `memory_records`/`memory_receipts`:
 3. Verify replay of an imported operation returns the same receipt and one current revision, and forgotten records remain hidden.
 4. Resume traffic on the library-backed path. Retire the obsolete `memory_records`/`memory_receipts` tables only in a separate reviewed migration after verification and backup retention are complete.
 5. Rollback before new writes: restore the backed-up Agents and Memory stores. After new writes, stop traffic and recover from the authoritative Memory store plus the latest erasure journal; never restore stale data.
+
+## Runtime-managed recall (MEM-22)
+
+An agent version with `config.memoryBindingId` resolves its binding at run start and resume:
+
+- `POST /v1/sessions` accepts optional `memorySubject: { type, id }` and `memoryTemporary: true|false`. The subject is stored on the session and is immutable for its runs. It is distinct from the caller's principal identity.
+- The Agents executor builds one `ManagedMemoryPort` per run from the binding, using the same `packages/core/src/memory/client.ts` factory as the record API. Runtime receives only opaque record revision references in durable state; resolved values exist only in the transient model request before a new call.
+- Each retrieve/resolve call constructs a fresh subject-bound Memory client and rechecks the principal's current `memory:read` grant in PostgreSQL. A revoked grant or unavailable store fails a required binding; an optional binding omits memory and emits the runtime outage event.
+- Recall uses the binding's default mode and limits. The platform never automatically writes final model output into memory; explicit writes continue through the public record API/SDK.
+- `memoryTemporary: true` skips constructing the port or policy, so no memory read, write, ranking or receipt occurs even when the agent has a required binding. This is the session-level temporary mode before the first message.
+- Delegated child agents do not inherit the parent's memory binding or port. An unbound agent version behaves exactly as before.
+
+### Verification
+
+`test/memory-runtime-integration.test.ts` covers live recall, correction visibility, subject isolation, temporary sessions with zero recall activity, unbound agents and explicit failure when a required binding has no subject. `test/memory-control-plane.test.ts` covers the configuration contract.

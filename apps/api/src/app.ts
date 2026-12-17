@@ -1145,6 +1145,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     ...(deps.config.runSource ? { runSource: deps.config.runSource } : {}),
     knowledge,
     mcp,
+    memoryClients,
     ...(deps.approvalClassifier ? { approvalClassifier: deps.approvalClassifier } : {}),
     ...(deps.generateSessionTitles ? { generateSessionTitles: true } : {}),
     webSearch,
@@ -14335,6 +14336,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       agentId?: string;
       model?: string | null;
       title?: string | null;
+      memorySubject?: { type?: unknown; id?: unknown } | null;
+      memoryTemporary?: unknown;
     };
     if (!body?.deploymentId && !body?.agentId) {
       reply.code(400);
@@ -14349,6 +14352,35 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (body.title !== undefined && body.title !== null && typeof body.title !== "string") {
       reply.code(400);
       return { error: { code: "INVALID_TITLE", message: "title must be a string" } };
+    }
+    let memorySubject: { type: string; id: string } | undefined;
+    if (body.memorySubject !== undefined && body.memorySubject !== null) {
+      const raw = body.memorySubject;
+      if (
+        typeof raw !== "object" ||
+        Array.isArray(raw) ||
+        typeof raw.type !== "string" ||
+        typeof raw.id !== "string" ||
+        raw.type.trim().length === 0 ||
+        raw.id.trim().length === 0 ||
+        raw.type !== raw.type.trim() ||
+        raw.id !== raw.id.trim()
+      ) {
+        reply.code(422);
+        return {
+          error: {
+            code: "INVALID_MEMORY_SUBJECT",
+            message: "memorySubject must contain non-blank subject type and id",
+          },
+        };
+      }
+      memorySubject = { type: raw.type, id: raw.id };
+    }
+    if (body.memoryTemporary !== undefined && typeof body.memoryTemporary !== "boolean") {
+      reply.code(422);
+      return {
+        error: { code: "INVALID_MEMORY_TEMPORARY", message: "memoryTemporary must be a boolean" },
+      };
     }
     const agentBase = body.deploymentId
       ? undefined
@@ -14501,6 +14533,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       title: body.title ?? null,
       projectId: scope.projectId,
       environmentId: scope.environmentId,
+      ...(memorySubject ? { memorySubject } : {}),
+      ...(body.memoryTemporary === true ? { memoryTemporary: true } : {}),
     });
     await deps.db.query(
       `insert into ownership_links(
@@ -14525,6 +14559,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       title: body.title ?? null,
       projectId: scope.projectId,
       environmentId: scope.environmentId,
+      ...(memorySubject ? { memorySubject } : {}),
+      ...(body.memoryTemporary === true ? { memoryTemporary: true } : {}),
     };
   });
 

@@ -11,6 +11,7 @@ import {
   type JsonObject,
   type JsonSchema,
   type KnowledgePort,
+  type ManagedMemoryPolicy,
   type Message,
   type ModelProviderPort,
   type RetrievalConfig,
@@ -82,6 +83,11 @@ import { PgSessionTranscriptStore } from "./session-transcript.js";
 import type { WebSearchServicePort } from "./web-search/contracts.js";
 import { isToolSandboxSafe } from "./evaluations/isolation.js";
 import { assertOutboundEffectsAllowed } from "./quarantine.js";
+import {
+  createAgentsMemoryClientFactory,
+  type AgentsMemoryClientFactory,
+} from "./memory/client.js";
+import { resolveManagedMemoryRuntime } from "./memory/runtime-port.js";
 
 interface ExecutorOptions {
   db: Database;
@@ -96,6 +102,7 @@ interface ExecutorOptions {
   /** Generate a model-authored title after the first completed chat turn. */
   generateSessionTitles?: boolean;
   webSearch?: WebSearchServicePort;
+  memoryClients?: AgentsMemoryClientFactory;
 }
 
 interface AgentKnowledgeResolution {
@@ -718,7 +725,11 @@ export class LocalRunExecutor implements RunExecutor {
   private readonly controllers = new Map<string, AbortController>();
   private readonly sessionLocks = new Map<string, Promise<void>>();
 
-  constructor(private readonly options: ExecutorOptions) {}
+  private readonly memoryClients: AgentsMemoryClientFactory;
+
+  constructor(private readonly options: ExecutorOptions) {
+    this.memoryClients = options.memoryClients ?? createAgentsMemoryClientFactory(options.db);
+  }
 
   private accessDecisionFor(
     run: RunRow,
@@ -1080,6 +1091,23 @@ export class LocalRunExecutor implements RunExecutor {
       [run.principal_id],
     );
     const grants = principal?.grants ?? [];
+    const memoryRuntime = await resolveManagedMemoryRuntime({
+      db,
+      memoryClients: this.memoryClients,
+      scope: {
+        tenantId: run.tenant_id,
+        projectId: session.project_id ?? null,
+        environmentId: session.environment_id ?? null,
+      },
+      principalId: run.principal_id,
+      agentId: run.agent_id,
+      config: version.config,
+      subject:
+        session.memory_subject_type && session.memory_subject_id
+          ? { type: session.memory_subject_type, id: session.memory_subject_id }
+          : null,
+      temporary: Boolean(session.memory_temporary),
+    });
     // AGT-09: a run without a verified caller identity never falls back to a
     // service identity. Fail before loading tools or calling the model.
     if (!run.principal_id?.trim()) {
@@ -1233,6 +1261,7 @@ export class LocalRunExecutor implements RunExecutor {
       });
       const knowledgeOptionsFor = (
         knowledge: AgentKnowledgeResolution,
+        managedMemoryPolicy?: ManagedMemoryPolicy,
       ): AgentKnowledgeOptions => ({
         onExternalCost: (record) => externalCosts.push(record),
         ...(evaluationIsolated
@@ -1248,6 +1277,7 @@ export class LocalRunExecutor implements RunExecutor {
                 ? { webSearch: this.options.webSearch, tenantId: run.tenant_id }
                 : {}),
             }),
+        ...(managedMemoryPolicy ? { managedMemoryPolicy } : {}),
       });
       const targetDefinitions: Record<string, AgentDefinition> = {};
       for (const [agentId, target] of targetConfigs) {
@@ -1431,6 +1461,7 @@ export class LocalRunExecutor implements RunExecutor {
               onEvent,
               ...(executionAdapter && !evaluationIsolated ? { executionAdapter } : {}),
               ...(mainKnowledge.port && !evaluationIsolated ? { knowledge: mainKnowledge.port } : {}),
+              ...(memoryRuntime.port ? { managedMemory: memoryRuntime.port } : {}),
             });
 
       const runPolicy = await resolveApprovalPolicy(db, run.tenant_id, {
@@ -1448,7 +1479,7 @@ export class LocalRunExecutor implements RunExecutor {
         version.config.delegates ?? [],
         sessionPort,
         effectStore,
-        knowledgeOptionsFor(mainKnowledge),
+        knowledgeOptionsFor(mainKnowledge, memoryRuntime.policy),
         effectiveTools.catalog,
         createRuntimeContextPolicy(model, version.config, controller.signal),
         ),
@@ -1466,6 +1497,7 @@ export class LocalRunExecutor implements RunExecutor {
           : executionAdapter ?? createLocalExecutionAdapter(),
         approvalStore: new PgApprovalStore(db, run.tenant_id),
         approvalReviewer: this.accessAwareReviewer(run, accessControls, agent.approvalPolicy ?? runPolicy, grants),
+        ...(memoryRuntime.port ? { managedMemory: memoryRuntime.port } : {}),
         ...(this.options.runSource ? { source: this.options.runSource } : {}),
       });
       const sessionContext = session
@@ -1665,12 +1697,22 @@ export class LocalRunExecutor implements RunExecutor {
         (await db.one<{ grants: string[] }>(`select grants from principals where id = $1`, [
           run.principal_id,
         ]))?.grants ?? [];
-      const resumeDeployment = run.session_id
-        ? await db.one<{ deployment_id: string | null }>(
-            `select deployment_id from sessions where session_id = $1 and tenant_id = $2`,
+      const resumeSession = run.session_id
+        ? await db.one<{
+            deployment_id: string | null;
+            project_id: string | null;
+            environment_id: string | null;
+            memory_subject_type: string | null;
+            memory_subject_id: string | null;
+            memory_temporary: boolean;
+          }>(
+            `select deployment_id, project_id, environment_id,
+                    memory_subject_type, memory_subject_id, memory_temporary
+             from sessions where session_id = $1 and tenant_id = $2`,
             [run.session_id, run.tenant_id],
           )
         : undefined;
+      const resumeDeployment = resumeSession;
       const resumeAccessControls = await resolveAccessControls(db, {
         tenantId: run.tenant_id,
         principalId: run.principal_id,
@@ -1692,6 +1734,23 @@ export class LocalRunExecutor implements RunExecutor {
             run.agent_version_id,
             version.config,
           );
+      const resumeMemoryRuntime = await resolveManagedMemoryRuntime({
+        db,
+        memoryClients: this.memoryClients,
+        scope: {
+          tenantId: run.tenant_id,
+          projectId: resumeSession?.project_id ?? null,
+          environmentId: resumeSession?.environment_id ?? null,
+        },
+        principalId: run.principal_id,
+        agentId: run.agent_id,
+        config: version.config,
+        subject:
+          resumeSession?.memory_subject_type && resumeSession.memory_subject_id
+            ? { type: resumeSession.memory_subject_type, id: resumeSession.memory_subject_id }
+            : null,
+        temporary: Boolean(resumeSession?.memory_temporary),
+      });
       const resumePolicy = await resolveApprovalPolicy(db, run.tenant_id, {
         agentId: run.agent_id,
         ...(run.session_id ? { sessionId: run.session_id } : {}),
@@ -1721,6 +1780,7 @@ export class LocalRunExecutor implements RunExecutor {
                   ? { webSearch: this.options.webSearch, tenantId: run.tenant_id }
                   : {}),
               }),
+          ...(resumeMemoryRuntime.policy ? { managedMemoryPolicy: resumeMemoryRuntime.policy } : {}),
         },
         effectiveResumeTools.catalog,
         createRuntimeContextPolicy(model, version.config),
@@ -1733,6 +1793,7 @@ export class LocalRunExecutor implements RunExecutor {
         executionAdapter: createLocalExecutionAdapter(),
         approvalStore: new PgApprovalStore(db, run.tenant_id),
         approvalReviewer: this.accessAwareReviewer(run, resumeAccessControls, agent.approvalPolicy ?? resumePolicy, resumeGrants),
+        ...(resumeMemoryRuntime.port ? { managedMemory: resumeMemoryRuntime.port } : {}),
         ...(this.options.runSource ? { source: this.options.runSource } : {}),
       });
       const resumeState = run.state as unknown as RunState;
