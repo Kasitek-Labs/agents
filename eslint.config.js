@@ -50,7 +50,12 @@ export default tseslint.config(
     },
   },
   {
-    files: ["apps/console/src/**/*.{ts,tsx}", "apps/console/vite.config.ts"],
+    files: [
+      "apps/console/src/**/*.{ts,tsx}",
+      "apps/console/vite.config.ts",
+      "apps/landing/src/**/*.{ts,tsx}",
+      "apps/landing/vite.config.ts",
+    ],
     languageOptions: {
       parserOptions: {
         ecmaFeatures: { jsx: true },

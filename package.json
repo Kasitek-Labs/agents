@@ -9,8 +9,8 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.json && node scripts/copy-migrations.mjs && pnpm run build:console",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p apps/console/tsconfig.json --noEmit",
+    "build": "rm -rf dist && tsc -p tsconfig.json && node scripts/copy-migrations.mjs && pnpm run build:console && pnpm run build:landing",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p apps/console/tsconfig.json --noEmit && tsc -p apps/landing/tsconfig.json --noEmit",
     "test": "vitest run",
     "dev:api": "tsx apps/api/src/api-main.ts",
     "dev:worker": "tsx apps/worker/src/worker-main.ts",
@@ -62,7 +62,9 @@
     "rollback:mcp": "tsx scripts/rollback-mcp-connections.ts",
     "smoke:mcp": "bash scripts/mcp-compose-smoke.sh",
     "build:console": "tsc -p apps/console/tsconfig.json --noEmit && vite build --config apps/console/vite.config.ts",
-    "dev:console": "vite --config apps/console/vite.config.ts"
+    "dev:console": "vite --config apps/console/vite.config.ts",
+    "build:landing": "tsc -p apps/landing/tsconfig.json --noEmit && vite build --config apps/landing/vite.config.ts",
+    "dev:landing": "vite --config apps/landing/vite.config.ts"
   },
   "dependencies": {
     "@kasitek/memory": "file:vendor/kasitek-memory-0.1.0.tgz",
