@@ -65,6 +65,31 @@ export interface DelegateConfig {
   context?: ContextFork;
 }
 
+export type MemoryMode = "exact" | "lexical" | "semantic" | "hybrid";
+export type MemoryStoreKind = "in-memory" | "sqlite" | "postgres" | "pgvector";
+export type MemoryDurability = "none" | "file" | "database";
+
+export interface MemoryEmbeddingConfig {
+  provider: string;
+  model: string;
+  modelVersion: string;
+  dimensions: number;
+  remote: boolean;
+  /** Logical secret_ref id, never a credential value. */
+  secretRef?: string;
+}
+
+export interface MemoryBindingCategoryRef {
+  categoryId: string;
+  version: number;
+}
+
+export interface MemoryBindingLimits {
+  maxEntries?: number;
+  maxTokens?: number;
+  minSimilarity?: number;
+}
+
 export interface AgentVersionConfig {
   instructions: string;
   /** Default user tuning. Lower authority than the agent role. */
@@ -129,6 +154,8 @@ export interface AgentVersionConfig {
   retrieval?: RetrievalConfig;
   /** Citation visibility for this agent. */
   citationMode?: CitationMode;
+  /** Logical reference to a registered memory binding (no credentials). */
+  memoryBindingId?: string;
 }
 
 export interface AgentRow {

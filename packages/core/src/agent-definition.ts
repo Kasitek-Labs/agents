@@ -29,6 +29,7 @@ export interface PortableAgentConfig {
   toolRefs?: string[];
   knowledgeBaseIds?: string[];
   citationMode?: string;
+  memoryBindingId?: string;
   limits?: Record<string, unknown>;
   context?: Record<string, unknown>;
   retrieval?: Record<string, unknown>;
@@ -73,6 +74,7 @@ const KNOWN_CONFIG_KEYS = new Set([
   "toolIds",
   "knowledgeBaseIds",
   "citationMode",
+  "memoryBindingId",
   "limits",
   "context",
   "retrieval",
@@ -171,6 +173,12 @@ export function validatePortableDefinition(
   }
   if (config.toolIds !== undefined) {
     fail("/config/toolIds", "LOCAL_TOOL_IDS", "portable definitions reference tools by logical toolRefs, not environment-local toolIds; map ids via tool aliases on export");
+  }
+  if (
+    config.memoryBindingId !== undefined &&
+    (typeof config.memoryBindingId !== "string" || !config.memoryBindingId.trim())
+  ) {
+    fail("/config/memoryBindingId", "INVALID_MEMORY_BINDING", "memoryBindingId must be a non-blank logical binding reference");
   }
   if (config.builtinTools !== undefined) {
     if (!Array.isArray(config.builtinTools) || config.builtinTools.some((entry) => typeof entry !== "string" || !BUILTIN_TOOLS.has(entry))) {
