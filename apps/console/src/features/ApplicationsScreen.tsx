@@ -74,6 +74,21 @@ export function ApplicationsScreen() {
   const [mcpBusyId, setMcpBusyId] = useState<string | null>(null);
   const [mcpDiscovery, setMcpDiscovery] = useState<{ id: string; name: string; payload: unknown } | null>(null);
   const [mcpDiscoveryError, setMcpDiscoveryError] = useState<string | null>(null);
+  const [mcpCreateOpen, setMcpCreateOpen] = useState(false);
+  const [mcpForm, setMcpForm] = useState({
+    name: "",
+    description: "",
+    serverUrl: "",
+    transport: "streamable_http" as "streamable_http" | "sse",
+    authType: "none" as "none" | "bearer" | "oauth",
+    token: "",
+    clientId: "",
+    clientSecret: "",
+    scope: "",
+    requiresApproval: false,
+  });
+  const [mcpFormError, setMcpFormError] = useState<string | null>(null);
+  const [mcpCreating, setMcpCreating] = useState(false);
 
   const loadManifests = async () => {
     if (runtimeMode !== "live") return;
@@ -94,6 +109,95 @@ export function ApplicationsScreen() {
       setMcpError(null);
     } catch (error) {
       setMcpError(errorMessage(error));
+    }
+  };
+
+  const createMcpConnection = async () => {
+    if (mcpCreating) return;
+    const name = mcpForm.name.trim();
+    const serverUrl = mcpForm.serverUrl.trim();
+    if (!name || !serverUrl) {
+      setMcpFormError("Name and server URL are required.");
+      return;
+    }
+    setMcpCreating(true);
+    setMcpFormError(null);
+    try {
+      await apiV1("POST", "/v1/mcp/connections", {
+        name,
+        serverUrl,
+        transport: mcpForm.transport,
+        authType: mcpForm.authType,
+        requiresApproval: mcpForm.requiresApproval,
+        ...(mcpForm.description.trim() ? { description: mcpForm.description.trim() } : {}),
+        ...(mcpForm.authType === "bearer" && mcpForm.token.trim() ? { token: mcpForm.token.trim() } : {}),
+        ...(mcpForm.authType === "oauth" && mcpForm.clientId.trim() ? { clientId: mcpForm.clientId.trim() } : {}),
+        ...(mcpForm.authType === "oauth" && mcpForm.clientSecret ? { clientSecret: mcpForm.clientSecret } : {}),
+        ...(mcpForm.authType === "oauth" && mcpForm.scope.trim() ? { scope: mcpForm.scope.trim() } : {}),
+      });
+      await loadMcpConnections();
+      setMcpCreateOpen(false);
+      setMcpForm({
+        name: "",
+        description: "",
+        serverUrl: "",
+        transport: "streamable_http",
+        authType: "none",
+        token: "",
+        clientId: "",
+        clientSecret: "",
+        scope: "",
+        requiresApproval: false,
+      });
+      pushToast(`MCP connection “${name}” created. Discover tools to stage its catalog.`);
+    } catch (error) {
+      setMcpFormError(errorMessage(error));
+    } finally {
+      setMcpCreating(false);
+    }
+  };
+
+  const startMcpOAuth = async (connection: Record<string, unknown>) => {
+    const id = String(connection.id ?? "");
+    if (!id || mcpBusyId) return;
+    setMcpBusyId(id);
+    setMcpError(null);
+    try {
+      const result = await apiV1<{ status?: string; authorizationUrl?: string }>(
+        "POST",
+        `/v1/mcp/connections/${encodeURIComponent(id)}/oauth/start`,
+        {},
+      );
+      if (result.authorizationUrl) {
+        const popup = window.open(result.authorizationUrl, "_blank", "noopener,noreferrer");
+        if (!popup) window.location.href = result.authorizationUrl;
+        pushToast("OAuth authorization opened. Complete consent with the MCP provider.");
+      } else {
+        pushToast(`OAuth status: ${result.status ?? "started"}.`);
+      }
+      await loadMcpConnections();
+    } catch (error) {
+      setMcpError(errorMessage(error));
+      pushToast(errorMessage(error), "danger");
+    } finally {
+      setMcpBusyId(null);
+    }
+  };
+
+  const disconnectMcpOAuth = async (connection: Record<string, unknown>) => {
+    const id = String(connection.id ?? "");
+    if (!id || mcpBusyId) return;
+    setMcpBusyId(id);
+    setMcpError(null);
+    try {
+      await apiV1("POST", `/v1/mcp/connections/${encodeURIComponent(id)}/oauth/disconnect`, {});
+      await loadMcpConnections();
+      pushToast("MCP OAuth connection disconnected. Reconnect to restore credentials.");
+    } catch (error) {
+      setMcpError(errorMessage(error));
+      pushToast(errorMessage(error), "danger");
+    } finally {
+      setMcpBusyId(null);
     }
   };
 
@@ -360,7 +464,21 @@ export function ApplicationsScreen() {
                 Discover MCP tools and review changes before accepting them into the catalog.
               </p>
             </div>
-            <Button size="sm" variant="ghost" onClick={() => void loadMcpConnections()}>Refresh</Button>
+            <div className="row wrap">
+              <Button size="sm" variant="ghost" onClick={() => void loadMcpConnections()}>Refresh</Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={!canManage}
+                title={!canManage ? "Workspace admin access is required to create MCP connections" : undefined}
+                onClick={() => {
+                  setMcpFormError(null);
+                  setMcpCreateOpen(true);
+                }}
+              >
+                New MCP connection
+              </Button>
+            </div>
           </div>
           {mcpError ? (
             <div className="callout callout-warning" style={{ marginBottom: 12 }}>
@@ -388,7 +506,27 @@ export function ApplicationsScreen() {
                           </Badge>
                         </td>
                         <td>{String(connection.tool_count ?? connection.toolCount ?? "—")}</td>
-                        <td style={{ textAlign: "right" }}>
+                        <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                          {connection.authType === "oauth" ? (
+                            <>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={!canManage || Boolean(mcpBusyId)}
+                                onClick={() => void startMcpOAuth(connection)}
+                              >
+                                Connect OAuth
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={!canManage || Boolean(mcpBusyId)}
+                                onClick={() => void disconnectMcpOAuth(connection)}
+                              >
+                                Disconnect
+                              </Button>
+                            </>
+                          ) : null}
                           <Button
                             size="sm"
                             variant="secondary"
@@ -606,6 +744,128 @@ export function ApplicationsScreen() {
             The connection is shared across the workspace. No agent version changes when an application is connected.
           </div>
         </div>
+      </Modal>
+
+      <Modal
+        open={mcpCreateOpen}
+        title="New MCP connection"
+        description="Register a remote MCP server. Bearer tokens and OAuth client secrets are encrypted server-side and never returned to the browser."
+        onClose={() => setMcpCreateOpen(false)}
+        size="lg"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setMcpCreateOpen(false)} disabled={mcpCreating}>Cancel</Button>
+            <Button variant="primary" onClick={() => void createMcpConnection()} disabled={mcpCreating}>
+              {mcpCreating ? "Creating…" : "Create MCP connection"}
+            </Button>
+          </>
+        }
+      >
+        {mcpFormError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{mcpFormError}</div>
+          </div>
+        ) : null}
+        <div className="section-grid">
+          <Field label="Name">
+            <input
+              className="text-input"
+              value={mcpForm.name}
+              onChange={(event) => setMcpForm({ ...mcpForm, name: event.target.value })}
+              placeholder="e.g. Field MCP"
+              autoFocus
+            />
+          </Field>
+          <Field label="Server URL">
+            <input
+              className="text-input"
+              value={mcpForm.serverUrl}
+              onChange={(event) => setMcpForm({ ...mcpForm, serverUrl: event.target.value })}
+              placeholder="https://mcp.example.com/mcp"
+            />
+          </Field>
+          <Field label="Transport">
+            <select
+              className="select-input"
+              style={{ width: "100%" }}
+              value={mcpForm.transport}
+              onChange={(event) => setMcpForm({ ...mcpForm, transport: event.target.value as "streamable_http" | "sse" })}
+            >
+              <option value="streamable_http">streamable_http</option>
+              <option value="sse">sse</option>
+            </select>
+          </Field>
+          <Field label="Authentication">
+            <select
+              className="select-input"
+              style={{ width: "100%" }}
+              value={mcpForm.authType}
+              onChange={(event) => setMcpForm({ ...mcpForm, authType: event.target.value as "none" | "bearer" | "oauth" })}
+            >
+              <option value="none">None</option>
+              <option value="bearer">Bearer token</option>
+              <option value="oauth">OAuth 2.1</option>
+            </select>
+          </Field>
+        </div>
+        <Field label="Description" optional>
+          <input
+            className="text-input"
+            value={mcpForm.description}
+            onChange={(event) => setMcpForm({ ...mcpForm, description: event.target.value })}
+            placeholder="What this MCP server provides"
+          />
+        </Field>
+        {mcpForm.authType === "bearer" ? (
+          <PasswordField
+            id="mcp-bearer-token"
+            label="Bearer token"
+            value={mcpForm.token}
+            onChange={(value) => setMcpForm({ ...mcpForm, token: value })}
+            autoComplete="off"
+            placeholder="Paste the bearer token"
+            hint="Encrypted server-side. Rotate it later from the connection detail page."
+          />
+        ) : null}
+        {mcpForm.authType === "oauth" ? (
+          <div className="section-grid">
+            <Field label="OAuth client ID" optional hint="Pre-registered client; can also be set after creation.">
+              <input
+                className="text-input"
+                value={mcpForm.clientId}
+                onChange={(event) => setMcpForm({ ...mcpForm, clientId: event.target.value })}
+                placeholder="client id"
+              />
+            </Field>
+            <Field label="OAuth client secret" optional hint="Encrypted server-side and never returned.">
+              <input
+                className="text-input"
+                type="password"
+                value={mcpForm.clientSecret}
+                onChange={(event) => setMcpForm({ ...mcpForm, clientSecret: event.target.value })}
+                autoComplete="new-password"
+                placeholder="client secret"
+              />
+            </Field>
+            <Field label="Scope" optional>
+              <input
+                className="text-input"
+                value={mcpForm.scope}
+                onChange={(event) => setMcpForm({ ...mcpForm, scope: event.target.value })}
+                placeholder="e.g. tools:read"
+              />
+            </Field>
+          </div>
+        ) : null}
+        <label className="checkbox-row">
+          <input
+            type="checkbox"
+            checked={mcpForm.requiresApproval}
+            onChange={(event) => setMcpForm({ ...mcpForm, requiresApproval: event.target.checked })}
+          />
+          <span>Require approval for tool calls from this connection</span>
+        </label>
       </Modal>
 
       <Modal

@@ -732,6 +732,13 @@ describe("React console live acceptance journeys", () => {
       const deliveriesResponse = await context.request.get(`${baseUrl}/ui/api/v1/webhook-deliveries?limit=10`);
       const deliveriesPayload = (await deliveriesResponse.json()) as { deliveries: Array<{ replayCount: number }> };
       expect(deliveriesPayload.deliveries.some((delivery) => delivery.replayCount >= 1)).toBe(true);
+
+      // Controlled-clock manual dispatch diagnostics are available from the same Webhooks screen.
+      await drawer.getByRole("button", { name: "Close panel" }).click();
+      const clockInput = page.getByLabel("Controlled clock (ISO 8601)");
+      await clockInput.fill("2026-12-18T00:00:00Z");
+      await page.getByRole("button", { name: "Dispatch due deliveries" }).click();
+      await page.locator(".toast", { hasText: /Dispatched \d+ due delivery/ }).waitFor({ timeout: 10_000 });
       await page.screenshot({ path: "/tmp/opencode/console-live-webhooks.png", fullPage: true });
     } finally {
       await context.close();
