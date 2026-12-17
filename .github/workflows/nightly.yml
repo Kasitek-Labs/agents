@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: mirror.gcr.io/pgvector/pgvector:pg16
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -51,11 +51,11 @@ jobs:
         run: |
           cat > /tmp/psql16 <<'EOF'
           #!/usr/bin/env bash
-          exec docker run --rm -i --network host postgres:16 psql "$@"
+          exec docker run --rm -i --network host mirror.gcr.io/library/postgres:16 psql "$@"
           EOF
           cat > /tmp/pg_dump16 <<'EOF'
           #!/usr/bin/env bash
-          exec docker run --rm --network host postgres:16 pg_dump "$@"
+          exec docker run --rm --network host mirror.gcr.io/library/postgres:16 pg_dump "$@"
           EOF
           chmod +x /tmp/psql16 /tmp/pg_dump16
           PSQL=/tmp/psql16 PG_DUMP=/tmp/pg_dump16 WITH_STACK=true UI_ENABLED=false pnpm backup:check
