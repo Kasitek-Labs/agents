@@ -189,14 +189,13 @@ p {
 .brand-mark {
   width: 26px;
   height: 26px;
+  padding: 2px;
   border-radius: 7px;
-  background: var(--accent);
-  color: var(--accent-contrast);
-  display: grid;
-  place-items: center;
-  font-size: 13px;
-  font-weight: 800;
+  display: block;
+  object-fit: contain;
   flex: none;
+  background: #ffffff;
+  box-shadow: 0 0 0 1px rgba(14, 28, 47, 0.08);
 }
 
 .workspace-switcher {

@@ -35,6 +35,7 @@ import { Avatar, cx } from "../components/ui";
 import { AgentsDirectory } from "../features/AgentsDirectory";
 import { AgentDetail } from "../features/AgentDetail";
 import { AuthScreen, LoadingScreen, OfflineScreen } from "../features/AuthScreen";
+import { KasitekMark } from "../components/KasitekMark";
 import type { DeveloperTab } from "../features/DevelopersScreen";
 import type { SettingsTab } from "../features/SettingsScreen";
 import type { MemoryTab } from "../features/MemoryScreen";
@@ -463,7 +464,7 @@ export function ConsoleApp() {
         <div className="sidebar-head">
           <div className="brand-row">
             <div className="brand">
-              <span className="brand-mark" aria-hidden="true">K</span>
+              <KasitekMark size={26} />
               <span className="brand-text">KasiTek Agents</span>
             </div>
             <button
@@ -477,7 +478,7 @@ export function ConsoleApp() {
             </button>
           </div>
           <div className="workspace-switcher" title={session ? `Workspace ${session.tenantId}` : "Workspace"}>
-            <span className="workspace-avatar" aria-hidden="true">KL</span>
+            <KasitekMark size={26} />
             <span className="ws-copy">
               <span className="ws-label">KasiTek Labs</span>
               <span className="ws-sub">Self-hosted workspace</span>

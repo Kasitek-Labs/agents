@@ -1,8 +1,9 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { AlertTriangle, KeyRound, LogIn, ShieldCheck, UserPlus } from "lucide-react";
+import { AlertTriangle, KeyRound, LogIn, UserPlus } from "lucide-react";
 import { useConsole } from "../app/store";
 import { errorMessage } from "../app/api";
 import { Button, Field, PasswordField } from "../components/ui";
+import { KasitekMark } from "../components/KasitekMark";
 
 type AuthMode = "sign-in" | "api-key" | "register";
 
@@ -79,7 +80,7 @@ export function AuthScreen() {
     <div className="auth-shell">
       <div className="auth-card">
         <div className="row" style={{ gap: 10 }}>
-          <span className="brand-mark" aria-hidden="true">K</span>
+          <KasitekMark size={26} />
           <div>
             <div className="brand" style={{ fontSize: 16 }}>KasiTek Agents</div>
             <div className="cell-sub">Operator console</div>
@@ -198,13 +199,6 @@ export function AuthScreen() {
           ) : null}
         </div>
 
-        <div className="callout callout-info" style={{ marginTop: 18 }}>
-          <ShieldCheck size={16} />
-          <div>
-            Password changes live in <strong>Settings → Account &amp; security</strong>. Account recovery requires the
-            server operator command; there is no email reset link.
-          </div>
-        </div>
       </div>
     </div>
   );
@@ -215,7 +209,7 @@ export function OfflineScreen({ message, onRetry }: { message: string | null; on
     <div className="auth-shell">
       <div className="auth-card">
         <div className="row" style={{ gap: 10 }}>
-          <span className="brand-mark" aria-hidden="true">K</span>
+          <KasitekMark size={26} />
           <div className="brand" style={{ fontSize: 16 }}>KasiTek Agents</div>
         </div>
         <div style={{ marginTop: 18 }}>
@@ -238,7 +232,7 @@ export function LoadingScreen() {
     <div className="auth-shell">
       <div className="auth-card" role="status" aria-live="polite">
         <div className="row" style={{ gap: 10 }}>
-          <span className="brand-mark" aria-hidden="true">K</span>
+          <KasitekMark size={26} />
           <div className="brand" style={{ fontSize: 16 }}>KasiTek Agents</div>
         </div>
         <p className="muted" style={{ marginTop: 16 }}>Loading your workspace…</p>
