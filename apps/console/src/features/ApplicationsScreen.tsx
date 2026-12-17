@@ -1,0 +1,721 @@
+import { useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  CheckCircle2,
+  ChevronRight,
+  KeyRound,
+  Plug,
+  Plus,
+  ShieldCheck,
+} from "lucide-react";
+import { useConsole } from "../app/store";
+import type { ApplicationFixture } from "../data/fixtures";
+import { Badge, Button, EmptyState, Modal, PasswordField, cx } from "../components/ui";
+
+interface CatalogApplication {
+  id: string;
+  name: string;
+  description: string;
+  auth: string;
+  kind: ApplicationFixture["kind"];
+  permissions: string[];
+}
+
+const catalog: CatalogApplication[] = [
+  {
+    id: "catalog_hubspot",
+    name: "HubSpot CRM",
+    description: "Read contacts, companies and deal notes for renewal and campaign workflows.",
+    auth: "OAuth · managed connection",
+    kind: "CRM",
+    permissions: ["Read contacts", "Read deals", "Draft notes"],
+  },
+  {
+    id: "catalog_slack",
+    name: "Slack",
+    description: "Send approved notifications and summaries to workspace channels.",
+    auth: "OAuth · managed connection",
+    kind: "Productivity",
+    permissions: ["Read channel list", "Send approved message"],
+  },
+];
+
+function credentialLabel(status: ApplicationFixture["credentialStatus"]): string {
+  if (status === "connected") return "Connected";
+  if (status === "expired") return "Credential expired";
+  return "Needs setup";
+}
+
+function credentialTone(status: ApplicationFixture["credentialStatus"]) {
+  if (status === "connected") return "success" as const;
+  if (status === "expired") return "danger" as const;
+  return "warning" as const;
+}
+
+export function ApplicationsScreen() {
+  const { applications, navigate, role, pushToast, connectApplication, fixtureMode } = useConsole();
+  const [filter, setFilter] = useState<"all" | "attention" | "connected">("all");
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [catalogChoice, setCatalogChoice] = useState(catalog[0]?.id ?? "");
+
+  const attentionCount = applications.filter((application) => application.credentialStatus !== "connected").length;
+  const filtered = useMemo(
+    () =>
+      applications.filter((application) => {
+        if (filter === "attention") return application.credentialStatus !== "connected";
+        if (filter === "connected") return application.credentialStatus === "connected";
+        return true;
+      }),
+    [applications, filter],
+  );
+
+  const openConnect = () => {
+    if (role === "member") {
+      pushToast("Owner or admin access is required to connect an application.", "info");
+      return;
+    }
+    setCatalogChoice(catalog[0]?.id ?? "");
+    setConnectOpen(true);
+  };
+
+  const submitConnect = () => {
+    const selected = catalog.find((item) => item.id === catalogChoice);
+    if (!selected) return;
+    const created = connectApplication({
+      name: selected.name,
+      description: selected.description,
+      auth: selected.auth,
+      kind: selected.kind,
+      permissions: selected.permissions,
+    });
+    setConnectOpen(false);
+    pushToast(`${created.name} connected. Attach it to an agent from Configure.`);
+    navigate(`/applications/${created.id}`);
+  };
+
+  return (
+    <>
+      <div className="page-head">
+        <div className="page-title-block">
+          <h1 className="page-title">Applications</h1>
+          <p className="page-subtitle">
+            Shared business systems and their managed credentials. See each permission and which agents depend on it
+            before changing a connection.
+          </p>
+        </div>
+        <div className="page-actions">
+          <Button
+            variant="primary"
+            onClick={openConnect}
+            disabled={role === "member"}
+            title={role === "member" ? "Owner or admin access is required" : undefined}
+          >
+            <Plus size={15} /> Connect application
+          </Button>
+        </div>
+      </div>
+
+      {attentionCount > 0 ? (
+        <div className="callout callout-warning" style={{ marginBottom: 16 }}>
+          <AlertTriangle size={16} />
+          <div>
+            <strong>
+              {attentionCount} application{attentionCount === 1 ? "" : "s"} need attention.
+            </strong>{" "}
+            Expired credentials block runs and deployments that depend on them, without changing any agent version.
+          </div>
+        </div>
+      ) : null}
+
+      {fixtureMode === "empty" || applications.length === 0 ? (
+        <EmptyState
+          icon={<Plug size={20} />}
+          title="No applications connected"
+          description="Connect a business system once, then attach its tools to any agent. Credentials are stored on the server and never shown to the model."
+          action={
+            <Button variant="primary" onClick={openConnect} disabled={role === "member"}>
+              <Plus size={15} /> Connect application
+            </Button>
+          }
+        />
+      ) : (
+        <>
+          <div className="filters-bar">
+            <div className="subtabs" style={{ marginBottom: 0 }} aria-label="Filter applications">
+              <button
+                type="button"
+                className={cx("pill-filter", filter === "all" && "active")}
+                onClick={() => setFilter("all")}
+              >
+                All <span className="faint">{applications.length}</span>
+              </button>
+              <button
+                type="button"
+                className={cx("pill-filter", filter === "attention" && "active")}
+                onClick={() => setFilter("attention")}
+              >
+                Needs attention <span className="faint">{attentionCount}</span>
+              </button>
+              <button
+                type="button"
+                className={cx("pill-filter", filter === "connected" && "active")}
+                onClick={() => setFilter("connected")}
+              >
+                Connected <span className="faint">{applications.length - attentionCount}</span>
+              </button>
+            </div>
+          </div>
+
+          {filtered.length === 0 ? (
+            <EmptyState
+              icon={<Plug size={20} />}
+              title="No applications match this filter"
+              description="Clear the filter to see every connected application."
+              action={
+                <Button variant="secondary" onClick={() => setFilter("all")}>
+                  Clear filter
+                </Button>
+              }
+            />
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Application</th>
+                    <th className="hide-mobile">Kind</th>
+                    <th>Credential</th>
+                    <th className="hide-mobile">Used by</th>
+                    <th className="hide-mobile">Last checked</th>
+                    <th className="hide-mobile" aria-label="Open" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {filtered.map((application) => (
+                    <tr
+                      key={application.id}
+                      className="clickable"
+                      onClick={() => navigate(`/applications/${application.id}`)}
+                    >
+                      <td>
+                        <div className="agent-name-cell">
+                          <span className="agent-icon" aria-hidden="true">
+                            <Plug size={15} />
+                          </span>
+                          <div>
+                            <div className="cell-title">{application.name}</div>
+                            <div className="cell-sub">{application.description}</div>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="hide-mobile">{application.kind}</td>
+                      <td>
+                        <Badge tone={credentialTone(application.credentialStatus)}>
+                          {credentialLabel(application.credentialStatus)}
+                        </Badge>
+                      </td>
+                      <td className="hide-mobile">
+                        {application.usedBy.length === 0 ? (
+                          <span className="faint">Unused</span>
+                        ) : (
+                          <span>
+                            {application.usedBy.length} agent{application.usedBy.length === 1 ? "" : "s"}
+                          </span>
+                        )}
+                      </td>
+                      <td className="hide-mobile">{application.lastChecked}</td>
+                      <td className="hide-mobile" style={{ textAlign: "right" }}>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            navigate(`/applications/${application.id}`);
+                          }}
+                        >
+                          Open <ChevronRight size={14} />
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+
+      <div className="callout callout-info" style={{ marginTop: 18 }}>
+        <ShieldCheck size={16} />
+        <div>
+          <strong>Credentials stay on the server.</strong> Agents request permissions at execution time, and any
+          write or external action is checked by policy and approval rules before it runs.
+        </div>
+      </div>
+
+      <Modal
+        open={connectOpen}
+        title="Connect an application"
+        description="Choose a business system. You can review permission scopes before approving access."
+        onClose={() => setConnectOpen(false)}
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setConnectOpen(false)}>
+              Cancel
+            </Button>
+            <Button variant="primary" onClick={submitConnect} disabled={!catalogChoice}>
+              Connect securely
+            </Button>
+          </>
+        }
+      >
+        <div className="stack" role="radiogroup" aria-label="Application catalog">
+          {catalog.map((item) => {
+            const selected = catalogChoice === item.id;
+            return (
+              <label
+                key={item.id}
+                className="muted-box row"
+                style={{
+                  alignItems: "flex-start",
+                  cursor: "pointer",
+                  borderColor: selected ? "var(--accent)" : undefined,
+                }}
+              >
+                <input
+                  type="radio"
+                  name="catalog-application"
+                  checked={selected}
+                  onChange={() => setCatalogChoice(item.id)}
+                  style={{ marginTop: 3 }}
+                />
+                <span style={{ minWidth: 0 }}>
+                  <span className="cell-title" style={{ display: "block" }}>{item.name}</span>
+                  <span className="cell-sub" style={{ display: "block", marginBottom: 6 }}>{item.description}</span>
+                  <span className="row wrap" style={{ gap: 6 }}>
+                    <Badge tone="neutral">{item.kind}</Badge>
+                    <Badge tone="info">{item.auth}</Badge>
+                  </span>
+                </span>
+              </label>
+            );
+          })}
+        </div>
+        <div className="callout callout-info" style={{ marginTop: 8 }}>
+          <ShieldCheck size={16} />
+          <div>
+            The connection is shared across the workspace. No agent version changes when an application is connected.
+          </div>
+        </div>
+      </Modal>
+    </>
+  );
+}
+
+export function ApplicationDetail({ applicationId }: { applicationId: string }) {
+  const { applications, allAgents, navigate, role, pushToast, reconnectApplication } = useConsole();
+  const application = applications.find((item) => item.id === applicationId);
+  const [credentialDialog, setCredentialDialog] = useState<"reconnect" | "rotate" | null>(null);
+
+  if (!application) {
+    return (
+      <EmptyState
+        icon={<Plug size={20} />}
+        title="Application not found"
+        description="This application may have been disconnected, or fixture data may be switched to Empty."
+        action={
+          <Button variant="secondary" onClick={() => navigate("/applications")}>
+            <ArrowLeft size={15} /> Back to Applications
+          </Button>
+        }
+      />
+    );
+  }
+
+  const affectedAgents = application.usedBy
+    .map((name) => allAgents.find((agent) => agent.name === name))
+    .filter((agent): agent is NonNullable<typeof agent> => Boolean(agent));
+  const isConnected = application.credentialStatus === "connected";
+  const canManage = role !== "member";
+
+  return (
+    <>
+      <div className="breadcrumbs">
+        <button type="button" onClick={() => navigate("/applications")}>
+          Applications
+        </button>
+        <ChevronRight size={13} />
+        <span>{application.name}</span>
+      </div>
+      <div className="page-head">
+        <div className="page-title-block">
+          <div className="row wrap" style={{ gap: 9 }}>
+            <h1 className="page-title">{application.name}</h1>
+            <Badge tone={credentialTone(application.credentialStatus)}>
+              {credentialLabel(application.credentialStatus)}
+            </Badge>
+          </div>
+          <p className="page-subtitle">{application.description}</p>
+        </div>
+        <div className="page-actions">
+          <Button variant="secondary" onClick={() => navigate("/applications")}>
+            <ArrowLeft size={14} /> All applications
+          </Button>
+          {isConnected ? (
+            <Button
+              variant="secondary"
+              disabled={!canManage}
+              title={!canManage ? "Owner or admin access is required" : undefined}
+              onClick={() => setCredentialDialog("rotate")}
+            >
+              <KeyRound size={14} /> Rotate credential
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              disabled={!canManage}
+              title={!canManage ? "Owner or admin access is required" : undefined}
+              onClick={() => setCredentialDialog("reconnect")}
+            >
+              <KeyRound size={14} /> Reconnect credential
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {!isConnected ? (
+        <div className="callout callout-danger" style={{ marginBottom: 16 }}>
+          <AlertTriangle size={16} />
+          <div>
+            <strong>Credential expired.</strong> Runs and deployments that use {application.name} are blocked until the
+            connection is restored.
+            {affectedAgents.length > 0 ? (
+              <>
+                {" "}
+                Affected: {affectedAgents.map((agent) => agent.name).join(", ")}.
+              </>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {!canManage ? (
+        <div className="callout callout-info" style={{ marginBottom: 16 }}>
+          <ShieldCheck size={16} />
+          <div>Your current role can inspect this application but cannot change its credential.</div>
+        </div>
+      ) : null}
+
+      <div className="split-view">
+        <div className="stack">
+          <section className="card card-pad">
+            <div className="card-head">
+              <div>
+                <h2 className="card-title">Permissions</h2>
+                <p className="card-subtitle">
+                  What agents can ask this application to do. Writes and external actions still follow approval rules.
+                </p>
+              </div>
+              <Badge tone="neutral">{application.permissions.length} scopes</Badge>
+            </div>
+            <ul className="permission-list">
+              {application.permissions.map((permission) => (
+                <li key={permission}>
+                  <CheckCircle2 size={14} />
+                  <span>{permission}</span>
+                </li>
+              ))}
+            </ul>
+          </section>
+
+          <section className="card card-pad">
+            <div className="card-head">
+              <div>
+                <h2 className="card-title">Agents using {application.name}</h2>
+                <p className="card-subtitle">These agents may request its tools at execution time.</p>
+              </div>
+            </div>
+            {affectedAgents.length === 0 ? (
+              <div className="muted-box">
+                <p className="muted" style={{ fontSize: 12.5 }}>
+                  No agents use this application yet. Attach its tools to an agent from Configure, or reference them
+                  through the SDK.
+                </p>
+              </div>
+            ) : (
+              <div className="stack" style={{ gap: 8 }}>
+                {affectedAgents.map((agent) => (
+                  <div key={agent.id} className="muted-box row-between">
+                    <div>
+                      <div className="cell-title">{agent.name}</div>
+                      <div className="cell-sub">
+                        {agent.project ?? "Ungrouped"} ·{" "}
+                        {agent.liveVersion ? `Live v${agent.liveVersion}` : "Draft only"}
+                        {agent.blocker ? " · Blocked" : ""}
+                      </div>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => navigate(`/agents/${agent.id}/overview`)}
+                    >
+                      Open agent
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+
+        <div className="stack">
+          <section className="card card-pad">
+            <div className="card-head">
+              <div>
+                <h2 className="card-title">Credential</h2>
+                <p className="card-subtitle">Managed by the workspace, never exposed to the model.</p>
+              </div>
+              <Badge tone={credentialTone(application.credentialStatus)}>
+                {credentialLabel(application.credentialStatus)}
+              </Badge>
+            </div>
+            <div className="kv-list">
+              <div className="kv-row">
+                <span className="kv-key">Authentication</span>
+                <span className="kv-val">{application.auth}</span>
+              </div>
+              <div className="kv-row">
+                <span className="kv-key">Account</span>
+                <span className="kv-val">Workspace managed connection</span>
+              </div>
+              <div className="kv-row">
+                <span className="kv-key">Last checked</span>
+                <span className="kv-val">{application.lastChecked}</span>
+              </div>
+              <div className="kv-row">
+                <span className="kv-key">Used by</span>
+                <span className="kv-val">
+                  {application.usedBy.length} agent{application.usedBy.length === 1 ? "" : "s"}
+                </span>
+              </div>
+            </div>
+          </section>
+
+          <section className="card card-pad">
+            <h2 className="card-title" style={{ marginBottom: 4 }}>Change impact</h2>
+            <p className="card-subtitle" style={{ marginBottom: 10 }}>
+              Review what changes before rotating or reconnecting a credential.
+            </p>
+            <ul className="diff-list">
+              <li className="changed">
+                Updates the credential for {application.name} only.
+              </li>
+              <li className="added">
+                {affectedAgents.length > 0
+                  ? `${affectedAgents.length} agent${affectedAgents.length === 1 ? "" : "s"} ${
+                      affectedAgents.length === 1 ? "regains" : "regain"
+                    } access: ${affectedAgents.map((agent) => agent.name).join(", ")}.`
+                  : "No agents are affected until this application is attached."}
+              </li>
+              <li className="warning">
+                Does not deploy, edit or roll back any agent version or draft.
+              </li>
+            </ul>
+            <div className="row wrap" style={{ marginTop: 12 }}>
+              <Button
+                variant={isConnected ? "secondary" : "primary"}
+                disabled={!canManage}
+                onClick={() => setCredentialDialog(isConnected ? "rotate" : "reconnect")}
+              >
+                <KeyRound size={14} /> {isConnected ? "Rotate credential" : "Reconnect credential"}
+              </Button>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      {applicationId === "app_field_manager" && application.credentialStatus === "connected" ? (
+        <div className="callout callout-success" style={{ marginTop: 16 }}>
+          <CheckCircle2 size={16} />
+          <div>
+            <strong>Field Manager is reconnected.</strong> Appointment Recovery’s draft can now be reviewed and
+            deployed.{" "}
+            <button
+              type="button"
+              className="chip-btn"
+              onClick={() => navigate("/agents/ag_appointment_recovery/overview")}
+            >
+              Open Appointment Recovery
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      <CredentialDialog
+        key={application.id}
+        application={application}
+        mode={credentialDialog}
+        affectedAgents={affectedAgents.map((agent) => agent.name)}
+        onClose={() => setCredentialDialog(null)}
+        onConfirm={() => {
+          if (!credentialDialog) return;
+          reconnectApplication(application.id);
+          setCredentialDialog(null);
+          pushToast(
+            application.id === "app_field_manager"
+              ? "Field Manager reconnected. Appointment Recovery is ready to review and deploy."
+              : `${application.name} credential ${credentialDialog === "rotate" ? "rotated" : "reconnected"}. ${
+                  affectedAgents.length
+                } affected agent${affectedAgents.length === 1 ? "" : "s"} updated.`,
+          );
+        }}
+      />
+    </>
+  );
+}
+
+function CredentialDialog({
+  application,
+  mode,
+  affectedAgents,
+  onClose,
+  onConfirm,
+}: {
+  application: ApplicationFixture;
+  mode: "reconnect" | "rotate" | null;
+  affectedAgents: string[];
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  const usesToken = application.auth.toLowerCase().includes("api token");
+  const [method, setMethod] = useState<"oauth" | "token">(usesToken ? "token" : "oauth");
+  const [token, setToken] = useState("");
+  const [tokenError, setTokenError] = useState("");
+
+  const open = mode !== null;
+  const actionLabel = mode === "rotate" ? "Rotate credential" : "Reconnect credential";
+
+  const submit = () => {
+    if (method === "token" && !token.trim()) {
+      setTokenError("Enter the new API token from the provider.");
+      return;
+    }
+    setTokenError("");
+    setToken("");
+    onConfirm();
+  };
+
+  return (
+    <Modal
+      open={open}
+      title={`${actionLabel} for ${application.name}`}
+      description={
+        usesToken
+          ? "Paste a fresh credential from the provider. It is stored server-side and never shown to agents."
+          : "Review the permissions and affected agents before reconnecting."
+      }
+      onClose={() => {
+        setToken("");
+        setTokenError("");
+        onClose();
+      }}
+      footer={
+        <>
+          <Button
+            variant="secondary"
+            onClick={() => {
+              setToken("");
+              setTokenError("");
+              onClose();
+            }}
+          >
+            Cancel
+          </Button>
+          <Button variant="primary" onClick={submit}>
+            {actionLabel}
+          </Button>
+        </>
+      }
+    >
+      {usesToken ? (
+        <>
+          <div className="subtabs" role="radiogroup" aria-label="Credential method">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={method === "token"}
+              className={cx("pill-filter", method === "token" && "active")}
+              onClick={() => setMethod("token")}
+            >
+              API token
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={method === "oauth"}
+              className={cx("pill-filter", method === "oauth" && "active")}
+              onClick={() => setMethod("oauth")}
+            >
+              OAuth connection
+            </button>
+          </div>
+          {method === "token" ? (
+            <PasswordField
+              key="token-field"
+              id="application-credential-token"
+              label="New API token"
+              value={token}
+              onChange={(value) => {
+                setToken(value);
+                if (tokenError) setTokenError("");
+              }}
+              autoComplete="off"
+              placeholder="Paste the provider token"
+              error={tokenError}
+              hint="Only the credential reference is stored; the raw token stays on the server."
+            />
+          ) : (
+            <div className="callout callout-info" style={{ marginBottom: 12 }}>
+              <ShieldCheck size={16} />
+              <div>
+                You will approve access in a secure browser window. The same permission scopes are requested again.
+              </div>
+            </div>
+          )}
+        </>
+      ) : (
+        <>
+          <div className="muted-box" style={{ marginBottom: 12 }}>
+            <div className="field-label" style={{ marginBottom: 4 }}>Scopes to reconnect</div>
+            <ul className="permission-list" style={{ marginTop: 8 }}>
+              {application.permissions.map((permission) => (
+                <li key={permission}>
+                  <CheckCircle2 size={14} />
+                  <span>{permission}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div className="callout callout-info" style={{ marginBottom: 12 }}>
+            <ShieldCheck size={16} />
+            <div>
+              You will approve access in a secure browser window. The same permission scopes are requested again.
+            </div>
+          </div>
+        </>
+      )}
+
+      <div className="muted-box">
+        <div className="field-label" style={{ marginBottom: 5 }}>Impact preview</div>
+        <p style={{ fontSize: 12.5, color: "var(--ink-2)" }}>
+          This updates the shared credential for {application.name}.{" "}
+          {affectedAgents.length > 0
+            ? `${affectedAgents.join(", ")} ${affectedAgents.length === 1 ? "is" : "are"} affected.`
+            : "No agents currently use this application."}{" "}
+          Agent versions, drafts and permission scopes do not change.
+        </p>
+      </div>
+    </Modal>
+  );
+}
