@@ -2,7 +2,19 @@ import js from "@eslint/js";
 import tseslint from "typescript-eslint";
 
 export default tseslint.config(
-  { ignores: ["dist/**", "node_modules/**", "sdk/typescript/dist/**", "coverage/**", "ui/vendor/**", "docker/**"] },
+  {
+    ignores: [
+      "dist/**",
+      "node_modules/**",
+      "sdk/typescript/dist/**",
+      "coverage/**",
+      "ui/vendor/**",
+      "docker/**",
+      // Standalone React console prototype (#126). Linted by its own toolchain
+      // once root integration lands in Phase 2.
+      "apps/console/**",
+    ],
+  },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
