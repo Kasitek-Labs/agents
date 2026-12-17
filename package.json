@@ -66,7 +66,7 @@
   },
   "dependencies": {
     "@kasitek/memory": "file:vendor/kasitek-memory-0.1.0.tgz",
-    "@kasitek/runtime": "^0.1.0",
+    "@kasitek/runtime": "file:vendor/kasitek-runtime-0.1.0.tgz",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@mozilla/readability": "^0.6.0",
     "fastify": "^5.2.0",

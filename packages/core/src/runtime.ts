@@ -14,6 +14,8 @@ import {
   type JsonObject,
   type JsonValue,
   type KnowledgePort,
+  type ManagedMemoryPolicy,
+  type ManagedMemoryPort,
   type ModelProviderPort,
   type RetrievalConfig,
   type RunEvent,
@@ -311,6 +313,8 @@ export interface AgentKnowledgeOptions {
   systemHealth?: SystemHealthPort;
   webSearch?: WebSearchServicePort;
   tenantId?: string;
+  /** Explicit managed-memory policy for this agent version. */
+  managedMemoryPolicy?: ManagedMemoryPolicy;
 }
 
 export function buildAgentDefinition(
@@ -429,6 +433,9 @@ export function buildAgentDefinition(
       ? { limits: limits as AgentDefinition["limits"] }
       : {}),
     ...(retrieval ? { retrieval } : {}),
+    ...(knowledgeOptions?.managedMemoryPolicy
+      ? { managedMemory: knowledgeOptions.managedMemoryPolicy }
+      : {}),
   };
 }
 
@@ -443,12 +450,14 @@ export function createSessionPort(input: {
   onEvent?: (event: RunEvent) => void;
   executionAdapter?: ExecutionAdapter;
   knowledge?: KnowledgePort;
+  managedMemory?: ManagedMemoryPort;
 }): AgentSessionPort {
   return createLocalAgentSessionPort({
     model: input.model,
     executionAdapter: input.executionAdapter ?? createLocalExecutionAdapter(),
     identity: { tenantId: input.tenantId, principalId: input.principalId, grants: input.grants ?? [] },
     agents: input.agents,
+    ...(input.managedMemory ? { managedMemory: input.managedMemory } : {}),
     ...(input.knowledge ? { knowledge: input.knowledge } : {}),
     ...(input.store ? { store: input.store } : {}),
     ...(input.policy ? { policy: input.policy } : {}),
