@@ -309,6 +309,9 @@ describe("MEM-21 memory records, recall, deletion and activity API", () => {
     const status = await request("GET", `/v1/memory/deletions/${recordId}`);
     expect(status.status).toBe(200);
     expect(status.body.deletion).toMatchObject({ id: recordId, status: "pending", attempts: 0 });
+    const statusByOperation = await request("GET", "/v1/memory/deletions/op-forget-1");
+    expect(statusByOperation.status).toBe(200);
+    expect(statusByOperation.body.deletion).toEqual(status.body.deletion);
     const afterForget = await request("GET", `/v1/memory/records/${recordId}`);
     expect(afterForget.status).toBe(404);
     const recallAfterForget = await request("POST", "/v1/memory/recall", { storeId, subject, text: "morning" });

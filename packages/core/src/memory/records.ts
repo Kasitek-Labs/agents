@@ -1,69 +1,33 @@
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import type { PoolClient } from "pg";
-import type { Database } from "../../../db/src/db.js";
-import { canonicalManifestJson, findEmbeddedSecrets } from "../applications.js";
-import { MemoryControlPlaneError } from "./control-plane.js";
+import { createHmac, timingSafeEqual } from "node:crypto";
+import type {
+  MemoryReceipt,
+  RecallItem,
+  SourceRef,
+  VisibleRecord,
+} from "@kasitek/memory";
+import { canonicalManifestJson } from "../applications.js";
 import { memoryActivityMetadata } from "./auth.js";
+import {
+  categoryRetentionBase,
+  createAgentsMemoryClientFactory,
+  loadPublishedMemoryCategory,
+  mapMemoryLibraryError,
+  type AgentsMemoryCategoryRow,
+  type AgentsMemoryClientFactory,
+  type CreateSubjectBoundMemoryClientInput,
+  type MemoryRequestScope,
+  type MemorySubjectInput,
+  type SubjectBoundMemoryClient,
+} from "./client.js";
+import { MemoryControlPlaneError } from "./control-plane.js";
 
-export interface MemoryRequestScope {
-  tenantId: string;
-  projectId: string | null;
-  environmentId: string | null;
-}
+export type { MemoryRequestScope, MemorySubjectInput } from "./client.js";
 
-export interface MemorySubjectInput {
-  type: string;
-  id: string;
-}
+export { createAgentsMemoryClientFactory };
 
-interface StoreRow {
-  id: string;
-  status: string;
-}
-
-interface CategoryRow {
-  category_id: string;
-  version: number;
-  schema: Record<string, unknown>;
-  keys: Record<string, unknown>;
-  retention_days: number;
-  recall: { maxEntries?: number; maxTokens?: number };
-  searchable_fields: Record<string, unknown>;
-}
-
-interface RecordRow {
-  id: string;
-  tenant_id: string;
-  store_id: string;
-  subject_type: string;
-  subject_id: string;
-  category_id: string;
-  category_version: number;
-  key: string;
-  generation: number;
-  revision: number;
-  state: "active" | "forgotten";
-  value: unknown;
-  source: Record<string, unknown>;
-  actor: Record<string, unknown>;
-  recorded_at: Date | string;
-  valid_from: Date | string;
-  valid_to: Date | string | null;
-  expires_at: Date | string;
-}
-
-interface ReceiptRow {
-  operation_id: string;
-  kind: "remember" | "correct" | "forget";
-  digest: string;
-  record_id: string;
-  generation: number;
-  revision: number;
-  status: "pending" | "complete" | "failed-retryable" | null;
-  attempts: number;
-  completed_at: Date | string | null;
-  created_at: Date | string;
-}
+const LIST_SCAN_LIMIT = 10_000;
+const DEFAULT_RECALL_LIMIT = 10;
+const DEFAULT_RECALL_MAX_TOKENS = 2048;
 
 const ISO = (v: unknown): string =>
   v instanceof Date ? v.toISOString() : new Date(String(v)).toISOString();
@@ -72,44 +36,38 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
 const nonBlank = (v: unknown): v is string =>
   typeof v === "string" && v.trim().length > 0 && v === v.trim();
 
-function fail(status: number, code: string, message: string, details?: Record<string, unknown>): never {
+function fail(
+  status: number,
+  code: string,
+  message: string,
+  details?: Record<string, unknown>,
+): never {
   throw new MemoryControlPlaneError(status, code, message, details);
 }
 
-type Queryable = Database | PoolClient;
-
-async function queryRows<T extends object>(
-  db: Queryable,
-  sql: string,
-  params: readonly unknown[] = [],
-): Promise<T[]> {
-  const result = await (db as { query: (text: string, values?: unknown[]) => Promise<unknown> }).query(
-    sql,
-    [...params],
-  );
-  if (Array.isArray(result)) return result as T[];
-  return ((result as { rows?: T[] }).rows ?? []) as T[];
-}
-
 function requireString(value: unknown, field: string): string {
-  if (!nonBlank(value)) fail(422, "INVALID_MEMORY_VALUE", `${field} must be a non-blank string`, { field });
+  if (!nonBlank(value)) {
+    fail(422, "INVALID_MEMORY_VALUE", `${field} must be a non-blank string`, { field });
+  }
   return value;
 }
 
 function subjectOf(raw: unknown): MemorySubjectInput {
-  if (!isRecord(raw)) fail(422, "INVALID_MEMORY_VALUE", "subject must be an object", { field: "subject" });
+  if (!isRecord(raw)) {
+    fail(422, "INVALID_MEMORY_VALUE", "subject must be an object", { field: "subject" });
+  }
   return {
     type: requireString(raw.type, "subject.type"),
     id: requireString(raw.id, "subject.id"),
   };
 }
 
-function sourceOf(raw: unknown): Record<string, unknown> {
-  if (!isRecord(raw)) fail(422, "INVALID_MEMORY_VALUE", "source must be an object", { field: "source" });
-  const out: Record<string, unknown> = {
-    type: requireString(raw.type, "source.type"),
-    id: requireString(raw.id, "source.id"),
-  };
+function sourceOf(raw: unknown): SourceRef {
+  if (!isRecord(raw)) {
+    fail(422, "INVALID_MEMORY_VALUE", "source must be an object", { field: "source" });
+  }
+  const type = requireString(raw.type, "source.type");
+  const id = requireString(raw.id, "source.id");
   if (raw.occurredAt !== undefined) {
     const instant = requireString(raw.occurredAt, "source.occurredAt");
     if (Number.isNaN(Date.parse(instant))) {
@@ -117,143 +75,23 @@ function sourceOf(raw: unknown): Record<string, unknown> {
         field: "source.occurredAt",
       });
     }
-    out.occurredAt = new Date(instant).toISOString();
+    return { type, id, occurredAt: new Date(instant).toISOString() };
   }
-  return out;
+  return { type, id };
 }
 
-function validateValue(schema: Record<string, unknown>, key: string, value: unknown): void {
-  const keys = isRecord(schema.keys) ? schema.keys : {};
-  if (!(key in keys)) fail(422, "INVALID_MEMORY_VALUE", `unknown memory key "${key}"`, { field: "key" });
-  const keyDef = keys[key];
-  const schemaId = isRecord(keyDef) && typeof keyDef.schema === "string" ? keyDef.schema : undefined;
-  const fieldSchema =
-    schemaId && schema.id === schemaId ? schema : schema.schema && isRecord(schema.schema) ? schema.schema : schema;
-  const fields = isRecord(fieldSchema.fields) ? fieldSchema.fields : undefined;
-  if (!fields) return;
-  if (!isRecord(value)) {
-    fail(422, "INVALID_MEMORY_VALUE", "value must be an object", { field: "value" });
-  }
-  const embedded = findEmbeddedSecrets(value);
-  if (embedded.length > 0) {
-    fail(422, "INVALID_MEMORY_VALUE", "value must not embed credentials", { field: "value" });
-  }
-  for (const [field, rawDef] of Object.entries(fields)) {
-    if (!isRecord(rawDef)) continue;
-    const fieldValue = value[field];
-    if (fieldValue === undefined) {
-      fail(422, "INVALID_MEMORY_VALUE", `value.${field} is required`, { field: `value.${field}` });
-    }
-    const type = rawDef.type;
-    if (type === "enum" && (!Array.isArray(rawDef.values) || !rawDef.values.includes(fieldValue))) {
-      fail(422, "INVALID_MEMORY_VALUE", `value.${field} is not an allowed value`, { field: `value.${field}` });
-    }
-    if (type === "timeZone" && (typeof fieldValue !== "string" || fieldValue.length === 0 || fieldValue.length > 64)) {
-      fail(422, "INVALID_MEMORY_VALUE", `value.${field} must be a time zone string`, { field: `value.${field}` });
-    }
-    if (type === "string" && typeof fieldValue !== "string") {
-      fail(422, "INVALID_MEMORY_VALUE", `value.${field} must be a string`, { field: `value.${field}` });
-    }
-    if (type === "boolean" && typeof fieldValue !== "boolean") {
-      fail(422, "INVALID_MEMORY_VALUE", `value.${field} must be a boolean`, { field: `value.${field}` });
-    }
-    if (type === "number" && (typeof fieldValue !== "number" || !Number.isFinite(fieldValue))) {
-      fail(422, "INVALID_MEMORY_VALUE", `value.${field} must be a finite number`, { field: `value.${field}` });
-    }
-    if (type === "integer" && (typeof fieldValue !== "number" || !Number.isSafeInteger(fieldValue))) {
-      fail(422, "INVALID_MEMORY_VALUE", `value.${field} must be an integer`, { field: `value.${field}` });
-    }
-  }
-}
-
-function recordView(row: RecordRow, includeSource = true): Record<string, unknown> {
-  return {
-    id: row.id,
-    storeId: row.store_id,
-    subject: { type: row.subject_type, id: row.subject_id },
-    categoryId: row.category_id,
-    categoryVersion: Number(row.category_version),
-    key: row.key,
-    generation: Number(row.generation),
-    revision: Number(row.revision),
-    value: row.value,
-    ...(includeSource ? { source: row.source } : {}),
-    recordedAt: ISO(row.recorded_at),
-    validFrom: ISO(row.valid_from),
-    ...(row.valid_to !== null ? { validTo: ISO(row.valid_to) } : {}),
-    expiresAt: ISO(row.expires_at),
-  };
-}
-
-function receiptView(row: ReceiptRow): Record<string, unknown> {
-  if (row.kind === "forget") {
-    return {
-      id: row.record_id,
-      operationId: row.operation_id,
-      generation: Number(row.generation),
-      revision: Number(row.revision),
-      status: row.status ?? "pending",
-      attempts: Number(row.attempts),
-      ...(row.completed_at !== null ? { completedAt: ISO(row.completed_at) } : {}),
-    };
-  }
-  return {
-    id: row.record_id,
-    operationId: row.operation_id,
-    generation: Number(row.generation),
-    revision: Number(row.revision),
-  };
-}
-
-async function requireStore(db: Queryable, scope: MemoryRequestScope, storeId: unknown): Promise<StoreRow> {
-  const id = requireString(storeId, "storeId");
-  const rows = await queryRows<StoreRow>(
-    db,
-    `select id, status from memory_stores
-     where tenant_id = $1 and id = $2 and project_id is not distinct from $3
-       and environment_id is not distinct from $4`,
-    [scope.tenantId, id, scope.projectId, scope.environmentId],
-  );
-  const row = rows[0];
-  if (!row) fail(404, "MEMORY_STORE_NOT_FOUND", "memory store not found");
-  if (row.status !== "active") fail(503, "MEMORY_STORE_UNAVAILABLE", "memory store is disabled");
-  return row;
-}
-
-async function categoryFor(
-  db: Queryable,
-  tenantId: string,
-  categoryId: unknown,
-  version: unknown,
-): Promise<CategoryRow> {
-  const category = requireString(categoryId, "categoryId");
-  const rows =
-    version !== undefined && version !== null
-      ? await queryRows<CategoryRow>(
-          db,
-          `select category_id, version, schema, keys, retention_days, recall, searchable_fields
-           from memory_categories where tenant_id = $1 and category_id = $2 and version = $3 and status = 'published'`,
-          [tenantId, category, version],
-        )
-      : await queryRows<CategoryRow>(
-          db,
-          `select category_id, version, schema, keys, retention_days, recall, searchable_fields
-           from memory_categories where tenant_id = $1 and category_id = $2 and status = 'published'
-           order by version desc limit 1`,
-          [tenantId, category],
-        );
-  const row = rows[0];
-  if (!row) fail(422, "MEMORY_CATEGORY_VERSION_MISSING", "published memory category version not found");
-  if (isRecord(row.schema) && Array.isArray((row.schema as Record<string, unknown>).subjects)) {
-    // subject compatibility is enforced at publish time and by the category contract.
-  }
-  return row;
-}
-
-function parseVersionHeader(header: string | undefined): { generation: number; revision: number } {
+function parseVersionHeader(
+  header: string | undefined,
+): { generation: number; revision: number } {
   if (!header) fail(428, "PRECONDITION_REQUIRED", "If-Match is required", { header: "If-Match" });
   const match = /^(?:W\/)?"?g(\d+)\.r(\d+)"?$/.exec(header.trim());
-  if (!match) fail(400, "INVALID_PRECONDITION", 'If-Match must be formatted as "g<generation>.r<revision>"');
+  if (!match) {
+    fail(
+      400,
+      "INVALID_PRECONDITION",
+      'If-Match must be formatted as "g<generation>.r<revision>"',
+    );
+  }
   return { generation: Number(match[1]), revision: Number(match[2]) };
 }
 
@@ -266,106 +104,37 @@ function requireOperationId(value: string | undefined): string {
   return value;
 }
 
-function recordIdFor(
-  scope: MemoryRequestScope,
-  storeId: string,
-  subject: MemorySubjectInput,
-  categoryId: string,
-  key: string,
-): string {
-  const digest = createHash("sha256")
-    .update(
-      canonicalManifestJson([
-        scope.tenantId,
-        scope.projectId,
-        scope.environmentId,
-        storeId,
-        subject.type,
-        subject.id,
-        categoryId,
-        key,
-      ]),
-    )
-    .digest("hex");
-  return `mem_${digest.slice(0, 32)}`;
+interface RecordRefRow extends Record<string, unknown> {
+  record_id: string;
+  store_id: string;
+  subject_type: string;
+  subject_id: string;
+  category_id: string;
+  category_version: number;
+  key: string;
 }
 
-async function existingReceipt(
-  client: PoolClient,
-  scope: MemoryRequestScope,
-  storeId: string,
-  principalId: string,
-  operationId: string,
-  kind: ReceiptRow["kind"],
-  digest: string,
-): Promise<ReceiptRow | undefined> {
-  const result = await client.query<ReceiptRow>(
-    `select * from memory_receipts
-     where tenant_id = $1 and store_id = $2 and actor_principal_id = $3 and operation_id = $4`,
-    [scope.tenantId, storeId, principalId, operationId],
-  );
-  const row = result.rows[0];
-  if (!row) return undefined;
-  if (row.kind !== kind || row.digest !== digest) {
-    fail(409, "IDEMPOTENCY_KEY_REUSED", "idempotency key was used with different input or operation");
-  }
-  return row;
-}
-
-async function insertReceipt(
-  client: PoolClient,
-  input: {
-    scope: MemoryRequestScope;
-    storeId: string;
-    principalId: string;
-    operationId: string;
-    kind: ReceiptRow["kind"];
-    digest: string;
-    recordId: string;
-    generation: number;
-    revision: number;
-    status?: "pending";
-  },
-): Promise<void> {
-  await client.query(
-    `insert into memory_receipts(
-       tenant_id, store_id, actor_principal_id, operation_id, kind, digest,
-       record_id, generation, revision, status, attempts, completed_at
-     ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, null)`,
-    [
-      input.scope.tenantId,
-      input.storeId,
-      input.principalId,
-      input.operationId,
-      input.kind,
-      input.digest,
-      input.recordId,
-      input.generation,
-      input.revision,
-      input.status ?? null,
-    ],
-  );
+interface ActivityInsert {
+  storeId: string;
+  subjectType?: string;
+  subjectId?: string;
+  recordId?: string;
+  categoryId?: string;
+  categoryVersion?: number;
+  key?: string;
+  operation: string;
+  outcome: string;
+  principalId?: string;
+  metadata?: Record<string, unknown>;
 }
 
 async function insertActivity(
-  client: PoolClient | Database,
+  db: AgentsMemoryClientFactory["db"],
   scope: MemoryRequestScope,
-  input: {
-    storeId: string;
-    subjectType?: string;
-    subjectId?: string;
-    recordId?: string;
-    categoryId?: string;
-    categoryVersion?: number;
-    key?: string;
-    operation: string;
-    outcome: string;
-    principalId?: string;
-    metadata?: Record<string, unknown>;
-  },
+  input: ActivityInsert,
 ): Promise<void> {
   const metadata = memoryActivityMetadata(input.metadata ?? {});
-  await (client as { query: (text: string, values?: unknown[]) => Promise<unknown> }).query(
+  await db.query(
     `insert into memory_activity(
        tenant_id, project_id, environment_id, store_id, subject_type, subject_id,
        record_id, category_id, category_version, key, operation, outcome, metadata, principal_id
@@ -389,133 +158,339 @@ async function insertActivity(
   );
 }
 
+async function insertOperationActivityOnce(
+  db: AgentsMemoryClientFactory["db"],
+  scope: MemoryRequestScope,
+  operationId: string,
+  input: ActivityInsert,
+): Promise<void> {
+  const existing = await db.one<{ id: string }>(
+    `select id from memory_activity
+     where tenant_id = $1 and project_id is not distinct from $2
+       and environment_id is not distinct from $3 and store_id = $4
+       and operation = $5 and metadata->>'operationId' = $6
+     limit 1`,
+    [scope.tenantId, scope.projectId, scope.environmentId, input.storeId, input.operation, operationId],
+  );
+  if (existing) return;
+  await insertActivity(db, scope, {
+    ...input,
+    metadata: { ...(input.metadata ?? {}), operationId },
+  });
+}
+
+async function findRecordRef(
+  db: AgentsMemoryClientFactory["db"],
+  scope: MemoryRequestScope,
+  recordId: string,
+): Promise<RecordRefRow | undefined> {
+  return db.one<RecordRefRow>(
+    `select record_id, store_id, subject_type, subject_id, category_id, category_version, key
+     from memory_record_refs
+     where tenant_id = $1 and record_id = $2
+       and project_id is not distinct from $3 and environment_id is not distinct from $4
+     limit 1`,
+    [scope.tenantId, recordId, scope.projectId, scope.environmentId],
+  );
+}
+
+async function findRecordRefByOperationId(
+  db: AgentsMemoryClientFactory["db"],
+  scope: MemoryRequestScope,
+  operationId: string,
+): Promise<RecordRefRow | undefined> {
+  return db.one<RecordRefRow>(
+    `select r.record_id, r.store_id, r.subject_type, r.subject_id,
+            r.category_id, r.category_version, r.key
+     from memory_activity a
+     join memory_record_refs r
+       on r.tenant_id = a.tenant_id and r.record_id = a.record_id
+     where a.tenant_id = $1 and a.project_id is not distinct from $2
+       and a.environment_id is not distinct from $3
+       and a.operation = 'forget' and a.metadata->>'operationId' = $4
+     order by a.id desc limit 1`,
+    [scope.tenantId, scope.projectId, scope.environmentId, operationId],
+  );
+}
+
+async function upsertRecordRef(
+  db: AgentsMemoryClientFactory["db"],
+  scope: MemoryRequestScope,
+  input: {
+    storeId: string;
+    recordId: string;
+    subject: MemorySubjectInput;
+    categoryId: string;
+    categoryVersion: number;
+    key: string;
+  },
+): Promise<void> {
+  await db.query(
+    `insert into memory_record_refs(
+       tenant_id, project_id, environment_id, store_id, record_id,
+       subject_type, subject_id, category_id, category_version, key
+     ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+     on conflict (tenant_id, record_id) do update set
+       project_id = excluded.project_id,
+       environment_id = excluded.environment_id,
+       store_id = excluded.store_id,
+       subject_type = excluded.subject_type,
+       subject_id = excluded.subject_id,
+       category_id = excluded.category_id,
+       category_version = excluded.category_version,
+       key = excluded.key,
+       updated_at = now()`,
+    [
+      scope.tenantId,
+      scope.projectId,
+      scope.environmentId,
+      input.storeId,
+      input.recordId,
+      input.subject.type,
+      input.subject.id,
+      input.categoryId,
+      input.categoryVersion,
+      input.key,
+    ],
+  );
+}
+
+async function openClient(
+  memory: AgentsMemoryClientFactory,
+  input: CreateSubjectBoundMemoryClientInput,
+): Promise<SubjectBoundMemoryClient> {
+  try {
+    return await memory.createClient(input);
+  } catch (error) {
+    mapMemoryLibraryError(error);
+  }
+}
+
+function refForClient(ref: RecordRefRow): {
+  storeId: string;
+  subject: MemorySubjectInput;
+  categories: { categoryId: string; version: number }[];
+} {
+  return {
+    storeId: ref.store_id,
+    subject: { type: ref.subject_type, id: ref.subject_id },
+    categories: [{ categoryId: ref.category_id, version: Number(ref.category_version) }],
+  };
+}
+
+function legacyRecordView(
+  record: Pick<
+    VisibleRecord,
+    | "id"
+    | "subject"
+    | "category"
+    | "categoryVersion"
+    | "key"
+    | "generation"
+    | "revision"
+    | "value"
+    | "source"
+    | "recordedAt"
+    | "validFrom"
+    | "validTo"
+    | "expiresAt"
+  >,
+  storeId: string,
+): Record<string, unknown> {
+  return {
+    id: record.id,
+    storeId,
+    subject: { type: record.subject.type, id: record.subject.id },
+    categoryId: record.category,
+    categoryVersion: Number(record.categoryVersion),
+    key: record.key,
+    generation: Number(record.generation),
+    revision: Number(record.revision),
+    value: record.value,
+    ...(record.source !== undefined ? { source: record.source } : {}),
+    recordedAt: ISO(record.recordedAt),
+    validFrom: ISO(record.validFrom),
+    ...(record.validTo !== undefined ? { validTo: ISO(record.validTo) } : {}),
+    expiresAt: ISO(record.expiresAt),
+  };
+}
+
+function legacyRecallItem(item: RecallItem, storeId: string): Record<string, unknown> {
+  return {
+    id: item.id,
+    storeId,
+    subject: undefined, // filled by caller from the bound client
+    categoryId: item.category,
+    categoryVersion: Number(item.categoryVersion),
+    key: item.key,
+    generation: Number(item.generation),
+    revision: Number(item.revision),
+    value: item.value,
+    ...(item.source !== undefined ? { source: item.source } : {}),
+    recordedAt: ISO(item.recordedAt),
+    validFrom: ISO(item.validFrom),
+    ...(item.validTo !== undefined ? { validTo: ISO(item.validTo) } : {}),
+    expiresAt: ISO(item.expiresAt),
+    reasonCode: item.reasonCode,
+    estimatedTokens: item.estimatedTokens,
+    formatted: item.formatted,
+  };
+}
+
+function receiptView(receipt: MemoryReceipt): Record<string, unknown> {
+  return {
+    id: receipt.id,
+    operationId: receipt.operationId,
+    generation: receipt.generation,
+    revision: receipt.revision,
+  };
+}
+
+function validateRequestedRetention(
+  category: AgentsMemoryCategoryRow,
+  key: string,
+  raw: unknown,
+): number | undefined {
+  if (raw === undefined) return undefined;
+  const requested = Number(raw);
+  if (!Number.isFinite(requested) || requested <= 0) {
+    fail(422, "INVALID_MEMORY_VALUE", "retentionDays must be a positive number", {
+      field: "retentionDays",
+    });
+  }
+  const base = categoryRetentionBase(category, key);
+  if (base !== undefined && requested > base) {
+    fail(422, "INVALID_MEMORY_VALUE", "retentionDays cannot exceed the category retention", {
+      field: "retentionDays",
+      maxRetentionDays: base,
+    });
+  }
+  return requested;
+}
+
 export async function rememberMemoryRecord(
-  db: Database,
+  memory: AgentsMemoryClientFactory,
   scope: MemoryRequestScope,
   principalId: string,
   operationIdHeader: string | undefined,
   raw: unknown,
 ): Promise<Record<string, unknown>> {
   if (!isRecord(raw)) fail(422, "INVALID_MEMORY_VALUE", "body must be an object");
-  const store = await requireStore(db, scope, raw.storeId);
+  const storeId = requireString(raw.storeId, "storeId");
   const subject = subjectOf(raw.subject);
-  const category = await categoryFor(db, scope.tenantId, raw.categoryId, raw.categoryVersion);
-  const key = requireString(raw.key, "key");
-  validateValue({ ...category.schema, keys: category.keys }, key, raw.value);
-  const source = sourceOf(raw.source);
-  const retentionDays =
-    raw.retentionDays === undefined ? Number(category.retention_days) : Number(raw.retentionDays);
-  if (!Number.isFinite(retentionDays) || retentionDays <= 0) {
-    fail(422, "INVALID_MEMORY_VALUE", "retentionDays must be a positive number", { field: "retentionDays" });
+  const categoryId = requireString(raw.categoryId, "categoryId");
+  if (
+    raw.categoryVersion !== undefined &&
+    (typeof raw.categoryVersion !== "number" ||
+      !Number.isSafeInteger(raw.categoryVersion) ||
+      raw.categoryVersion < 1)
+  ) {
+    fail(422, "INVALID_MEMORY_VALUE", "categoryVersion must be a positive integer", {
+      field: "categoryVersion",
+    });
   }
+  const key = requireString(raw.key, "key");
+  const source = sourceOf(raw.source);
   const operationId = requireOperationId(operationIdHeader);
-  const digest = createHash("sha256")
-    .update(
-      canonicalManifestJson([
-        "remember",
-        scope,
-        store.id,
-        subject,
-        category.category_id,
-        category.version,
-        key,
-        raw.value,
-        source,
-        retentionDays,
-      ]),
-    )
-    .digest("hex");
-  const recordId = recordIdFor(scope, store.id, subject, category.category_id, key);
-  return db.tx(async (client) => {
-    const replay = await existingReceipt(client, scope, store.id, principalId, operationId, "remember", digest);
-    if (replay) return receiptView(replay);
-    const now = new Date();
-    const existing = await client.query<RecordRow>(
-      `select * from memory_records
-       where tenant_id = $1 and store_id = $2 and subject_type = $3 and subject_id = $4
-         and category_id = $5 and key = $6 for update`,
-      [scope.tenantId, store.id, subject.type, subject.id, category.category_id, key],
-    );
-    const current = existing.rows[0];
-    if (current?.state === "active" && new Date(current.expires_at).getTime() > now.getTime()) {
-      fail(409, "MEMORY_RECORD_EXISTS", "an active memory record already exists for this key");
-    }
-    const generation = current ? Number(current.generation) + 1 : 1;
-    const revision = current ? Number(current.revision) + 1 : 1;
-    const expires = new Date(now.getTime() + retentionDays * 86_400_000);
-    const actor = { principalId };
-    if (current) {
-      await client.query(
-        `update memory_records
-         set id = $1, category_version = $2, generation = $3, revision = $4, state = 'active',
-             value = $5::jsonb, source = $6::jsonb, actor = $7::jsonb, recorded_at = $8,
-             valid_from = $8, valid_to = null, expires_at = $9
-         where tenant_id = $10 and store_id = $11 and subject_type = $12 and subject_id = $13
-           and category_id = $14 and key = $15`,
-        [
-          recordId, category.version, generation, revision, JSON.stringify(raw.value),
-          JSON.stringify(source), JSON.stringify(actor), now, expires,
-          scope.tenantId, store.id, subject.type, subject.id, category.category_id, key,
-        ],
-      );
-    } else {
-      await client.query(
-        `insert into memory_records(
-           id, tenant_id, project_id, environment_id, store_id, subject_type, subject_id,
-           category_id, category_version, key, generation, revision, state, value, source,
-           actor, recorded_at, valid_from, valid_to, expires_at
-         ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'active',$13::jsonb,$14::jsonb,$15::jsonb,$16,$16,null,$17)`,
-        [
-          recordId, scope.tenantId, scope.projectId, scope.environmentId, store.id,
-          subject.type, subject.id, category.category_id, category.version, key,
-          generation, revision, JSON.stringify(raw.value), JSON.stringify(source),
-          JSON.stringify(actor), now, expires,
-        ],
-      );
-    }
-    await insertReceipt(client, {
-      scope, storeId: store.id, principalId, operationId, kind: "remember", digest,
-      recordId, generation, revision,
-    });
-    await insertActivity(client, scope, {
-      storeId: store.id, subjectType: subject.type, subjectId: subject.id, recordId,
-      categoryId: category.category_id, categoryVersion: category.version, key,
-      operation: "remember", outcome: "committed", principalId,
-    });
-    return { id: recordId, operationId, generation, revision };
+  const category = await loadPublishedMemoryCategory(
+    memory.db,
+    scope.tenantId,
+    categoryId,
+    raw.categoryVersion as number | undefined,
+  );
+  if (!category) {
+    fail(422, "MEMORY_CATEGORY_VERSION_MISSING", "published memory category version not found");
+  }
+  const retentionDays = validateRequestedRetention(category, key, raw.retentionDays);
+  const bound = await openClient(memory, {
+    scope,
+    storeId,
+    principalId,
+    subject,
+    categories: [{ categoryId: category.category_id, version: Number(category.version) }],
+    operations: ["remember"],
+    ...(retentionDays !== undefined ? { retentionDays } : {}),
   });
+  let receipt: MemoryReceipt;
+  try {
+    receipt = await bound.client.remember(
+      { category: categoryId, key },
+      raw.value,
+      source,
+      operationId,
+    );
+  } catch (error) {
+    mapMemoryLibraryError(error);
+  }
+  await upsertRecordRef(memory.db, scope, {
+    storeId,
+    recordId: receipt.id,
+    subject,
+    categoryId: category.category_id,
+    categoryVersion: Number(category.version),
+    key,
+  });
+  await insertOperationActivityOnce(memory.db, scope, operationId, {
+    storeId,
+    subjectType: subject.type,
+    subjectId: subject.id,
+    recordId: receipt.id,
+    categoryId: category.category_id,
+    categoryVersion: Number(category.version),
+    key,
+    operation: "remember",
+    outcome: "committed",
+    principalId,
+    metadata: {
+      generation: receipt.generation,
+      revision: receipt.revision,
+      categoryVersion: Number(category.version),
+      key,
+    },
+  });
+  return receiptView(receipt);
 }
 
 export async function inspectMemoryRecord(
-  db: Database,
+  memory: AgentsMemoryClientFactory,
   scope: MemoryRequestScope,
+  principalId: string,
   recordId: string,
 ): Promise<Record<string, unknown>> {
-  const rows = await queryRows<RecordRow>(
-    db,
-    `select * from memory_records
-     where tenant_id = $1 and id = $2 and project_id is not distinct from $3
-       and environment_id is not distinct from $4 and state = 'active' and expires_at > now()`,
-    [scope.tenantId, recordId, scope.projectId, scope.environmentId],
-  );
-  const row = rows[0];
-  if (!row) fail(404, "MEMORY_RECORD_NOT_FOUND", "memory record not found");
-  await insertActivity(db, scope, {
-    storeId: row.store_id,
-    subjectType: row.subject_type,
-    subjectId: row.subject_id,
-    recordId: row.id,
-    categoryId: row.category_id,
-    categoryVersion: Number(row.category_version),
-    key: row.key,
+  const ref = await findRecordRef(memory.db, scope, recordId);
+  if (!ref) fail(404, "MEMORY_RECORD_NOT_FOUND", "memory record not found");
+  const { storeId, subject, categories } = refForClient(ref);
+  const bound = await openClient(memory, {
+    scope,
+    storeId,
+    principalId,
+    subject,
+    categories,
+    operations: ["inspect"],
+  });
+  let record: VisibleRecord;
+  try {
+    record = await bound.client.inspect(recordId);
+  } catch (error) {
+    mapMemoryLibraryError(error);
+  }
+  await insertActivity(memory.db, scope, {
+    storeId,
+    subjectType: ref.subject_type,
+    subjectId: ref.subject_id,
+    recordId,
+    categoryId: ref.category_id,
+    categoryVersion: Number(ref.category_version),
+    key: ref.key,
     operation: "inspect",
     outcome: "visible",
+    principalId,
   });
-  return recordView(row);
+  return legacyRecordView(record, storeId);
 }
 
 export async function correctMemoryRecord(
-  db: Database,
+  memory: AgentsMemoryClientFactory,
   scope: MemoryRequestScope,
   principalId: string,
   recordId: string,
@@ -526,68 +501,64 @@ export async function correctMemoryRecord(
   if (!isRecord(raw)) fail(422, "INVALID_MEMORY_VALUE", "body must be an object");
   const expected = parseVersionHeader(ifMatch);
   const operationId = requireOperationId(operationIdHeader);
-  const rawSource = sourceOf(raw.source);
-  return db.tx(async (client) => {
-    const found = await client.query<RecordRow>(
-      `select * from memory_records
-       where tenant_id = $1 and id = $2 and project_id is not distinct from $3
-         and environment_id is not distinct from $4 for update`,
-      [scope.tenantId, recordId, scope.projectId, scope.environmentId],
-    );
-    const row = found.rows[0];
-    if (!row || row.state !== "active" || new Date(row.expires_at).getTime() <= Date.now()) {
-      fail(404, "MEMORY_RECORD_NOT_FOUND", "memory record not found");
-    }
-    const category = await categoryFor(client, scope.tenantId, row.category_id, row.category_version);
-    validateValue({ ...category.schema, keys: category.keys }, row.key, raw.value);
-    const digest = createHash("sha256")
-      .update(
-        canonicalManifestJson([
-          "correct", scope, row.store_id, recordId, expected, raw.value, rawSource,
-          raw.retentionDays ?? null,
-        ]),
-      )
-      .digest("hex");
-    const replay = await existingReceipt(client, scope, row.store_id, principalId, operationId, "correct", digest);
-    if (replay) return receiptView(replay);
-    if (Number(row.generation) !== expected.generation || Number(row.revision) !== expected.revision) {
-      fail(412, "MEMORY_VERSION_CONFLICT", "record version does not match If-Match", {
-        expected: { generation: Number(row.generation), revision: Number(row.revision) },
-      });
-    }
-    const retentionDays =
-      raw.retentionDays === undefined ? Number(category.retention_days) : Number(raw.retentionDays);
-    if (!Number.isFinite(retentionDays) || retentionDays <= 0) {
-      fail(422, "INVALID_MEMORY_VALUE", "retentionDays must be a positive number", { field: "retentionDays" });
-    }
-    const now = new Date();
-    const revision = Number(row.revision) + 1;
-    const expires = new Date(now.getTime() + retentionDays * 86_400_000);
-    await client.query(
-      `update memory_records
-       set revision = $1, value = $2::jsonb, source = $3::jsonb, actor = $4::jsonb,
-           valid_to = $5, recorded_at = $5, valid_from = $5, expires_at = $6
-       where tenant_id = $7 and id = $8`,
-      [
-        revision, JSON.stringify(raw.value), JSON.stringify(rawSource),
-        JSON.stringify({ principalId }), now, expires, scope.tenantId, recordId,
-      ],
-    );
-    await insertReceipt(client, {
-      scope, storeId: row.store_id, principalId, operationId, kind: "correct", digest,
-      recordId, generation: Number(row.generation), revision,
-    });
-    await insertActivity(client, scope, {
-      storeId: row.store_id, subjectType: row.subject_type, subjectId: row.subject_id,
-      recordId, categoryId: row.category_id, categoryVersion: Number(row.category_version),
-      key: row.key, operation: "correct", outcome: "committed", principalId,
-    });
-    return { id: recordId, operationId, generation: Number(row.generation), revision };
+  const source = sourceOf(raw.source);
+  const ref = await findRecordRef(memory.db, scope, recordId);
+  if (!ref) fail(404, "MEMORY_RECORD_NOT_FOUND", "memory record not found");
+  const category = await loadPublishedMemoryCategory(
+    memory.db,
+    scope.tenantId,
+    ref.category_id,
+    Number(ref.category_version),
+  );
+  if (!category) {
+    fail(422, "MEMORY_CATEGORY_VERSION_MISSING", "published memory category version not found");
+  }
+  const retentionDays = validateRequestedRetention(category, ref.key, raw.retentionDays);
+  const { storeId, subject, categories } = refForClient(ref);
+  const bound = await openClient(memory, {
+    scope,
+    storeId,
+    principalId,
+    subject,
+    categories,
+    operations: ["correct"],
+    ...(retentionDays !== undefined ? { retentionDays } : {}),
   });
+  let receipt: MemoryReceipt;
+  try {
+    receipt = await bound.client.correct(
+      recordId,
+      { generation: expected.generation, revision: expected.revision },
+      raw.value,
+      source,
+      operationId,
+    );
+  } catch (error) {
+    mapMemoryLibraryError(error);
+  }
+  await insertOperationActivityOnce(memory.db, scope, operationId, {
+    storeId,
+    subjectType: ref.subject_type,
+    subjectId: ref.subject_id,
+    recordId,
+    categoryId: ref.category_id,
+    categoryVersion: Number(ref.category_version),
+    key: ref.key,
+    operation: "correct",
+    outcome: "committed",
+    principalId,
+    metadata: {
+      generation: receipt.generation,
+      revision: receipt.revision,
+      categoryVersion: Number(ref.category_version),
+      key: ref.key,
+    },
+  });
+  return receiptView(receipt);
 }
 
 export async function forgetMemoryRecord(
-  db: Database,
+  memory: AgentsMemoryClientFactory,
   scope: MemoryRequestScope,
   principalId: string,
   recordId: string,
@@ -596,75 +567,72 @@ export async function forgetMemoryRecord(
 ): Promise<Record<string, unknown>> {
   const expected = parseVersionHeader(ifMatch);
   const operationId = requireOperationId(operationIdHeader);
-  return db.tx(async (client) => {
-    const found = await client.query<RecordRow>(
-      `select * from memory_records
-       where tenant_id = $1 and id = $2 and project_id is not distinct from $3
-         and environment_id is not distinct from $4 for update`,
-      [scope.tenantId, recordId, scope.projectId, scope.environmentId],
-    );
-    const row = found.rows[0];
-    if (!row) {
-      fail(404, "MEMORY_RECORD_NOT_FOUND", "memory record not found");
-    }
-    const digest = createHash("sha256")
-      .update(canonicalManifestJson(["forget", scope, row.store_id, recordId, expected]))
-      .digest("hex");
-    const replay = await existingReceipt(client, scope, row.store_id, principalId, operationId, "forget", digest);
-    if (replay) return receiptView(replay);
-    if (row.state !== "active" || new Date(row.expires_at).getTime() <= Date.now()) {
-      fail(404, "MEMORY_RECORD_NOT_FOUND", "memory record not found");
-    }
-    if (Number(row.generation) !== expected.generation || Number(row.revision) !== expected.revision) {
-      fail(412, "MEMORY_VERSION_CONFLICT", "record version does not match If-Match", {
-        expected: { generation: Number(row.generation), revision: Number(row.revision) },
-      });
-    }
-    await client.query(
-      `update memory_records set state = 'forgotten', value = null where tenant_id = $1 and id = $2`,
-      [scope.tenantId, recordId],
-    );
-    await insertReceipt(client, {
-      scope, storeId: row.store_id, principalId, operationId, kind: "forget", digest,
-      recordId, generation: Number(row.generation), revision: Number(row.revision),
-      status: "pending",
-    });
-    await insertActivity(client, scope, {
-      storeId: row.store_id, subjectType: row.subject_type, subjectId: row.subject_id,
-      recordId, categoryId: row.category_id, categoryVersion: Number(row.category_version),
-      key: row.key, operation: "forget", outcome: "pending-cleanup", principalId,
-    });
-    return {
-      id: recordId,
-      operationId,
-      generation: Number(row.generation),
-      revision: Number(row.revision),
-      status: "pending",
-      attempts: 0,
-    };
+  const ref = await findRecordRef(memory.db, scope, recordId);
+  if (!ref) fail(404, "MEMORY_RECORD_NOT_FOUND", "memory record not found");
+  const { storeId, subject, categories } = refForClient(ref);
+  const bound = await openClient(memory, {
+    scope,
+    storeId,
+    principalId,
+    subject,
+    categories,
+    operations: ["forget"],
   });
+  let receipt;
+  try {
+    receipt = await bound.client.forget(
+      recordId,
+      { generation: expected.generation, revision: expected.revision },
+      operationId,
+    );
+  } catch (error) {
+    mapMemoryLibraryError(error);
+  }
+  await insertOperationActivityOnce(memory.db, scope, operationId, {
+    storeId,
+    subjectType: ref.subject_type,
+    subjectId: ref.subject_id,
+    recordId,
+    categoryId: ref.category_id,
+    categoryVersion: Number(ref.category_version),
+    key: ref.key,
+    operation: "forget",
+    outcome: "pending-cleanup",
+    principalId,
+    metadata: {
+      generation: receipt.generation,
+      revision: receipt.revision,
+      status: receipt.status,
+      attempts: receipt.attempts,
+    },
+  });
+  return { ...receipt };
 }
 
 export async function memoryDeletionStatus(
-  db: Database,
+  memory: AgentsMemoryClientFactory,
   scope: MemoryRequestScope,
+  principalId: string,
   id: string,
 ): Promise<Record<string, unknown>> {
-  const rows = await queryRows<ReceiptRow>(
-    db,
-    `select * from memory_receipts
-     where tenant_id = $1 and kind = 'forget' and (record_id = $2 or operation_id = $2)
-       and exists (
-         select 1 from memory_stores ms
-         where ms.tenant_id = memory_receipts.tenant_id and ms.id = memory_receipts.store_id
-           and ms.project_id is not distinct from $3 and ms.environment_id is not distinct from $4
-       )
-     order by created_at desc limit 1`,
-    [scope.tenantId, id, scope.projectId, scope.environmentId],
-  );
-  const row = rows[0];
-  if (!row) fail(404, "MEMORY_DELETION_NOT_FOUND", "memory deletion not found");
-  return receiptView(row);
+  let ref = await findRecordRef(memory.db, scope, id);
+  if (!ref) ref = await findRecordRefByOperationId(memory.db, scope, id);
+  if (!ref) fail(404, "MEMORY_DELETION_NOT_FOUND", "memory deletion not found");
+  const { storeId, subject, categories } = refForClient(ref);
+  const bound = await openClient(memory, {
+    scope,
+    storeId,
+    principalId,
+    subject,
+    categories,
+    operations: ["inspect-deletion"],
+  });
+  try {
+    const receipt = await bound.client.deletionStatus(ref.record_id);
+    return { ...receipt };
+  } catch (error) {
+    mapMemoryLibraryError(error, "deletion");
+  }
 }
 
 function cursorSecret(secret: string): string {
@@ -699,14 +667,30 @@ function decodeMemoryCursor(
   } catch {
     fail(400, "INVALID_CURSOR", "cursor is malformed");
   }
-  if (!isRecord(parsed) || parsed.binding !== canonicalManifestJson(expected) || typeof parsed.offset !== "number") {
+  if (
+    !isRecord(parsed) ||
+    parsed.binding !== canonicalManifestJson(expected) ||
+    typeof parsed.offset !== "number"
+  ) {
     fail(400, "INVALID_CURSOR", "cursor does not match this query or authorization scope");
   }
   return Math.max(0, Math.trunc(parsed.offset));
 }
 
+function compareRecordedDesc(
+  left: Record<string, unknown>,
+  right: Record<string, unknown>,
+): number {
+  const leftTime = Date.parse(String(left.recordedAt));
+  const rightTime = Date.parse(String(right.recordedAt));
+  if (leftTime !== rightTime) return rightTime - leftTime;
+  const leftId = String(left.id);
+  const rightId = String(right.id);
+  return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
+}
+
 export async function listMemoryRecords(
-  db: Database,
+  memory: AgentsMemoryClientFactory,
   scope: MemoryRequestScope,
   input: {
     storeId: string;
@@ -718,13 +702,17 @@ export async function listMemoryRecords(
     principalId: string;
   },
 ): Promise<{ records: Record<string, unknown>[]; nextCursor: string | null; truncated: boolean }> {
-  const store = await requireStore(db, scope, input.storeId);
+  const store = await memory.loadStore(scope, input.storeId);
   const limit = input.limit ?? 20;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
-    fail(422, "INVALID_MEMORY_VALUE", "limit must be an integer between 1 and 100", { field: "limit" });
+    fail(422, "INVALID_MEMORY_VALUE", "limit must be an integer between 1 and 100", {
+      field: "limit",
+    });
   }
   const binding = {
     tenantId: scope.tenantId,
+    projectId: scope.projectId,
+    environmentId: scope.environmentId,
     principalId: input.principalId,
     storeId: store.id,
     subjectType: input.subject?.type ?? null,
@@ -734,235 +722,189 @@ export async function listMemoryRecords(
   const offset = input.cursor
     ? decodeMemoryCursor(input.cursor, binding, input.cursorSecret)
     : 0;
-  const conditions = [
-    "tenant_id = $1",
-    "project_id is not distinct from $2",
-    "environment_id is not distinct from $3",
-    "store_id = $4",
-    "state = 'active'",
-    "expires_at > now()",
-  ];
-  const params: unknown[] = [scope.tenantId, scope.projectId, scope.environmentId, store.id];
+  let subjects: MemorySubjectInput[];
   if (input.subject) {
-    params.push(input.subject.type, input.subject.id);
-    conditions.push(`subject_type = $${params.length - 1}`, `subject_id = $${params.length}`);
+    subjects = [input.subject];
+  } else {
+    const rows = await memory.db.query<{ subject_type: string; subject_id: string }>(
+      `select distinct subject_type, subject_id
+       from memory_record_refs
+       where tenant_id = $1 and project_id is not distinct from $2
+         and environment_id is not distinct from $3 and store_id = $4
+         ${input.categoryId ? "and category_id = $5" : ""}
+       order by subject_type, subject_id`,
+      input.categoryId
+        ? [scope.tenantId, scope.projectId, scope.environmentId, store.id, input.categoryId]
+        : [scope.tenantId, scope.projectId, scope.environmentId, store.id],
+    );
+    subjects = rows.map((row) => ({ type: row.subject_type, id: row.subject_id }));
   }
-  if (input.categoryId) {
-    params.push(input.categoryId);
-    conditions.push(`category_id = $${params.length}`);
+  const all: Record<string, unknown>[] = [];
+  for (const subject of subjects) {
+    const bound = await openClient(memory, {
+      scope,
+      storeId: store.id,
+      principalId: input.principalId,
+      subject,
+      operations: ["list"],
+      limits: {
+        maxEntries: LIST_SCAN_LIMIT,
+        maxTokens: 1,
+        candidateWindow: LIST_SCAN_LIMIT,
+      },
+    });
+    let page;
+    try {
+      page = await bound.client.list({
+        ...(input.categoryId ? { categories: [input.categoryId] } : {}),
+        limit: LIST_SCAN_LIMIT,
+      });
+    } catch (error) {
+      mapMemoryLibraryError(error);
+    }
+    for (const record of page.records) {
+      all.push(legacyRecordView(record, store.id));
+    }
   }
-  params.push(limit + 1, offset);
-  const rowsAll = await queryRows<RecordRow>(
-    db,
-    `select * from memory_records
-     where ${conditions.join(" and ")}
-     order by recorded_at desc, id asc
-     limit $${params.length - 1} offset $${params.length}`,
-    params,
-  );
-  const rows = rowsAll.slice(0, limit);
-  const truncated = rowsAll.length > limit;
-  await insertActivity(db, scope, {
+  all.sort(compareRecordedDesc);
+  const pageRecords = all.slice(offset, offset + limit);
+  const truncated = all.length > offset + limit;
+  await insertActivity(memory.db, scope, {
     storeId: store.id,
-    subjectType: input.subject?.type,
-    subjectId: input.subject?.id,
+    ...(input.subject
+      ? { subjectType: input.subject.type, subjectId: input.subject.id }
+      : {}),
     operation: "list",
     outcome: "visible",
     principalId: input.principalId,
-    metadata: { resultCount: rows.length, truncated },
+    metadata: { resultCount: pageRecords.length, truncated },
   });
   return {
-    records: rows.map((row) => recordView(row)),
-    nextCursor: truncated ? encodeMemoryCursor({ ...binding, binding: canonicalManifestJson(binding), offset: offset + limit }, input.cursorSecret) : null,
+    records: pageRecords,
+    nextCursor: truncated
+      ? encodeMemoryCursor(
+          {
+            ...binding,
+            binding: canonicalManifestJson(binding),
+            offset: offset + limit,
+          },
+          input.cursorSecret,
+        )
+      : null,
     truncated,
   };
 }
 
-function fieldStrings(value: unknown, fields: readonly string[]): string[] {
-  const out: string[] = [];
-  for (const field of fields) {
-    let current: unknown = value;
-    for (const part of field.split(".")) {
-      if (!isRecord(current)) {
-        current = undefined;
-        break;
-      }
-      current = current[part];
-    }
-    if (typeof current === "string") out.push(current);
-  }
-  return out;
-}
-
-function tokens(text: string): string[] {
-  return text.normalize("NFKC").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
-}
-
-function fieldsForCategory(category: CategoryRow, key: string): string[] {
-  const sf = category.searchable_fields;
-  const direct = sf[key];
-  if (Array.isArray(direct)) return direct.filter((v): v is string => typeof v === "string");
-  const nested = sf[category.category_id];
-  if (isRecord(nested) && Array.isArray(nested[key])) {
-    return nested[key].filter((v): v is string => typeof v === "string");
-  }
-  // Fall back to all textual schema fields for the key.
-  const schema = category.schema as Record<string, unknown>;
-  const fields = isRecord(schema.fields) ? Object.keys(schema.fields) : [];
-  if (fields.length > 0) return fields;
-  return [];
-}
-
-function formatRecord(row: RecordRow, value: unknown, estimatedTokens?: number, reasonCode?: string): Record<string, unknown> {
-  const canonical = JSON.stringify(value);
-  const formatted = `memory ${row.category_id}@${row.category_version} ${row.key} [g${row.generation}.r${row.revision}]: ${canonical}`;
-  const tokensEstimate = Math.ceil(formatted.length / 4);
-  return {
-    ...recordView(row),
-    value,
-    reasonCode: reasonCode ?? "lexical-match",
-    estimatedTokens: estimatedTokens ?? tokensEstimate,
-    formatted,
-  };
-}
-
 export async function recallMemoryRecords(
-  db: Database,
+  memory: AgentsMemoryClientFactory,
   scope: MemoryRequestScope,
   principalId: string,
   raw: unknown,
-): Promise<{ items: Record<string, unknown>[]; formatted: string; estimatedTokens: number; truncated: boolean }> {
+): Promise<{
+  items: Record<string, unknown>[];
+  formatted: string;
+  estimatedTokens: number;
+  truncated: boolean;
+}> {
   if (!isRecord(raw)) fail(422, "INVALID_MEMORY_VALUE", "body must be an object");
-  const store = await requireStore(db, scope, raw.storeId);
+  const storeId = requireString(raw.storeId, "storeId");
   const subject = subjectOf(raw.subject);
   const text = raw.text === undefined ? "" : raw.text;
-  if (typeof text !== "string") fail(422, "INVALID_MEMORY_VALUE", "text must be a string", { field: "text" });
-  const explicit: Array<{ categoryId: string; key: string }> = [];
+  if (typeof text !== "string") {
+    fail(422, "INVALID_MEMORY_VALUE", "text must be a string", { field: "text" });
+  }
+  let keys: Array<{ categoryId: string; key: string }> | undefined;
   if (raw.keys !== undefined) {
-    if (!Array.isArray(raw.keys)) fail(422, "INVALID_MEMORY_VALUE", "keys must be an array", { field: "keys" });
-    for (const [index, entry] of raw.keys.entries()) {
-      if (!isRecord(entry)) fail(422, "INVALID_MEMORY_VALUE", "keys entries must be objects", { field: `keys[${index}]` });
-      explicit.push({
+    if (!Array.isArray(raw.keys)) {
+      fail(422, "INVALID_MEMORY_VALUE", "keys must be an array", { field: "keys" });
+    }
+    keys = raw.keys.map((entry, index) => {
+      if (!isRecord(entry)) {
+        fail(422, "INVALID_MEMORY_VALUE", "keys entries must be objects", {
+          field: `keys[${index}]`,
+        });
+      }
+      return {
         categoryId: requireString(entry.categoryId, `keys[${index}].categoryId`),
         key: requireString(entry.key, `keys[${index}].key`),
-      });
-    }
-  }
-  const categories = Array.isArray(raw.categories)
-    ? raw.categories.map((c) => requireString(c, "categories"))
-    : undefined;
-  const terms = [...new Set(tokens(text))].sort();
-  if (explicit.length === 0 && terms.length === 0) {
-    return { items: [], formatted: "", estimatedTokens: 0, truncated: false };
-  }
-  const rows = await queryRows<RecordRow>(
-    db,
-    `select * from memory_records
-     where tenant_id = $1 and project_id is not distinct from $2 and environment_id is not distinct from $3
-       and store_id = $4 and subject_type = $5 and subject_id = $6
-       and state = 'active' and expires_at > now()`,
-    [scope.tenantId, scope.projectId, scope.environmentId, store.id, subject.type, subject.id],
-  );
-  const categoryCache = new Map<string, CategoryRow>();
-  const explicitSet = new Set(explicit.map((e) => `${e.categoryId}\0${e.key}`));
-  const candidates: Array<{ row: RecordRow; explicit: boolean; matched: number; recordedMs: number }> = [];
-  for (const row of rows) {
-    if (categories && !categories.includes(row.category_id)) continue;
-    const categoryKey = `${row.category_id}@${row.category_version}`;
-    let category = categoryCache.get(categoryKey);
-    if (!category) {
-      const c = await queryRows<CategoryRow>(
-        db,
-        `select category_id, version, schema, keys, retention_days, recall, searchable_fields
-         from memory_categories where tenant_id = $1 and category_id = $2 and version = $3`,
-        [scope.tenantId, row.category_id, row.category_version],
-      );
-      if (!c[0]) continue;
-      category = c[0];
-      categoryCache.set(categoryKey, category);
-    }
-    const isExplicit = explicitSet.has(`${row.category_id}\0${row.key}`);
-    let matched = 0;
-    if (terms.length > 0) {
-      const fields = fieldsForCategory(category, row.key);
-      const hay = new Set<string>();
-      for (const textValue of fieldStrings(row.value, fields)) {
-        for (const token of tokens(textValue)) hay.add(token);
-      }
-      for (const term of terms) if (hay.has(term)) matched += 1;
-    }
-    if (!isExplicit && matched === 0) continue;
-    candidates.push({
-      row,
-      explicit: isExplicit,
-      matched,
-      recordedMs: new Date(row.recorded_at).getTime(),
+      };
     });
   }
-  candidates.sort((a, b) => {
-    if (a.explicit !== b.explicit) return a.explicit ? -1 : 1;
-    if (a.matched !== b.matched) return b.matched - a.matched;
-    if (a.recordedMs !== b.recordedMs) return b.recordedMs - a.recordedMs;
-    return a.row.id < b.row.id ? -1 : a.row.id > b.row.id ? 1 : 0;
-  });
-  const limit = raw.limit === undefined ? 10 : Number(raw.limit);
-  if (!Number.isSafeInteger(limit) || limit < 0 || limit > 100) {
-    fail(422, "INVALID_MEMORY_VALUE", "limit must be an integer between 0 and 100", { field: "limit" });
-  }
-  const maxTokens = raw.maxTokens === undefined ? 2048 : Number(raw.maxTokens);
-  if (!Number.isSafeInteger(maxTokens) || maxTokens < 0) {
-    fail(422, "INVALID_MEMORY_VALUE", "maxTokens must be a non-negative integer", { field: "maxTokens" });
-  }
-  const items: Record<string, unknown>[] = [];
-  const formattedLines: string[] = [];
-  let usedTokens = 0;
-  let truncated = candidates.length > limit;
-  for (const candidate of candidates) {
-    if (items.length >= limit) break;
-    const value = candidate.row.value;
-    const reason =
-      candidate.explicit && candidate.matched > 0
-        ? "explicit-key+lexical"
-        : candidate.explicit
-          ? "explicit-key"
-          : "lexical-match";
-    const item = formatRecord(candidate.row, value, undefined, reason);
-    const line = String(item.formatted);
-    const nextFormatted = formattedLines.length === 0 ? line : `${formattedLines.join("\n")}\n${line}`;
-    const nextTokens = Math.ceil(nextFormatted.length / 4);
-    if (nextTokens > maxTokens) {
-      truncated = true;
-      continue;
+  let categories: string[] | undefined;
+  if (raw.categories !== undefined) {
+    if (!Array.isArray(raw.categories)) {
+      fail(422, "INVALID_MEMORY_VALUE", "categories must be an array", { field: "categories" });
     }
-    usedTokens = nextTokens;
-    formattedLines.push(line);
-    items.push({ ...item, estimatedTokens: Math.ceil(line.length / 4) });
+    categories = raw.categories.map((entry) => requireString(entry, "categories"));
   }
-  await insertActivity(db, scope, {
-    storeId: store.id,
+  const limit = raw.limit === undefined ? DEFAULT_RECALL_LIMIT : Number(raw.limit);
+  if (!Number.isSafeInteger(limit) || limit < 0 || limit > 100) {
+    fail(422, "INVALID_MEMORY_VALUE", "limit must be an integer between 0 and 100", {
+      field: "limit",
+    });
+  }
+  const maxTokens =
+    raw.maxTokens === undefined ? DEFAULT_RECALL_MAX_TOKENS : Number(raw.maxTokens);
+  if (!Number.isSafeInteger(maxTokens) || maxTokens < 0) {
+    fail(422, "INVALID_MEMORY_VALUE", "maxTokens must be a non-negative integer", {
+      field: "maxTokens",
+    });
+  }
+  const bound = await openClient(memory, {
+    scope,
+    storeId,
+    principalId,
+    subject,
+    operations: ["recall"],
+    limits: {
+      maxEntries: Math.max(1, limit),
+      maxTokens,
+      candidateWindow: 200,
+    },
+  });
+  let page;
+  try {
+    page = await bound.client.recall({
+      ...(keys !== undefined ? { keys } : {}),
+      ...(text.length > 0 ? { text } : {}),
+      ...(categories !== undefined ? { categories } : {}),
+      limit,
+      maxTokens,
+    });
+  } catch (error) {
+    mapMemoryLibraryError(error);
+  }
+  const items = page.items.map((item) => ({
+    ...legacyRecallItem(item, storeId),
+    subject: { type: subject.type, id: subject.id },
+  }));
+  await insertActivity(memory.db, scope, {
+    storeId,
     subjectType: subject.type,
     subjectId: subject.id,
     operation: "recall",
     outcome: "visible",
     principalId,
-    metadata: { resultCount: items.length, truncated },
+    metadata: { resultCount: items.length, truncated: page.truncated },
   });
   return {
     items,
-    formatted: formattedLines.join("\n"),
-    estimatedTokens: usedTokens,
-    truncated,
+    formatted: page.formatted,
+    estimatedTokens: page.estimatedTokens,
+    truncated: page.truncated,
   };
 }
 
 export async function listMemoryActivity(
-  db: Database,
+  db: AgentsMemoryClientFactory["db"],
   scope: MemoryRequestScope,
   input: { storeId?: string; subject?: MemorySubjectInput; recordId?: string; limit?: number },
 ): Promise<Record<string, unknown>[]> {
   const limit = input.limit ?? 50;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
-    fail(422, "INVALID_MEMORY_VALUE", "limit must be an integer between 1 and 200", { field: "limit" });
+    fail(422, "INVALID_MEMORY_VALUE", "limit must be an integer between 1 and 200", {
+      field: "limit",
+    });
   }
   const conditions = [
     "tenant_id = $1",
@@ -983,7 +925,7 @@ export async function listMemoryActivity(
     conditions.push(`record_id = $${params.length}`);
   }
   params.push(limit);
-  const rows = await queryRows<{
+  const rows = await db.query<{
     id: string;
     store_id: string;
     subject_type: string | null;
@@ -998,7 +940,6 @@ export async function listMemoryActivity(
     principal_id: string | null;
     created_at: Date | string;
   }>(
-    db,
     `select id, store_id, subject_type, subject_id, record_id, category_id, category_version,
             key, operation, outcome, metadata, principal_id, created_at
      from memory_activity where ${conditions.join(" and ")}
@@ -1008,9 +949,13 @@ export async function listMemoryActivity(
   return rows.map((row) => ({
     id: String(row.id),
     storeId: row.store_id,
-    ...(row.subject_type ? { subject: { type: row.subject_type, id: row.subject_id } } : {}),
+    ...(row.subject_type
+      ? { subject: { type: row.subject_type, id: row.subject_id } }
+      : {}),
     ...(row.record_id ? { recordId: row.record_id } : {}),
-    ...(row.category_id ? { categoryId: row.category_id, categoryVersion: row.category_version } : {}),
+    ...(row.category_id
+      ? { categoryId: row.category_id, categoryVersion: row.category_version }
+      : {}),
     ...(row.key ? { key: row.key } : {}),
     operation: row.operation,
     outcome: row.outcome,

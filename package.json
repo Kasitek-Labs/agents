@@ -33,6 +33,8 @@
     "retention:tenant": "tsx apps/api/src/retention-main.ts",
     "generate:sdk": "node scripts/generate-sdk.mjs",
     "lint": "eslint .",
+    "check:memory-boundaries": "node scripts/check-memory-boundaries.mjs",
+    "memory:import-records": "tsx scripts/import-memory-records.ts",
     "backup:check": "./scripts/backup-restore-check.sh",
     "restore:reconcile": "tsx scripts/restore-reconcile.ts",
     "rehearse:upgrade": "./scripts/upgrade-rehearsal.sh",
@@ -63,6 +65,7 @@
     "dev:console": "vite --config apps/console/vite.config.ts"
   },
   "dependencies": {
+    "@kasitek/memory": "file:vendor/kasitek-memory-0.1.0.tgz",
     "@kasitek/runtime": "^0.1.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@mozilla/readability": "^0.6.0",

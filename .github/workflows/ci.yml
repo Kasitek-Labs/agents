@@ -43,6 +43,9 @@ jobs:
       - name: Install server
         working-directory: agents
         run: pnpm install --frozen-lockfile
+      - name: Memory library boundary
+        working-directory: agents
+        run: pnpm check:memory-boundaries
       - name: Lint, typecheck, and build
         working-directory: agents
         run: pnpm lint && pnpm typecheck && pnpm build
@@ -111,7 +114,7 @@ jobs:
           node-version: 24
       - name: Install and build server
         working-directory: agents
-        run: pnpm install --frozen-lockfile && pnpm build
+        run: pnpm install --frozen-lockfile && pnpm check:memory-boundaries && pnpm build
       - name: Install, build and test public SDK
         working-directory: agents/sdk/typescript
         run: pnpm install --frozen-lockfile --ignore-workspace && pnpm build && pnpm test

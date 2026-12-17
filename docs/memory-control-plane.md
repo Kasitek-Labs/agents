@@ -49,3 +49,19 @@ Routes under `/v1/memory` use the separate permissions from MEM-08 and are scope
 | `GET /v1/memory/activity` | Redacted activity history (allow-listed metadata only; no values or query text). |
 
 The headless TypeScript SDK exposes `rememberMemoryRecord`, `listMemoryRecords`, `inspectMemoryRecord`, `correctMemoryRecord`, `forgetMemoryRecord`, `getMemoryDeletionStatus`, `recallMemory` and `listMemoryActivity`; OpenAPI/SDK artifacts are regenerated from `docs/openapi.source.json`. A runnable headless example lives at `sdk/typescript/examples/memory-records.ts`.
+
+## Library-backed records and cutover (MEM-21A)
+
+Agents records, revisions, receipts, ranking, expiry and deletion cleanup live only in the configured `@kasitek/memory` adapter. `packages/core/src/memory/client.ts` is the single subject-bound client factory used by the record API and future Runtime integration. Agents keeps only control-plane metadata and the redacted `memory_activity` audit table.
+
+`memory_record_refs` (migration `0064_memory_record_refs.sql`) is a metadata index from a record id to its immutable store, subject, category version and key. By-id operations use it to construct the bound Memory client; it holds no values, revisions, receipts or deletion state. List requests without a subject fan out through the referenced subjects and merge only library-visible records.
+
+The Agent scope maps to the Memory scope with stable sentinels for legacy null project/environment fields, and the store id is the Memory namespace. For normal scoped records this preserves the record id derivation used by the MEM-21 API. `@kasitek/memory` is currently pinned in `vendor/kasitek-memory-0.1.0.tgz`; `pnpm check:memory-boundaries` verifies its SHA-256, rejects direct `memory_records`/`memory_receipts` code access and rejects private library imports. The only legacy-table reader is the offline cutover tool.
+
+For an installation with pre-cutover rows in `memory_records`/`memory_receipts`:
+
+1. Pause writes for the affected stores and take a verified backup of both Agents and the configured Memory backends.
+2. Run `DATABASE_URL=... pnpm memory:import-records`. The importer resolves each store secret server-side, checks the derived record id, preserves active heads/revisions and latest replayable receipts, carries forgotten heads as hidden state with erasure markers/pending cleanup, and upserts `memory_record_refs`. It stops on unmappable state and is idempotent on rerun.
+3. Verify replay of an imported operation returns the same receipt and one current revision, and forgotten records remain hidden.
+4. Resume traffic on the library-backed path. Retire the obsolete `memory_records`/`memory_receipts` tables only in a separate reviewed migration after verification and backup retention are complete.
+5. Rollback before new writes: restore the backed-up Agents and Memory stores. After new writes, stop traffic and recover from the authoritative Memory store plus the latest erasure journal; never restore stale data.
