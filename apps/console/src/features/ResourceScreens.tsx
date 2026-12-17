@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, BookOpen, BarChart3, CheckCircle2, Clock3, FlaskConical, Info, Workflow } from "lucide-react";
+import { AlertTriangle, BookOpen, BarChart3, CheckCircle2, Clock3, FlaskConical, Info, Server, ShieldCheck, Workflow } from "lucide-react";
 import { useConsole } from "../app/store";
 import { apiV1, apiV1Binary, errorMessage } from "../app/api";
 import { Badge, Button, EmptyState, Field, Modal } from "../components/ui";
@@ -65,6 +65,15 @@ export function KnowledgeScreen() {
   const [docActionError, setDocActionError] = useState<string | null>(null);
   const [deleteDocTarget, setDeleteDocTarget] = useState<Record<string, unknown> | null>(null);
   const [docActionBusy, setDocActionBusy] = useState(false);
+  const [aclTarget, setAclTarget] = useState<Record<string, unknown> | null>(null);
+  const [aclText, setAclText] = useState("{}");
+  const [aclError, setAclError] = useState<string | null>(null);
+  const [aclBusy, setAclBusy] = useState(false);
+  const [retentionTarget, setRetentionTarget] = useState<Record<string, unknown> | null>(null);
+  const [retentionDate, setRetentionDate] = useState("");
+  const [retentionError, setRetentionError] = useState<string | null>(null);
+  const [retentionBusy, setRetentionBusy] = useState(false);
+  const [downloadStatus, setDownloadStatus] = useState<string | null>(null);
   const canManage = runtimeMode === "fixture" ? true : permissions.author;
 
   const loadDocuments = async (kbId: string) => {
@@ -245,6 +254,91 @@ export function KnowledgeScreen() {
     }
   };
 
+  const saveDocumentAcl = async () => {
+    if (!selectedKb || !aclTarget || aclBusy) return;
+    const documentId = String(aclTarget.id ?? "");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(aclText || "{}");
+    } catch {
+      setAclError("ACL must be valid JSON.");
+      return;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      setAclError("ACL must be a JSON object.");
+      return;
+    }
+    setAclBusy(true);
+    setAclError(null);
+    try {
+      await apiV1(
+        "PATCH",
+        `/v1/knowledge-bases/${encodeURIComponent(selectedKb)}/documents/${encodeURIComponent(documentId)}/acl`,
+        { acl: parsed },
+      );
+      setAclTarget(null);
+      await loadDocuments(selectedKb);
+      pushToast("Document ACL saved. Retrieval and download honor the new access list.");
+    } catch (error) {
+      setAclError(errorMessage(error));
+    } finally {
+      setAclBusy(false);
+    }
+  };
+
+  const saveDocumentRetention = async (expiresAt: string | null) => {
+    if (!selectedKb || !retentionTarget || retentionBusy) return;
+    const documentId = String(retentionTarget.id ?? "");
+    setRetentionBusy(true);
+    setRetentionError(null);
+    try {
+      await apiV1(
+        "PATCH",
+        `/v1/knowledge-bases/${encodeURIComponent(selectedKb)}/documents/${encodeURIComponent(documentId)}/retention`,
+        { expiresAt },
+      );
+      setRetentionTarget(null);
+      await loadDocuments(selectedKb);
+      await refresh();
+      pushToast(expiresAt ? "Document retention expiry saved." : "Document retention expiry cleared.");
+    } catch (error) {
+      setRetentionError(errorMessage(error));
+    } finally {
+      setRetentionBusy(false);
+    }
+  };
+
+  const downloadDocument = async (documentId: string) => {
+    if (!selectedKb) return;
+    setDownloadStatus("Checking access…");
+    try {
+      const access = await apiV1<{ accessible?: boolean; grant?: string; reason?: string }>(
+        "GET",
+        `/v1/knowledge/citations/access?documentId=${encodeURIComponent(documentId)}`,
+      );
+      if (!access.accessible) {
+        setDownloadStatus(
+          access.reason === "expired"
+            ? "This document has expired and can no longer be downloaded."
+            : "You do not have access to download this document.",
+        );
+        return;
+      }
+      const url = `/ui/api/v1/knowledge-bases/${encodeURIComponent(selectedKb)}/documents/${encodeURIComponent(documentId)}/download?grant=${encodeURIComponent(access.grant ?? "")}`;
+      setDownloadStatus("Opening download…");
+      const anchor = window.document.createElement("a");
+      anchor.href = url;
+      anchor.download = "";
+      anchor.rel = "noopener";
+      anchor.target = "_blank";
+      window.document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    } catch (error) {
+      setDownloadStatus(errorMessage(error));
+    }
+  };
+
   if (runtimeMode === "live") {
     return (
       <>
@@ -372,6 +466,9 @@ export function KnowledgeScreen() {
                 <div>{docActionError}</div>
               </div>
             ) : null}
+            {downloadStatus ? (
+              <p className="field-hint" role="status" style={{ marginBottom: 10 }}>{downloadStatus}</p>
+            ) : null}
             {documentsError ? (
               <div className="callout callout-warning" style={{ marginBottom: 12 }}>
                 <AlertTriangle size={16} />
@@ -385,26 +482,83 @@ export function KnowledgeScreen() {
               <div className="table-wrap">
                 <table>
                   <thead>
-                    <tr><th>Document</th><th>Status</th><th>Chunks</th><th>Updated</th><th aria-label="Actions" /></tr>
+                    <tr><th>Document</th><th>Status</th><th>Chunks</th><th>Retention</th><th>Updated</th><th aria-label="Actions" /></tr>
                   </thead>
                   <tbody>
                     {documents.map((document) => {
                       const id = String(document.id ?? "");
                       const status = String(document.status ?? "unknown");
+                      const expiresAt = typeof document.expires_at === "string" ? document.expires_at : null;
+                      const expired = Boolean(expiresAt && new Date(expiresAt).getTime() <= Date.now());
+                      const acl = (document.acl ?? {}) as Record<string, unknown>;
+                      const aclSummary =
+                        acl.public === true || Object.keys(acl).length === 0
+                          ? "Public"
+                          : [
+                              Array.isArray(acl.principals) && acl.principals.length > 0
+                                ? `${acl.principals.length} principal(s)`
+                                : "",
+                              Array.isArray(acl.grants) && acl.grants.length > 0
+                                ? `${acl.grants.length} grant(s)`
+                                : "",
+                            ]
+                              .filter(Boolean)
+                              .join(" · ") || "Restricted";
                       return (
                         <tr key={id}>
                           <td>
                             <div className="cell-title">{String(document.filename ?? document.title ?? document.name ?? id)}</div>
-                            <div className="cell-sub mono">{id.slice(0, 18)}</div>
+                            <div className="cell-sub mono">{id.slice(0, 18)} · {aclSummary}</div>
                           </td>
                           <td>
-                            <Badge tone={status === "ready" || status === "indexed" ? "success" : status === "failed" || status === "quarantined" ? "danger" : "warning"}>
+                            <Badge tone={status === "ready" || status === "indexed" ? "success" : status === "failed" || status === "error" || status === "quarantined" ? "danger" : "warning"}>
                               {status}
                             </Badge>
                           </td>
                           <td>{String(document.chunkCount ?? document.chunks ?? "—")}</td>
+                          <td>
+                            {expired ? (
+                              <Badge tone="danger">Expired</Badge>
+                            ) : expiresAt ? (
+                              <span className="cell-sub">{new Date(expiresAt).toLocaleDateString()}</span>
+                            ) : (
+                              <span className="cell-sub">No expiry</span>
+                            )}
+                          </td>
                           <td>{String(document.updatedAt ?? document.createdAt ?? "—")}</td>
                           <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={expired}
+                              onClick={() => void downloadDocument(id)}
+                            >
+                              Download
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={!canManage || docActionBusy}
+                              onClick={() => {
+                                setRetentionTarget(document);
+                                setRetentionDate(expiresAt ? new Date(expiresAt).toISOString().slice(0, 10) : "");
+                                setRetentionError(null);
+                              }}
+                            >
+                              Expiry
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={!canManage || docActionBusy}
+                              onClick={() => {
+                                setAclTarget(document);
+                                setAclText(JSON.stringify(document.acl ?? {}, null, 2));
+                                setAclError(null);
+                              }}
+                            >
+                              ACL
+                            </Button>
                             <Button
                               size="sm"
                               variant="ghost"
@@ -552,6 +706,112 @@ export function KnowledgeScreen() {
               />
             </Field>
           )}
+        </Modal>
+
+        <Modal
+          open={aclTarget !== null}
+          title="Document access control (ACL)"
+          description="Controls which principals and grants can retrieve or download this document. Empty object or public: true makes it accessible to authorized workspace readers."
+          onClose={() => {
+            if (!aclBusy) setAclTarget(null);
+          }}
+          size="lg"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setAclTarget(null)} disabled={aclBusy}>Cancel</Button>
+              <Button variant="primary" onClick={() => void saveDocumentAcl()} disabled={aclBusy}>
+                {aclBusy ? "Saving…" : "Save ACL"}
+              </Button>
+            </>
+          }
+        >
+          {aclError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{aclError}</div>
+            </div>
+          ) : null}
+          <div className="callout callout-info" style={{ marginBottom: 12 }}>
+            <Info size={16} />
+            <div>
+              Shape: <span className="mono">{`{ "public": true }`}</span>,{" "}
+              <span className="mono">{`{ "principals": ["principal-id"] }`}</span>, or{" "}
+              <span className="mono">{`{ "grants": ["agents:invoke"] }`}</span>. Explicit principals/grants with public
+              false restrict access to matching callers.
+            </div>
+          </div>
+          <Field label="ACL (JSON object)">
+            <textarea
+              className="textarea-input"
+              style={{ minHeight: 200, fontFamily: "var(--font-mono)", fontSize: 12 }}
+              value={aclText}
+              onChange={(event) => setAclText(event.target.value)}
+              spellCheck={false}
+              disabled={aclBusy}
+            />
+          </Field>
+        </Modal>
+
+        <Modal
+          open={retentionTarget !== null}
+          title="Document retention"
+          description="Expired documents are no longer retrieved, cited or downloaded. The document record stays visible in API listings with includeExpired=true."
+          onClose={() => {
+            if (!retentionBusy) setRetentionTarget(null);
+          }}
+          size="sm"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setRetentionTarget(null)} disabled={retentionBusy}>Cancel</Button>
+              {typeof retentionTarget?.expires_at === "string" ? (
+                <Button variant="ghost" onClick={() => void saveDocumentRetention(null)} disabled={retentionBusy}>
+                  Clear expiry
+                </Button>
+              ) : null}
+              <Button
+                variant="primary"
+                disabled={retentionBusy || !retentionDate}
+                onClick={() => {
+                  if (!retentionDate) {
+                    setRetentionError("Choose an expiry date first.");
+                    return;
+                  }
+                  void saveDocumentRetention(new Date(`${retentionDate}T23:59:59`).toISOString());
+                }}
+              >
+                {retentionBusy ? "Saving…" : "Set expiry"}
+              </Button>
+            </>
+          }
+        >
+          {retentionError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{retentionError}</div>
+            </div>
+          ) : null}
+          <div className="muted-box" style={{ marginBottom: 12 }}>
+            <div className="cell-title">
+              {String(retentionTarget?.filename ?? retentionTarget?.title ?? retentionTarget?.id ?? "Document")}
+            </div>
+            <div className="cell-sub">
+              {typeof retentionTarget?.expires_at === "string"
+                ? `Current expiry: ${new Date(retentionTarget.expires_at).toLocaleDateString()}`
+                : "No expiry currently set."}
+            </div>
+          </div>
+          <Field label="Expires at end of day" hint="Document becomes unavailable after 23:59:59 on this date.">
+            <input
+              className="text-input"
+              type="date"
+              value={retentionDate}
+              onChange={(event) => {
+                setRetentionDate(event.target.value);
+                if (retentionError) setRetentionError(null);
+              }}
+              disabled={retentionBusy}
+            />
+          </Field>
         </Modal>
 
         <Modal
@@ -746,6 +1006,24 @@ export function WorkflowsScreen() {
   const [simulationResult, setSimulationResult] = useState<{ name: string; payload: unknown } | null>(null);
   const [selectedRun, setSelectedRun] = useState<{ id: string; payload: unknown } | null>(null);
   const [runDetailError, setRunDetailError] = useState<string | null>(null);
+  const [triggerOpen, setTriggerOpen] = useState(false);
+  const [triggerName, setTriggerName] = useState("");
+  const [triggerWorkflowId, setTriggerWorkflowId] = useState("");
+  const [triggerDeploymentId, setTriggerDeploymentId] = useState("");
+  const [triggerPrincipalId, setTriggerPrincipalId] = useState("");
+  const [triggerKind, setTriggerKind] = useState<"schedule" | "event">("event");
+  const [triggerConfigText, setTriggerConfigText] = useState('{\n  "eventName": "my.event"\n}');
+  const [triggerRevision, setTriggerRevision] = useState("");
+  const [triggerError, setTriggerError] = useState<string | null>(null);
+  const [triggerSaving, setTriggerSaving] = useState(false);
+  const [managedTrigger, setManagedTrigger] = useState<{ id: string; name: string; detail: unknown } | null>(null);
+  const [triggerActionError, setTriggerActionError] = useState<string | null>(null);
+  const [triggerBusy, setTriggerBusy] = useState<string | null>(null);
+  const [activateVersion, setActivateVersion] = useState("1");
+  const [stopCondition, setStopCondition] = useState("manual_stop");
+  const [tickNow, setTickNow] = useState("");
+  const [tickBusy, setTickBusy] = useState(false);
+  const [tickResult, setTickResult] = useState<unknown>(null);
   const canManage = runtimeMode === "fixture" ? true : permissions.author;
 
   const loadAuxLists = async () => {
@@ -882,6 +1160,163 @@ export function WorkflowsScreen() {
     }
   };
 
+  const openTriggerCreate = () => {
+    const published = workflows.find((workflow) => workflow.status === "published") ?? workflows[0];
+    setTriggerName("");
+    setTriggerWorkflowId(published?.id ?? "");
+    setTriggerDeploymentId("");
+    setTriggerPrincipalId("");
+    setTriggerKind("event");
+    setTriggerConfigText('{\n  "eventName": "my.event"\n}');
+    setTriggerRevision(published ? String(published.revision) : "");
+    setTriggerError(null);
+    setTriggerOpen(true);
+  };
+
+  const createTrigger = async () => {
+    if (triggerSaving) return;
+    const name = triggerName.trim();
+    const deploymentId = triggerDeploymentId.trim();
+    const workflowId = triggerWorkflowId.trim();
+    const servicePrincipalId = triggerPrincipalId.trim();
+    if (!name || !deploymentId || !workflowId || !servicePrincipalId) {
+      setTriggerError("Name, deployment ID, workflow and service principal ID are required.");
+      return;
+    }
+    let config: unknown;
+    try {
+      config = JSON.parse(triggerConfigText || "{}");
+    } catch {
+      setTriggerError("Config must be valid JSON.");
+      return;
+    }
+    if (!config || typeof config !== "object" || Array.isArray(config)) {
+      setTriggerError("Config must be a JSON object.");
+      return;
+    }
+    const workflowRevision = Number(triggerRevision);
+    setTriggerSaving(true);
+    setTriggerError(null);
+    try {
+      const created = await apiV1<{ trigger?: { id?: string } }>("POST", "/v1/workflow-triggers", {
+        name,
+        deploymentId,
+        workflowId,
+        kind: triggerKind,
+        config,
+        servicePrincipalId,
+        ...(Number.isInteger(workflowRevision) && workflowRevision > 0 ? { workflowRevision } : {}),
+      });
+      await loadAuxLists();
+      setTriggerOpen(false);
+      pushToast(`Trigger “${name}” created as a draft version. Activate it explicitly to start scheduling.`);
+      if (created.trigger?.id) {
+        const detail = await apiV1<unknown>("GET", `/v1/workflow-triggers/${encodeURIComponent(created.trigger.id)}`);
+        setManagedTrigger({ id: created.trigger.id, name, detail });
+        setActivateVersion("1");
+        setStopCondition("manual_stop");
+        setTriggerActionError(null);
+      }
+    } catch (error) {
+      setTriggerError(errorMessage(error));
+    } finally {
+      setTriggerSaving(false);
+    }
+  };
+
+  const openManagedTrigger = async (trigger: Record<string, unknown>) => {
+    const id = String(trigger.id ?? "");
+    if (!id) return;
+    setManagedTrigger({ id, name: String(trigger.name ?? "Trigger"), detail: null });
+    setActivateVersion(String(trigger.latestVersion ?? trigger.currentVersion ?? 1));
+    setStopCondition("manual_stop");
+    setTriggerActionError(null);
+    try {
+      const detail = await apiV1<unknown>("GET", `/v1/workflow-triggers/${encodeURIComponent(id)}`);
+      const detailObject = detail && typeof detail === "object" ? (detail as Record<string, unknown>) : {};
+      const triggerObject =
+        detailObject.trigger && typeof detailObject.trigger === "object"
+          ? (detailObject.trigger as Record<string, unknown>)
+          : {};
+      const versions = Array.isArray(detailObject.versions) ? detailObject.versions : [];
+      const latestVersion =
+        typeof triggerObject.latestVersion === "number"
+          ? triggerObject.latestVersion
+          : versions.length > 0
+            ? Number((versions[versions.length - 1] as Record<string, unknown>).version ?? 1)
+            : 1;
+      setActivateVersion(String(latestVersion));
+      setManagedTrigger({ id, name: String(trigger.name ?? "Trigger"), detail });
+    } catch (error) {
+      setTriggerActionError(errorMessage(error));
+    }
+  };
+
+  const activateTrigger = async () => {
+    if (!managedTrigger || triggerBusy) return;
+    const version = Number(activateVersion);
+    if (!Number.isInteger(version) || version < 1) {
+      setTriggerActionError("Enter a positive version number to activate.");
+      return;
+    }
+    setTriggerBusy("activate");
+    setTriggerActionError(null);
+    try {
+      await apiV1("POST", `/v1/workflow-triggers/${encodeURIComponent(managedTrigger.id)}/activate`, { version });
+      const detail = await apiV1<unknown>("GET", `/v1/workflow-triggers/${encodeURIComponent(managedTrigger.id)}`);
+      setManagedTrigger({ ...managedTrigger, detail });
+      await loadAuxLists();
+      pushToast(`Trigger “${managedTrigger.name}” version v${version} activated.`);
+    } catch (error) {
+      setTriggerActionError(errorMessage(error));
+    } finally {
+      setTriggerBusy(null);
+    }
+  };
+
+  const stopTrigger = async () => {
+    if (!managedTrigger || triggerBusy) return;
+    const condition = stopCondition.trim() || "manual_stop";
+    setTriggerBusy("stop");
+    setTriggerActionError(null);
+    try {
+      await apiV1("POST", `/v1/workflow-triggers/${encodeURIComponent(managedTrigger.id)}/stop`, {
+        condition,
+        reason: "operator stop from console",
+      });
+      const detail = await apiV1<unknown>("GET", `/v1/workflow-triggers/${encodeURIComponent(managedTrigger.id)}`);
+      setManagedTrigger({ ...managedTrigger, detail });
+      await loadAuxLists();
+      pushToast(`Trigger “${managedTrigger.name}” stopped by condition “${condition}”.`);
+    } catch (error) {
+      setTriggerActionError(errorMessage(error));
+    } finally {
+      setTriggerBusy(null);
+    }
+  };
+
+  const tickTriggers = async () => {
+    if (tickBusy) return;
+    setTickBusy(true);
+    setTickResult(null);
+    try {
+      const result = await apiV1<unknown>("POST", "/v1/workflow-triggers/tick", {
+        ...(tickNow.trim() ? { now: tickNow.trim() } : {}),
+      });
+      setTickResult(result);
+      const count =
+        result && typeof result === "object" && Array.isArray((result as Record<string, unknown>).invocations)
+          ? ((result as Record<string, unknown>).invocations as unknown[]).length
+          : 0;
+      pushToast(`Scheduler tick processed ${count} invocation(s).`);
+      await loadAuxLists();
+    } catch (error) {
+      pushToast(errorMessage(error), "danger");
+    } finally {
+      setTickBusy(false);
+    }
+  };
+
   if (runtimeMode === "live") {
     return (
       <>
@@ -995,35 +1430,121 @@ export function WorkflowsScreen() {
             </div>
           )
         ) : section === "triggers" ? (
-          sectionLoading ? (
-            <div className="empty-state" role="status"><h3>Loading triggers…</h3></div>
-          ) : triggers.length === 0 ? (
-            <EmptyState
-              icon={<Workflow size={20} />}
-              title="No workflow triggers yet"
-              description="Triggers bind a published workflow revision to an execution target and schedule or event source. Create triggers through the API; they appear here with activation and stop state."
-            />
-          ) : (
-            <div className="table-wrap">
-              <table>
-                <thead><tr><th>Trigger</th><th>Kind</th><th>Status</th><th>Version</th><th>Next run</th></tr></thead>
-                <tbody>
-                  {triggers.map((trigger) => (
-                    <tr key={String(trigger.id)}>
-                      <td>
-                        <div className="cell-title">{String(trigger.name ?? "Trigger")}</div>
-                        <div className="cell-sub mono">{String(trigger.id ?? "")}</div>
-                      </td>
-                      <td>{String(trigger.kind ?? "—")}</td>
-                      <td><Badge tone={String(trigger.status) === "active" ? "success" : "warning"}>{String(trigger.status ?? "draft")}</Badge></td>
-                      <td>{String(trigger.currentVersion ?? trigger.latestVersion ?? "—")}</td>
-                      <td>{String(trigger.nextRunAt ?? "—")}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )
+          <div className="stack">
+            <section className="card card-pad">
+              <div className="row-between wrap" style={{ alignItems: "flex-start" }}>
+                <div>
+                  <h2 className="card-title">Triggers</h2>
+                  <p className="card-subtitle">
+                    Versioned schedule/event bindings. Activation validates the workflow revision and service identity;
+                    stopping cancels pending invocations for the stop condition.
+                  </p>
+                </div>
+                <div className="row wrap">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={!canManage}
+                    title={!canManage ? "Author access is required to create triggers" : undefined}
+                    onClick={openTriggerCreate}
+                  >
+                    New trigger
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => void loadAuxLists()}>Refresh</Button>
+                </div>
+              </div>
+              {sectionLoading && triggers.length === 0 ? (
+                <div className="empty-state" role="status"><h3>Loading triggers…</h3></div>
+              ) : triggers.length === 0 ? (
+                <EmptyState
+                  icon={<Workflow size={20} />}
+                  title="No workflow triggers yet"
+                  description="Create a trigger bound to a published workflow revision, an active deployment and a service principal."
+                  action={
+                    <Button variant="primary" onClick={openTriggerCreate} disabled={!canManage}>
+                      New trigger
+                    </Button>
+                  }
+                />
+              ) : (
+                <div className="table-wrap" style={{ marginTop: 12 }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Trigger</th><th>Kind</th><th>Status</th><th>Version</th><th>Next run</th>
+                        <th aria-label="Manage" />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {triggers.map((trigger) => (
+                        <tr key={String(trigger.id)}>
+                          <td>
+                            <div className="cell-title">{String(trigger.name ?? "Trigger")}</div>
+                            <div className="cell-sub mono">{String(trigger.id ?? "")}</div>
+                          </td>
+                          <td>{String(trigger.kind ?? "—")}</td>
+                          <td>
+                            <Badge tone={String(trigger.status) === "active" ? "success" : String(trigger.status) === "stopped" ? "danger" : "warning"}>
+                              {String(trigger.status ?? "draft")}
+                            </Badge>
+                          </td>
+                          <td>{String(trigger.currentVersion ?? trigger.latestVersion ?? "—")}</td>
+                          <td>{String(trigger.nextRunAt ?? "—")}</td>
+                          <td style={{ textAlign: "right" }}>
+                            <Button size="sm" variant="secondary" onClick={() => void openManagedTrigger(trigger)}>
+                              Manage
+                            </Button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            <section className="card card-pad">
+              <div className="card-head">
+                <div>
+                  <h2 className="card-title">Scheduler diagnostics</h2>
+                  <p className="card-subtitle">
+                    Run one bounded scheduler tick with an optional controlled clock. Due schedule triggers create runs
+                    only through their configured service identity.
+                  </p>
+                </div>
+                <Badge tone="neutral">Controlled clock</Badge>
+              </div>
+              <div className="row wrap" style={{ marginBottom: 12 }}>
+                <input
+                  className="text-input"
+                  style={{ maxWidth: 320 }}
+                  aria-label="Scheduler controlled clock"
+                  value={tickNow}
+                  onChange={(event) => setTickNow(event.target.value)}
+                  placeholder="Controlled clock ISO 8601 (optional)"
+                  disabled={tickBusy}
+                />
+                <Button variant="secondary" onClick={() => void tickTriggers()} disabled={tickBusy || !canManage}>
+                  {tickBusy ? "Ticking…" : "Tick scheduler"}
+                </Button>
+                <Button
+                  variant="ghost"
+                  onClick={() => {
+                    setTickNow("");
+                    setTickResult(null);
+                  }}
+                  disabled={tickBusy}
+                >
+                  Clear
+                </Button>
+              </div>
+              {tickResult !== null ? (
+                <pre className="code-block" style={{ marginTop: 0 }}>{JSON.stringify(tickResult, null, 2)}</pre>
+              ) : (
+                <p className="muted" style={{ fontSize: 12.5 }}>No scheduler tick run from this screen yet.</p>
+              )}
+            </section>
+          </div>
         ) : sectionLoading ? (
           <div className="empty-state" role="status"><h3>Loading workflow runs…</h3></div>
         ) : runs.length === 0 ? (
@@ -1057,6 +1578,192 @@ export function WorkflowsScreen() {
             </table>
           </div>
         )}
+        <Modal
+          open={triggerOpen}
+          title="New workflow trigger"
+          description="Creates a draft trigger version. Nothing is scheduled until you explicitly activate a version."
+          onClose={() => setTriggerOpen(false)}
+          size="lg"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setTriggerOpen(false)} disabled={triggerSaving}>Cancel</Button>
+              <Button variant="primary" onClick={() => void createTrigger()} disabled={triggerSaving}>
+                {triggerSaving ? "Creating…" : "Create draft trigger"}
+              </Button>
+            </>
+          }
+        >
+          {triggerError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{triggerError}</div>
+            </div>
+          ) : null}
+          <Field label="Name">
+            <input
+              className="text-input"
+              value={triggerName}
+              onChange={(event) => setTriggerName(event.target.value)}
+              placeholder="e.g. Nightly campaign report"
+              autoFocus
+            />
+          </Field>
+          <div className="section-grid">
+            <Field label="Workflow" hint="Only published revisions can be bound to a trigger.">
+              <select
+                className="select-input"
+                style={{ width: "100%" }}
+                value={triggerWorkflowId}
+                onChange={(event) => {
+                  const nextId = event.target.value;
+                  setTriggerWorkflowId(nextId);
+                  const chosen = workflows.find((workflow) => workflow.id === nextId);
+                  if (chosen) setTriggerRevision(String(chosen.revision));
+                }}
+              >
+                <option value="">Choose workflow…</option>
+                {workflows.map((workflow) => (
+                  <option key={workflow.id} value={workflow.id}>
+                    {workflow.name} · {workflow.status} · r{workflow.revision}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Workflow revision" optional hint="Defaults to the latest revision; activation requires it to be published.">
+              <input
+                className="text-input"
+                value={triggerRevision}
+                onChange={(event) => setTriggerRevision(event.target.value)}
+                placeholder="Latest"
+              />
+            </Field>
+            <Field label="Deployment ID" hint="Active agent deployment that hosts the workflow's tool/service identity.">
+              <input
+                className="text-input"
+                value={triggerDeploymentId}
+                onChange={(event) => setTriggerDeploymentId(event.target.value)}
+                placeholder="deployment UUID"
+              />
+            </Field>
+            <Field label="Service principal ID" hint="Principal used to start workflow runs on schedule/events.">
+              <input
+                className="text-input"
+                value={triggerPrincipalId}
+                onChange={(event) => setTriggerPrincipalId(event.target.value)}
+                placeholder="service-scheduler"
+              />
+            </Field>
+          </div>
+          <div className="segmented" role="group" aria-label="Trigger kind" style={{ marginBottom: 12 }}>
+            <button
+              type="button"
+              className={triggerKind === "event" ? "active" : ""}
+              onClick={() => {
+                setTriggerKind("event");
+                setTriggerConfigText('{\n  "eventName": "my.event"\n}');
+              }}
+            >
+              Event
+            </button>
+            <button
+              type="button"
+              className={triggerKind === "schedule" ? "active" : ""}
+              onClick={() => {
+                setTriggerKind("schedule");
+                setTriggerConfigText('{\n  "timezone": "UTC",\n  "at": "09:00"\n}');
+              }}
+            >
+              Schedule
+            </button>
+          </div>
+          <Field
+            label="Config (JSON object)"
+            hint={
+              triggerKind === "event"
+                ? 'Event triggers use {"eventName":"...", "filter": {...}}. Events are delivered through the authenticated named-event endpoint.'
+                : 'Schedule triggers use {"timezone":"UTC","at":"09:00"} or cron-like server-supported fields.'
+            }
+          >
+            <textarea
+              className="textarea-input"
+              style={{ minHeight: 150, fontFamily: "var(--font-mono)", fontSize: 12 }}
+              value={triggerConfigText}
+              onChange={(event) => setTriggerConfigText(event.target.value)}
+              spellCheck={false}
+            />
+          </Field>
+        </Modal>
+
+        <Modal
+          open={managedTrigger !== null}
+          title={managedTrigger ? `Trigger · ${managedTrigger.name}` : "Trigger"}
+          description="Version activation is explicit and validated against the published workflow revision, deployment and service principal."
+          onClose={() => {
+            if (triggerBusy) return;
+            setManagedTrigger(null);
+            setTriggerActionError(null);
+          }}
+          size="lg"
+          footer={
+            <Button variant="secondary" onClick={() => setManagedTrigger(null)} disabled={Boolean(triggerBusy)}>
+              Close
+            </Button>
+          }
+        >
+          {triggerActionError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{triggerActionError}</div>
+            </div>
+          ) : null}
+          {managedTrigger?.detail === null ? (
+            <p className="muted" role="status">Loading trigger detail…</p>
+          ) : (
+            <>
+              <div className="section-grid" style={{ marginBottom: 12 }}>
+                <Field label="Version to activate">
+                  <div className="row wrap">
+                    <input
+                      className="text-input"
+                      style={{ maxWidth: 110 }}
+                      inputMode="numeric"
+                      value={activateVersion}
+                      onChange={(event) => setActivateVersion(event.target.value)}
+                      disabled={Boolean(triggerBusy)}
+                    />
+                    <Button
+                      variant="primary"
+                      disabled={!canManage || Boolean(triggerBusy)}
+                      onClick={() => void activateTrigger()}
+                    >
+                      {triggerBusy === "activate" ? "Activating…" : "Activate version"}
+                    </Button>
+                  </div>
+                </Field>
+                <Field label="Stop condition">
+                  <div className="row wrap">
+                    <input
+                      className="text-input"
+                      style={{ maxWidth: 180 }}
+                      value={stopCondition}
+                      onChange={(event) => setStopCondition(event.target.value)}
+                      disabled={Boolean(triggerBusy)}
+                    />
+                    <Button
+                      variant="danger"
+                      disabled={!canManage || Boolean(triggerBusy)}
+                      onClick={() => void stopTrigger()}
+                    >
+                      {triggerBusy === "stop" ? "Stopping…" : "Stop trigger"}
+                    </Button>
+                  </div>
+                </Field>
+              </div>
+              <pre className="code-block" style={{ marginTop: 0 }}>{JSON.stringify(managedTrigger?.detail ?? {}, null, 2)}</pre>
+            </>
+          )}
+        </Modal>
+
         <Modal
           open={simulationResult !== null}
           title={simulationResult ? `Simulation · ${simulationResult.name}` : "Simulation"}
@@ -1428,6 +2135,202 @@ export function EvaluationsScreen() {
     }
   };
 
+  const [evalSection, setEvalSection] = useState<"catalog" | "compare" | "gates" | "captures" | "worker">("catalog");
+  const [gatePolicies, setGatePolicies] = useState<Array<Record<string, unknown>>>([]);
+  const [captures, setCaptures] = useState<Array<Record<string, unknown>>>([]);
+  const [experiments, setExperiments] = useState<Array<Record<string, unknown>>>([]);
+  const [workerHealth, setWorkerHealth] = useState<unknown>(null);
+  const [evalSectionError, setEvalSectionError] = useState<string | null>(null);
+  const [evalSectionLoading, setEvalSectionLoading] = useState(false);
+  const [baselineRunId, setBaselineRunId] = useState("");
+  const [candidateRunId, setCandidateRunId] = useState("");
+  const [compareVariable, setCompareVariable] = useState("");
+  const [comparisonResult, setComparisonResult] = useState<unknown>(null);
+  const [gateOpen, setGateOpen] = useState(false);
+  const [gateName, setGateName] = useState("");
+  const [gatePayload, setGatePayload] = useState('{\n  "schemaVersion": "1.0",\n  "allowedModes": ["mock"],\n  "expirySeconds": 3600,\n  "requiredSuites": [],\n  "forbiddenEffects": { "requireZeroHardViolations": true, "requireCleanupComplete": true },\n  "bindingPolicy": { "requireExactCandidate": true, "requireExactContracts": true, "requiredMappings": [] }\n}');
+  const [gateError, setGateError] = useState("");
+  const [gateBusy, setGateBusy] = useState<string | null>(null);
+  const [gateDetail, setGateDetail] = useState<{ name: string; detail: unknown } | null>(null);
+  const [captureDetail, setCaptureDetail] = useState<{ id: string; detail: unknown } | null>(null);
+  const [captureBusy, setCaptureBusy] = useState<string | null>(null);
+  const [captureReason, setCaptureReason] = useState("");
+
+  const loadEvalSection = async (section: "catalog" | "compare" | "gates" | "captures" | "worker") => {
+    setEvalSection(section);
+    if (runtimeMode !== "live" || section === "catalog") return;
+    setEvalSectionLoading(true);
+    setEvalSectionError(null);
+    try {
+      if (section === "compare") {
+        const payload = await apiV1<{ experiments?: Array<Record<string, unknown>> }>(
+          "GET",
+          "/v1/evaluations/experiments?limit=25",
+        );
+        setExperiments(payload.experiments ?? []);
+        const runIds = resources.runs.map((run) => String(run.id ?? "")).filter(Boolean);
+        if (runIds.length >= 2) {
+          setBaselineRunId((current) => current || runIds[1]!);
+          setCandidateRunId((current) => current || runIds[0]!);
+        } else if (runIds.length === 1) {
+          setBaselineRunId((current) => current || runIds[0]!);
+        }
+      } else if (section === "gates") {
+        const payload = await apiV1<{ policies?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/gate-policies");
+        setGatePolicies(payload.policies ?? []);
+      } else if (section === "captures") {
+        const payload = await apiV1<{ captures?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/captures?limit=50");
+        setCaptures(payload.captures ?? []);
+      } else if (section === "worker") {
+        const payload = await apiV1<unknown>("GET", "/v1/evaluations/worker/health");
+        setWorkerHealth(payload);
+      }
+    } catch (error) {
+      setEvalSectionError(errorMessage(error));
+      if (section === "gates") setGatePolicies([]);
+      if (section === "captures") setCaptures([]);
+      if (section === "compare") setExperiments([]);
+      if (section === "worker") setWorkerHealth(null);
+    } finally {
+      setEvalSectionLoading(false);
+    }
+  };
+
+  const compareRuns = async () => {
+    if (!baselineRunId || !candidateRunId) {
+      setEvalSectionError("Choose both a baseline run and a candidate run.");
+      return;
+    }
+    setGateBusy("compare");
+    setEvalSectionError(null);
+    try {
+      const result = await apiV1<unknown>("POST", "/v1/evaluations/comparisons", {
+        baselineRunId,
+        candidateRunId,
+        ...(compareVariable.trim() ? { variable: compareVariable.trim() } : {}),
+      });
+      setComparisonResult(result);
+    } catch (error) {
+      setEvalSectionError(errorMessage(error));
+    } finally {
+      setGateBusy(null);
+    }
+  };
+
+  const createGatePolicy = async () => {
+    if (gateBusy) return;
+    const name = gateName.trim();
+    if (!name) {
+      setGateError("Enter a policy name.");
+      return;
+    }
+    let payload: unknown;
+    try {
+      payload = JSON.parse(gatePayload);
+    } catch {
+      setGateError("Payload must be valid JSON.");
+      return;
+    }
+    setGateBusy("create");
+    setGateError("");
+    try {
+      await apiV1("POST", "/v1/evaluations/gate-policies", { name, payload });
+      const list = await apiV1<{ policies?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/gate-policies");
+      setGatePolicies(list.policies ?? []);
+      setGateOpen(false);
+      setGateName("");
+      pushToast(`Gate policy “${name}” created as draft revision 1.`);
+    } catch (error) {
+      setGateError(errorMessage(error));
+    } finally {
+      setGateBusy(null);
+    }
+  };
+
+  const publishGatePolicy = async (policy: Record<string, unknown>) => {
+    const id = String(policy.id ?? "");
+    if (!id || gateBusy) return;
+    setGateBusy(`publish:${id}`);
+    try {
+      await apiV1("POST", `/v1/evaluations/gate-policies/${encodeURIComponent(id)}/publish`, {
+        expectedRevision: Number(policy.latestRevision ?? 0),
+      });
+      const list = await apiV1<{ policies?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/gate-policies");
+      setGatePolicies(list.policies ?? []);
+      pushToast(`${String(policy.name ?? "Gate policy")} published.`);
+    } catch (error) {
+      pushToast(errorMessage(error), "danger");
+    } finally {
+      setGateBusy(null);
+    }
+  };
+
+  const archiveGatePolicy = async (policy: Record<string, unknown>) => {
+    const id = String(policy.id ?? "");
+    if (!id || gateBusy) return;
+    setGateBusy(`archive:${id}`);
+    try {
+      await apiV1("POST", `/v1/evaluations/gate-policies/${encodeURIComponent(id)}/archive`, {});
+      const list = await apiV1<{ policies?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/gate-policies");
+      setGatePolicies(list.policies ?? []);
+      pushToast(`${String(policy.name ?? "Gate policy")} archived.`);
+    } catch (error) {
+      pushToast(errorMessage(error), "danger");
+    } finally {
+      setGateBusy(null);
+    }
+  };
+
+  const inspectGatePolicy = async (policy: Record<string, unknown>) => {
+    const id = String(policy.id ?? "");
+    if (!id) return;
+    setGateDetail({ name: String(policy.name ?? "Gate policy"), detail: null });
+    try {
+      const detail = await apiV1<unknown>("GET", `/v1/evaluations/gate-policies/${encodeURIComponent(id)}`);
+      setGateDetail({ name: String(policy.name ?? "Gate policy"), detail });
+    } catch (error) {
+      setGateDetail({ name: String(policy.name ?? "Gate policy"), detail: { error: errorMessage(error) } });
+    }
+  };
+
+  const inspectCapture = async (capture: Record<string, unknown>) => {
+    const id = String(capture.id ?? "");
+    if (!id) return;
+    setCaptureReason("");
+    setCaptureDetail({ id, detail: null });
+    try {
+      const detail = await apiV1<unknown>("GET", `/v1/evaluations/captures/${encodeURIComponent(id)}`);
+      setCaptureDetail({ id, detail });
+    } catch (error) {
+      setCaptureDetail({ id, detail: { error: errorMessage(error) } });
+    }
+  };
+
+  const decideCapture = async (capture: Record<string, unknown>, action: "reject" | "withdraw") => {
+    const id = String(capture.id ?? "");
+    if (!id || captureBusy) return;
+    setCaptureBusy(id);
+    try {
+      const decisionBody = {
+        expectedRevision: Number(capture.revision ?? 1),
+        ...(captureReason.trim() ? { reason: captureReason.trim() } : {}),
+      };
+      if (action === "reject") {
+        await apiV1("POST", `/v1/evaluations/captures/${encodeURIComponent(id)}/reject`, decisionBody);
+      } else {
+        await apiV1("POST", `/v1/evaluations/captures/${encodeURIComponent(id)}/withdraw`, decisionBody);
+      }
+      const payload = await apiV1<{ captures?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/captures?limit=50");
+      setCaptures(payload.captures ?? []);
+      setCaptureDetail(null);
+      pushToast(action === "reject" ? "Capture proposal rejected." : "Capture proposal withdrawn and dependents invalidated.");
+    } catch (error) {
+      pushToast(errorMessage(error), "danger");
+    } finally {
+      setCaptureBusy(null);
+    }
+  };
+
   if (runtimeMode === "live") {
     const catalogSections: Array<{ kind: "suites" | "datasets" | "graders"; title: string; rows: Array<Record<string, unknown>> }> = [
       { kind: "suites", title: "Suites", rows: resources.suites },
@@ -1462,6 +2365,43 @@ export function EvaluationsScreen() {
             </Button>
           </div>
         </div>
+        <div className="subtabs" role="tablist" aria-label="Evaluation sections" style={{ marginBottom: 14 }}>
+          {([
+            ["catalog", "Catalog & runs"],
+            ["compare", "Compare"],
+            ["gates", "Gate policies"],
+            ["captures", "Captures"],
+            ["worker", "Worker health"],
+          ] as const).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={evalSection === id}
+              className={`pill-filter ${evalSection === id ? "active" : ""}`}
+              onClick={() => void loadEvalSection(id)}
+            >
+              {label}
+            </button>
+          ))}
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              void loadEvaluations();
+              void loadEvalSection(evalSection);
+            }}
+          >
+            Refresh
+          </Button>
+        </div>
+        {evalSection !== "catalog" && evalSectionError ? (
+          <div className="callout callout-warning" style={{ marginBottom: 14 }} role="alert">
+            <Info size={16} />
+            <div>{evalSectionError}</div>
+          </div>
+        ) : null}
+        {evalSection === "catalog" ? (<>
         {liveError ? (
           <div className="callout callout-warning" style={{ marginBottom: 14 }}>
             <Info size={16} />
@@ -1578,6 +2518,442 @@ export function EvaluationsScreen() {
             </section>
           </div>
         )}
+        </>) : evalSection === "compare" ? (
+          <div className="stack">
+            <section className="card card-pad">
+              <div className="card-head">
+                <div>
+                  <h2 className="card-title">Compare evaluation runs</h2>
+                  <p className="card-subtitle">
+                    Compare a baseline run and a candidate run from the catalog. Comparisons are computed server-side
+                    and do not start new runs.
+                  </p>
+                </div>
+                <BarChart3 size={18} color="var(--muted)" />
+              </div>
+              {resources.runs.length < 2 ? (
+                <div className="callout callout-info" style={{ marginBottom: 12 }}>
+                  <Info size={16} />
+                  <div>
+                    Run at least two evaluation runs (e.g. one mock and one sandbox after a change) to compare results.
+                    {resources.runs.length === 1
+                      ? " You can still enter a run ID manually for the missing side."
+                      : ""}
+                  </div>
+                </div>
+              ) : null}
+              <div className="section-grid">
+                <Field label="Baseline run ID" hint="Older reference run.">
+                  <input
+                    className="text-input"
+                    list="eval-run-ids"
+                    value={baselineRunId}
+                    onChange={(event) => setBaselineRunId(event.target.value)}
+                    placeholder="run UUID"
+                  />
+                </Field>
+                <Field label="Candidate run ID" hint="Newer run to evaluate against the baseline.">
+                  <input
+                    className="text-input"
+                    list="eval-run-ids"
+                    value={candidateRunId}
+                    onChange={(event) => setCandidateRunId(event.target.value)}
+                    placeholder="run UUID"
+                  />
+                </Field>
+              </div>
+              <datalist id="eval-run-ids">
+                {resources.runs.map((run) => (
+                  <option key={String(run.id)} value={String(run.id ?? "")}>
+                    {String(run.suiteName ?? run.suiteId ?? "Run")} · {String(run.status ?? "")}
+                  </option>
+                ))}
+              </datalist>
+              {resources.runs.length > 0 ? (
+                <div className="muted-box" style={{ marginBottom: 12 }}>
+                  <div className="field-label" style={{ marginBottom: 6 }}>Recent runs</div>
+                  <div className="stack" style={{ gap: 6 }}>
+                    {resources.runs.slice(0, 8).map((run) => (
+                      <div key={String(run.id)} className="row wrap" style={{ gap: 8 }}>
+                        <span className="mono" style={{ fontSize: 12 }}>{String(run.id ?? "")}</span>
+                        <span className="cell-sub">
+                          {String(run.status ?? "queued")} · {String(run.completedTrials ?? 0)}/{String(run.totalTrials ?? 0)} trials
+                        </span>
+                        <Button size="sm" variant="ghost" onClick={() => setBaselineRunId(String(run.id ?? ""))}>
+                          Set baseline
+                        </Button>
+                        <Button size="sm" variant="ghost" onClick={() => setCandidateRunId(String(run.id ?? ""))}>
+                          Set candidate
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+              <Field label="Compared variable" optional hint="Optional variable name (e.g. model, prompt, version) recorded with the comparison.">
+                <input
+                  className="text-input"
+                  style={{ maxWidth: 320 }}
+                  value={compareVariable}
+                  onChange={(event) => setCompareVariable(event.target.value)}
+                  placeholder="e.g. model"
+                />
+              </Field>
+              <div className="row wrap">
+                <Button variant="primary" onClick={() => void compareRuns()} disabled={gateBusy === "compare"}>
+                  {gateBusy === "compare" ? "Comparing…" : "Compare runs"}
+                </Button>
+              </div>
+            </section>
+            {experiments.length > 0 ? (
+              <section className="card card-pad">
+                <div className="card-head">
+                  <div>
+                    <h2 className="card-title">Experiments</h2>
+                    <p className="card-subtitle">Registered experiment records and their baseline/candidate run pairs.</p>
+                  </div>
+                  <Badge tone="neutral">{experiments.length}</Badge>
+                </div>
+                <div className="table-wrap">
+                  <table>
+                    <thead><tr><th>Experiment</th><th>Variable</th><th>Baseline run</th><th>Candidate run</th><th>Created</th></tr></thead>
+                    <tbody>
+                      {experiments.map((experiment) => (
+                        <tr key={String(experiment.id)}>
+                          <td className="mono">{String(experiment.id ?? "").slice(0, 18)}</td>
+                          <td>{String(experiment.variable ?? "—")}</td>
+                          <td className="mono">{String(experiment.baselineRunId ?? "").slice(0, 12)}</td>
+                          <td className="mono">{String(experiment.candidateRunId ?? "").slice(0, 12)}</td>
+                          <td>{String(experiment.createdAt ?? "—")}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            ) : null}
+          </div>
+        ) : evalSection === "gates" ? (
+          <div className="stack">
+            <section className="card card-pad">
+              <div className="card-head">
+                <div>
+                  <h2 className="card-title">Evaluation gate policies</h2>
+                  <p className="card-subtitle">
+                    Versioned governance policies that decide when a candidate version qualifies for release. Authoring
+                    requires the evaluations:gate grant (admins have it).
+                  </p>
+                </div>
+                <div className="row wrap">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={!canManage}
+                    onClick={() => {
+                      setGateName("");
+                      setGateError("");
+                      setGateOpen(true);
+                    }}
+                  >
+                    New gate policy
+                  </Button>
+                </div>
+              </div>
+              {evalSectionLoading ? (
+                <p className="muted" style={{ fontSize: 12.5 }}>Loading gate policies…</p>
+              ) : gatePolicies.length === 0 ? (
+                <EmptyState
+                  icon={<ShieldCheck size={20} />}
+                  title="No evaluation gate policies"
+                  description="Create a gate policy with required suite digests, allowed evidence modes, expiry and forbidden effects, then publish it and bind it to agents."
+                  action={
+                    <Button variant="primary" onClick={() => setGateOpen(true)} disabled={!canManage}>
+                      New gate policy
+                    </Button>
+                  }
+                />
+              ) : (
+                <div className="table-wrap">
+                  <table>
+                    <thead><tr><th>Policy</th><th>Latest revision</th><th>Status</th><th>Updated</th><th aria-label="Actions" /></tr></thead>
+                    <tbody>
+                      {gatePolicies.map((policy) => {
+                        const id = String(policy.id ?? "");
+                        const status = String(policy.latestStatus ?? "draft");
+                        return (
+                          <tr key={id}>
+                            <td>
+                              <div className="cell-title">{String(policy.name ?? "Gate policy")}</div>
+                              <div className="cell-sub mono">{id}</div>
+                            </td>
+                            <td>r{String(policy.latestRevision ?? "—")}</td>
+                            <td><Badge tone={status === "published" ? "success" : "warning"}>{status}</Badge></td>
+                            <td>{String(policy.updatedAt ?? "—")}</td>
+                            <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                              <Button size="sm" variant="ghost" onClick={() => void inspectGatePolicy(policy)}>
+                                Inspect
+                              </Button>
+                              {status !== "published" ? (
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  disabled={!canManage || Boolean(gateBusy)}
+                                  onClick={() => void publishGatePolicy(policy)}
+                                >
+                                  {gateBusy === `publish:${id}` ? "Publishing…" : "Publish"}
+                                </Button>
+                              ) : null}
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={!canManage || Boolean(gateBusy)}
+                                onClick={() => void archiveGatePolicy(policy)}
+                              >
+                                Archive
+                              </Button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </div>
+        ) : evalSection === "captures" ? (
+          <section className="card card-pad">
+            <div className="card-head">
+              <div>
+                <h2 className="card-title">Evaluation captures</h2>
+                <p className="card-subtitle">
+                  Sanitized regression proposals captured from failed trials or sessions. Review requires the
+                  evaluations:review grant; rejection/withdrawal is recorded in the audit log.
+                </p>
+              </div>
+              <Badge tone="neutral">{captures.length}</Badge>
+            </div>
+            {evalSectionLoading ? (
+              <p className="muted" style={{ fontSize: 12.5 }}>Loading captures…</p>
+            ) : captures.length === 0 ? (
+              <EmptyState
+                icon={<FlaskConical size={20} />}
+                title="No capture proposals"
+                description="Capture proposals appear when a reviewer or capture-enabled integration proposes a regression case from a failed run or trial. Missing grants return an explicit permission error."
+              />
+            ) : (
+              <div className="table-wrap">
+                <table>
+                  <thead><tr><th>Capture</th><th>Source</th><th>Status</th><th>Revision</th><th>Expires</th><th aria-label="Actions" /></tr></thead>
+                  <tbody>
+                    {captures.map((capture) => {
+                      const id = String(capture.id ?? "");
+                      const status = String(capture.status ?? "pending_review");
+                      const pending = status === "pending_review";
+                      const withdrawable = pending || status === "approved";
+                      return (
+                        <tr key={id}>
+                          <td>
+                            <div className="cell-title mono">{id.slice(0, 18)}</div>
+                            <div className="cell-sub">{String(capture.provenanceRef ?? "")}</div>
+                          </td>
+                          <td>{String(capture.sourceKind ?? "—")}</td>
+                          <td>
+                            <Badge tone={status === "approved" ? "success" : status === "rejected" || status === "withdrawn" || status === "expired" ? "danger" : "warning"}>
+                              {status}
+                            </Badge>
+                          </td>
+                          <td>r{String(capture.revision ?? 1)}</td>
+                          <td>{String(capture.expiresAt ?? "—")}</td>
+                          <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                            <Button size="sm" variant="ghost" onClick={() => void inspectCapture(capture)}>
+                              Inspect
+                            </Button>
+                            {pending ? (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={!canManage || captureBusy === id}
+                                onClick={() => {
+                                  setCaptureDetail({ id, detail: capture });
+                                  setCaptureReason("");
+                                }}
+                              >
+                                Reject
+                              </Button>
+                            ) : null}
+                            {withdrawable ? (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={!canManage || captureBusy === id}
+                                onClick={() => {
+                                  setCaptureDetail({ id, detail: capture });
+                                  setCaptureReason("");
+                                }}
+                              >
+                                Withdraw
+                              </Button>
+                            ) : null}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        ) : evalSection === "worker" ? (
+          <section className="card card-pad">
+            <div className="card-head">
+              <div>
+                <h2 className="card-title">Evaluation worker health</h2>
+                <p className="card-subtitle">
+                  Queue state, leases and reconciler diagnostics for the evaluation runner. Serving a self-hosted
+                  console does not claim trial execution when the worker is offline.
+                </p>
+              </div>
+              <Server size={18} color="var(--muted)" />
+            </div>
+            {evalSectionLoading ? (
+              <p className="muted" style={{ fontSize: 12.5 }}>Loading worker health…</p>
+            ) : workerHealth ? (
+              <pre className="code-block" style={{ marginTop: 0 }}>{JSON.stringify(workerHealth, null, 2)}</pre>
+            ) : (
+              <p className="muted" style={{ fontSize: 12.5 }}>Worker health is unavailable. Check server configuration or retry.</p>
+            )}
+          </section>
+        ) : null}
+
+        <Modal
+          open={comparisonResult !== null}
+          title="Evaluation comparison"
+          description="Server-computed comparison of baseline and candidate runs. No new trials were started."
+          onClose={() => setComparisonResult(null)}
+          size="lg"
+        >
+          <pre className="code-block" style={{ marginTop: 0 }}>{JSON.stringify(comparisonResult ?? {}, null, 2)}</pre>
+        </Modal>
+
+        <Modal
+          open={gateOpen}
+          title="New evaluation gate policy"
+          description="Create policy revision 1 as a draft. Publish and bind it to agents explicitly; required suite digests must match immutable suite revisions."
+          onClose={() => setGateOpen(false)}
+          size="lg"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setGateOpen(false)} disabled={gateBusy === "create"}>Cancel</Button>
+              <Button variant="primary" onClick={() => void createGatePolicy()} disabled={gateBusy === "create"}>
+                {gateBusy === "create" ? "Creating…" : "Create gate policy"}
+              </Button>
+            </>
+          }
+        >
+          {gateError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{gateError}</div>
+            </div>
+          ) : null}
+          <Field label="Name">
+            <input
+              className="text-input"
+              value={gateName}
+              onChange={(event) => setGateName(event.target.value)}
+              placeholder="e.g. Release gate · support agents"
+              autoFocus
+            />
+          </Field>
+          <Field
+            label="Policy payload (JSON)"
+            hint="Server validates schema 1.0, allowedModes (mock/replay/sandbox), expirySeconds, requiredSuites (suiteId, suiteRevision, suiteDigest, expectedTrials), forbiddenEffects and bindingPolicy."
+          >
+            <textarea
+              className="textarea-input"
+              style={{ minHeight: 280, fontFamily: "var(--font-mono)", fontSize: 12 }}
+              value={gatePayload}
+              onChange={(event) => setGatePayload(event.target.value)}
+              spellCheck={false}
+            />
+          </Field>
+        </Modal>
+
+        <Modal
+          open={gateDetail !== null}
+          title={gateDetail ? `Gate policy · ${gateDetail.name}` : "Gate policy"}
+          description="Policy detail with revisions and agent bindings."
+          onClose={() => setGateDetail(null)}
+          size="lg"
+          footer={<Button variant="secondary" onClick={() => setGateDetail(null)}>Close</Button>}
+        >
+          {gateDetail?.detail === null ? (
+            <p className="muted" role="status">Loading policy detail…</p>
+          ) : (
+            <pre className="code-block" style={{ marginTop: 0 }}>{JSON.stringify(gateDetail?.detail ?? {}, null, 2)}</pre>
+          )}
+        </Modal>
+
+        <Modal
+          open={captureDetail !== null}
+          title="Capture proposal"
+          description="Sanitized capture contents, provenance and review state. Review actions require evaluations:review / evaluations:capture grants."
+          onClose={() => setCaptureDetail(null)}
+          size="lg"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setCaptureDetail(null)} disabled={Boolean(captureBusy)}>Close</Button>
+              {(() => {
+                if (!captureDetail) return null;
+                const capture = captures.find((entry) => String(entry.id) === captureDetail.id);
+                if (!capture) return null;
+                const status = String(capture.status ?? "pending_review");
+                const pending = status === "pending_review";
+                const withdrawable = pending || status === "approved";
+                const revision = Number(capture.revision ?? 1);
+                return (
+                  <>
+                    {withdrawable ? (
+                      <Button
+                        variant="danger"
+                        disabled={!canManage || captureBusy === captureDetail.id}
+                        onClick={() => void decideCapture({ ...capture, revision }, "withdraw")}
+                      >
+                        {captureBusy === captureDetail.id ? "Working…" : "Withdraw capture"}
+                      </Button>
+                    ) : null}
+                    {pending ? (
+                      <Button
+                        variant="danger"
+                        disabled={!canManage || captureBusy === captureDetail.id}
+                        onClick={() => void decideCapture({ ...capture, revision }, "reject")}
+                      >
+                        Reject capture
+                      </Button>
+                    ) : null}
+                  </>
+                );
+              })()}
+            </>
+          }
+        >
+          <Field label="Reason (optional)" hint="Recorded in the audit log for reject/withdraw actions.">
+            <input
+              className="text-input"
+              value={captureReason}
+              onChange={(event) => setCaptureReason(event.target.value)}
+              placeholder="e.g. duplicate of existing regression case"
+              disabled={Boolean(captureBusy)}
+            />
+          </Field>
+          {captureDetail?.detail === null ? (
+            <p className="muted" role="status">Loading capture detail…</p>
+          ) : (
+            <pre className="code-block" style={{ marginTop: 12 }}>{JSON.stringify(captureDetail?.detail ?? {}, null, 2)}</pre>
+          )}
+        </Modal>
+
         <Modal
           open={newOpen}
           title="New evaluation resource"

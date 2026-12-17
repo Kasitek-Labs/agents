@@ -212,7 +212,7 @@ interface ConsoleStore {
     signingSecret: string;
   }>;
   toggleWebhookStatus: (id: string) => Promise<ActionResult>;
-  replayDelivery: (id: string) => Promise<ActionResult>;
+  replayDelivery: (id: string, options?: { now?: string }) => Promise<ActionResult>;
 }
 
 const ConsoleContext = createContext<ConsoleStore | null>(null);
@@ -1867,7 +1867,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   );
 
   const replayDelivery = useCallback(
-    async (id: string): Promise<ActionResult> => {
+    async (id: string, options?: { now?: string }): Promise<ActionResult> => {
       if (runtimeMode === "fixture") {
         setDeliveries((current) =>
           current.map((delivery) =>
@@ -1883,7 +1883,9 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
         return { ok: true };
       }
       try {
-        await apiV1("POST", `/v1/webhook-deliveries/${encodeURIComponent(id)}/replay`, {});
+        await apiV1("POST", `/v1/webhook-deliveries/${encodeURIComponent(id)}/replay`, {
+          ...(options?.now?.trim() ? { now: options.now.trim() } : {}),
+        });
         await loadLiveData();
         return { ok: true };
       } catch (error) {

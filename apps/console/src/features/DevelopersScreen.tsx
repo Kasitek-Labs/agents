@@ -624,6 +624,9 @@ function WebhooksView() {
   const [replayTarget, setReplayTarget] = useState<DeliveryFixture | null>(null);
   const [replayBusy, setReplayBusy] = useState(false);
   const [replayError, setReplayError] = useState<string | null>(null);
+  const [dispatchNow, setDispatchNow] = useState("");
+  const [dispatchBusy, setDispatchBusy] = useState(false);
+  const [dispatchStatus, setDispatchStatus] = useState<string | null>(null);
   const canManage = runtimeMode === "fixture" ? role !== "member" : isAdmin || Boolean(session?.grants.includes("webhooks:manage"));
 
   const endpointName = (endpointId: string) =>
@@ -750,6 +753,86 @@ function WebhooksView() {
           }
         />
 
+        {runtimeMode === "live" ? (
+          <section className="muted-box" style={{ marginBottom: 16 }}>
+            <div className="row-between wrap" style={{ alignItems: "flex-start", marginBottom: 10 }}>
+              <div>
+                <div className="cell-title">Delivery diagnostics</div>
+                <div className="cell-sub">
+                  Process due retries now with an optional controlled clock. Replays resend stored notification events
+                  only; no agent tools run.
+                </div>
+              </div>
+              <Badge tone={canManage ? "info" : "neutral"}>{canManage ? "Webhook manager" : "Read only"}</Badge>
+            </div>
+            {dispatchStatus ? (
+              <div className="callout callout-info" role="status" style={{ marginBottom: 10 }}>
+                <Info size={16} />
+                <div>{dispatchStatus}</div>
+              </div>
+            ) : null}
+            <div className="section-grid">
+              <Field
+                label="Controlled clock (ISO 8601)"
+                optional
+                hint="Leave blank to use the server's current time. Applies to test deliveries, dispatches and replays on this page."
+              >
+                <input
+                  className="text-input"
+                  value={dispatchNow}
+                  onChange={(event) => setDispatchNow(event.target.value)}
+                  placeholder="e.g. 2026-12-18T00:00:00Z"
+                  disabled={dispatchBusy}
+                />
+              </Field>
+              <div className="field">
+                <span className="field-label">Actions</span>
+                <div className="row wrap" style={{ paddingTop: 4 }}>
+                  <Button
+                    variant="secondary"
+                    disabled={!canManage || dispatchBusy}
+                    onClick={() => {
+                      setDispatchBusy(true);
+                      setDispatchStatus(null);
+                      void apiV1<{ now?: string; processed?: unknown[]; failed?: unknown[] }>(
+                        "POST",
+                        "/v1/webhook-deliveries/dispatch",
+                        { ...(dispatchNow.trim() ? { now: dispatchNow.trim() } : {}) },
+                      )
+                        .then(async (result) => {
+                          const summary = `Dispatched ${result.processed?.length ?? 0} due delivery attempt(s) at ${result.now ?? "server time"}.`;
+                          setDispatchStatus(summary);
+                          await refresh();
+                          pushToast(summary);
+                        })
+                        .catch((error) => {
+                          setDispatchStatus(null);
+                          pushToast(errorMessage(error), "danger");
+                        })
+                        .finally(() => setDispatchBusy(false));
+                    }}
+                  >
+                    <RefreshCw size={13} /> {dispatchBusy ? "Dispatching…" : "Dispatch due deliveries"}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    disabled={dispatchBusy}
+                    onClick={() => {
+                      setDispatchNow("");
+                      setDispatchStatus(null);
+                    }}
+                  >
+                    Clear clock
+                  </Button>
+                </div>
+                <span className="field-hint">
+                  Uses the bounded outbox retry budget. Controlled clocks must be valid ISO timestamps.
+                </span>
+              </div>
+            </div>
+          </section>
+        ) : null}
+
         {section === "endpoints" ? (
           webhooks.length === 0 ? (
             <EmptyState
@@ -865,7 +948,7 @@ function WebhooksView() {
                             void apiV1<{ delivery?: { status?: string } }>(
                               "POST",
                               `/v1/webhook-endpoints/${encodeURIComponent(endpoint.id)}/test`,
-                              {},
+                              { ...(dispatchNow.trim() ? { now: dispatchNow.trim() } : {}) },
                             )
                               .then(async (result) => {
                                 await refresh();
@@ -1169,7 +1252,7 @@ ${JSON.stringify(
                 const target = replayTarget;
                 setReplayBusy(true);
                 setReplayError(null);
-                void replayDelivery(target.id).then((result) => {
+                void replayDelivery(target.id, { ...(dispatchNow.trim() ? { now: dispatchNow.trim() } : {}) }).then((result) => {
                   setReplayBusy(false);
                   if (result.ok) {
                     pushToast(
