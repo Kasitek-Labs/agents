@@ -61,6 +61,8 @@ const SAFE_ACTIVITY_FIELDS = new Set([
   "reasonCode",
   "policyVersion",
   "grantEpoch",
+  "resultCount",
+  "truncated",
 ]);
 
 const FORBIDDEN_VALUE_KEYS = [

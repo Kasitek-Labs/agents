@@ -4048,6 +4048,121 @@ export class AgentServerClient {
     );
   }
 
+  rememberMemoryRecord(input: Record<string, unknown>, options: ScopeOptions & RequestOptions = {}) {
+    const headers = { ...this.scopeHeaders(options), ...(options.headers ?? {}) };
+    return this.request<{ receipt: Record<string, unknown> }>("POST", "/v1/memory/records", input, {
+      ...options,
+      ...(Object.keys(headers).length ? { headers } : {}),
+    });
+  }
+
+  listMemoryRecords(options: ScopeOptions & {
+    storeId: string;
+    subjectType?: string;
+    subjectId?: string;
+    categoryId?: string;
+    limit?: number;
+    cursor?: string;
+  }) {
+    const query = new URLSearchParams({ storeId: options.storeId });
+    if (options.subjectType) query.set("subjectType", options.subjectType);
+    if (options.subjectId) query.set("subjectId", options.subjectId);
+    if (options.categoryId) query.set("categoryId", options.categoryId);
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    if (options.cursor) query.set("cursor", options.cursor);
+    return this.request<{ records: Record<string, unknown>[]; nextCursor: string | null; truncated: boolean }>(
+      "GET",
+      `/v1/memory/records?${query}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  inspectMemoryRecord(id: string, options: ScopeOptions = {}) {
+    return this.request<{ record: Record<string, unknown> }>(
+      "GET",
+      `/v1/memory/records/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  correctMemoryRecord(
+    id: string,
+    input: Record<string, unknown>,
+    options: ScopeOptions & RequestOptions & { ifMatch: string },
+  ) {
+    const headers = {
+      ...this.scopeHeaders(options),
+      ...(options.headers ?? {}),
+      "if-match": options.ifMatch,
+    };
+    return this.request<{ receipt: Record<string, unknown> }>(
+      "PATCH",
+      `/v1/memory/records/${encodeURIComponent(id)}`,
+      input,
+      { ...options, headers },
+    );
+  }
+
+  forgetMemoryRecord(
+    id: string,
+    options: ScopeOptions & RequestOptions & { ifMatch: string },
+  ) {
+    const headers = {
+      ...this.scopeHeaders(options),
+      ...(options.headers ?? {}),
+      "if-match": options.ifMatch,
+    };
+    return this.request<{ receipt: Record<string, unknown> }>(
+      "DELETE",
+      `/v1/memory/records/${encodeURIComponent(id)}`,
+      undefined,
+      { ...options, headers },
+    );
+  }
+
+  getMemoryDeletionStatus(id: string, options: ScopeOptions = {}) {
+    return this.request<{ deletion: Record<string, unknown> }>(
+      "GET",
+      `/v1/memory/deletions/${encodeURIComponent(id)}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  recallMemory(input: Record<string, unknown>, options: ScopeOptions = {}) {
+    return this.request<{
+      items: Record<string, unknown>[];
+      formatted: string;
+      estimatedTokens: number;
+      truncated: boolean;
+    }>("POST", "/v1/memory/recall", input, { headers: this.scopeHeaders(options) });
+  }
+
+  listMemoryActivity(
+    options: ScopeOptions & {
+      storeId?: string;
+      subjectType?: string;
+      subjectId?: string;
+      recordId?: string;
+      limit?: number;
+    } = {},
+  ) {
+    const query = new URLSearchParams();
+    if (options.storeId) query.set("storeId", options.storeId);
+    if (options.subjectType) query.set("subjectType", options.subjectType);
+    if (options.subjectId) query.set("subjectId", options.subjectId);
+    if (options.recordId) query.set("recordId", options.recordId);
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    return this.request<{ activity: Record<string, unknown>[] }>(
+      "GET",
+      `/v1/memory/activity${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
+    );
+  }
+
   getWebSearch() { return this.request<Record<string, unknown>>("GET", "/v1/web-search"); }
   updateWebSearch(input: Record<string, unknown>) { return this.request<Record<string, unknown>>("PUT", "/v1/web-search", input); }
   testWebSearch(input: Record<string, unknown> = {}) { return this.request<{ ok: boolean; provider: string; resultCount: number; latencyMs: number }>("POST", "/v1/web-search/test", input); }

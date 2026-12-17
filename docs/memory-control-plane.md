@@ -33,3 +33,19 @@ Store modes `semantic` and `hybrid` are accepted only for `pgvector`, require re
 Memory control-plane routes require separate memory permissions: `memory:manage` for store/category/binding configuration and redacted health tests, `memory:read` for record recall/list/activity access, `memory:write` for remember/correct operations and `memory:forget` for logical deletion and deletion status. Admins hold all memory permissions; other principals need the matching grant (or `memory:*`). A principal that can test store health cannot read memory facts, and a record reader cannot change configuration.
 
 API key or principal grant revocation takes effect on the next request. Memory audit metadata uses an allow-list (`memoryActivityMetadata`) of non-sensitive identifiers such as store/binding/category ids, versions, modes, counts and status codes; values, lookup text, vectors, credentials and raw provider errors are excluded. `memoryActivityMetadata` and permission helpers live in `packages/core/src/memory/auth.ts` for reuse by record/recall/activity routes.
+
+## Records, recall, deletion and activity (MEM-21)
+
+Routes under `/v1/memory` use the separate permissions from MEM-08 and are scoped to the resolved project/environment plus a registered active store:
+
+| Route | Behavior |
+|---|---|
+| `POST /v1/memory/records` | Remember explicit typed values. Requires `memory:write`, `Idempotency-Key`, a published category version and valid value/source. Replays return the same receipt; changed input under the same key returns 409. |
+| `GET /v1/memory/records`, `GET /v1/memory/records/{id}` | List/inspect visible active records with `memory:read`, optional subject/category filters and signed cursor pagination bound to query + caller. Forgotten/expired records return 404. |
+| `PATCH /v1/memory/records/{id}` | Correct with `memory:write`, `If-Match: "g<gen>.r<rev>"` (missing 428, stale 412), `Idempotency-Key` and concurrent row locking. |
+| `DELETE /v1/memory/records/{id}` | Forget with `memory:forget`, `If-Match` and `Idempotency-Key`; returns 202 pending receipt, hides record immediately (404/recall empty) while cleanup remains pending. Replay returns the same receipt. |
+| `GET /v1/memory/deletions/{id}` | Read pending/cleanup status by record id or forget operation id with `memory:read`. |
+| `POST /v1/memory/recall` | Explicit-key and bounded lexical recall over permitted active records; explicit keys rank first, then matched terms, recency and stable id; empty text with no keys yields empty. |
+| `GET /v1/memory/activity` | Redacted activity history (allow-listed metadata only; no values or query text). |
+
+The headless TypeScript SDK exposes `rememberMemoryRecord`, `listMemoryRecords`, `inspectMemoryRecord`, `correctMemoryRecord`, `forgetMemoryRecord`, `getMemoryDeletionStatus`, `recallMemory` and `listMemoryActivity`; OpenAPI/SDK artifacts are regenerated from `docs/openapi.source.json`. A runnable headless example lives at `sdk/typescript/examples/memory-records.ts`.

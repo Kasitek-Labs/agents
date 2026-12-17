@@ -2095,6 +2095,46 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/workspace/agents/{id}/resume",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/memory/records",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/memory/records",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/memory/records/{id}",
+    "description": null
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/memory/records/{id}",
+    "description": null
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/memory/records/{id}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/memory/recall",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/memory/deletions/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/memory/activity",
+    "description": null
   }
 ] as const;
 
