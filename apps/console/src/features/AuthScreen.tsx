@@ -221,7 +221,7 @@ export function OfflineScreen({ message, onRetry }: { message: string | null; on
         <div style={{ marginTop: 18 }}>
           <h1 className="page-title">Backend unavailable</h1>
           <p className="page-subtitle">
-            {message ?? "The console could not reach the KasiTek Agents server. The legacy console and API remain available."}
+            {message ?? "The console could not reach the KasiTek Agents server. The API remains available."}
           </p>
           <div className="row wrap" style={{ marginTop: 16 }}>
             <Button variant="primary" onClick={onRetry}>Retry connection</Button>

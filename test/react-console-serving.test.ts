@@ -37,7 +37,6 @@ function makeApp(overrides: Partial<ServerConfig> = {}): FastifyInstance {
 
 const reactUi = {
   enabled: true,
-  console: "react" as const,
   sessionSecret: "react-console-serving-session-secret-32",
   sessionTtlSeconds: 28_800,
   secureCookies: false,
@@ -167,27 +166,20 @@ describe("React console serving and cutover switch", () => {
     }
   });
 
-  it("supports reversible legacy selection and console-disabled/headless mode", async () => {
-    const legacy = makeApp({
-      ui: { ...reactUi, console: "legacy" },
-    });
+  it("purges legacy assets and supports console-disabled/headless mode", async () => {
+    const app = makeApp({ ui: reactUi });
     try {
-      const index = await legacy.inject({ method: "GET", url: "/ui", headers: { accept: "text/html" } });
-      expect(index.statusCode).toBe(200);
-      expect(index.body).toContain("/ui/app.js");
-      expect(index.headers["content-security-policy"]).not.toContain("style-src-attr");
-      const fallback = await legacy.inject({
-        method: "GET",
-        url: "/ui/agents/ag_example/overview",
-        headers: { accept: "text/html" },
-      });
-      expect(fallback.statusCode).toBe(404);
-      const reactAsset = await legacy.inject({ method: "GET", url: "/ui/assets/anything.js" });
-      expect(reactAsset.statusCode).toBe(404);
-      const legacyApp = await legacy.inject({ method: "GET", url: "/ui/app.js" });
-      expect(legacyApp.statusCode).toBe(200);
+      for (const url of ["/ui/app.js", "/ui/styles.css", "/ui/vendor/marked.umd.js"]) {
+        const response = await app.inject({ method: "GET", url, headers: { accept: "text/html" } });
+        expect(response.statusCode).toBe(404);
+        expect(response.headers["content-type"]).toContain("application/json");
+      }
+      const shell = await app.inject({ method: "GET", url: "/ui", headers: { accept: "text/html" } });
+      expect(shell.statusCode).toBe(200);
+      expect(shell.body).toContain("/ui/assets/");
+      expect(shell.body).not.toContain("/ui/app.js");
     } finally {
-      await legacy.close();
+      await app.close();
     }
 
     const disabled = makeApp({ ui: { ...reactUi, enabled: false } });

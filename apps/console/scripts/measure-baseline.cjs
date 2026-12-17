@@ -47,19 +47,6 @@ function distAssets() {
   return rows;
 }
 
-function legacyAssets() {
-  const files = [
-    ["ui/index.html", path.join(ROOT, "ui/index.html")],
-    ["ui/app.js", path.join(ROOT, "ui/app.js")],
-    ["ui/styles.css", path.join(ROOT, "ui/styles.css")],
-    ["ui/vendor/purify.min.js", path.join(ROOT, "ui/vendor/purify.min.js")],
-    ["ui/vendor/marked.umd.js", path.join(ROOT, "ui/vendor/marked.umd.js")],
-  ];
-  return files
-    .filter(([, filePath]) => fs.existsSync(filePath))
-    .map(([name, filePath]) => sizeRow(name, filePath));
-}
-
 function median(values) {
   const sorted = [...values].sort((a, b) => a - b);
   const middle = Math.floor(sorted.length / 2);
@@ -171,7 +158,6 @@ async function main() {
     measuredAt: new Date().toISOString(),
     base: BASE,
     iterations: ITERATIONS,
-    legacyAssets: legacyAssets(),
     prototypeDistAssets: distAssets(),
     coldDirectory: {
       usableMs: coldRuns.map((run) => run.usableMs),

@@ -19,7 +19,6 @@ let baseUrl = "";
 
 const uiConfig = {
   enabled: true,
-  console: "react" as const,
   sessionSecret: "react-console-ui-session-secret-32chars",
   sessionTtlSeconds: 28_800,
   secureCookies: false,

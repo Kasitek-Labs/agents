@@ -9,33 +9,11 @@ export default tseslint.config(
       "node_modules/**",
       "sdk/typescript/dist/**",
       "coverage/**",
-      "ui/vendor/**",
       "docker/**",
     ],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
-  {
-    files: ["ui/app.js"],
-    languageOptions: {
-      globals: {
-        document: "readonly",
-        fetch: "readonly",
-        setTimeout: "readonly",
-        clearTimeout: "readonly",
-        setInterval: "readonly",
-        clearInterval: "readonly",
-        window: "readonly",
-        URL: "readonly",
-        URLSearchParams: "readonly",
-        location: "readonly",
-        history: "readonly",
-        structuredClone: "readonly",
-        navigator: "readonly",
-        console: "readonly",
-      },
-    },
-  },
   {
     files: [
       "scripts/**/*.mjs",

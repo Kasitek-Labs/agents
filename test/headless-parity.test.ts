@@ -1,4 +1,6 @@
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildApp } from "../apps/api/src/app.js";
@@ -118,7 +120,7 @@ function inventoryNotices(
 /** Extract both `/v1` calls made through the console's `api()` helper and served browser adapters. */
 function scanConsoleApiCalls(source: string): UiCall[] {
   const calls = new Map<string, UiCall>();
-  const callPattern = /api\(\s*["'](GET|POST|PUT|PATCH|DELETE)["']\s*,\s*(`[^`]+`|"[^"]+"|'[^']+')/g;
+  const callPattern = /(?:api|apiV1)(?:<[^>]*>)?\(\s*["'](GET|POST|PUT|PATCH|DELETE)["']\s*,\s*(`[^`]+`|"[^"]+"|'[^']+')/g;
   for (const match of source.matchAll(callPattern)) {
     const raw = match[2]!.slice(1, -1).replace(/\$\{[^}]+\}/g, "{}").split("?")[0]!;
     const call: UiCall = { method: match[1]!, path: normalizeForMatch(raw), screen: "console" };
@@ -138,6 +140,23 @@ async function readJson<T>(relativePath: string): Promise<T> {
 
 function readText(relativePath: string): Promise<string> {
   return readFile(new URL(relativePath, import.meta.url), "utf8");
+}
+
+const consoleSourceRoot = fileURLToPath(new URL("../apps/console/src", import.meta.url));
+
+async function readConsoleSourcesOf(dir: string): Promise<string[]> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  const parts: string[] = [];
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) parts.push(...(await readConsoleSourcesOf(full)));
+    else if (/\.(ts|tsx)$/.test(entry.name)) parts.push(await readFile(full, "utf8"));
+  }
+  return parts;
+}
+
+async function readConsoleSources(): Promise<string> {
+  return (await readConsoleSourcesOf(consoleSourceRoot)).join("\n");
 }
 
 describe("headless parity inventory", () => {
@@ -202,7 +221,7 @@ describe("headless parity inventory", () => {
 
   it("maps every console api() call to a documented public operation", async () => {
     const spec = await readJson<OpenApiSpec>("../docs/openapi.json");
-    const uiSource = await readText("../ui/app.js");
+    const uiSource = await readConsoleSources();
     const documented = openApiOperations(spec);
     const calls = scanConsoleApiCalls(uiSource);
     expect(calls.length).toBeGreaterThan(50);
@@ -220,8 +239,8 @@ describe("headless parity inventory", () => {
     const notice = inventoryNotices(registered, openApiOperations(fixtureSpec), baseline.entries);
     expect(notice.unexplained).toContainEqual({ method: "POST", path: "/v1/agents/{id}/deploy" });
 
-    const uiSource = await readText("../ui/app.js");
-    const fixtureUi = `${uiSource}\napi("POST", "/v1/ui-only-action");\n`;
+    const uiSource = await readConsoleSources();
+    const fixtureUi = `${uiSource}\napiV1("POST", "/v1/ui-only-action");\n`;
     expect(consoleCallGaps(fixtureUi, openApiOperations(spec))).toContainEqual({
       method: "POST",
       path: "/v1/ui-only-action",

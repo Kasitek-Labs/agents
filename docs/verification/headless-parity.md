@@ -10,7 +10,7 @@ This matrix records every route registered by `apps/api/src/app.ts` against the 
 2. Normalize Fastify parameters (`:id` → `{id}`) and compare HTTP methods with the OpenAPI operations generated from `docs/openapi.source.json`.
 3. Exclude automatic `HEAD` routes (79 at review time) from the inventory; they mirror their `GET` operations.
 4. Any route registered but absent from OpenAPI must be listed in `headless-parity-baseline.json` with a `disposition`, `owner` and `reason`. New unexplained gaps fail CI. Stale baseline entries also fail CI.
-5. Scan `ui/app.js` for `api("METHOD", "/v1/...")` calls, normalize dynamic parameters, and require every call to map to a documented public operation through the console proxy (`/ui/api/*`).
+5. Scan the React console source (`apps/console/src` `apiV1("METHOD", "/v1/...")` calls), normalize dynamic parameters, and require every call to map to a documented public operation through the console proxy (`/ui/api/*`).
 
 ### Current inventory
 
@@ -49,7 +49,7 @@ The reviewed baseline is [`headless-parity-baseline.json`](headless-parity-basel
 |---|---:|---|
 | `internal` | 1 | `GET /metrics` |
 | `transport` | 2 | `POST /oauth/token`, `POST /oauth/revoke` |
-| `browser-adapter` | 16 | `GET /ui/activity/stream`, `GET /ui/run-events/stream`, `GET /ui/app.js`, `GET /ui/styles.css`, `GET /ui/auth/config`, `POST /ui/login`, `POST /ui/register`, `GET /ui/oauth/authorize`, `GET /ui/oauth/login.js`, `GET /ui/oauth/styles.css`, `GET /ui/vendor/{file}`, and `GET/POST/PUT/PATCH/DELETE /ui/api/*` |
+| `browser-adapter` | 16 | `GET /ui/activity/stream`, `GET /ui/run-events/stream`, `GET /ui/`, `GET /ui/assets/{file}`, `GET /ui/auth/config`, `POST /ui/login`, `POST /ui/register`, `GET /ui/oauth/authorize`, `GET /ui/oauth/login.js`, `GET /ui/oauth/styles.css`, and `GET/POST/PUT/PATCH/DELETE /ui/api/*` |
 
 Owners: `internal` → `agents-ops`; `transport` → `agents-oauth`; `browser-adapter` → `agents-console`.
 
@@ -65,7 +65,7 @@ Owners: `internal` → `agents-ops`; `transport` → `agents-oauth`; `browser-ad
 The contract test includes the review verification from AGT-01:
 
 * Removing `POST /v1/agents/{id}/deploy` from a fixture copy of the OpenAPI document makes the inventory report `POST /v1/agents/{id}/deploy` as an unexplained registered method.
-* Adding `api("POST", "/v1/ui-only-action")` to a fixture copy of `ui/app.js` makes the console scan report `{ method: "POST", path: "/v1/ui-only-action", screen: "console" }`.
+* Adding `apiV1("POST", "/v1/ui-only-action")` to a fixture copy of the React console source makes the console scan report `{ method: "POST", path: "/v1/ui-only-action", screen: "console" }`.
 
 ## Scoped management additions (AGT-07 / AGT-40)
 

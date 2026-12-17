@@ -18,7 +18,6 @@ pnpm dev:console        # Vite dev server for apps/console with auth/API/stream 
 `pnpm build` runs `build:console` after the server TypeScript build; Vite outputs hashed
 assets to `apps/console/dist`. The Fastify server serves `/ui`, `/ui/assets/*` (immutable
 cache) and serves the SPA shell only for HTML navigations to non-reserved `/ui/*` paths.
-`UI_CONSOLE=legacy` switches `/ui` back to the legacy console without touching agent data.
 
 ## Server-driven console
 
@@ -62,4 +61,4 @@ translated client-side; see the translation table in
 - [`docs/verification/console-baseline.md`](../../docs/verification/console-baseline.md) — baseline measurements, procedures and regression budgets
 - [`docs/verification/console-design-decisions.md`](../../docs/verification/console-design-decisions.md) — design decisions and prototype review screenshots
 - [`docs/verification/console-cutover.md`](../../docs/verification/console-cutover.md) — Phase 2–6 integration, browser evidence, rollout/rollback and qualification notes
-- `test/react-console-serving.test.ts`, `test/react-console-ui.test.ts`, `test/react-console-stream.test.ts`, `test/react-console-parity.test.ts` — serving/cutover switch, live browser journeys, stream abstraction and API parity
+- `test/react-console-serving.test.ts`, `test/react-console-ui.test.ts`, `test/react-console-stream.test.ts`, `test/react-console-parity.test.ts` — serving/disabled-mode, live browser journeys, stream abstraction and API parity

@@ -1,15 +1,15 @@
 # Console foundation, live integration and cutover (#126 Phases 2–6)
 
-> Status: implementation and qualification record · 2026-12-17 · Branch `feat/console-foundation` on top of merged #128 (Phase 0/1 prototype) and #129 (#124/#125 backend contracts). The React console is the default at `/ui`; `UI_CONSOLE=legacy` restores the previous console without changing data.
+> Status: implementation and qualification record · 2026-12-17 · Branch `feat/console-foundation` on top of merged #128 (Phase 0/1 prototype) and #129 (#124/#125 backend contracts). The React console is the only console served at `/ui`; legacy `ui/` assets, legacy serving routes, legacy DOM browser suites and vendor sync script have been removed.
 
 ## Phase 2 — build and distribution foundation
 
 - **Root integration:** `apps/console` builds from the root workspace without a standalone lockfile (`apps/console/pnpm-lock.yaml` removed). Root `package.json` adds `build:console`, extended `build`/`typecheck` and `dev:console`, plus the React/Vite/Lucide dev dependencies; `pnpm-lock.yaml` updated. `apps/console/vite.config.ts` sets `root` to the package and `base: "/ui/"`, outputting `apps/console/dist`.
 - **Development proxy:** `pnpm dev:console` proxies `/ui/(api|session|login|register|auth|account|activity|run-events|run-timelines|evaluations/runs|oauth)` to `CONSOLE_DEV_API` (default `http://127.0.0.1:3100`).
-- **Serving (`apps/api/src/app.ts`):** `/ui` and `/ui/` serve `apps/console/dist/index.html` when `ui.console === "react"`; `/ui/assets/:file` serves hashed JS/CSS/map/image assets with `cache-control: public, max-age=31536000, immutable` and MIME validation (path-traversal validated, 404 JSON for missing assets). Legacy `readUiAsset` routes remain when `UI_CONSOLE=legacy`.
-- **SPA fallback:** implemented in `setNotFoundHandler` so `/ui/api/*`, `/ui/login`, `/ui/register`, `/ui/session`, `/ui/account/password`, `/ui/auth/config`, `/ui/activity/stream`, `/ui/run-events/stream`, `/ui/evaluations/runs/:id/events/stream`, `/ui/run-timelines/:id/stream`, `/ui/oauth/*`, `/ui/vendor/*` and asset-like paths never return SPA HTML. Only `GET/HEAD` HTML navigations without reserved prefixes/extensions receive the shell; everything else keeps the JSON error envelope.
+- **Serving (`apps/api/src/app.ts`):** `/ui` and `/ui/` serve `apps/console/dist/index.html`; `/ui/assets/:file` serves hashed JS/CSS/map/image assets with `cache-control: public, max-age=31536000, immutable` and MIME validation (path-traversal validated, 404 JSON for missing assets). Legacy `/ui/app.js`, `/ui/styles.css` and `/ui/vendor/*` routes are gone and return 404 JSON.
+- **SPA fallback:** implemented in `setNotFoundHandler` so `/ui/api/*`, `/ui/login`, `/ui/register`, `/ui/session`, `/ui/account/password`, `/ui/auth/config`, `/ui/activity/stream`, `/ui/run-events/stream`, `/ui/evaluations/runs/:id/events/stream`, `/ui/run-timelines/:id/stream`, `/ui/oauth/*` and asset-like paths never return SPA HTML. Only `GET/HEAD` HTML navigations without reserved prefixes/extensions receive the shell; everything else keeps the JSON error envelope.
 - **Security headers/CSP:** React HTML/assets keep `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'` plus `nosniff`, referrer, frame and permissions headers. No inline scripts/external fonts; `style-src-attr 'unsafe-inline'` is the single deliberate addition for React style attributes (kept out of legacy pages).
-- **Reversible switch:** `packages/core/src/config.ts` adds `UI_CONSOLE: "react" | "legacy"` (default `react` via `configFromEnv`). Manually constructed `ServerConfig` objects omitting `ui.console` select legacy, keeping existing legacy suites green.
+- **Single console:** `UI_CONSOLE` and `UiConfig.console` were removed from configuration; `/ui` always serves the built React console. Legacy `ui/`, `scripts/sync-ui-vendor.mjs`, the root vendor sync build step and legacy DOM browser test suites were removed.
 - **Docker/root build:** existing `COPY apps /app/apps` + root `pnpm install --frozen-lockfile && pnpm build` builds the console into `/app/apps/console/dist`; `.dockerignore` excludes nested `apps/console/node_modules` and `apps/console/dist`.
 - **Console-disabled mode:** `ui.enabled === false` rejects `/ui`, `/ui/`, SPA paths, assets and `/ui/api/*` with 404 JSON while `/health` remains available.
 
@@ -54,22 +54,34 @@ Live browser test: `test/react-console-ui.test.ts` (Playwright against real Fast
 - `pnpm typecheck` — pass (server + console strict TS).
 - `pnpm build` — pass (server compile, migrations copy, console Vite build).
 - `DATABASE_URL=.../kasitek_agent_server_test pnpm exec vitest run test/react-console-ui.test.ts test/react-console-serving.test.ts test/react-console-stream.test.ts test/react-console-parity.test.ts` — **4 files / 16 tests passed**:
-  - serving/cutover switch/fallback/CSP/immutable asset/disabled-mode tests;
+  - serving/SPA fallback/CSP/immutable asset/disabled-mode/purged-legacy-asset-404 tests;
   - **7 real-browser live journeys**: registration/provider/create/test/deploy/live Playground/password; Growth agents + conflict + blocked deploy + pause/resume + rollback + pinned sessions; restricted key discovery + stale data clear + revoked session; interactions + duplicate approval + failed run inspector/filter persistence; API keys + webhooks + replay + controlled-clock dispatch; evaluation authoring/publish/mock run; connection test/rotate/revoke + org approval policy;
   - stream chunk/dedupe/reconnect/401/cancel tests;
   - React API/OpenAPI parity + no server-only SDK in browser code.
-- `test/headless-parity.test.ts` passes with reviewed baseline entries for `/ui/` and `/ui/assets/{file}`; `test/scoped-shell-ui.test.ts` legacy fallback suite passes.
+- `test/headless-parity.test.ts` passes with reviewed baseline entries for `/ui/` and `/ui/assets/{file}` and scans React console sources against OpenAPI; `test/server.test.ts` (131-test targeted run with auth/account/MCP/parity suites) passes after legacy UI browser test removal.
 - `docs/verification/headless-parity-baseline.json` documents the new browser-adapter routes.
 - Phase 0/1 prototype verification and screenshots remain in `docs/verification/console-prototype/`; performance/budget comparisons are in `console-baseline.md`.
 
 ### Rollout / rollback
 
 1. Run database migrations and `pnpm lifecycle:inventory` per #125; no migration is console-specific.
-2. Deploy the single Fastify + worker image built by root `pnpm build`; React is served at `/ui` by default (`UI_CONSOLE` unset/`react`).
-3. Rollback without data/schema change: set `UI_CONSOLE=legacy` and restart, or roll back the deployment image. Deep links keep resolving because legacy query routes remain; React translates them when re-enabled.
-4. Legacy retirement (remove `UI_CONSOLE=legacy`, legacy `/ui` static routes, `scripts/sync-ui-vendor.mjs`, `ui/` assets and legacy DOM suites) is deferred until the remaining legacy-only slices above and their browser suites are migrated/soaked; they are intentionally retained for the rollback path.
+2. Deploy the single Fastify + worker image built by root `pnpm build`; the React console is served at `/ui`.
+3. Rollback without data/schema change: roll back the deployment image; migrations remain compatible and no legacy console fallback is shipped.
+4. Legacy retirement is complete: React `apps/console/dist` is the only console, and `ui/`, legacy serving routes, `UI_CONSOLE`, vendor sync scripts and legacy DOM suites are removed from the repository.
 
-### Known gaps / why legacy assets remain
+### Residual feature gaps
 
-- The React console is the default with broad live coverage, but the remaining legacy-only slices in the table (HTTP connection edit/delete and custom OAuth client config, workflow revision editing/fixtures, experiment/baseline/target-mapping/judge/worker limits and capture review wizard, browser SSO login initiation, dedicated delegation editor, agent-scoped approval policies, per-project budgets) are still reachable only through the legacy fallback today.
-- Legacy `ui/`, `scripts/sync-ui-vendor.mjs` and legacy browser suites remain intentionally as the reversible fallback; removing them now would break rollback and existing qualification suites. #126 completion of legacy retirement requires those items to be ported and qualified.
+The legacy console has been purged; any remaining feature gap is simply API/advanced-editor-only in the React console rather than reachable through a fallback UI. Remaining polish items:
+- HTTP connection edit/delete and custom MCP OAuth client update UI.
+- Workflow simulation fixtures editor and trigger draft version editing (workflow draft revision edit/validate/publish is present).
+- Experiment/baseline creation, gate bind/target-mapping approval, judge connection/calibration, worker limits/drain and full capture review/accept wizard.
+- Browser SSO login initiation in the login screen (OIDC provider/group-mapping/revision management is present); dedicated delegation editor (advanced JSON supports handoffs/delegates); agent-scoped approval policy editor (organization policy editor is present); per-project budgets (tenant quota editor is present).
+- Full per-attempt webhook delivery log history beyond the detail drawer.
+
+### Legacy retirement executed
+
+- Deleted `ui/` (`index.html`, `app.js`, `styles.css`, `vendor/marked.umd.js`, `vendor/purify.min.js`) and `scripts/sync-ui-vendor.mjs`.
+- Removed `UI_CONSOLE`/`UiConfig.console`, `readUiAsset`, legacy `/ui/app.js`, `/ui/styles.css`, `/ui/vendor/:file` routes, and legacy branches from serving/fallback handling.
+- Removed root `sync:ui-vendor` script and legacy vendor step from `pnpm build`; removed legacy eslint globals/ignores.
+- Removed legacy DOM Playwright suites (`account-security-console`, `activity-ui`, `agent-draft-console-ui`, `applications-console-ui`, `developers-console-ui`, `evaluations-console-ui`, `governance-console-ui`, `inboxes-console-ui`, `knowledge-console-ui`, `mcp-ui`, `plan6-console-ui`, `plan7-console-ui`, `release-console-ui`, `run-inspector-ui`, `scoped-shell-ui`, `workflows-console-ui`) and `ui-sdk-parity.test.ts`; removed legacy UI browser blocks from `server.test.ts` and the legacy MCP OAuth browser test.
+- Repointed `test/headless-parity.test.ts` to scan `apps/console/src` `apiV1(...)` calls against OpenAPI and removed stale `/ui/app.js`, `/ui/styles.css`, `/ui/vendor/{file}` baseline entries; `react-console-parity.test.ts` remains the React/OpenAPI scanner.

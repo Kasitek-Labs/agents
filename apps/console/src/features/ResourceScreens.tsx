@@ -1163,6 +1163,11 @@ export function WorkflowsScreen() {
   const [sectionLoading, setSectionLoading] = useState(false);
   const [simulatingId, setSimulatingId] = useState<string | null>(null);
   const [simulationResult, setSimulationResult] = useState<{ name: string; payload: unknown } | null>(null);
+  const [editWorkflow, setEditWorkflow] = useState<LiveWorkflowRow | null>(null);
+  const [editText, setEditText] = useState("");
+  const [editError, setEditError] = useState<string | null>(null);
+  const [editInfo, setEditInfo] = useState<string | null>(null);
+  const [editBusy, setEditBusy] = useState<string | null>(null);
   const [selectedRun, setSelectedRun] = useState<{ id: string; payload: unknown } | null>(null);
   const [runDetailError, setRunDetailError] = useState<string | null>(null);
   const [triggerOpen, setTriggerOpen] = useState(false);
@@ -1305,6 +1310,81 @@ export function WorkflowsScreen() {
       pushToast(errorMessage(error), "danger");
     } finally {
       setSimulatingId(null);
+    }
+  };
+
+  const openWorkflowEdit = async (workflow: LiveWorkflowRow) => {
+    setEditWorkflow(workflow);
+    setEditText("");
+    setEditError(null);
+    setEditInfo(null);
+    setEditBusy("load");
+    try {
+      const revision = await apiV1<{ revision?: { definition?: unknown } }>(
+        "GET",
+        `/v1/workflows/${encodeURIComponent(workflow.id)}/revisions/${workflow.revision}`,
+      );
+      setEditText(JSON.stringify(revision.revision?.definition ?? {}, null, 2));
+    } catch (error) {
+      setEditError(errorMessage(error));
+    } finally {
+      setEditBusy(null);
+    }
+  };
+
+  const parseEditDefinition = (): unknown | null => {
+    try {
+      const parsed = JSON.parse(editText);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        setEditError("Definition must be a JSON object.");
+        return null;
+      }
+      return parsed;
+    } catch {
+      setEditError("Definition must be valid JSON.");
+      return null;
+    }
+  };
+
+  const validateWorkflowEdit = async () => {
+    if (!editWorkflow || editBusy) return;
+    const definition = parseEditDefinition();
+    if (!definition) return;
+    setEditBusy("validate");
+    setEditError(null);
+    setEditInfo(null);
+    try {
+      const result = await apiV1<{ validation?: unknown }>(
+        "POST",
+        `/v1/workflows/${encodeURIComponent(editWorkflow.id)}/validate`,
+        { definition },
+      );
+      setEditInfo(JSON.stringify(result.validation ?? result, null, 2));
+    } catch (error) {
+      setEditError(errorMessage(error));
+    } finally {
+      setEditBusy(null);
+    }
+  };
+
+  const saveWorkflowEdit = async () => {
+    if (!editWorkflow || editBusy) return;
+    const definition = parseEditDefinition();
+    if (!definition) return;
+    setEditBusy("save");
+    setEditError(null);
+    try {
+      await apiV1("PUT", `/v1/workflows/${encodeURIComponent(editWorkflow.id)}/draft`, {
+        definition,
+        expectedRevision: editWorkflow.revision,
+      });
+      await loadWorkflows();
+      setEditWorkflow(null);
+      pushToast(`Draft revision saved for “${editWorkflow.name}”. Publish explicitly to make it immutable.`);
+    } catch (error) {
+      setEditError(errorMessage(error));
+    } finally {
+      setEditBusy(null);
     }
   };
 
@@ -1561,6 +1641,15 @@ export function WorkflowsScreen() {
                       <td>{workflow.revision || "—"}</td>
                       <td>{workflow.updatedAt || "—"}</td>
                       <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={!canManage}
+                          title={!canManage ? "Author access is required to edit workflow drafts" : undefined}
+                          onClick={() => void openWorkflowEdit(workflow)}
+                        >
+                          Edit
+                        </Button>
                         <Button
                           size="sm"
                           variant="ghost"
@@ -1920,6 +2009,61 @@ export function WorkflowsScreen() {
               </div>
               <pre className="code-block" style={{ marginTop: 0 }}>{JSON.stringify(managedTrigger?.detail ?? {}, null, 2)}</pre>
             </>
+          )}
+        </Modal>
+
+        <Modal
+          open={editWorkflow !== null}
+          title={editWorkflow ? `Edit workflow · ${editWorkflow.name}` : "Edit workflow"}
+          description="Editing saves a new draft revision (server-validated). Published revisions stay immutable until you publish explicitly."
+          onClose={() => {
+            if (editBusy) return;
+            setEditWorkflow(null);
+            setEditError(null);
+            setEditInfo(null);
+          }}
+          size="lg"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setEditWorkflow(null)} disabled={Boolean(editBusy)}>Cancel</Button>
+              <Button variant="secondary" onClick={() => void validateWorkflowEdit()} disabled={Boolean(editBusy)}>
+                {editBusy === "validate" ? "Validating…" : "Validate"}
+              </Button>
+              <Button variant="primary" onClick={() => void saveWorkflowEdit()} disabled={Boolean(editBusy)}>
+                {editBusy === "save" ? "Saving…" : "Save draft revision"}
+              </Button>
+            </>
+          }
+        >
+          {editError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{editError}</div>
+            </div>
+          ) : null}
+          {editInfo ? (
+            <div className="muted-box" style={{ marginBottom: 12 }}>
+              <div className="field-label" style={{ marginBottom: 6 }}>Validation result</div>
+              <pre className="code-block" style={{ margin: 0 }}>{editInfo}</pre>
+            </div>
+          ) : null}
+          {editBusy === "load" ? (
+            <p className="muted" role="status">Loading revision definition…</p>
+          ) : (
+            <Field label={`Definition for revision r${editWorkflow?.revision ?? ""} (JSON)`} hint="Saving creates a new draft revision using expectedRevision; concurrent edits are rejected.">
+              <textarea
+                className="textarea-input"
+                style={{ minHeight: 340, fontFamily: "var(--font-mono)", fontSize: 12 }}
+                value={editText}
+                onChange={(event) => {
+                  setEditText(event.target.value);
+                  if (editError) setEditError(null);
+                  if (editInfo) setEditInfo(null);
+                }}
+                spellCheck={false}
+                disabled={Boolean(editBusy)}
+              />
+            </Field>
           )}
         </Modal>
 

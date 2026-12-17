@@ -9,7 +9,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "rm -rf dist && node scripts/sync-ui-vendor.mjs && tsc -p tsconfig.json && node scripts/copy-migrations.mjs && pnpm run build:console",
+    "build": "rm -rf dist && tsc -p tsconfig.json && node scripts/copy-migrations.mjs && pnpm run build:console",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p apps/console/tsconfig.json --noEmit",
     "test": "vitest run",
     "dev:api": "tsx apps/api/src/api-main.ts",
@@ -56,7 +56,6 @@
     "rehearse:knowledge:backend": "tsx scripts/knowledge-backend-rehearsal.ts",
     "rehearse:knowledge:restore": "tsx scripts/knowledge-rehearsal.ts",
     "bench:knowledge:scale-local": "tsx scripts/knowledge-scale-local.ts",
-    "sync:ui-vendor": "node scripts/sync-ui-vendor.mjs",
     "migrate:mcp": "tsx scripts/migrate-mcp-connections.ts",
     "rollback:mcp": "tsx scripts/rollback-mcp-connections.ts",
     "smoke:mcp": "bash scripts/mcp-compose-smoke.sh",
