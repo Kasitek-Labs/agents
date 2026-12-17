@@ -305,7 +305,7 @@ function defaultKeyPermissions(): Record<string, boolean> {
 }
 
 function ApiKeysView() {
-  const { apiKeys, projects, role, addApiKey, revokeApiKey, pushToast, runtimeMode, isAdmin } = useConsole();
+  const { apiKeys, projects, role, addApiKey, revokeApiKey, pushToast, runtimeMode, isAdmin, refresh } = useConsole();
   const [createOpen, setCreateOpen] = useState(false);
   const [label, setLabel] = useState("");
   const [projectChoice, setProjectChoice] = useState("all");
@@ -317,6 +317,9 @@ function ApiKeysView() {
   const [createdSecret, setCreatedSecret] = useState<{ label: string; secret: string } | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<ApiKeyFixture | null>(null);
   const [revoking, setRevoking] = useState(false);
+  const [rotateTarget, setRotateTarget] = useState<ApiKeyFixture | null>(null);
+  const [rotating, setRotating] = useState(false);
+  const [rotateError, setRotateError] = useState<string | null>(null);
   const canManage = runtimeMode === "fixture" ? role !== "member" : isAdmin;
 
   const openCreate = () => {
@@ -442,6 +445,17 @@ function ApiKeysView() {
                     <td className="hide-mobile">{key.created}</td>
                     <td className="hide-mobile">{key.lastUsed}</td>
                     <td style={{ textAlign: "right" }}>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={!canManage}
+                        onClick={() => {
+                          setRotateError(null);
+                          setRotateTarget(key);
+                        }}
+                      >
+                        <RefreshCw size={14} /> Rotate
+                      </Button>
                       <Button
                         size="sm"
                         variant="ghost"
@@ -574,6 +588,65 @@ function ApiKeysView() {
           <div>
             <strong>Immediate impact.</strong> Any backend, CI job or SDK client using{" "}
             <span className="mono">{revokeTarget?.prefix}</span> will lose access. Other keys are unaffected.
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={rotateTarget !== null}
+        title={`Rotate “${rotateTarget?.label ?? ""}”?`}
+        description="The server issues a replacement key with the same label, scope and project restrictions, then revokes the old key."
+        onClose={() => {
+          if (!rotating) setRotateTarget(null);
+        }}
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setRotateTarget(null)} disabled={rotating}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              disabled={rotating || runtimeMode !== "live"}
+              onClick={() => {
+                if (!rotateTarget || rotating || runtimeMode !== "live") return;
+                const target = rotateTarget;
+                const keyHash = encodeURIComponent(target.hash ?? target.id);
+                setRotating(true);
+                setRotateError(null);
+                void apiV1<{ key?: string; label?: string }>(
+                  "POST",
+                  `/v1/api-keys/${keyHash}/rotate`,
+                  {},
+                )
+                  .then(async (response) => {
+                    const secret = String(response.key ?? "");
+                    if (!secret) throw new Error("The server did not return the replacement key.");
+                    setCreatedSecret({ label: `${target.label} (rotated)`, secret });
+                    setRotateTarget(null);
+                    pushToast(`“${target.label}” rotated. Copy the replacement key now — the old key is revoked.`);
+                    await refresh();
+                  })
+                  .catch((error) => setRotateError(errorMessage(error)))
+                  .finally(() => setRotating(false));
+              }}
+            >
+              <RefreshCw size={14} /> {rotating ? "Rotating…" : "Rotate key"}
+            </Button>
+          </>
+        }
+      >
+        {rotateError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{rotateError}</div>
+          </div>
+        ) : null}
+        <div className="callout callout-warning">
+          <AlertTriangle size={16} />
+          <div>
+            <strong>Immediate cutover.</strong> Integrations using <span className="mono">{rotateTarget?.prefix}</span>{" "}
+            must switch to the new key immediately; the old key stops working.
           </div>
         </div>
       </Modal>

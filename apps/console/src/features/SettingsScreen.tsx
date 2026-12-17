@@ -1676,6 +1676,15 @@ function IdentityProvidersCard() {
   const [createOpen, setCreateOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [formError, setFormError] = useState("");
+  const [manageProvider, setManageProvider] = useState<IdentityProviderRow | null>(null);
+  const [mappings, setMappings] = useState<Array<Record<string, unknown>>>([]);
+  const [revisions, setRevisions] = useState<Array<Record<string, unknown>>>([]);
+  const [manageError, setManageError] = useState<string | null>(null);
+  const [manageBusy, setManageBusy] = useState<string | null>(null);
+  const [mappingGroup, setMappingGroup] = useState("");
+  const [mappingRole, setMappingRole] = useState<"user" | "admin">("user");
+  const [mappingGrants, setMappingGrants] = useState("");
+  const [rollbackRevision, setRollbackRevision] = useState("");
   const [form, setForm] = useState({
     name: "",
     issuer: "",
@@ -1776,6 +1785,93 @@ function IdentityProvidersCard() {
     }
   };
 
+  const loadProviderManage = async (provider: IdentityProviderRow) => {
+    setManageProvider(provider);
+    setManageError(null);
+    setMappingGroup("");
+    setMappingRole("user");
+    setMappingGrants("");
+    setRollbackRevision("");
+    try {
+      const [mappingPayload, revisionPayload] = await Promise.all([
+        apiV1<{ mappings?: Array<Record<string, unknown>> }>(
+          "GET",
+          `/v1/enterprise/identity-providers/${encodeURIComponent(provider.id)}/group-mappings`,
+        ),
+        apiV1<{ revisions?: Array<Record<string, unknown>> }>(
+          "GET",
+          `/v1/enterprise/identity-providers/${encodeURIComponent(provider.id)}/revisions`,
+        ),
+      ]);
+      setMappings(mappingPayload.mappings ?? []);
+      setRevisions(revisionPayload.revisions ?? []);
+    } catch (error) {
+      setManageError(errorMessage(error));
+    }
+  };
+
+  const createMapping = async () => {
+    if (!manageProvider || manageBusy) return;
+    const groupValue = mappingGroup.trim();
+    if (!groupValue) {
+      setManageError("Enter the exact IdP group value to map.");
+      return;
+    }
+    const grants = mappingGrants
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    setManageBusy("mapping");
+    setManageError(null);
+    try {
+      await apiV1("POST", `/v1/enterprise/identity-providers/${encodeURIComponent(manageProvider.id)}/group-mappings`, {
+        groupValue,
+        role: mappingRole,
+        grants,
+      });
+      const payload = await apiV1<{ mappings?: Array<Record<string, unknown>> }>(
+        "GET",
+        `/v1/enterprise/identity-providers/${encodeURIComponent(manageProvider.id)}/group-mappings`,
+      );
+      setMappings(payload.mappings ?? []);
+      setMappingGroup("");
+      setMappingGrants("");
+      pushToast(`Group “${groupValue}” mapped to ${mappingRole}.`);
+    } catch (error) {
+      setManageError(errorMessage(error));
+    } finally {
+      setManageBusy(null);
+    }
+  };
+
+  const rollbackProvider = async () => {
+    if (!manageProvider || manageBusy) return;
+    const revision = Number(rollbackRevision);
+    if (!Number.isInteger(revision) || revision < 1) {
+      setManageError("Enter a positive revision number to roll back to.");
+      return;
+    }
+    setManageBusy("rollback");
+    setManageError(null);
+    try {
+      await apiV1("POST", `/v1/enterprise/identity-providers/${encodeURIComponent(manageProvider.id)}/rollback`, {
+        revision,
+      });
+      await load();
+      const payload = await apiV1<{ revisions?: Array<Record<string, unknown>> }>(
+        "GET",
+        `/v1/enterprise/identity-providers/${encodeURIComponent(manageProvider.id)}/revisions`,
+      );
+      setRevisions(payload.revisions ?? []);
+      setRollbackRevision("");
+      pushToast(`Provider rolled back from revision ${revision}. Current client secret is preserved.`);
+    } catch (error) {
+      setManageError(errorMessage(error));
+    } finally {
+      setManageBusy(null);
+    }
+  };
+
   return (
     <section className="card card-pad">
       <div className="card-head">
@@ -1854,7 +1950,10 @@ function IdentityProvidersCard() {
                   </td>
                   <td>{provider.revision ?? "—"}</td>
                   <td>{provider.hasClientSecret ? "Stored (encrypted)" : "Not set"}</td>
-                  <td style={{ textAlign: "right" }}>
+                  <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                    <Button size="sm" variant="ghost" onClick={() => void loadProviderManage(provider)}>
+                      Manage
+                    </Button>
                     <Button
                       size="sm"
                       variant={provider.status === "disabled" ? "secondary" : "ghost"}
@@ -1870,6 +1969,112 @@ function IdentityProvidersCard() {
           </table>
         </div>
       )}
+
+      <Modal
+        open={manageProvider !== null}
+        title={manageProvider ? `Identity provider · ${manageProvider.name ?? manageProvider.id}` : "Identity provider"}
+        description="Explicit group mappings decide the role/grants for federated users; unmapped groups fail closed. Rollback restores sanitized fields from a prior revision while preserving the current encrypted client secret."
+        onClose={() => {
+          if (manageBusy) return;
+          setManageProvider(null);
+          setManageError(null);
+        }}
+        size="lg"
+        footer={<Button variant="secondary" onClick={() => setManageProvider(null)} disabled={Boolean(manageBusy)}>Close</Button>}
+      >
+        {manageError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{manageError}</div>
+          </div>
+        ) : null}
+        <h3 className="card-title" style={{ marginBottom: 8 }}>Group mappings</h3>
+        {mappings.length === 0 ? (
+          <p className="muted" style={{ fontSize: 12.5, marginBottom: 10 }}>No group mappings yet. Unmapped identities are denied.</p>
+        ) : (
+          <div className="table-wrap" style={{ marginBottom: 12 }}>
+            <table>
+              <thead><tr><th>Group value</th><th>Role</th><th>Grants</th><th>Enabled</th></tr></thead>
+              <tbody>
+                {mappings.map((mapping) => (
+                  <tr key={String(mapping.id)}>
+                    <td className="mono">{String(mapping.groupValue ?? mapping.group_value ?? "")}</td>
+                    <td>{String(mapping.role ?? "user")}</td>
+                    <td>{Array.isArray(mapping.grants) && mapping.grants.length > 0 ? mapping.grants.join(", ") : "—"}</td>
+                    <td>{mapping.enabled === false ? "No" : "Yes"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <div className="section-grid" style={{ marginBottom: 14 }}>
+          <Field label="IdP group value" hint="Exact value from the configured group claim.">
+            <input
+              className="text-input"
+              value={mappingGroup}
+              onChange={(event) => setMappingGroup(event.target.value)}
+              placeholder="e.g. engineering" />
+          </Field>
+          <Field label="Workspace role">
+            <select
+              className="select-input"
+              style={{ width: "100%" }}
+              value={mappingRole}
+              onChange={(event) => setMappingRole(event.target.value as "user" | "admin")}
+            >
+              <option value="user">user</option>
+              <option value="admin">admin</option>
+            </select>
+          </Field>
+          <Field label="Grants" optional hint="Comma-separated grants, e.g. agents:author, agents:test">
+            <input
+              className="text-input"
+              value={mappingGrants}
+              onChange={(event) => setMappingGrants(event.target.value)}
+              placeholder="agents:author, agents:test" />
+          </Field>
+        </div>
+        <div className="row wrap" style={{ marginBottom: 16 }}>
+          <Button variant="primary" onClick={() => void createMapping()} disabled={!isAdmin || Boolean(manageBusy)}>
+            {manageBusy === "mapping" ? "Adding…" : "Add group mapping"}
+          </Button>
+        </div>
+        <h3 className="card-title" style={{ marginBottom: 8 }}>Revisions</h3>
+        {revisions.length === 0 ? (
+          <p className="muted" style={{ fontSize: 12.5, marginBottom: 10 }}>No revision snapshots recorded yet.</p>
+        ) : (
+          <div className="table-wrap" style={{ marginBottom: 12 }}>
+            <table>
+              <thead><tr><th>Revision</th><th>Status</th><th>Created</th><th>Created by</th></tr></thead>
+              <tbody>
+                {revisions.map((revision) => (
+                  <tr key={String(revision.id ?? revision.revision)}>
+                    <td>r{String(revision.revision ?? "—")}</td>
+                    <td>{String(revision.status ?? "active")}</td>
+                    <td>{String(revision.createdAt ?? revision.created_at ?? "—")}</td>
+                    <td className="mono">{String(revision.createdByPrincipalId ?? revision.created_by_principal_id ?? "—")}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <div className="row wrap">
+          <input
+            className="text-input"
+            style={{ maxWidth: 160 }}
+            aria-label="Rollback revision"
+            inputMode="numeric"
+            value={rollbackRevision}
+            onChange={(event) => setRollbackRevision(event.target.value)}
+            placeholder="Revision number"
+          />
+          <Button variant="secondary" onClick={() => void rollbackProvider()} disabled={!isAdmin || Boolean(manageBusy)}>
+            {manageBusy === "rollback" ? "Rolling back…" : "Roll back to revision"}
+          </Button>
+        </div>
+      </Modal>
 
       <Modal
         open={createOpen}

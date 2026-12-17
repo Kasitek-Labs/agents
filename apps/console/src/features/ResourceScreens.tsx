@@ -3086,9 +3086,16 @@ export function EvaluationsScreen() {
 }
 
 export function UsageScreen() {
-  const { fixtureMode, navigate, runtimeMode } = useConsole();
+  const { fixtureMode, navigate, runtimeMode, isAdmin, session, pushToast } = useConsole();
   const [cost, setCost] = useState<{ count: number; total: number | null } | null>(null);
   const [liveError, setLiveError] = useState<string | null>(null);
+  const [quota, setQuota] = useState<Record<string, unknown> | null>(null);
+  const [quotaError, setQuotaError] = useState<string | null>(null);
+  const [quotaBusy, setQuotaBusy] = useState(false);
+  const [spendLimit, setSpendLimit] = useState("");
+  const [spendWindow, setSpendWindow] = useState("30");
+  const [maxRuns, setMaxRuns] = useState("");
+  const [maxAgents, setMaxAgents] = useState("");
 
   useEffect(() => {
     if (runtimeMode !== "live") return;
@@ -3115,6 +3122,71 @@ export function UsageScreen() {
       cancelled = true;
     };
   }, [runtimeMode]);
+
+  useEffect(() => {
+    if (runtimeMode !== "live" || !isAdmin) return;
+    let cancelled = false;
+    void apiV1<{ quota?: Record<string, unknown> | null }>("GET", "/v1/quotas")
+      .then((payload) => {
+        if (cancelled) return;
+        const value = payload.quota ?? null;
+        setQuota(value);
+        setSpendLimit(value?.max_spend_usd != null ? String(value.max_spend_usd) : "");
+        setSpendWindow(value?.spend_window_days != null ? String(value.spend_window_days) : "30");
+        setMaxRuns(value?.max_runs != null ? String(value.max_runs) : "");
+        setMaxAgents(value?.max_agents != null ? String(value.max_agents) : "");
+        setQuotaError(null);
+      })
+      .catch((error) => {
+        if (!cancelled) setQuotaError(errorMessage(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, runtimeMode]);
+
+  const saveQuota = async () => {
+    if (quotaBusy) return;
+    const toNumber = (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) return 0;
+      const parsed = Number(trimmed);
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : NaN;
+    };
+    const maxSpendUsd = toNumber(spendLimit);
+    const windowDays = Number(spendWindow.trim() || "30");
+    const runLimit = toNumber(maxRuns);
+    const agentLimit = toNumber(maxAgents);
+    if ([maxSpendUsd, runLimit, agentLimit].some((value) => Number.isNaN(value)) || !Number.isInteger(windowDays) || windowDays < 1 || windowDays > 365) {
+      setQuotaError("Limits must be non-negative numbers; the spend window must be a whole number of days 1–365. Leave blank or 0 for unlimited.");
+      return;
+    }
+    setQuotaBusy(true);
+    setQuotaError(null);
+    try {
+      const current = quota ?? {};
+      const payload = await apiV1<{ quota?: Record<string, unknown> }>("PUT", "/v1/quotas", {
+        maxSpendUsd,
+        spendWindowDays: windowDays,
+        maxRuns: runLimit,
+        maxAgents: agentLimit,
+        maxConversations: current.max_conversations ?? undefined,
+        maxSessions: current.max_sessions ?? undefined,
+        maxToolCalls: current.max_tool_calls ?? undefined,
+        maxKnowledgeBases: current.max_knowledge_bases ?? undefined,
+        maxKnowledgeDocuments: current.max_knowledge_documents ?? undefined,
+        maxKnowledgeStorageBytes: current.max_knowledge_storage_bytes ?? undefined,
+        maxKnowledgeQueriesPerDay: current.max_knowledge_queries_per_day ?? undefined,
+        maxKnowledgeEmbeddingCostUsd: current.max_knowledge_embedding_cost_usd ?? undefined,
+      });
+      setQuota(payload.quota ?? null);
+      pushToast("Workspace quota updated.");
+    } catch (error) {
+      setQuotaError(errorMessage(error));
+    } finally {
+      setQuotaBusy(false);
+    }
+  };
 
   if (runtimeMode === "live") {
     return (
@@ -3157,6 +3229,53 @@ export function UsageScreen() {
             </div>
           </div>
         )}
+        {isAdmin ? (
+          <section className="card card-pad" style={{ marginTop: 16 }}>
+            <div className="card-head">
+              <div>
+                <h2 className="card-title">Workspace budgets and quotas</h2>
+                <p className="card-subtitle">
+                  Server-enforced tenant quotas. Blank or 0 means unlimited. Only admins can read or change quotas.
+                </p>
+              </div>
+              <Badge tone={quota?.max_spend_usd != null ? "accent" : "neutral"}>
+                {quota?.max_spend_usd != null ? `$${String(quota.max_spend_usd)} · ${String(quota.spend_window_days ?? 30)}d window` : "No spend cap"}
+              </Badge>
+            </div>
+            {quotaError ? (
+              <div className="callout callout-warning" role="alert" style={{ marginBottom: 12 }}>
+                <AlertTriangle size={16} />
+                <div>{quotaError}</div>
+              </div>
+            ) : null}
+            <div className="meta" style={{ marginBottom: 12, fontSize: 12.5 }}>
+              {session?.tenantId ? `Tenant ${session.tenantId} · ` : ""}
+              {quota
+                ? `Runs cap ${quota.max_runs ?? "unlimited"} · Agents cap ${quota.max_agents ?? "unlimited"} · Conversations cap ${quota.max_conversations ?? "unlimited"} · KB cap ${quota.max_knowledge_bases ?? "unlimited"}`
+                : "No quota row exists yet. Saving limits creates the tenant quota."}
+            </div>
+            <div className="section-grid">
+              <Field label="Spend budget (USD)" optional hint="0 or blank = no spend cap. Applies over the spend window.">
+                <input className="text-input" inputMode="decimal" value={spendLimit} onChange={(event) => setSpendLimit(event.target.value)} placeholder="0 (unlimited)" disabled={quotaBusy} />
+              </Field>
+              <Field label="Spend window (days)" hint="1–365 days.">
+                <input className="text-input" inputMode="numeric" value={spendWindow} onChange={(event) => setSpendWindow(event.target.value)} disabled={quotaBusy} />
+              </Field>
+              <Field label="Max runs" optional hint="0 or blank = unlimited.">
+                <input className="text-input" inputMode="numeric" value={maxRuns} onChange={(event) => setMaxRuns(event.target.value)} placeholder="0 (unlimited)" disabled={quotaBusy} />
+              </Field>
+              <Field label="Max agents" optional hint="0 or blank = unlimited.">
+                <input className="text-input" inputMode="numeric" value={maxAgents} onChange={(event) => setMaxAgents(event.target.value)} placeholder="0 (unlimited)" disabled={quotaBusy} />
+              </Field>
+            </div>
+            <div className="row wrap">
+              <Button variant="primary" onClick={() => void saveQuota()} disabled={quotaBusy}>
+                {quotaBusy ? "Saving…" : "Save budget & quotas"}
+              </Button>
+              <span className="field-hint">Missing cost data stays unavailable; budgets are enforced separately by the server.</span>
+            </div>
+          </section>
+        ) : null}
       </>
     );
   }
