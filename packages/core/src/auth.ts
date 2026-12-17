@@ -6,6 +6,12 @@ export interface AuthContext {
   principalId: string;
   grants: readonly string[];
   role: "admin" | "user";
+  /** Trusted attribution from the authenticating API key, when available. */
+  keyLabel?: string | null;
+  /** Server-side group restriction bound to the authenticating API key. */
+  restrictedProjectId?: string | null;
+  /** True when this API key carries its own explicit grant set (not inherited). */
+  scopedGrants?: boolean;
   /**
    * Set when the caller authenticated with a deployment-scoped browser
    * session token (AGT-26) instead of an API key. Route enforcement in the
@@ -69,8 +75,11 @@ export async function authenticate(db: Database, header: string | undefined): Pr
     key_grants: string[] | null;
     role: string;
     expires_at: Date | null;
+    label: string | null;
+    project_id: string | null;
   }>(
-    `select k.tenant_id, k.principal_id, p.grants, k.grants as key_grants, p.role, k.expires_at
+    `select k.tenant_id, k.principal_id, p.grants, k.grants as key_grants, p.role, k.expires_at,
+            k.label, k.project_id
      from api_keys k
      join principals p on p.id = k.principal_id
      where k.key_hash = $1 and k.revoked_at is null`,
@@ -128,5 +137,8 @@ export async function authenticate(db: Database, header: string | undefined): Pr
     // Scoped developer keys carry their own grant set (AGT-49); null inherits.
     grants: row.key_grants ?? row.grants ?? [],
     role: row.role === "admin" ? "admin" : "user",
+    keyLabel: row.label ?? null,
+    restrictedProjectId: row.project_id ?? null,
+    scopedGrants: row.key_grants !== null,
   };
 }

@@ -9,7 +9,91 @@ export interface Agent {
   name: string;
   latest_version?: number;
   versionId?: string;
+  version?: number;
+  draftId?: string;
+  draftRevision?: number | null;
+  projectId?: string | null;
+  lifecycleMode?: boolean;
+  changeStatus?: "draft_only" | "no_changes" | "pending_changes";
+  state?: string;
   [key: string]: unknown;
+}
+
+export interface WorkspaceAgentDraft {
+  id: string;
+  revision: number;
+  configHash: string;
+  config: Record<string, unknown> | null;
+  baseVersionId: string | null;
+  baseVersion: number | null;
+  publishedVersionId: string | null;
+  updatedAt: string | null;
+  staleBase: boolean;
+}
+
+export interface WorkspaceAgentLive {
+  deploymentId: string;
+  versionId: string;
+  version: number;
+  pointerRevision: number;
+  paused: boolean;
+  updatedAt: string | null;
+}
+
+export interface WorkspaceAgentSummary {
+  id: string;
+  tenantId: string;
+  name: string;
+  lifecycleMode: boolean;
+  projectId: string | null;
+  project: { id: string; name: string } | null;
+  draftRevision: number | null;
+  draft: WorkspaceAgentDraft | null;
+  live: WorkspaceAgentLive | null;
+  liveVersion: number | null;
+  pointerRevision: number;
+  paused: boolean;
+  changeStatus: "draft_only" | "no_changes" | "pending_changes";
+  state: string;
+  configHash: string | null;
+  createdBy: { principalId: string | null; integration: string | null; tenantId: string | null };
+  createdAt: string | null;
+  updatedAt: string | null;
+  can: { read: boolean; author: boolean; test: boolean; deploy: boolean; invoke: boolean };
+}
+
+export interface WorkspaceAgentDetail {
+  agent: WorkspaceAgentSummary;
+  draft: WorkspaceAgentDraft | null;
+  live: WorkspaceAgentLive | null;
+  versions: Array<{
+    id: string;
+    version: number;
+    configHash: string;
+    published: boolean;
+    hasDeployment: boolean;
+    activated: boolean;
+    currentlyLive: boolean;
+    createdAt: string | null;
+    firstDeploymentAt: string | null;
+    lastActivatedAt: string | null;
+  }>;
+  history: DeploymentHistoryEntry[];
+}
+
+export interface WorkspaceAgentInventory {
+  agents: WorkspaceAgentSummary[];
+  counts: {
+    all: number;
+    ungrouped: number;
+    live: number;
+    draftOnly: number;
+    pendingChanges: number;
+    paused: number;
+    filtered: number;
+    byProject: Record<string, number>;
+  };
+  nextCursor?: string;
 }
 
 export interface Deployment {
@@ -1308,6 +1392,21 @@ export class AgentServerClient {
     return this.request<{ project: Project }>("GET", `/v1/projects/${encodeURIComponent(id)}`);
   }
 
+  deleteProject(
+    id: string,
+    input: { reassignTo?: string; ungroup?: boolean } = {},
+    options: RequestOptions = {},
+  ) {
+    return this.request<{
+      deleted: boolean;
+      archived: boolean;
+      projectId: string;
+      reassignedAgents: number;
+      reassignTo: string | null;
+      ungrouped: boolean;
+    }>("DELETE", `/v1/projects/${encodeURIComponent(id)}`, input, options);
+  }
+
   updateProject(
     id: string,
     input: { name?: string; description?: string | null; revision?: number },
@@ -1513,12 +1612,13 @@ export class AgentServerClient {
     return this.request<{ keys: Array<Record<string, unknown>> }>("GET", "/v1/api-keys");
   }
 
-  createApiKey(input: { label?: string; expiresAt?: string; principalId?: string; grants?: string[] } = {}) {
+  createApiKey(input: { label?: string; expiresAt?: string; principalId?: string; grants?: string[]; projectId?: string | null } = {}) {
     return this.request<{
       key: string;
       hash: string;
       label: string;
       principalId: string;
+      projectId: string | null;
       grants: string[] | null;
       expiresAt: string | null;
     }>("POST", "/v1/api-keys", input);
@@ -1555,7 +1655,7 @@ export class AgentServerClient {
   }
 
   rotateApiKey(hash: string) {
-    return this.request<{ key: string; hash: string; rotatedFrom: string; expiresAt: string | null }>(
+    return this.request<{ key: string; hash: string; rotatedFrom: string; projectId: string | null; expiresAt: string | null }>(
       "POST",
       `/v1/api-keys/${encodeURIComponent(hash)}/rotate`,
       {},
@@ -1868,7 +1968,219 @@ export class AgentServerClient {
     );
   }
   createAgent(name: string, config: Record<string, unknown>, scope: ScopeOptions = {}) {
+    // New unscoped callers use the agent-centric Draft/Live contract. Callers
+    // that still pass an explicit environment keep the bounded legacy route.
+    if (!scope.environmentId) {
+      return this.request<Agent>(
+        "POST",
+        "/v1/workspace/agents",
+        {
+          name,
+          config,
+          ...(scope.projectId ? { projectId: scope.projectId } : {}),
+          ...(scope.workspaceTenantId ? { workspaceTenantId: scope.workspaceTenantId } : {}),
+        },
+      );
+    }
     return this.request<Agent>("POST", "/v1/agents", { name, config }, { headers: this.scopeHeaders(scope) });
+  }
+
+  listWorkspaceAgents(
+    options: {
+      projectId?: string;
+      ungrouped?: boolean;
+      q?: string;
+      state?: "draft_only" | "live" | "no_changes" | "pending_changes" | "paused";
+      limit?: number;
+      cursor?: string;
+      workspaceTenantId?: string;
+    } = {},
+  ) {
+    const query = new URLSearchParams();
+    if (options.projectId) query.set("projectId", options.projectId);
+    if (options.ungrouped) query.set("ungrouped", "true");
+    if (options.q) query.set("q", options.q);
+    if (options.state) query.set("state", options.state);
+    if (options.limit) query.set("limit", String(options.limit));
+    if (options.cursor) query.set("cursor", options.cursor);
+    if (options.workspaceTenantId) query.set("workspaceTenantId", options.workspaceTenantId);
+    return this.request<WorkspaceAgentInventory>(
+      "GET",
+      `/v1/workspace/agents${query.size ? `?${query}` : ""}`,
+    );
+  }
+
+  getWorkspaceAgent(id: string) {
+    return this.request<WorkspaceAgentDetail>(
+      "GET",
+      `/v1/workspace/agents/${encodeURIComponent(id)}`,
+    );
+  }
+
+  updateWorkspaceAgent(
+    id: string,
+    input: { name?: string; projectId?: string | null },
+    options: RequestOptions & ScopeOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
+    return this.request<WorkspaceAgentDetail>(
+      "PATCH",
+      `/v1/workspace/agents/${encodeURIComponent(id)}`,
+      input,
+      {
+        ...requestOptions,
+        headers: {
+          ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+          ...(requestOptions.headers ?? {}),
+        },
+      },
+    );
+  }
+
+  updateWorkspaceAgentDraft(
+    id: string,
+    input: {
+      config: Record<string, unknown>;
+      revision?: number;
+      expectedRevision?: number;
+      expectedConfigHash?: string;
+    },
+    options: RequestOptions & { ifMatch?: number | string } = {},
+  ) {
+    const { ifMatch, ...requestOptions } = options;
+    return this.request<{ draft: AgentDraft; revision: number }>(
+      "PUT",
+      `/v1/workspace/agents/${encodeURIComponent(id)}/draft`,
+      input,
+      {
+        ...requestOptions,
+        ...(ifMatch !== undefined
+          ? { headers: { "if-match": String(ifMatch), ...(requestOptions.headers ?? {}) } }
+          : {}),
+      },
+    );
+  }
+
+  discardWorkspaceAgentDraft(
+    id: string,
+    input: { revision?: number } = {},
+    options: RequestOptions & { ifMatch?: number | string } = {},
+  ) {
+    const { ifMatch, ...requestOptions } = options;
+    return this.request<{ draft: AgentDraft; revision: number }>(
+      "POST",
+      `/v1/workspace/agents/${encodeURIComponent(id)}/draft/discard`,
+      input,
+      {
+        ...requestOptions,
+        ...(ifMatch !== undefined
+          ? { headers: { "if-match": String(ifMatch), ...(requestOptions.headers ?? {}) } }
+          : {}),
+      },
+    );
+  }
+
+  deleteWorkspaceAgent(id: string, options: RequestOptions = {}) {
+    return this.request<{ deleted: boolean; id: string }>(
+      "DELETE",
+      `/v1/workspace/agents/${encodeURIComponent(id)}`,
+      undefined,
+      options,
+    );
+  }
+
+  previewAgentDeployment(
+    id: string,
+    input: { versionId?: string } = {},
+  ) {
+    // Review endpoint is intentionally read-only: fetch the agent summary and
+    // current draft/live digests without moving any pointer.
+    return this.getWorkspaceAgent(id).then((detail) => ({
+      agent: detail.agent,
+      draft: detail.draft,
+      live: detail.live,
+      candidateVersionId: input.versionId ?? null,
+      candidateConfigHash: detail.draft?.configHash ?? detail.agent.configHash,
+      versionCount: detail.versions.length,
+      historyCount: detail.history.length,
+    }));
+  }
+
+  deployWorkspaceAgent(
+    id: string,
+    input: {
+      versionId?: string;
+      revision?: number;
+      expectedRevision?: number;
+      expectedConfigHash?: string;
+      expectedLiveRevision?: number;
+      expectedPointerRevision?: number;
+      name?: string;
+    } = {},
+    options: RequestOptions = {},
+  ) {
+    return this.request<{
+      id: string;
+      deploymentId: string;
+      agentId: string;
+      versionId: string;
+      version: number;
+      draftId: string | null;
+      draftRevision: number | null;
+      pointer: EnvironmentPointer;
+      previousDeploymentId: string | null;
+      planDigest: string;
+      deduplicated?: boolean;
+    }>(
+      "POST",
+      `/v1/workspace/agents/${encodeURIComponent(id)}/deploy`,
+      input,
+      options,
+    );
+  }
+
+  rollbackWorkspaceAgent(
+    id: string,
+    input: {
+      toVersionId?: string;
+      toDeploymentId?: string;
+      expectedLiveRevision?: number;
+      expectedPointerRevision?: number;
+    } = {},
+    options: RequestOptions = {},
+  ) {
+    return this.request<{
+      id: string;
+      deploymentId: string;
+      agentId: string;
+      versionId: string;
+      version: number;
+      pointer: EnvironmentPointer;
+      previousDeploymentId: string | null;
+      planDigest: string;
+      draftPreserved: boolean;
+    }>(
+      "POST",
+      `/v1/workspace/agents/${encodeURIComponent(id)}/rollback`,
+      input,
+      options,
+    );
+  }
+
+  pauseWorkspaceAgent(id: string, input: { reason?: string } = {}) {
+    return this.request<{ agentId: string; deploymentId: string; paused: boolean }>(
+      "POST",
+      `/v1/workspace/agents/${encodeURIComponent(id)}/pause`,
+      input,
+    );
+  }
+
+  resumeWorkspaceAgent(id: string) {
+    return this.request<{ agentId: string; deploymentId: string; paused: boolean }>(
+      "POST",
+      `/v1/workspace/agents/${encodeURIComponent(id)}/resume`,
+      {},
+    );
   }
   listUsageCosts(options: ScopeOptions & { runId?: string; agentId?: string; limit?: number } = {}) {
     const query = new URLSearchParams();
@@ -2161,12 +2473,31 @@ export class AgentServerClient {
     );
   }
 
-  deploy(id: string, body: { versionId?: string; name?: string } = {}, scope: ScopeOptions = {}) {
+  deploy(
+    id: string,
+    body: {
+      versionId?: string;
+      name?: string;
+      revision?: number;
+      expectedRevision?: number;
+      expectedConfigHash?: string;
+      expectedLiveRevision?: number;
+      expectedPointerRevision?: number;
+    } = {},
+    options: ScopeOptions & RequestOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
     return this.request<Deployment>(
       "POST",
       `/v1/agents/${encodeURIComponent(id)}/deploy`,
       body,
-      { headers: this.scopeHeaders(scope) },
+      {
+        ...requestOptions,
+        headers: {
+          ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+          ...(requestOptions.headers ?? {}),
+        },
+      },
     );
   }
   createInteraction(

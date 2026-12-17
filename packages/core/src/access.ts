@@ -88,6 +88,50 @@ export function grantsSatisfy(grants: readonly string[] | undefined, required: r
   return required.every((entry) => grantSatisfied(held, entry));
 }
 
+export type WorkspaceAction = "read" | "author" | "test" | "live_test" | "deploy" | "invoke";
+
+const WORKSPACE_ACTION_GRANTS: Record<WorkspaceAction, readonly string[]> = {
+  read: ["agents:read", "agents:write", "agents:author", "agents:test", "agents:deploy", "runs:read"],
+  author: ["agents:write", "agents:author"],
+  test: ["agents:write", "agents:test"],
+  live_test: ["agents:live-test"],
+  // Legacy agents:write keys retain deploy authority for the compatibility
+  // path. New least-privilege keys can be minted with agents:author alone,
+  // which cannot deploy until agents:deploy (or agents:write) is also held.
+  deploy: ["agents:write", "agents:deploy"],
+  invoke: ["sessions:write", "agents:invoke"],
+};
+
+/**
+ * Per-agent workspace permissions. Admins keep operator authority for the
+ * self-hosted workspace; scoped developer keys use the least-privilege grants
+ * above. A creation-only key (agents:author) never gains deploy or test-via-
+ * live authority implicitly.
+ */
+export function workspacePermissions(
+  auth: { grants?: readonly string[]; role?: string; scopedGrants?: boolean },
+  options: { via?: "member" | "operator-grant"; grantPermissions?: readonly string[] } = {},
+): Record<WorkspaceAction, boolean> {
+  const grants =
+    options.via === "operator-grant"
+      ? options.grantPermissions ?? []
+      : auth.grants ?? [];
+  const admin =
+    options.via !== "operator-grant" &&
+    !auth.scopedGrants &&
+    (auth.role === "admin" || grants.includes("*"));
+  const has = (action: WorkspaceAction) =>
+    WORKSPACE_ACTION_GRANTS[action].some((grant) => grantsSatisfy(grants, [grant]));
+  return {
+    read: admin || has("read"),
+    author: admin || has("author"),
+    test: admin || has("test"),
+    live_test: admin || has("live_test"),
+    deploy: admin || has("deploy"),
+    invoke: admin || has("invoke"),
+  };
+}
+
 /**
  * Child/delegated work receives only the intersection of the caller's grants
  * and the grants the child's own tools actually require. A child can never
