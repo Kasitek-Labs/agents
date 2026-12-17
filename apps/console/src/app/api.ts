@@ -39,6 +39,10 @@ export function setCsrfToken(token: string): void {
   csrfToken = token;
 }
 
+export function getCsrfToken(): string {
+  return csrfToken;
+}
+
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
 }
@@ -127,6 +131,52 @@ export function apiV1<T>(
     ...(options.signal ? { signal: options.signal } : {}),
     ...(options.skipUnauthorizedHandler ? { skipUnauthorizedHandler: true } : {}),
   });
+}
+
+/** Binary uploads through the /ui/api adapter (knowledge upload parts). */
+export async function apiV1Binary(
+  method: "PUT" | "POST",
+  path: string,
+  body: Blob | ArrayBuffer | string,
+  contentType = "application/octet-stream",
+): Promise<unknown> {
+  const normalized = path.startsWith("/v1/") ? path : `/v1${path.startsWith("/") ? path : `/${path}`}`;
+  const headers: Record<string, string> = {
+    accept: "application/json",
+    "content-type": contentType,
+  };
+  if (csrfToken) headers["x-csrf-token"] = csrfToken;
+  let response: Response;
+  try {
+    response = await fetch(`/ui/api${normalized}`, {
+      method,
+      headers,
+      credentials: "same-origin",
+      body,
+    });
+  } catch {
+    throw new ApiError(0, "NETWORK_ERROR", "Unable to reach the KasiTek Agents server. Check your connection and retry.");
+  }
+  const text = await response.text();
+  let payload: unknown = null;
+  if (text) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      payload = text;
+    }
+  }
+  if (!response.ok) {
+    const envelope =
+      payload && typeof payload === "object" && "error" in payload
+        ? (payload as { error?: ApiErrorPayload }).error
+        : undefined;
+    throw new ApiError(response.status, envelope?.code ?? `HTTP_${response.status}`, envelope?.message ?? `Request failed with HTTP ${response.status}`, {
+      ...(envelope?.details ? { details: envelope.details } : {}),
+      ...(envelope?.requestId ? { requestId: envelope.requestId } : {}),
+    });
+  }
+  return payload;
 }
 
 export function uiEndpoint<T>(

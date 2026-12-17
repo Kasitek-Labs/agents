@@ -191,6 +191,8 @@ interface ConsoleStore {
   rollbackAgent: (id: string, version: number) => Promise<RollbackResult>;
   pauseAgent: (id: string) => Promise<ActionResult>;
   resumeAgent: (id: string) => Promise<ActionResult>;
+  discardDraft: (id: string) => Promise<ActionResult>;
+  deleteAgent: (id: string) => Promise<ActionResult>;
   createAgent: (input: { name: string; project: string | null; instructions: string; model: string }) => Promise<AgentFixture>;
   runDraftTest: (agentId: string, draftId: string | null, content: string) => Promise<PlaygroundRunResult>;
   decideApproval: (id: string, decision: "approved" | "rejected", response?: Record<string, unknown>) => Promise<ActionResult>;
@@ -1460,6 +1462,61 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     [loadAgentDetail, runtimeMode],
   );
 
+  const discardDraft = useCallback(
+    async (id: string): Promise<ActionResult> => {
+      if (runtimeMode === "fixture") {
+        setAllAgents((current) =>
+          current.map((item) =>
+            item.id === id
+              ? {
+                  ...item,
+                  status: item.liveVersion === null ? "draft" : "live",
+                  draftChanges: [],
+                  updatedAt: "Just now",
+                }
+              : item,
+          ),
+        );
+        return { ok: true };
+      }
+      const agent = liveAgentsRef.current.find((item) => item.id === id);
+      if (!agent) return { ok: false, code: "NOT_FOUND", message: "Agent not found" };
+      try {
+        await apiV1("POST", `/v1/workspace/agents/${encodeURIComponent(id)}/draft/discard`, {
+          revision: agent.draftRevision ?? 1,
+        });
+        await loadAgentDetail(id);
+        return { ok: true };
+      } catch (error) {
+        if (error instanceof ApiError) {
+          return { ok: false, code: error.code, message: error.message, ...(error.requestId ? { requestId: error.requestId } : {}) };
+        }
+        return { ok: false, code: "ERROR", message: errorMessage(error) };
+      }
+    },
+    [loadAgentDetail, runtimeMode],
+  );
+
+  const deleteAgent = useCallback(
+    async (id: string): Promise<ActionResult> => {
+      if (runtimeMode === "fixture") {
+        setAllAgents((current) => current.filter((item) => item.id !== id));
+        return { ok: true };
+      }
+      try {
+        await apiV1("DELETE", `/v1/workspace/agents/${encodeURIComponent(id)}`);
+        setAllAgents((current) => current.filter((item) => item.id !== id));
+        return { ok: true };
+      } catch (error) {
+        if (error instanceof ApiError) {
+          return { ok: false, code: error.code, message: error.message, ...(error.requestId ? { requestId: error.requestId } : {}) };
+        }
+        return { ok: false, code: "ERROR", message: errorMessage(error) };
+      }
+    },
+    [runtimeMode],
+  );
+
   const createAgent = useCallback(
     async (input: { name: string; project: string | null; instructions: string; model: string }): Promise<AgentFixture> => {
       if (runtimeMode === "fixture") {
@@ -1899,6 +1956,8 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       rollbackAgent,
       pauseAgent,
       resumeAgent,
+      discardDraft,
+      deleteAgent,
       createAgent,
       runDraftTest,
       decideApproval,
@@ -1954,6 +2013,8 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       rollbackAgent,
       pauseAgent,
       resumeAgent,
+      discardDraft,
+      deleteAgent,
       createAgent,
       runDraftTest,
       decideApproval,

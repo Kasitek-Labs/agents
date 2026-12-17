@@ -52,6 +52,8 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
     rollbackAgent,
     pauseAgent,
     resumeAgent,
+    discardDraft,
+    deleteAgent,
     runDraftTest,
     role,
     runtimeMode,
@@ -67,6 +69,9 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
   const [rollbackVersion, setRollbackVersion] = useState<number | null>(null);
   const [rollbackBusy, setRollbackBusy] = useState(false);
   const [rollbackError, setRollbackError] = useState<string | null>(null);
+  const [destructiveAction, setDestructiveAction] = useState<"discard" | "delete" | null>(null);
+  const [destructiveBusy, setDestructiveBusy] = useState(false);
+  const [destructiveError, setDestructiveError] = useState<string | null>(null);
   const [configDraft, setConfigDraft] = useState<{
     instructions: string;
     model: string;
@@ -439,6 +444,14 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
             knowledgeOptions={knowledgeOptions}
             onChange={updateConfig}
             onToggleTool={toggleTool}
+            onDiscard={() => {
+              setDestructiveError(null);
+              setDestructiveAction("discard");
+            }}
+            onDelete={() => {
+              setDestructiveError(null);
+              setDestructiveAction("delete");
+            }}
           />
         </>
       )}
@@ -548,6 +561,92 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
             <div>{rollbackError}</div>
           </div>
         ) : null}
+      </Modal>
+
+      <Modal
+        open={destructiveAction !== null}
+        title={destructiveAction === "delete" ? `Delete ${agent.name}?` : `Discard draft for ${agent.name}?`}
+        description={
+          destructiveAction === "delete"
+            ? "This permanently removes this draft-only agent. Agents with deployment history cannot be deleted."
+            : "Draft edits are discarded and restored from the current Live version (or the initial version for a never-deployed agent). Live is unchanged."
+        }
+        onClose={() => {
+          if (destructiveBusy) return;
+          setDestructiveAction(null);
+          setDestructiveError(null);
+        }}
+        size="sm"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              disabled={destructiveBusy}
+              onClick={() => {
+                setDestructiveAction(null);
+                setDestructiveError(null);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="danger"
+              disabled={destructiveBusy}
+              onClick={() => {
+                if (!destructiveAction || destructiveBusy) return;
+                const action = destructiveAction;
+                setDestructiveBusy(true);
+                setDestructiveError(null);
+                void (action === "delete" ? deleteAgent(agent.id) : discardDraft(agent.id)).then(async (result) => {
+                  setDestructiveBusy(false);
+                  if (!result.ok) {
+                    setDestructiveError(result.message);
+                    return;
+                  }
+                  setDestructiveAction(null);
+                  if (action === "delete") {
+                    pushToast(`${agent.name} deleted.`);
+                    navigate("/agents");
+                    return;
+                  }
+                  try {
+                    const mapped = await loadAgentDetail(agentId);
+                    setConfigDraft({
+                      instructions: mapped.instructions,
+                      model: mapped.model,
+                      tools: [...mapped.tools],
+                      knowledge: [...mapped.knowledge],
+                    });
+                  } catch {
+                    // Store already refreshed from discard response.
+                  }
+                  setSaveState("idle");
+                  setSaveError(null);
+                  setConflict(null);
+                  pushToast("Draft discarded. Live is unchanged.");
+                });
+              }}
+            >
+              {destructiveBusy
+                ? "Working…"
+                : destructiveAction === "delete"
+                  ? "Delete agent"
+                  : "Discard draft"}
+            </Button>
+          </>
+        }
+      >
+        {destructiveError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{destructiveError}</div>
+          </div>
+        ) : null}
+        <p className="muted" style={{ fontSize: 13 }}>
+          {destructiveAction === "delete"
+            ? "Only draft-only agents can be deleted. This cannot be undone."
+            : `Draft v${agent.draftVersion} will be replaced. Existing sessions and other agents are unaffected.`}
+        </p>
       </Modal>
     </>
   );
@@ -990,6 +1089,8 @@ function AgentConfigure({
   knowledgeOptions,
   onChange,
   onToggleTool,
+  onDiscard,
+  onDelete,
 }: {
   agent: AgentFixture;
   draft: { instructions: string; model: string; tools: string[]; knowledge: string[] };
@@ -999,6 +1100,8 @@ function AgentConfigure({
   knowledgeOptions: Array<{ id: string; label: string }>;
   onChange: (next: Partial<{ instructions: string; model: string; tools: string[]; knowledge: string[] }>) => void;
   onToggleTool: (tool: string) => void;
+  onDiscard: () => void;
+  onDelete: () => void;
 }) {
   const fixtureTools = [
     "crm.search_campaigns",
@@ -1027,7 +1130,17 @@ function AgentConfigure({
           <h2 className="card-title">Configuration</h2>
           <p className="card-subtitle">Edits autosave to Draft v{agent.draftVersion}. They do not change Live until deployed.</p>
         </div>
-        <div className="row">
+        <div className="row wrap">
+          {canEdit && (agent.status === "live_with_changes" || agent.liveVersion === null) ? (
+            <Button size="sm" variant="secondary" onClick={onDiscard}>
+              Discard draft
+            </Button>
+          ) : null}
+          {canEdit && agent.liveVersion === null ? (
+            <Button size="sm" variant="danger" onClick={onDelete}>
+              Delete agent
+            </Button>
+          ) : null}
           {saveState === "saving" ? (
             <Badge tone="neutral"><CircleDashed size={11} /> Saving…</Badge>
           ) : saveState === "saved" ? (

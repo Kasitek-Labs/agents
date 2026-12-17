@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { BookOpen, BarChart3, CheckCircle2, Clock3, FlaskConical, Info, Workflow } from "lucide-react";
+import { AlertTriangle, BookOpen, BarChart3, CheckCircle2, Clock3, FlaskConical, Info, Workflow } from "lucide-react";
 import { useConsole } from "../app/store";
-import { apiV1, errorMessage } from "../app/api";
-import { Badge, Button, EmptyState } from "../components/ui";
+import { apiV1, apiV1Binary, errorMessage } from "../app/api";
+import { Badge, Button, EmptyState, Field, Modal } from "../components/ui";
 
 const fixtureCollections = [
   {
@@ -44,7 +44,117 @@ const fixtureCollections = [
 ];
 
 export function KnowledgeScreen() {
-  const { fixtureMode, navigate, runtimeMode, knowledgeBases } = useConsole();
+  const { fixtureMode, navigate, runtimeMode, knowledgeBases, permissions, refresh, pushToast } = useConsole();
+  const [createOpen, setCreateOpen] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [createError, setCreateError] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [targetKb, setTargetKb] = useState("");
+  const [docTitle, setDocTitle] = useState("");
+  const [docText, setDocText] = useState("");
+  const [uploadError, setUploadError] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState("");
+  const canManage = runtimeMode === "fixture" ? true : permissions.author;
+
+  const openUpload = (kbId?: string) => {
+    setTargetKb(kbId ?? knowledgeBases[0]?.id ?? "");
+    setDocTitle("");
+    setDocText("");
+    setUploadError("");
+    setUploadStatus("");
+    setUploadOpen(true);
+  };
+
+  const createCollection = async () => {
+    if (creating) return;
+    const name = newName.trim();
+    if (!name) {
+      setCreateError("Enter a collection name.");
+      return;
+    }
+    setCreating(true);
+    setCreateError("");
+    try {
+      await apiV1("POST", "/v1/knowledge-bases", { name });
+      await refresh();
+      setCreateOpen(false);
+      setNewName("");
+      pushToast(`Collection “${name}” created.`);
+    } catch (error) {
+      setCreateError(errorMessage(error));
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const uploadText = async () => {
+    if (uploading) return;
+    if (!targetKb) {
+      setUploadError("Choose a collection first.");
+      return;
+    }
+    const text = docText.trim();
+    if (!text) {
+      setUploadError("Paste some text to add to the collection.");
+      return;
+    }
+    const filename = `${(docTitle.trim() || "note").replace(/[^A-Za-z0-9._-]+/g, "-")}.txt`;
+    const bytes = new TextEncoder().encode(text);
+    setUploading(true);
+    setUploadError("");
+    setUploadStatus("Creating upload session…");
+    try {
+      const sessionResponse = await apiV1<{ uploadSession?: { id?: string }; id?: string }>(
+        "POST",
+        `/v1/knowledge-bases/${encodeURIComponent(targetKb)}/upload-sessions`,
+        { filename, mimeType: "text/plain", sizeBytes: bytes.length, partsTotal: 1 },
+      );
+      const sessionId = sessionResponse.uploadSession?.id ?? sessionResponse.id;
+      if (!sessionId) throw new Error("Upload session was not created.");
+      setUploadStatus("Uploading text…");
+      await apiV1Binary(
+        "PUT",
+        `/v1/knowledge-bases/${encodeURIComponent(targetKb)}/upload-sessions/${encodeURIComponent(sessionId)}?part=1`,
+        new Blob([bytes], { type: "text/plain" }),
+        "text/plain",
+      );
+      setUploadStatus("Completing upload…");
+      await apiV1(
+        "POST",
+        `/v1/knowledge-bases/${encodeURIComponent(targetKb)}/upload-sessions/${encodeURIComponent(sessionId)}/complete`,
+        {},
+      );
+      setUploadStatus("Indexing document…");
+      let finished = false;
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        const jobs = await apiV1<{ jobs?: Array<Record<string, unknown>> }>(
+          "GET",
+          `/v1/knowledge-bases/${encodeURIComponent(targetKb)}/jobs?limit=25`,
+        );
+        const done = (jobs.jobs ?? []).find((job) => ["done", "failed", "dead", "cancelled"].includes(String(job.status)));
+        if (done) {
+          finished = true;
+          if (String(done.status) !== "done") {
+            throw new Error(`Ingestion ${String(done.status)}: ${String(done.error ?? "unknown error")}`);
+          }
+          break;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 400));
+      }
+      await refresh();
+      setUploadOpen(false);
+      setDocText("");
+      setDocTitle("");
+      pushToast(finished ? "Document indexed and ready to attach." : "Upload accepted. Indexing continues on the server.");
+    } catch (error) {
+      setUploadError(errorMessage(error));
+    } finally {
+      setUploading(false);
+    }
+  };
+
   if (runtimeMode === "live") {
     return (
       <>
@@ -56,15 +166,37 @@ export function KnowledgeScreen() {
               agents.
             </p>
           </div>
+          <div className="page-actions">
+            <Button
+              variant="secondary"
+              disabled={!canManage}
+              title={!canManage ? "Author access is required to create collections" : undefined}
+              onClick={() => {
+                setNewName("");
+                setCreateError("");
+                setCreateOpen(true);
+              }}
+            >
+              New collection
+            </Button>
+            <Button
+              variant="primary"
+              disabled={!canManage || knowledgeBases.length === 0}
+              title={!canManage ? "Author access is required to upload documents" : undefined}
+              onClick={() => openUpload()}
+            >
+              Add text
+            </Button>
+          </div>
         </div>
         {knowledgeBases.length === 0 ? (
           <EmptyState
             icon={<BookOpen size={20} />}
             title="No knowledge collections"
-            description="Collections group documents agents can search. Create a knowledge base through the API or CLI, then attach it from an agent’s Configure tab."
+            description="Create a collection, upload documents, then attach it from an agent’s Configure tab."
             action={
-              <Button variant="secondary" onClick={() => navigate("/developers/documentation")}>
-                Read API documentation
+              <Button variant="primary" onClick={() => setCreateOpen(true)} disabled={!canManage}>
+                New collection
               </Button>
             }
           />
@@ -76,8 +208,8 @@ export function KnowledgeScreen() {
                   <th>Collection</th>
                   <th>Documents</th>
                   <th>Status</th>
-                  <th>Attached to</th>
                   <th>Last updated</th>
+                  <th aria-label="Actions" />
                 </tr>
               </thead>
               <tbody>
@@ -101,14 +233,114 @@ export function KnowledgeScreen() {
                         {collection.status}
                       </Badge>
                     </td>
-                    <td className="hide-mobile">Attach from an agent</td>
-                    <td className="hide-mobile">{collection.updatedAt}</td>
+                    <td>{collection.updatedAt}</td>
+                    <td style={{ textAlign: "right" }}>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={!canManage}
+                        onClick={() => openUpload(collection.id)}
+                      >
+                        Add text
+                      </Button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
         )}
+
+        <Modal
+          open={createOpen}
+          title="New collection"
+          description="Collections group documents agents can search. You can attach it to agents from Configure."
+          onClose={() => setCreateOpen(false)}
+          size="sm"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setCreateOpen(false)} disabled={creating}>
+                Cancel
+              </Button>
+              <Button variant="primary" onClick={() => void createCollection()} disabled={creating}>
+                {creating ? "Creating…" : "Create collection"}
+              </Button>
+            </>
+          }
+        >
+          {createError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{createError}</div>
+            </div>
+          ) : null}
+          <Field label="Collection name">
+            <input
+              className="text-input"
+              value={newName}
+              onChange={(event) => setNewName(event.target.value)}
+              placeholder="e.g. Renewal playbooks"
+              autoFocus
+            />
+          </Field>
+        </Modal>
+
+        <Modal
+          open={uploadOpen}
+          title="Add text to knowledge"
+          description="Paste plain text/markdown. The server chunks, embeds and indexes it asynchronously."
+          onClose={() => setUploadOpen(false)}
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setUploadOpen(false)} disabled={uploading}>
+                Cancel
+              </Button>
+              <Button variant="primary" onClick={() => void uploadText()} disabled={uploading || !targetKb}>
+                {uploading ? "Adding…" : "Add document"}
+              </Button>
+            </>
+          }
+        >
+          {uploadError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{uploadError}</div>
+            </div>
+          ) : null}
+          {uploadStatus ? <p className="field-hint" role="status" style={{ marginBottom: 10 }}>{uploadStatus}</p> : null}
+          <Field label="Collection">
+            <select
+              className="select-input"
+              style={{ width: "100%" }}
+              value={targetKb}
+              onChange={(event) => setTargetKb(event.target.value)}
+              disabled={uploading}
+            >
+              {knowledgeBases.map((collection) => (
+                <option key={collection.id} value={collection.id}>{collection.name}</option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Document title" optional>
+            <input
+              className="text-input"
+              value={docTitle}
+              onChange={(event) => setDocTitle(event.target.value)}
+              placeholder="e.g. Renewal policy"
+              disabled={uploading}
+            />
+          </Field>
+          <Field label="Text" hint="Plain text or Markdown. Large files should use the API upload flow.">
+            <textarea
+              className="textarea-input"
+              value={docText}
+              onChange={(event) => setDocText(event.target.value)}
+              rows={8}
+              disabled={uploading}
+              placeholder="Paste the approved policy content…"
+            />
+          </Field>
+        </Modal>
       </>
     );
   }
