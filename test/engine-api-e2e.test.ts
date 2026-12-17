@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
+  ReplayCrashError,
   createScriptedModelAdapter,
   type ModelProviderPort,
 } from "@kasitek/runtime";
@@ -75,12 +76,17 @@ async function waitForEngine(): Promise<void> {
   throw new Error(`engine did not become healthy: ${engineUrl}`);
 }
 
-async function request(method: string, url: string, payload?: unknown) {
+async function request(
+  method: string,
+  url: string,
+  payload?: unknown,
+  headers: Record<string, string> = {},
+) {
   const response = await app.inject({
     method: method as never,
     url,
     ...(payload !== undefined ? { payload } : {}),
-    headers: { authorization: "Bearer test-key" },
+    headers: { authorization: "Bearer test-key", ...headers },
   });
   return { status: response.statusCode, body: response.json() as Record<string, any> };
 }
@@ -278,6 +284,257 @@ suite("public API engine mode", () => {
     const run = await waitForRun(submitted.body.runId, "completed");
     expect(run.run.output.output).toBe("approved through api");
   });
+
+  it("recalls managed memory through the engine and drops a forgotten preference across worker recovery", async () => {
+    await startApp([]);
+    process.env.ENGINE_MEMORY_DB_URL = databaseUrl!;
+    await db.query(
+      `insert into secret_refs(id, tenant_id, name, provider, reference)
+       values ('sec-engine-memory', $1, 'engine-memory-url', 'env', 'ENGINE_MEMORY_DB_URL')`,
+      [tenant],
+    );
+    const store = await request("POST", "/v1/memory/stores", {
+      name: "engine-memory",
+      kind: "postgres",
+      secretRef: "sec-engine-memory",
+    });
+    expect(store.status, JSON.stringify(store.body)).toBe(201);
+    const category = await request("POST", "/v1/memory/categories", {
+      categoryId: "appointment-preferences",
+      version: 1,
+      schema: {
+        id: "slot-v1",
+        type: "object",
+        fields: {
+          weekday: { type: "enum", values: ["monday", "tuesday", "wednesday", "thursday", "friday"] },
+          period: { type: "enum", values: ["morning", "afternoon", "evening"] },
+          timeZone: { type: "timeZone" },
+        },
+      },
+      subjects: ["customer"],
+      keys: { "preferred-slot": { schema: "slot-v1", cardinality: "single" } },
+      retentionDays: 90,
+      recall: { maxEntries: 4, maxTokens: 400 },
+      searchableFields: { "preferred-slot": ["weekday", "period", "timeZone"] },
+    });
+    expect(category.status, JSON.stringify(category.body)).toBe(201);
+    const binding = await request("POST", "/v1/memory/bindings", {
+      name: "engine-memory-binding",
+      storeId: store.body.store.id,
+      categories: [{ categoryId: "appointment-preferences", version: 1 }],
+      allowedModes: ["exact", "lexical"],
+      defaultMode: "lexical",
+      outage: "fail",
+      required: true,
+      limits: { maxEntries: 4, maxTokens: 400 },
+    });
+    expect(binding.status, JSON.stringify(binding.body)).toBe(201);
+    const remembered = await request(
+      "POST",
+      "/v1/memory/records",
+      {
+        storeId: store.body.store.id,
+        subject: { type: "customer", id: "c-engine" },
+        categoryId: "appointment-preferences",
+        key: "preferred-slot",
+        value: { weekday: "friday", period: "morning", timeZone: "Africa/Johannesburg" },
+        source: { type: "conversation-event", id: "engine-evt-1" },
+      },
+      { "Idempotency-Key": "engine-remember-1" },
+    );
+    expect(remembered.status, JSON.stringify(remembered.body)).toBe(201);
+    const recordId = remembered.body.receipt.id as string;
+
+    const { deploymentId } = await createAgent("engine-memory-agent", {
+      instructions: "Use approved memory.",
+      model: { model: "capture" },
+      memoryBindingId: binding.body.binding.id,
+    });
+    const captured: Array<{ messages: unknown[]; systemInstructions: string }> = [];
+    currentModel = {
+      id: "capture",
+      async generate(request) {
+        captured.push(
+          JSON.parse(
+            JSON.stringify({
+              systemInstructions: request.systemInstructions,
+              messages: request.messages,
+            }),
+          ),
+        );
+        return {
+          content: "captured",
+          toolCalls: [],
+          finishReason: "stop",
+          usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+        };
+      },
+    };
+
+    const dispatcher = new EngineDispatcher(
+      db,
+      (tenantId) => createEngineClientForTenant(config(), tenantId),
+      "memory-engine-dispatcher",
+    );
+    const liveSession = await request("POST", "/v1/sessions", {
+      deploymentId,
+      memorySubject: { type: "customer", id: "c-engine" },
+    });
+    expect(liveSession.status, JSON.stringify(liveSession.body)).toBe(200);
+    const liveSubmitted = await request("POST", `/v1/sessions/${liveSession.body.id}/messages`, {
+      content: "Do I prefer morning appointments?",
+    });
+    expect(liveSubmitted.status, JSON.stringify(liveSubmitted.body)).toBe(200);
+    expect(await dispatcher.runOnce()).toBe(true);
+    const liveWorker = new EngineWorker(
+      createEngineClient(config()),
+      db,
+      new LocalRunExecutor({ db, config: config(), modelFactory: () => currentModel }),
+      "memory-engine-live-worker",
+    );
+    await liveWorker.runOnce();
+    const liveRun = await request("GET", `/v1/runs/${liveSubmitted.body.runId}`);
+    expect(liveRun.body.run.status, JSON.stringify(liveRun.body)).toBe("completed");
+    expect(captured.length).toBeGreaterThan(0);
+    expect(JSON.stringify(captured)).toContain("<managed_memory>");
+    expect(JSON.stringify(captured)).toContain("friday");
+    captured.length = 0;
+
+    const session = await request("POST", "/v1/sessions", {
+      deploymentId,
+      memorySubject: { type: "customer", id: "c-engine" },
+    });
+    expect(session.status, JSON.stringify(session.body)).toBe(200);
+    const submitted = await request("POST", `/v1/sessions/${session.body.id}/messages`, {
+      content: "Do I prefer morning appointments?",
+    });
+    expect(submitted.status, JSON.stringify(submitted.body)).toBe(200);
+    expect(await dispatcher.runOnce()).toBe(true);
+    const crashingExecutor = new LocalRunExecutor({
+      db,
+      config: config(),
+      modelFactory: () => currentModel,
+    });
+    const crashing = new EngineWorker(
+      createEngineClient(config()),
+      db,
+      crashingExecutor,
+      "memory-engine-crash-worker",
+      25_000,
+      { crashAfterSteps: 1, crashError: () => new ReplayCrashError("memory-retrieval", "after_commit") },
+    );
+    expect(await crashing.runOnce()).toBe(true);
+    expect(captured).toHaveLength(0);
+    const crashed = await request("GET", `/v1/runs/${submitted.body.runId}`);
+    expect(crashed.body.run.status).not.toBe("completed");
+
+    // Forget the preference after retrieval was journaled but before the model call.
+    const forgotten = await request(
+      "DELETE",
+      `/v1/memory/records/${recordId}`,
+      undefined,
+      { "If-Match": '"g1.r1"', "Idempotency-Key": "engine-forget-1" },
+    );
+    expect(forgotten.status, JSON.stringify(forgotten.body)).toBe(202);
+
+    const recoveryClient = createEngineClient(config());
+    const recoveringExecutor = new LocalRunExecutor({
+      db,
+      config: config(),
+      modelFactory: () => currentModel,
+    });
+    const recovering = new EngineWorker(
+      recoveryClient,
+      db,
+      recoveringExecutor,
+      "memory-engine-recovery-worker",
+      0,
+    );
+    let completed: Record<string, any> | undefined;
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      await recoveryClient.tick().catch(() => undefined);
+      await recovering.runOnce();
+      const current = await request("GET", `/v1/runs/${submitted.body.runId}`);
+      if (current.body.run.status === "completed") {
+        completed = current.body;
+        break;
+      }
+      await sleep(50);
+    }
+    expect(completed?.run.status).toBe("completed");
+    expect(captured.length).toBeGreaterThan(0);
+    const recoveredRequest = JSON.stringify(captured);
+    expect(recoveredRequest).not.toContain("friday");
+    expect(recoveredRequest).not.toContain("<managed_memory>");
+
+    // The imported/current record remains hidden while cleanup stays pending.
+    const hidden = await request("GET", `/v1/memory/records/${recordId}`);
+    expect(hidden.status).toBe(404);
+    const deletion = await request("GET", `/v1/memory/deletions/${recordId}`);
+    expect(deletion.status).toBe(200);
+    expect(deletion.body.deletion.status).toBe("pending");
+
+    // A revoked caller grant during recovery cannot invoke the model with memory.
+    const secondRemembered = await request(
+      "POST",
+      "/v1/memory/records",
+      {
+        storeId: store.body.store.id,
+        subject: { type: "customer", id: "c-revoked" },
+        categoryId: "appointment-preferences",
+        key: "preferred-slot",
+        value: { weekday: "friday", period: "morning", timeZone: "Africa/Johannesburg" },
+        source: { type: "conversation-event", id: "engine-evt-2" },
+      },
+      { "Idempotency-Key": "engine-remember-2" },
+    );
+    expect(secondRemembered.status, JSON.stringify(secondRemembered.body)).toBe(201);
+    captured.length = 0;
+    const revokedSession = await request("POST", "/v1/sessions", {
+      deploymentId,
+      memorySubject: { type: "customer", id: "c-revoked" },
+    });
+    const revokedSubmitted = await request("POST", `/v1/sessions/${revokedSession.body.id}/messages`, {
+      content: "Do I prefer morning appointments?",
+    });
+    expect(revokedSubmitted.status, JSON.stringify(revokedSubmitted.body)).toBe(200);
+    expect(await dispatcher.runOnce()).toBe(true);
+    const crashingAgain = new EngineWorker(
+      createEngineClient(config()),
+      db,
+      new LocalRunExecutor({ db, config: config(), modelFactory: () => currentModel }),
+      "memory-engine-crash-worker-2",
+      25_000,
+      { crashAfterSteps: 1, crashError: () => new ReplayCrashError("memory-retrieval-2", "after_commit") },
+    );
+    expect(await crashingAgain.runOnce()).toBe(true);
+    expect(captured).toHaveLength(0);
+    await db.query(
+      `update principals set role = 'user', grants = '[]'::jsonb where id = 'principal-engine' and tenant_id = $1`,
+      [tenant],
+    );
+    const revokedRecoveryClient = createEngineClient(config());
+    const revokedRecovering = new EngineWorker(
+      revokedRecoveryClient,
+      db,
+      new LocalRunExecutor({ db, config: config(), modelFactory: () => currentModel }),
+      "memory-engine-revoked-recovery-worker",
+      0,
+    );
+    let revokedStatus = "";
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      await revokedRecoveryClient.tick().catch(() => undefined);
+      await revokedRecovering.runOnce();
+      const current = await db.one<{ status: string }>(`select status from runs where id = $1`, [
+        revokedSubmitted.body.runId,
+      ]);
+      revokedStatus = current?.status ?? "";
+      if (["completed", "failed", "cancelled"].includes(revokedStatus)) break;
+      await sleep(50);
+    }
+    expect(revokedStatus).toBe("failed");
+    expect(captured).toHaveLength(0);
+  }, 60_000);
 
   it("replays a crashed engine worker through the public API", async () => {
     await startApp([
