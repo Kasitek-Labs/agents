@@ -198,6 +198,10 @@ reseller billing or automatic grant inheritance; those remain deferred.
   ENGINE_BINARY_REQUIRED=true pnpm test` — **120 test files / 634 tests
   passed** (all prior wave regressions plus the three new Plan 8 suites).
 - `pnpm build` — clean (migration `0060_plan8_ecosystem.sql` copied to `dist`).
+- **CI flake fix:** async event/status projections (`run.started` → `running`) are
+  now flushed before the final outcome transaction writes `waiting`/terminal
+  status, preventing a projected `running` update from overwriting `waiting`.
+  Verified by `test/server.test.ts -t "requires a fresh approval when arguments change"`.
 
 ## Evidence artifacts
 
