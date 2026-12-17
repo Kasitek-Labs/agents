@@ -464,6 +464,7 @@ import {
 } from "../../../packages/core/src/memory/auth.js";
 import {
   correctMemoryRecord,
+  createAgentsMemoryClientFactory,
   forgetMemoryRecord,
   inspectMemoryRecord,
   listMemoryActivity,
@@ -1005,6 +1006,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       ...(deps.tracer ? { tracer: deps.tracer } : {}),
     });
   const activity = new ActivityStore(deps.db);
+  const memoryClients = createAgentsMemoryClientFactory(deps.db);
+  app.addHook("onClose", async () => {
+    await memoryClients.close();
+  });
   app.addContentTypeParser(
     ["application/octet-stream", "application/pdf"],
     {
@@ -19044,7 +19049,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     try {
       const { auth, scope } = await memoryScopeFor(request, "memory:write");
       const receipt = await rememberMemoryRecord(
-        deps.db,
+        memoryClients,
         scope,
         auth.principalId,
         headerValue(request, "idempotency-key"),
@@ -19065,7 +19070,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         typeof query.limit === "string" && query.limit.trim()
           ? Number(query.limit)
           : undefined;
-      const page = await listMemoryRecords(deps.db, scope, {
+      const page = await listMemoryRecords(memoryClients, scope, {
         storeId: query.storeId as string,
         ...(querySubject(query) ? { subject: querySubject(query)! } : {}),
         ...(typeof query.categoryId === "string" ? { categoryId: query.categoryId } : {}),
@@ -19082,9 +19087,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/memory/records/:id", async (request, reply) => {
     try {
-      const { scope } = await memoryScopeFor(request, "memory:read");
+      const { auth, scope } = await memoryScopeFor(request, "memory:read");
       const { id } = request.params as { id: string };
-      return { record: await inspectMemoryRecord(deps.db, scope, id) };
+      return { record: await inspectMemoryRecord(memoryClients, scope, auth.principalId, id) };
     } catch (error) {
       return memoryControlError(reply, error);
     }
@@ -19095,7 +19100,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       const { auth, scope } = await memoryScopeFor(request, "memory:write");
       const { id } = request.params as { id: string };
       const receipt = await correctMemoryRecord(
-        deps.db,
+        memoryClients,
         scope,
         auth.principalId,
         id,
@@ -19114,7 +19119,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       const { auth, scope } = await memoryScopeFor(request, "memory:forget");
       const { id } = request.params as { id: string };
       const receipt = await forgetMemoryRecord(
-        deps.db,
+        memoryClients,
         scope,
         auth.principalId,
         id,
@@ -19130,9 +19135,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/memory/deletions/:id", async (request, reply) => {
     try {
-      const { scope } = await memoryScopeFor(request, "memory:read");
+      const { auth, scope } = await memoryScopeFor(request, "memory:read");
       const { id } = request.params as { id: string };
-      return { deletion: await memoryDeletionStatus(deps.db, scope, id) };
+      return { deletion: await memoryDeletionStatus(memoryClients, scope, auth.principalId, id) };
     } catch (error) {
       return memoryControlError(reply, error);
     }
@@ -19141,7 +19146,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/memory/recall", async (request, reply) => {
     try {
       const { auth, scope } = await memoryScopeFor(request, "memory:read");
-      return await recallMemoryRecords(deps.db, scope, auth.principalId, request.body);
+      return await recallMemoryRecords(memoryClients, scope, auth.principalId, request.body);
     } catch (error) {
       return memoryControlError(reply, error);
     }

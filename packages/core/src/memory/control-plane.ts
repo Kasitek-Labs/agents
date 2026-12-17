@@ -565,8 +565,8 @@ export async function registerMemoryStore(
   principalId: string,
 ): Promise<MemoryStoreView> {
   const input = normalizeStoreInput(raw);
-  if ((input.kind === "postgres" || input.kind === "pgvector") && !input.secretRef) {
-    invalid("postgres and pgvector stores require a logical secretRef", "secretRef");
+  if (input.kind !== "in-memory" && !input.secretRef) {
+    invalid(`${input.kind} stores require a logical secretRef`, "secretRef");
   }
   if (input.secretRef) await assertSecretRef(db, scope.tenantId, input.secretRef);
   if (input.embedding?.secretRef) {
