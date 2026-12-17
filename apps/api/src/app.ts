@@ -2709,6 +2709,38 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     );
     if (!row) throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
     const summary = serializeWorkspaceAgentSummary(row, loaded.permissions);
+    let detailDraft: Record<string, unknown> | null = summary.draft ? { ...summary.draft } : null;
+    if (detailDraft?.id) {
+      const lastTest = await deps.db.one<Record<string, unknown>>(
+        `select * from agent_draft_test_runs
+         where draft_id = $1 and tenant_id = $2
+         order by created_at desc limit 1`,
+        [String(detailDraft.id), loaded.agent.tenant_id],
+      );
+      if (lastTest) {
+        detailDraft = {
+          ...detailDraft,
+          lastTestRun: {
+            id: lastTest.id,
+            draftId: lastTest.draft_id,
+            agentId: lastTest.agent_id,
+            configHash: lastTest.config_hash,
+            mode: lastTest.mode,
+            status: lastTest.status,
+            runId: lastTest.run_id ?? null,
+            output: lastTest.output ?? null,
+            resultDigest: lastTest.result_digest ?? null,
+            sideEffects: lastTest.side_effects ?? [],
+            createdByPrincipalId: lastTest.created_by_principal_id ?? null,
+            createdAt: isoOrNull(lastTest.created_at),
+            completedAt: isoOrNull(lastTest.completed_at),
+          },
+          testStale: lastTest.config_hash !== detailDraft.configHash,
+        } as Record<string, unknown>;
+      } else {
+        detailDraft = { ...detailDraft, lastTestRun: null, testStale: false };
+      }
+    }
     const versions = await deps.db.query<Record<string, unknown>>(
       `select av.id, av.version, av.config_hash, av.published, av.created_at,
               exists (
@@ -2757,9 +2789,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return {
       agent: {
         ...summary,
+        draft: detailDraft,
         lifecycleMode: agentRow?.lifecycle_mode ?? summary.lifecycleMode,
       },
-      draft: summary.draft,
+      draft: detailDraft,
       live: summary.live,
       versions: versions.map((version) => ({
         id: String(version.id),
@@ -5069,7 +5102,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/agent-drafts/:id/test-runs", async (request, reply) => {
     const auth = request.auth!;
-    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    let scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
     const correlation = requestCorrelation(request);
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as { mode?: unknown; content?: unknown; live?: unknown };
@@ -5112,6 +5145,21 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       throw new ApiHttpError(409, "DRAFT_ARCHIVED", "archived drafts cannot be tested", { retryable: false });
     }
     const agentId = String(draft.agent_id);
+    const draftAgent = await deps.db.one<WorkspaceAgentBaseRow>(
+      `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+              created_via, created_at, updated_at
+       from agents where id = $1 and tenant_id = $2`,
+      [agentId, scope.tenantId],
+    );
+    if (draftAgent?.lifecycle_mode && scope.via === "member") {
+      const resolved = await resolveWorkspaceAgentScope(auth, draftAgent);
+      if (!resolved.permissions.test) {
+        throw new ApiHttpError(403, "FORBIDDEN", "agents:test (or legacy agents:write) grant is required to test drafts", {
+          retryable: false,
+        });
+      }
+      scope = resolved.scope;
+    }
     const draftConfig = draft.config as AgentVersionConfig;
     const testRunId = randomUUID();
 

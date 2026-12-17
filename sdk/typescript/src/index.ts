@@ -29,6 +29,8 @@ export interface WorkspaceAgentDraft {
   publishedVersionId: string | null;
   updatedAt: string | null;
   staleBase: boolean;
+  lastTestRun?: AgentDraftTestRun | null;
+  testStale?: boolean;
 }
 
 export interface WorkspaceAgentLive {
