@@ -188,7 +188,7 @@ export function ConsoleApp() {
           {
             id: "memory",
             label: "Memory",
-            path: "/memory/stores",
+            path: "/memory/records",
             icon: Database,
             match: (current) => current === "/memory" || current.startsWith("/memory/"),
           },
@@ -358,7 +358,9 @@ export function ConsoleApp() {
       case "memory": {
         const rawTab = segments[1];
         const tab: MemoryTab =
-          rawTab === "categories" || rawTab === "bindings" || rawTab === "stores" ? rawTab : "stores";
+          rawTab === "categories" || rawTab === "bindings" || rawTab === "stores" || rawTab === "records"
+            ? rawTab
+            : "records";
         return <MemoryScreen tab={tab} />;
       }
       case "activity": {

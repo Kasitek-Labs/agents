@@ -931,6 +931,175 @@ describe("React console live acceptance journeys", () => {
     }
   }, 60_000);
 
+  it("explores memory records, surfaces stale-tab conflicts and keeps a forgotten record hidden while cleanup is pending", async () => {
+    const store = await api("POST", "/v1/memory/stores", { name: "Explorer store", kind: "in-memory" });
+    expect(store.status, JSON.stringify(store.body)).toBe(201);
+    const storeId = store.body.store.id as string;
+    const category = await api("POST", "/v1/memory/categories", {
+      categoryId: "appointment-preferences",
+      version: 1,
+      schema: {
+        id: "slot-v1",
+        type: "object",
+        fields: {
+          weekday: { type: "enum", values: ["monday", "tuesday", "wednesday", "thursday", "friday"] },
+          period: { type: "enum", values: ["morning", "afternoon", "evening"] },
+          timeZone: { type: "timeZone" },
+        },
+      },
+      subjects: ["customer"],
+      keys: { "preferred-slot": { schema: "slot-v1", cardinality: "single" } },
+      retentionDays: 90,
+      recall: { maxEntries: 4, maxTokens: 300 },
+      searchableFields: { "preferred-slot": ["weekday", "period", "timeZone"] },
+    });
+    expect(category.status, JSON.stringify(category.body)).toBe(201);
+    const remembered = await api(
+      "POST",
+      "/v1/memory/records",
+      {
+        storeId,
+        subject: { type: "customer", id: "c42" },
+        categoryId: "appointment-preferences",
+        key: "preferred-slot",
+        value: { weekday: "friday", period: "morning", timeZone: "Africa/Johannesburg" },
+        source: { type: "conversation-event", id: "explorer-seed" },
+      },
+      "test-key",
+      { "Idempotency-Key": "explorer-seed-1" },
+    );
+    expect(remembered.status, JSON.stringify(remembered.body)).toBe(201);
+    const recordId = remembered.body.receipt.id as string;
+
+    const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+    try {
+      await newAccountContext(context, "memory-explorer@example.com");
+      const page1 = await pageWithSession(context, "/ui/memory/records");
+      await page1.getByRole("heading", { level: 1, name: "Memory" }).waitFor({ timeout: 10_000 });
+      await page1.getByRole("button", { name: "Explorer", exact: true }).waitFor();
+      const storeSelect = page1.getByLabel("Explorer memory store");
+      await storeSelect.locator("option", { hasText: "Explorer store" }).waitFor({ state: "attached", timeout: 10_000 });
+      await storeSelect.selectOption({ label: "Explorer store · in-memory" });
+      await page1.getByLabel("Explorer subject ID").fill("c42");
+      await page1.getByRole("button", { name: "Inspect permitted records" }).click();
+      const card1 = page1.locator("article.card", { hasText: "preferred-slot" });
+      await card1.getByText("friday", { exact: false }).waitFor({ timeout: 10_000 });
+
+      const page2 = await pageWithSession(context, "/ui/memory/records");
+      await page2.getByLabel("Explorer memory store").locator("option", { hasText: "Explorer store" }).waitFor({ state: "attached", timeout: 10_000 });
+      await page2.getByLabel("Explorer memory store").selectOption({ label: "Explorer store · in-memory" });
+      await page2.getByLabel("Explorer subject ID").fill("c42");
+      await page2.getByRole("button", { name: "Inspect permitted records" }).click();
+      const staleCard = page2.locator("article.card", { hasText: "preferred-slot" });
+      await staleCard.getByText("friday", { exact: false }).waitFor({ timeout: 10_000 });
+
+      // Recall probe goes through the public recall route.
+      await page1.getByLabel("Explorer recall text").fill("morning");
+      await page1.getByRole("button", { name: "Recall", exact: true }).click();
+      await page1.getByRole("heading", { name: "Recall result" }).waitFor({ timeout: 10_000 });
+
+      // First tab corrects the record.
+      await card1.getByRole("button", { name: "Correct" }).click();
+      let dialog = await openDialog(page1);
+      await dialog.getByLabel("Corrected memory value").fill(
+        JSON.stringify({ weekday: "tuesday", period: "morning", timeZone: "Africa/Johannesburg" }, null, 2),
+      );
+      await dialog.getByRole("button", { name: "Save correction" }).click();
+      await page1.locator(".toast", { hasText: "Memory record corrected" }).waitFor({ timeout: 10_000 });
+      await card1.getByText("tuesday", { exact: false }).waitFor({ timeout: 10_000 });
+
+      // Stale tab cannot overwrite silently; it must reload the latest revision.
+      await staleCard.getByRole("button", { name: "Correct" }).click();
+      dialog = await openDialog(page2);
+      await dialog.getByLabel("Corrected memory value").fill(
+        JSON.stringify({ weekday: "wednesday", period: "morning", timeZone: "Africa/Johannesburg" }, null, 2),
+      );
+      await dialog.getByRole("button", { name: "Save correction" }).click();
+      await dialog.getByText(/changed since you opened it/).waitFor({ timeout: 10_000 });
+      expect(await dialog.getByRole("button", { name: "Save correction" }).isDisabled()).toBe(true);
+      await dialog.getByRole("button", { name: "Reload latest" }).click();
+      await dialog.waitFor({ state: "detached" });
+      await staleCard.getByText("tuesday", { exact: false }).waitFor({ timeout: 10_000 });
+      const afterConflict = await api("GET", `/v1/memory/records/${recordId}`);
+      expect(afterConflict.body.record.value.weekday).toBe("tuesday");
+
+      // Forget immediately hides the record while deletion status remains pending.
+      await card1.getByRole("button", { name: "Forget" }).click();
+      dialog = await openDialog(page1);
+      await dialog.getByRole("button", { name: "Forget record" }).click();
+      await page1.getByText(/is hidden\./).waitFor({ timeout: 10_000 });
+      await page1.getByText(/Cleanup status:/).waitFor();
+      await card1.waitFor({ state: "detached" });
+      const deleted = await api("GET", `/v1/memory/records/${recordId}`);
+      expect(deleted.status).toBe(404);
+      const status = await api("GET", `/v1/memory/deletions/${recordId}`);
+      expect(status.status).toBe(200);
+      await page1.getByText("pending", { exact: false }).first().waitFor();
+    } finally {
+      await context.close();
+    }
+  }, 90_000);
+
+  it("lets a non-admin with memory:read inspect its permitted subject facts without configuration access", async () => {
+    const store = await api("POST", "/v1/memory/stores", { name: "Read-only explorer store", kind: "in-memory" });
+    const storeId = store.body.store.id as string;
+    const category = await api("POST", "/v1/memory/categories", {
+      categoryId: "appointment-preferences",
+      version: 1,
+      schema: {
+        id: "slot-v1",
+        type: "object",
+        fields: {
+          weekday: { type: "enum", values: ["monday", "tuesday", "wednesday", "thursday", "friday"] },
+          period: { type: "enum", values: ["morning", "afternoon", "evening"] },
+          timeZone: { type: "timeZone" },
+        },
+      },
+      subjects: ["customer"],
+      keys: { "preferred-slot": { schema: "slot-v1", cardinality: "single" } },
+      retentionDays: 90,
+      recall: { maxEntries: 4, maxTokens: 300 },
+      searchableFields: { "preferred-slot": ["weekday", "period", "timeZone"] },
+    });
+    expect(category.status).toBe(201);
+    const remembered = await api(
+      "POST",
+      "/v1/memory/records",
+      {
+        storeId,
+        subject: { type: "customer", id: "c42" },
+        categoryId: "appointment-preferences",
+        key: "preferred-slot",
+        value: { weekday: "monday", period: "morning", timeZone: "Africa/Johannesburg" },
+        source: { type: "conversation-event", id: "readonly-seed" },
+      },
+      "test-key",
+      { "Idempotency-Key": "readonly-seed-1" },
+    );
+    expect(remembered.status).toBe(201);
+
+    const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+    try {
+      const account = await newAccountContext(context, "memory-reader@example.com");
+      await db.query(
+        `update principals set role = 'user', grants = $1::jsonb where id = $2`,
+        [JSON.stringify(["memory:read"]), account.principalId],
+      );
+      await db.query(`update ui_sessions set role = 'user' where principal_id = $1`, [account.principalId]);
+      const page = await pageWithSession(context, "/ui/memory/records");
+      await page.getByRole("heading", { level: 1, name: "Memory" }).waitFor({ timeout: 10_000 });
+      const storeInput = page.getByLabel("Explorer memory store");
+      await storeInput.fill(storeId);
+      await page.getByLabel("Explorer subject ID").fill("c42");
+      await page.getByRole("button", { name: "Inspect permitted records" }).click();
+      await page.locator("article.card", { hasText: "preferred-slot" }).getByText("monday", { exact: false }).waitFor({ timeout: 10_000 });
+      expect(await page.getByRole("button", { name: "Correct" }).count()).toBe(0);
+      expect(await page.getByRole("button", { name: "Forget" }).count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  }, 60_000);
+
   it("registers a memory store, publishes an immutable category, previews bindings and assigns one to an agent", async () => {
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
     try {

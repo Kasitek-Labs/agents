@@ -1,0 +1,13 @@
+{
+  "name": "@kasitek/memory-host-example",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone sample host showing optional managed-memory controls through the public Agents SDK.",
+  "scripts": {
+    "run": "node run.mjs"
+  },
+  "dependencies": {
+    "@kasitek/agents-client": "file:../../sdk/typescript"
+  }
+}

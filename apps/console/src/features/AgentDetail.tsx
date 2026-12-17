@@ -930,6 +930,10 @@ function AgentPlayground({
   const [mode, setMode] = useState<"draft" | "live">("draft");
   const [chatError, setChatError] = useState<string | null>(null);
   const [lastLivePrompt, setLastLivePrompt] = useState<string | null>(null);
+  const [memorySubjectType, setMemorySubjectType] = useState("");
+  const [memorySubjectId, setMemorySubjectId] = useState("");
+  const [memoryTemporary, setMemoryTemporary] = useState(false);
+  const [liveSessionActive, setLiveSessionActive] = useState(() => Boolean(playgroundSessions.get(agent.id)));
   const streamRef = useRef<ConsoleStreamHandle | null>(null);
   const activeRunRef = useRef<string | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
@@ -966,13 +970,28 @@ function AgentPlayground({
     try {
       let sessionId = playgroundSessions.get(agent.id);
       if (!sessionId) {
+        const trimmedType = memorySubjectType.trim();
+        const trimmedId = memorySubjectId.trim();
+        if ((trimmedType && !trimmedId) || (!trimmedType && trimmedId)) {
+          throw new Error("Enter both memory subject type and subject ID, or leave both empty.");
+        }
         const session = await apiV1<{ sessionId?: string; id?: string; session?: { sessionId?: string } }>(
           "POST",
           "/v1/sessions",
-          { agentId: agent.id, title: "Playground Live conversation" },
+          {
+            agentId: agent.id,
+            title: "Playground Live conversation",
+            ...(trimmedType && trimmedId
+              ? { memorySubject: { type: trimmedType, id: trimmedId } }
+              : {}),
+            ...(memoryTemporary ? { memoryTemporary: true } : {}),
+          },
         );
         sessionId = session.sessionId ?? session.session?.sessionId ?? session.id;
-        if (sessionId) playgroundSessions.set(agent.id, sessionId);
+        if (sessionId) {
+          playgroundSessions.set(agent.id, sessionId);
+          setLiveSessionActive(true);
+        }
       }
       if (!sessionId) throw new Error("The server did not return a session ID.");
       const sent = await apiV1<{ runId?: string }>(
@@ -1184,6 +1203,61 @@ function AgentPlayground({
                   {runtimeMode === "live"
                     ? `Live v${agent.liveVersion} uses the real deployment. Switch to Draft for safe simulated tests.`
                     : `You are inspecting Live v${agent.liveVersion}. New edits still target the Draft candidate.`}
+                </div>
+              </div>
+            ) : null}
+            {mode === "live" && runtimeMode === "live" ? (
+              <div className="muted-box" style={{ marginTop: 10 }}>
+                <div className="field-label" style={{ marginBottom: 6 }}>Managed memory session</div>
+                <div className="section-grid" style={{ gridTemplateColumns: "1fr 1fr" }}>
+                  <Field label="Subject type" optional>
+                    <input
+                      className="text-input"
+                      aria-label="Memory subject type"
+                      value={memorySubjectType}
+                      onChange={(event) => setMemorySubjectType(event.target.value)}
+                      placeholder="customer"
+                      disabled={liveSessionActive || running}
+                    />
+                  </Field>
+                  <Field label="Subject ID" optional>
+                    <input
+                      className="text-input"
+                      aria-label="Memory subject ID"
+                      value={memorySubjectId}
+                      onChange={(event) => setMemorySubjectId(event.target.value)}
+                      placeholder="c42"
+                      disabled={liveSessionActive || running}
+                    />
+                  </Field>
+                </div>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={memoryTemporary}
+                    onChange={(event) => setMemoryTemporary(event.target.checked)}
+                    disabled={liveSessionActive || running}
+                  />
+                  <span>Temporary session · no memory reads or writes</span>
+                </label>
+                {liveSessionActive ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    style={{ marginTop: 8 }}
+                    disabled={running}
+                    onClick={() => {
+                      playgroundSessions.delete(agent.id);
+                      setLiveSessionActive(false);
+                      setMessages([]);
+                    }}
+                  >
+                    Start new Live conversation
+                  </Button>
+                ) : null}
+                <div className="field-hint" style={{ marginTop: 6 }}>
+                  The subject identifies whose permitted memory this Live conversation may recall. Leave both fields
+                  empty for agents without managed memory. Temporary sessions perform no memory operations.
                 </div>
               </div>
             ) : null}

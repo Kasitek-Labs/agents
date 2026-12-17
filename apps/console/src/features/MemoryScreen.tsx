@@ -14,10 +14,12 @@ import {
 import { ApiError, apiV1, errorMessage } from "../app/api";
 import { useConsole } from "../app/store";
 import { Badge, Button, EmptyState, Field, Modal, cx } from "../components/ui";
+import { MemoryExplorer } from "./MemoryExplorer";
 
-export type MemoryTab = "stores" | "categories" | "bindings";
+export type MemoryTab = "records" | "stores" | "categories" | "bindings";
 
 const MEMORY_TABS: Array<{ id: MemoryTab; label: string }> = [
+  { id: "records", label: "Explorer" },
   { id: "stores", label: "Stores" },
   { id: "categories", label: "Categories" },
   { id: "bindings", label: "Bindings" },
@@ -436,6 +438,23 @@ export function MemoryScreen({ tab }: { tab: MemoryTab }) {
     setLoading(true);
     setAccessError(null);
     setActionError(null);
+    if (!canManage) {
+      if (!hasRecordAccess) {
+        setAccessError(
+          "You need memory:read/record access, or memory:manage to view memory configuration. Contact a workspace owner if you should have access.",
+        );
+        setLoading(false);
+        return;
+      }
+      setStores([]);
+      setCategories([]);
+      setBindings([]);
+      setVersionsByCategory({});
+      setHealthByStore({});
+      setLoaded(true);
+      setLoading(false);
+      return;
+    }
     try {
       const storePayload = await apiV1<{ stores?: Array<Record<string, unknown>> }>("GET", "/v1/memory/stores");
       const [categoryPayload, bindingPayload] = await Promise.all([
@@ -457,7 +476,7 @@ export function MemoryScreen({ tab }: { tab: MemoryTab }) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [canManage, hasRecordAccess]);
 
   const load = useCallback(async () => {
     if (runtimeMode === "fixture") {
@@ -1029,7 +1048,14 @@ export function MemoryScreen({ tab }: { tab: MemoryTab }) {
                 </Button>
               }
             />
-          ) : !loaded ? null : tab === "stores" ? (
+          ) : !loaded ? null : tab === "records" ? (
+            <MemoryExplorer
+              stores={stores}
+              canExplore={hasRecordAccess}
+              runtimeMode={runtimeMode}
+              tenantId={session?.tenantId ?? (runtimeMode === "fixture" ? "fixture" : "anonymous")}
+            />
+          ) : tab === "stores" ? (
             <StoresPanel
               stores={stores}
               healthByStore={healthByStore}

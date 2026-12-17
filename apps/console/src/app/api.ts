@@ -122,7 +122,11 @@ export function apiV1<T>(
   method: RequestOptions["method"],
   path: string,
   body?: unknown,
-  options: { signal?: AbortSignal; skipUnauthorizedHandler?: boolean } = {},
+  options: {
+    signal?: AbortSignal;
+    skipUnauthorizedHandler?: boolean;
+    headers?: Record<string, string>;
+  } = {},
 ): Promise<T> {
   const normalized = path.startsWith("/v1/") ? path : `/v1${path.startsWith("/") ? path : `/${path}`}`;
   return uiRequest<T>(`/ui/api${normalized}`, {
@@ -130,6 +134,7 @@ export function apiV1<T>(
     ...(body !== undefined ? { body } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
     ...(options.skipUnauthorizedHandler ? { skipUnauthorizedHandler: true } : {}),
+    ...(options.headers ? { headers: options.headers } : {}),
   });
 }
 
