@@ -1,20 +1,19 @@
-import { createTransport } from "nodemailer";
+export interface EmailContent {
+  subject: string;
+  text: string;
+  html: string;
+}
 
 export interface PasswordResetEmailInput {
-  to: string;
   resetUrl: string;
   expiresInMinutes: number;
   displayName?: string | null;
 }
 
-export interface PasswordResetMailer {
-  sendPasswordReset(input: PasswordResetEmailInput): Promise<void>;
-}
-
-export interface PasswordResetEmailContent {
-  subject: string;
-  text: string;
-  html: string;
+export interface InvitationEmailInput {
+  inviteUrl: string;
+  expiresInDays: number;
+  role: "admin" | "user";
 }
 
 function escapeHtml(value: string): string {
@@ -26,7 +25,7 @@ function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
-export function buildPasswordResetEmail(input: PasswordResetEmailInput): PasswordResetEmailContent {
+export function buildPasswordResetEmail(input: PasswordResetEmailInput): EmailContent {
   const minutes = Math.max(1, Math.round(input.expiresInMinutes));
   const name = input.displayName?.trim();
   const greeting = name ? `Hi ${name},` : "Hi,";
@@ -51,22 +50,26 @@ export function buildPasswordResetEmail(input: PasswordResetEmailInput): Passwor
   return { subject: "Reset your KasiTek Agents password", text, html };
 }
 
-export function createSmtpPasswordResetMailer(options: {
-  smtpUrl: string;
-  from?: string;
-}): PasswordResetMailer {
-  const transport = createTransport(options.smtpUrl);
-  const from = options.from?.trim() || "KasiTek Agents <no-reply@kasitek.local>";
-  return {
-    async sendPasswordReset(input: PasswordResetEmailInput): Promise<void> {
-      const content = buildPasswordResetEmail(input);
-      await transport.sendMail({
-        from,
-        to: input.to,
-        subject: content.subject,
-        text: content.text,
-        html: content.html,
-      });
-    },
-  };
+export function buildInvitationEmail(input: InvitationEmailInput): EmailContent {
+  const days = Math.max(1, Math.round(input.expiresInDays));
+  const expiry = `${days} day${days === 1 ? "" : "s"}`;
+  const roleLabel = input.role === "admin" ? "workspace admin" : "workspace member";
+  const text = [
+    "Hi,",
+    "",
+    `You've been invited to join KasiTek Agents as a ${roleLabel}.`,
+    "",
+    "Accept this invitation:",
+    input.inviteUrl,
+    "",
+    `This invitation expires in ${expiry}. If you weren't expecting this, you can ignore this email.`,
+  ].join("\n");
+  const safeUrl = escapeHtml(input.inviteUrl);
+  const html = [
+    "<p>Hi,</p>",
+    `<p>You've been invited to join KasiTek Agents as a ${roleLabel}.</p>`,
+    `<p><a href="${safeUrl}">Accept invitation</a></p>`,
+    `<p>This invitation expires in ${expiry}. If you weren't expecting this, you can ignore this email.</p>`,
+  ].join("\n");
+  return { subject: "You're invited to KasiTek Agents", text, html };
 }

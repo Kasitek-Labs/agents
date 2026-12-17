@@ -48,9 +48,11 @@ https://your-host/ui?invite=<token>&email=teammate@company.com
 ```
 
 The invitee opens the link, sets a password, and is signed in. Invites expire
-after seven days and can be accepted once. Email delivery can be wired to your
-provider; the current implementation shows the invite link for the admin to
-share.
+after seven days and can be accepted once. When mail delivery is configured
+(`SMTP_URL` or `RESEND_API_KEY`), creating an invitation also emails the link
+to the teammate. The API and console still show the link for manual sharing;
+if email sending fails, the invitation remains valid, the response reports
+`emailSent: false`, and the admin can share the link directly.
 
 ## Sessions
 
@@ -114,16 +116,22 @@ PUBLIC_BASE_URL=https://agents.your-company.com
 PASSWORD_RESET_TTL_SECONDS=1800   # optional; default 1800 (30 minutes)
 ```
 
-`SMTP_URL` is a Nodemailer SMTP connection URL. `PUBLIC_BASE_URL` is used to
-build the link in the email so Host headers cannot redirect it. Without
-`SMTP_URL` the sign-in reset action reports that password reset is not
-configured on the server; the operator CLI below still works. For local
+`SMTP_URL` is a Nodemailer SMTP connection URL. Alternatively, set
+`RESEND_API_KEY` to send through Resend's HTTP API when `SMTP_URL` is empty.
+Resend also works through `SMTP_URL` directly with
+`smtps://resend:<RESEND_API_KEY>@smtp.resend.com:465`. `PUBLIC_BASE_URL` is used
+to build links in account emails so Host headers cannot redirect them. Without
+either mail setting, the sign-in reset action reports that password reset is
+not configured on the server; the operator CLI below still works. For local
 development without an SMTP server, set
 `PASSWORD_RESET_DEBUG_RETURN_LINK=true` to return the reset link from
 `POST /ui/account/forgot-password` and show it in the console. That flag is
 rejected when `NODE_ENV=production`.
 
-The flow is `POST /ui/account/forgot-password` followed by
+The same mailer sends team invitation emails from
+`POST /v1/users/invitations`. Password reset and invitation messages are
+rendered by `apps/api/src/emails.ts` and delivered by `apps/api/src/mailer.ts`.
+The reset flow is `POST /ui/account/forgot-password` followed by
 `POST /ui/account/reset-password`:
 
 - Both routes are rate limited. The request route records a

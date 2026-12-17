@@ -1,10 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildApp } from "../apps/api/src/app.js";
-import {
-  buildPasswordResetEmail,
-  type PasswordResetMailer,
-} from "../apps/api/src/password-reset-mailer.js";
+import { buildPasswordResetEmail } from "../apps/api/src/emails.js";
+import type { Mailer } from "../apps/api/src/mailer.js";
 import { createDatabase, migrate, resetDatabase, type Database } from "../packages/db/src/db.js";
 import { hashApiKey, seedIdentity } from "../packages/core/src/auth.js";
 import { createAccount, verifyPassword } from "../packages/core/src/accounts.js";
@@ -18,17 +16,17 @@ let db: Database;
 
 const TENANT = "tenant-accounts";
 
-interface SentReset {
+interface SentMail {
   to: string;
-  resetUrl: string;
-  expiresInMinutes: number;
-  displayName?: string | null;
+  subject: string;
+  text: string;
+  html: string;
 }
 
-function captureMailer(sent: SentReset[]): PasswordResetMailer {
+function captureMailer(sent: SentMail[]): Mailer {
   return {
-    async sendPasswordReset(input) {
-      sent.push({ ...input });
+    async send(message) {
+      sent.push({ ...message });
     },
   };
 }
@@ -62,8 +60,8 @@ const config = (overrides: Partial<ServerConfig> = {}): ServerConfig => ({
 
 async function appFor(options: {
   config?: Partial<ServerConfig>;
-  mailer?: PasswordResetMailer | null;
-} = {}): Promise<{ app: FastifyInstance; sent: SentReset[] }> {
+  mailer?: Mailer | null;
+} = {}): Promise<{ app: FastifyInstance; sent: SentMail[] }> {
   await resetDatabase(db);
   await seedIdentity(db, {
     tenantId: TENANT,
@@ -79,13 +77,13 @@ async function appFor(options: {
     apiKey: "other-key",
     role: "admin",
   });
-  const sent: SentReset[] = [];
+  const sent: SentMail[] = [];
   const mailer = options.mailer === null ? undefined : (options.mailer ?? captureMailer(sent));
   const app = buildApp({
     db,
     config: config(options.config),
     modelFactory: () => createScriptedModelAdapter([]),
-    ...(mailer ? { passwordResetMailer: mailer } : {}),
+    ...(mailer ? { mailer } : {}),
   });
   await app.ready();
   return { app, sent };
@@ -121,6 +119,12 @@ async function seedProgrammaticKey(principalId: string, key: string, label: stri
   );
 }
 
+function resetUrlFromMail(mail: SentMail): string {
+  const match = mail.text.match(/https?:\/\/\S+\/ui\/reset-password\?token=[^\s]+/);
+  expect(match?.[0]).toBeTruthy();
+  return match![0];
+}
+
 function tokenFromResetUrl(resetUrl: string): string {
   const url = new URL(resetUrl);
   expect(url.pathname).toBe("/ui/reset-password");
@@ -141,7 +145,6 @@ afterAll(async () => {
 describe("password reset email content", () => {
   it("renders link, expiry and escaped display name", () => {
     const email = buildPasswordResetEmail({
-      to: "ada@example.com",
       resetUrl: "https://agents.example.com/ui/reset-password?token=abc",
       expiresInMinutes: 30,
       displayName: "Ada <Admin>",
@@ -155,7 +158,6 @@ describe("password reset email content", () => {
 
   it("uses singular minute wording for a one-minute expiry", () => {
     const email = buildPasswordResetEmail({
-      to: "ada@example.com",
       resetUrl: "https://agents.example.com/ui/reset-password?token=abc",
       expiresInMinutes: 1,
     });
@@ -201,10 +203,13 @@ describe("POST /ui/account/forgot-password and reset-password", () => {
       expect(requested.json()).toEqual({ sent: true });
       expect(sent).toHaveLength(1);
       expect(sent[0]!.to).toBe("ada@example.com");
-      expect(sent[0]!.expiresInMinutes).toBe(30);
-      expect(sent[0]!.displayName).toBe("Ada Lovelace");
-      expect(sent[0]!.resetUrl.startsWith("https://agents.example.com/ui/reset-password?token=")).toBe(true);
-      const token = tokenFromResetUrl(sent[0]!.resetUrl);
+      expect(sent[0]!.subject).toBe("Reset your KasiTek Agents password");
+      expect(sent[0]!.text).toContain("Hi Ada Lovelace,");
+      expect(sent[0]!.text).toContain("expires in 30 minutes");
+      expect(sent[0]!.html).toContain("Reset password");
+      const resetUrl = resetUrlFromMail(sent[0]!);
+      expect(resetUrl.startsWith("https://agents.example.com/ui/reset-password?token=")).toBe(true);
+      const token = tokenFromResetUrl(resetUrl);
 
       const rows = await db.query<{ token_hash: string; expires_at: Date; used_at: Date | null }>(
         `select token_hash, expires_at, used_at from password_reset_tokens where account_id = $1`,
@@ -271,7 +276,7 @@ describe("POST /ui/account/forgot-password and reset-password", () => {
         payload: { email: "reset@example.com" },
       });
       expect(requested.statusCode).toBe(200);
-      const token = tokenFromResetUrl(sent[0]!.resetUrl);
+      const token = tokenFromResetUrl(resetUrlFromMail(sent[0]!));
 
       const reset = await app.inject({
         method: "POST",
@@ -356,7 +361,7 @@ describe("POST /ui/account/forgot-password and reset-password", () => {
           payload: { email: "expiry@example.com" },
         });
         expect(response.statusCode).toBe(200);
-        return tokenFromResetUrl(sent[sent.length - 1]!.resetUrl);
+        return tokenFromResetUrl(resetUrlFromMail(sent[sent.length - 1]!));
       };
 
       const firstToken = await requestLink();
@@ -495,7 +500,7 @@ describe("POST /ui/account/forgot-password and reset-password", () => {
 
     const failing = await appFor({
       mailer: {
-        async sendPasswordReset() {
+        async send() {
           throw new Error("smtp offline");
         },
       },

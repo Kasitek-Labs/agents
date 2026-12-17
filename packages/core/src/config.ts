@@ -116,6 +116,7 @@ export interface ServerConfig {
   mcp?: McpConfig;
   publicBaseUrl?: string;
   smtpUrl?: string;
+  resendApiKey?: string;
   mailFrom?: string;
   passwordResetTtlSeconds?: number;
   passwordResetDebugReturnLink?: boolean;
@@ -284,6 +285,10 @@ const envSchema = z.object({
   MCP_MAX_CONNECTIONS_PER_TENANT: z.coerce.number().int().positive().default(50),
   MCP_DISCOVERY_CACHE_TTL_MS: z.coerce.number().int().positive().default(300_000),
   SMTP_URL: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.string().min(1).optional(),
+  ),
+  RESEND_API_KEY: z.preprocess(
     (value) => (value === "" ? undefined : value),
     z.string().min(1).optional(),
   ),
@@ -533,6 +538,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
     },
     publicBaseUrl: parsed.PUBLIC_BASE_URL ?? `http://localhost:${parsed.PORT}`,
     ...(parsed.SMTP_URL ? { smtpUrl: parsed.SMTP_URL } : {}),
+    ...(parsed.RESEND_API_KEY ? { resendApiKey: parsed.RESEND_API_KEY } : {}),
     ...(parsed.MAIL_FROM ? { mailFrom: parsed.MAIL_FROM } : {}),
     passwordResetTtlSeconds: parsed.PASSWORD_RESET_TTL_SECONDS,
     ...(parsed.PASSWORD_RESET_DEBUG_RETURN_LINK === "true" ? { passwordResetDebugReturnLink: true } : {}),

@@ -425,6 +425,7 @@ function TeamPanel() {
   );
   const [liveInvites, setLiveInvites] = useState<TeamRow[]>([]);
   const [inviteLink, setInviteLink] = useState<string | null>(null);
+  const [inviteEmailSent, setInviteEmailSent] = useState(false);
   const [inviteBusy, setInviteBusy] = useState(false);
   const [inviteError, setInviteError] = useState("");
   const [inviteOpen, setInviteOpen] = useState(false);
@@ -480,12 +481,19 @@ function TeamPanel() {
     }
     setInviteBusy(true);
     try {
-      const payload = await apiV1<{ inviteUrl?: string; email?: string; role?: string }>(
+      const payload = await apiV1<{
+        inviteUrl?: string;
+        email?: string;
+        role?: string;
+        emailSent?: boolean;
+      }>(
         "POST",
         "/v1/users/invitations",
         { email: trimmed, role: inviteRole === "Admin" ? "admin" : "user" },
       );
+      const emailSent = Boolean(payload.emailSent);
       setInviteLink(payload.inviteUrl ?? null);
+      setInviteEmailSent(emailSent);
       setLiveInvites((current) => [
         ...current,
         {
@@ -500,7 +508,11 @@ function TeamPanel() {
       setInviteOpen(false);
       setEmail("");
       setInviteRole("Builder");
-      pushToast(`Invitation created for ${trimmed}. Copy the invite link and share it securely.`);
+      pushToast(
+        emailSent
+          ? `Invitation email sent to ${trimmed}.`
+          : `Invitation created for ${trimmed}. Copy the invite link and share it securely.`,
+      );
     } catch (error) {
       setInviteError(errorMessage(error));
     } finally {
@@ -543,8 +555,12 @@ function TeamPanel() {
           <div className="secret-reveal" style={{ marginBottom: 14 }} role="status">
             <div className="row-between wrap" style={{ alignItems: "flex-start" }}>
               <div>
-                <strong>Invitation link created</strong>
-                <div className="cell-sub">Share this link with the invited teammate. It is shown until you dismiss it.</div>
+                <strong>{inviteEmailSent ? "Invitation email sent" : "Invitation link created"}</strong>
+                <div className="cell-sub">
+                  {inviteEmailSent
+                    ? "The invitee received this link by email. You can also copy it below."
+                    : "Share this link with the invited teammate. It is shown until you dismiss it."}
+                </div>
               </div>
               <Button
                 size="sm"
@@ -559,7 +575,7 @@ function TeamPanel() {
             <code>{inviteLink}</code>
             <div className="row wrap">
               <Button size="sm" variant="secondary" onClick={() => setInviteLink(null)}>
-                I&apos;ve shared this link
+                {inviteEmailSent ? "Dismiss" : "I've shared this link"}
               </Button>
             </div>
           </div>
@@ -623,7 +639,7 @@ function TeamPanel() {
       <Modal
         open={inviteOpen}
         title="Invite a teammate"
-        description="They receive an invitation link. Access starts only after they accept and sign in."
+        description="Access starts only after they accept and sign in."
         onClose={() => setInviteOpen(false)}
         footer={
           <>

@@ -185,6 +185,7 @@ describe("email/password accounts", () => {
         payload: { email: "invitee@example.com", role: "user" },
       });
       expect(invite.statusCode).toBe(200);
+      expect(invite.json().emailSent).toBe(false);
       expect(invite.json().inviteUrl).toContain("/ui?invite=");
       const token = invite.json().inviteToken as string;
 

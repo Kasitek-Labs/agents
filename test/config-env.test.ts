@@ -58,11 +58,13 @@ describe("configFromEnv fail-closed behaviour", () => {
     const config = configFromEnv({
       ...baseEnv,
       SMTP_URL: "smtps://user:pass@smtp.example.com:465",
+      RESEND_API_KEY: "re_test_key",
       MAIL_FROM: "KasiTek Agents <no-reply@example.com>",
       PASSWORD_RESET_TTL_SECONDS: "900",
       PASSWORD_RESET_DEBUG_RETURN_LINK: "true",
     });
     expect(config.smtpUrl).toBe("smtps://user:pass@smtp.example.com:465");
+    expect(config.resendApiKey).toBe("re_test_key");
     expect(config.mailFrom).toBe("KasiTek Agents <no-reply@example.com>");
     expect(config.passwordResetTtlSeconds).toBe(900);
     expect(config.passwordResetDebugReturnLink).toBe(true);
@@ -70,6 +72,7 @@ describe("configFromEnv fail-closed behaviour", () => {
     const defaults = configFromEnv({ ...baseEnv });
     expect(defaults.passwordResetTtlSeconds).toBe(1800);
     expect(defaults.smtpUrl).toBeUndefined();
+    expect(defaults.resendApiKey).toBeUndefined();
     expect(defaults.passwordResetDebugReturnLink).toBeUndefined();
   });
 

@@ -358,10 +358,8 @@ import {
   resetPasswordWithToken,
   verifyPassword,
 } from "../../../packages/core/src/accounts.js";
-import {
-  createSmtpPasswordResetMailer,
-  type PasswordResetMailer,
-} from "./password-reset-mailer.js";
+import { buildInvitationEmail, buildPasswordResetEmail } from "./emails.js";
+import { createResendMailer, createSmtpMailer, type Mailer } from "./mailer.js";
 import {
   getMaskedProvider,
   getProviderCredential,
@@ -496,8 +494,8 @@ export interface AppDependencies {
   onRoute?: (route: { method: string | string[]; url: string }) => void;
   /** Plan 7: deterministic model factory for mock evaluation runs (defaults to built-in deterministic adapter). */
   evaluationMockModelFactory?: ModelFactory;
-  /** Optional password-reset mailer override (tests or custom transports). Defaults to SMTP_URL. */
-  passwordResetMailer?: PasswordResetMailer;
+  /** Optional mailer override (tests or custom transports). Defaults to SMTP_URL or RESEND_API_KEY. */
+  mailer?: Mailer;
 }
 
 interface AgentBody {
@@ -1171,16 +1169,21 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       ? new PgRateLimiter(deps.db)
       : new FixedWindowRateLimiter();
   const uiLoginLimiter = new FixedWindowRateLimiter();
-  const passwordResetMailer =
-    deps.passwordResetMailer ??
+  const mailer =
+    deps.mailer ??
     (deps.config.smtpUrl
-      ? createSmtpPasswordResetMailer({
+      ? createSmtpMailer({
           smtpUrl: deps.config.smtpUrl,
           ...(deps.config.mailFrom ? { from: deps.config.mailFrom } : {}),
         })
-      : undefined);
+      : deps.config.resendApiKey
+        ? createResendMailer({
+            apiKey: deps.config.resendApiKey,
+            ...(deps.config.mailFrom ? { from: deps.config.mailFrom } : {}),
+          })
+        : undefined);
   const passwordResetEnabled = Boolean(
-    passwordResetMailer || deps.config.passwordResetDebugReturnLink,
+    mailer || deps.config.passwordResetDebugReturnLink,
   );
   const approvalDecisionLimiter = new FixedWindowRateLimiter();
   const maxConcurrentRequests = deps.config.maxConcurrentRequests ?? 200;
@@ -1843,13 +1846,15 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       resetRequest.account.id,
       { source: "email_link" },
     );
-    if (passwordResetMailer) {
+    if (mailer) {
       try {
-        await passwordResetMailer.sendPasswordReset({
+        await mailer.send({
           to: resetRequest.account.email,
-          resetUrl,
-          expiresInMinutes: Math.max(1, Math.ceil(ttlSeconds / 60)),
-          displayName: resetRequest.account.display_name,
+          ...buildPasswordResetEmail({
+            resetUrl,
+            expiresInMinutes: Math.max(1, Math.ceil(ttlSeconds / 60)),
+            displayName: resetRequest.account.display_name,
+          }),
         });
       } catch (error) {
         request.log.error(
@@ -16293,9 +16298,33 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       });
       const baseUrl = (deps.config.publicBaseUrl ?? "http://localhost:3100").replace(/\/$/, "");
       const inviteUrl = `${baseUrl}/ui?invite=${encodeURIComponent(invitation.token)}&email=${encodeURIComponent(invitation.email)}`;
+      let emailSent = false;
+      if (mailer) {
+        try {
+          const expiresInDays = Math.max(
+            1,
+            Math.round((invitation.expiresAt.getTime() - Date.now()) / 86_400_000),
+          );
+          await mailer.send({
+            to: invitation.email,
+            ...buildInvitationEmail({
+              inviteUrl,
+              expiresInDays,
+              role: invitation.role,
+            }),
+          });
+          emailSent = true;
+        } catch (error) {
+          request.log.error(
+            { error: error instanceof Error ? error.message : String(error) },
+            "invitation email failed",
+          );
+        }
+      }
       await audit(deps.db, auth, "user.invite", "user_invitation", invitation.id, {
         email: invitation.email,
         role: invitation.role,
+        emailSent,
       });
       return {
         id: invitation.id,
@@ -16304,6 +16333,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         expiresAt: invitation.expiresAt.toISOString(),
         inviteUrl,
         inviteToken: invitation.token,
+        emailSent,
       };
     } catch (error) {
       if (error instanceof AccountError) {
