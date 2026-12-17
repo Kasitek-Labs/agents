@@ -24,7 +24,13 @@
           </label>
           <label class="field">
             <span>Password</span>
-            <input id="password" type="password" autocomplete="current-password" required />
+            <div class="password-field">
+              <input id="password" type="password" autocomplete="current-password" required />
+              <button class="password-toggle" type="button" data-password-target="password" aria-label="Show password" aria-pressed="false" title="Show password">
+                <svg class="eye-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                <svg class="eye-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"></path><path d="M10.6 5.2A10.8 10.8 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.1 4.2"></path><path d="M6.2 6.7A17.4 17.4 0 0 0 2 12s3.5 7 10 7c1.5 0 2.9-.4 4.2-1"></path></svg>
+              </button>
+            </div>
           </label>
           <button id="loginButton" class="btn primary auth-submit" type="submit">Sign in</button>
         </form>
@@ -47,7 +53,13 @@
           </label>
           <label class="field">
             <span>Password</span>
-            <input id="registerPassword" type="password" autocomplete="new-password" minlength="10" required />
+            <div class="password-field">
+              <input id="registerPassword" type="password" autocomplete="new-password" minlength="10" required />
+              <button class="password-toggle" type="button" data-password-target="registerPassword" aria-label="Show password" aria-pressed="false" title="Show password">
+                <svg class="eye-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                <svg class="eye-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"></path><path d="M10.6 5.2A10.8 10.8 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.1 4.2"></path><path d="M6.2 6.7A17.4 17.4 0 0 0 2 12s3.5 7 10 7c1.5 0 2.9-.4 4.2-1"></path></svg>
+              </button>
+            </div>
             <span class="field-hint">At least 10 characters.</span>
           </label>
           <button id="registerButton" class="btn primary auth-submit" type="submit">Create account</button>
@@ -60,14 +72,19 @@
         <form id="apiKeyForm">
           <label class="field">
             <span>API key</span>
-            <input id="apiKey" type="password" autocomplete="off" placeholder="sk_..." />
+            <div class="password-field">
+              <input id="apiKey" type="password" autocomplete="off" placeholder="sk_..." />
+              <button class="password-toggle" type="button" data-password-target="apiKey" aria-label="Show API key" aria-pressed="false" title="Show API key">
+                <svg class="eye-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                <svg class="eye-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"></path><path d="M10.6 5.2A10.8 10.8 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.1 4.2"></path><path d="M6.2 6.7A17.4 17.4 0 0 0 2 12s3.5 7 10 7c1.5 0 2.9-.4 4.2-1"></path></svg>
+              </button>
+            </div>
           </label>
           <button id="saveKey" class="btn primary auth-submit" type="submit">Sign in with key</button>
         </form>
         <button id="backToLoginApi" class="text-button auth-back" type="button">Back to sign in</button>
       </div>
       <p id="authError" class="form-error"></p>
-      <p class="auth-hint">Your API key or password is exchanged for an HttpOnly session and is never stored in the browser.</p>
     </div>
   </div>
 
@@ -1303,6 +1320,7 @@
           <button class="settings-tab" id="tabTeam" type="button" data-settings-tab="team" hidden>Team</button>
           <button class="settings-tab" id="tabSystem" type="button" data-settings-tab="system" hidden>System</button>
           <button class="settings-tab" id="tabConnections" type="button" data-settings-tab="connections">Connections</button>
+          <button class="settings-tab" id="tabAccount" type="button" data-settings-tab="account">Account</button>
           <button class="settings-tab active" id="tabAdvanced" type="button" data-settings-tab="advanced">Advanced</button>
         </nav>
         <div class="settings-panels">
@@ -1576,6 +1594,56 @@ await browser.sendMessage(session.id, "Hello");</pre>
               </div>
             </form>
             <div id="httpConnectionsList" class="connections-list"></div>
+          </section>
+
+          <section id="accountSection" class="settings-panel" data-settings-panel="account" hidden>
+            <h3 class="settings-title">Account &amp; security</h3>
+            <p id="accountSecurityIdentity" class="meta"></p>
+            <div id="accountPasswordUnavailable" class="settings-subsection" hidden>
+              <p class="field-hint">Password change is unavailable for this session because it signed in with an API key that is not linked to an email and password account. Use your account sign-in or ask a server operator for recovery.</p>
+            </div>
+            <form id="accountPasswordForm" hidden>
+              <p class="field-hint">Changing your password keeps this session signed in and signs out your other browser sessions and login keys.</p>
+              <label class="field">
+                <span>Current password</span>
+                <div class="password-field">
+                  <input id="accountCurrentPassword" type="password" autocomplete="current-password" required />
+                  <button class="password-toggle" type="button" data-password-target="accountCurrentPassword" aria-label="Show current password" aria-pressed="false" title="Show current password">
+                    <svg class="eye-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                    <svg class="eye-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"></path><path d="M10.6 5.2A10.8 10.8 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.1 4.2"></path><path d="M6.2 6.7A17.4 17.4 0 0 0 2 12s3.5 7 10 7c1.5 0 2.9-.4 4.2-1"></path></svg>
+                  </button>
+                </div>
+              </label>
+              <label class="field">
+                <span>New password</span>
+                <div class="password-field">
+                  <input id="accountNewPassword" type="password" autocomplete="new-password" required />
+                  <button class="password-toggle" type="button" data-password-target="accountNewPassword" aria-label="Show new password" aria-pressed="false" title="Show new password">
+                    <svg class="eye-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                    <svg class="eye-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"></path><path d="M10.6 5.2A10.8 10.8 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.1 4.2"></path><path d="M6.2 6.7A17.4 17.4 0 0 0 2 12s3.5 7 10 7c1.5 0 2.9-.4 4.2-1"></path></svg>
+                  </button>
+                </div>
+                <span class="field-hint">At least 10 characters.</span>
+              </label>
+              <label class="field">
+                <span>Confirm new password</span>
+                <div class="password-field">
+                  <input id="accountConfirmPassword" type="password" autocomplete="new-password" required />
+                  <button class="password-toggle" type="button" data-password-target="accountConfirmPassword" aria-label="Show confirmed password" aria-pressed="false" title="Show confirmed password">
+                    <svg class="eye-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                    <svg class="eye-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"></path><path d="M10.6 5.2A10.8 10.8 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.1 4.2"></path><path d="M6.2 6.7A17.4 17.4 0 0 0 2 12s3.5 7 10 7c1.5 0 2.9-.4 4.2-1"></path></svg>
+                  </button>
+                </div>
+              </label>
+              <div class="button-row">
+                <button id="changePasswordButton" class="btn primary" type="submit">Change password</button>
+              </div>
+            </form>
+            <div id="accountPasswordStatus" class="invite-status" role="status" aria-live="polite"></div>
+            <div class="settings-subsection">
+              <div class="nav-label">Locked out?</div>
+              <p class="field-hint">Ask a server operator to run <code>pnpm account:reset-password --email &lt;email&gt;</code> locally. Email password reset is not available yet.</p>
+            </div>
           </section>
 
           <section id="advancedSection" class="settings-panel" data-settings-panel="advanced">

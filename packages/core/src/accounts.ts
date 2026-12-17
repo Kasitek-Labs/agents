@@ -29,6 +29,16 @@ export interface AccountWithPassword extends UserAccount {
   password_hash: string;
 }
 
+export interface PasswordChangeResult {
+  accountId: string;
+  tenantId: string;
+  principalId: string;
+  email: string;
+  status: string;
+  revokedSessions: number;
+  revokedLoginKeys: number;
+}
+
 export class AccountError extends Error {
   constructor(
     readonly code: string,
@@ -193,6 +203,146 @@ export async function createAccount(
     }
     throw error;
   }
+}
+
+const ACCOUNT_COLUMNS = `id, tenant_id, principal_id, email, display_name, password_hash, role, status,
+  last_login_at, created_at, updated_at`;
+
+function passwordResult(row: UserAccount, revokedSessions: number, revokedLoginKeys: number): PasswordChangeResult {
+  return {
+    accountId: row.id,
+    tenantId: row.tenant_id,
+    principalId: row.principal_id,
+    email: row.email,
+    status: row.status,
+    revokedSessions,
+    revokedLoginKeys,
+  };
+}
+
+/**
+ * Operator recovery path: replace an account password, revoke every browser
+ * session and ui-login key for the account, and leave programmatic/OAuth keys
+ * and the account status untouched. The password value never leaves this
+ * function.
+ */
+export async function resetAccountPassword(
+  db: Database,
+  input: { tenantId: string; email: string; newPassword: string },
+): Promise<PasswordChangeResult> {
+  const newPasswordHash = await hashPassword(input.newPassword);
+  return db.tx(async (client) => {
+    const accounts = await client.query<AccountWithPassword>(
+      `select ${ACCOUNT_COLUMNS}
+       from user_accounts
+       where tenant_id = $1 and lower(email) = lower($2)
+       for update`,
+      [input.tenantId, normalizeEmail(input.email)],
+    );
+    if (accounts.rows.length === 0) {
+      throw new AccountError("ACCOUNT_NOT_FOUND", "No account matches that email in this tenant");
+    }
+    if (accounts.rows.length > 1) {
+      throw new AccountError("ACCOUNT_AMBIGUOUS", "Multiple accounts match that email in this tenant");
+    }
+    const account = accounts.rows[0]!;
+    await client.query(
+      `update user_accounts
+       set password_hash = $1, updated_at = now()
+       where id = $2 and tenant_id = $3`,
+      [newPasswordHash, account.id, account.tenant_id],
+    );
+    const sessions = await client.query<{ id: string }>(
+      `delete from ui_sessions
+       where tenant_id = $1 and principal_id = $2
+       returning id`,
+      [account.tenant_id, account.principal_id],
+    );
+    const loginKeys = await client.query<{ key_hash: string }>(
+      `update api_keys
+       set revoked_at = now()
+       where tenant_id = $1 and principal_id = $2 and label = 'ui-login' and revoked_at is null
+       returning key_hash`,
+      [account.tenant_id, account.principal_id],
+    );
+    await client.query(
+      `insert into audit_log(tenant_id, principal_id, action, resource_type, resource_id, metadata)
+       values ($1, $2, 'user.password.reset', 'user_account', $3, $4::jsonb)`,
+      [
+        account.tenant_id,
+        account.principal_id,
+        account.id,
+        JSON.stringify({
+          source: "operator_cli",
+          revokedSessions: sessions.rows.length,
+          revokedLoginKeys: loginKeys.rows.length,
+        }),
+      ],
+    );
+    return passwordResult(account, sessions.rows.length, loginKeys.rows.length);
+  });
+}
+
+/**
+ * Self-service password change: verify the current password, update the hash,
+ * preserve the current browser session, and revoke every other browser
+ * session and ui-login key for the account in one locked transaction.
+ */
+export async function changeAccountPassword(
+  db: Database,
+  input: {
+    tenantId: string;
+    principalId: string;
+    currentPassword: string;
+    newPassword: string;
+    currentSessionId: string;
+    currentApiKey: string;
+  },
+): Promise<PasswordChangeResult> {
+  return db.tx(async (client) => {
+    const accounts = await client.query<AccountWithPassword>(
+      `select ${ACCOUNT_COLUMNS}
+       from user_accounts
+       where tenant_id = $1 and principal_id = $2
+       for update`,
+      [input.tenantId, input.principalId],
+    );
+    const account = accounts.rows[0];
+    if (!account) {
+      throw new AccountError("NO_PASSWORD_ACCOUNT", "This session is not linked to an email and password account");
+    }
+    if (account.status !== "active") {
+      throw new AccountError("ACCOUNT_INACTIVE", "This account is not active");
+    }
+    if (!(await verifyPassword(input.currentPassword, account.password_hash))) {
+      throw new AccountError("INVALID_CURRENT_PASSWORD", "Current password is incorrect");
+    }
+    if (await verifyPassword(input.newPassword, account.password_hash)) {
+      throw new AccountError("PASSWORD_UNCHANGED", "Choose a new password that differs from the current password");
+    }
+    const newPasswordHash = await hashPassword(input.newPassword);
+    await client.query(
+      `update user_accounts
+       set password_hash = $1, updated_at = now()
+       where id = $2 and tenant_id = $3`,
+      [newPasswordHash, account.id, account.tenant_id],
+    );
+    const sessions = await client.query<{ id: string }>(
+      `delete from ui_sessions
+       where tenant_id = $1 and principal_id = $2 and id <> $3
+       returning id`,
+      [account.tenant_id, account.principal_id, input.currentSessionId],
+    );
+    const loginKeys = await client.query<{ key_hash: string }>(
+      `update api_keys
+       set revoked_at = now()
+       where tenant_id = $1 and principal_id = $2 and label = 'ui-login'
+         and key_hash <> $3 and revoked_at is null
+       returning key_hash`,
+      [account.tenant_id, account.principal_id, hashApiKey(input.currentApiKey)],
+    );
+    return passwordResult(account, sessions.rows.length, loginKeys.rows.length);
+  });
 }
 
 export async function findAccountByEmail(

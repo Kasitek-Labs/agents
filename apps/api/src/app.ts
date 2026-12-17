@@ -342,6 +342,7 @@ import { ensureDefaultScope } from "../../../packages/db/src/scopes.js";
 import {
   AccountError,
   acceptInvitation,
+  changeAccountPassword,
   countAccounts,
   createAccount,
   createInvitation,
@@ -1220,6 +1221,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     principalId: auth.principalId,
     role: auth.role,
     grants: auth.grants ?? [],
+    hasPasswordAccount: Boolean(account),
     ...(account ? { email: account.email, displayName: account.display_name } : {}),
     csrfToken: session.csrfToken,
     expiresAt: session.expiresAt.toISOString(),
@@ -1620,6 +1622,67 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (!session) return uiError(reply, 401, "UNAUTHORIZED", "No active UI session");
     const account = await findAccountByPrincipal(deps.db, session.tenantId, session.principalId);
     return sessionPayload(session, session, account);
+  });
+
+  app.post("/ui/account/password", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    const token = parseCookies(request.headers.cookie)[sessionCookieName()];
+    const session = token ? await uiSessions.verify(token) : undefined;
+    if (!session) return uiError(reply, 401, "UNAUTHORIZED", "No active UI session");
+    const csrfToken = request.headers["x-csrf-token"];
+    if (typeof csrfToken !== "string" || !safeTokenEqual(csrfToken, session.csrfToken)) {
+      return uiError(reply, 403, "CSRF_FAILED", "A valid CSRF token is required");
+    }
+    const limit = uiLoginLimiter.check(
+      `account-password:${session.tenantId}:${session.principalId}`,
+      10,
+      60_000,
+    );
+    if (!limit.allowed) {
+      reply.header("retry-after", String(limit.retryAfterSeconds));
+      return uiError(reply, 429, "RATE_LIMITED", "Too many password change attempts");
+    }
+    const body = (request.body ?? {}) as { currentPassword?: unknown; newPassword?: unknown };
+    const currentPassword = typeof body.currentPassword === "string" ? body.currentPassword : "";
+    const newPassword = typeof body.newPassword === "string" ? body.newPassword : "";
+    if (!currentPassword || !newPassword) {
+      return uiError(
+        reply,
+        400,
+        "INVALID_PASSWORD_CHANGE",
+        "Current password and new password are required",
+      );
+    }
+    try {
+      const result = await changeAccountPassword(deps.db, {
+        tenantId: session.tenantId,
+        principalId: session.principalId,
+        currentPassword,
+        newPassword,
+        currentSessionId: session.id,
+        currentApiKey: session.apiKey,
+      });
+      await audit(deps.db, session, "user.password.change", "user_account", result.accountId, {
+        revokedSessions: result.revokedSessions,
+        revokedLoginKeys: result.revokedLoginKeys,
+      });
+      return {
+        changed: true,
+        revokedSessions: result.revokedSessions,
+        revokedLoginKeys: result.revokedLoginKeys,
+      };
+    } catch (error) {
+      if (error instanceof AccountError) {
+        const status =
+          error.code === "ACCOUNT_INACTIVE"
+            ? 403
+            : error.code === "ACCOUNT_NOT_FOUND"
+              ? 404
+              : 400;
+        return uiError(reply, status, error.code, error.message);
+      }
+      throw error;
+    }
   });
 
   app.get("/ui/activity/stream", async (request, reply) => {

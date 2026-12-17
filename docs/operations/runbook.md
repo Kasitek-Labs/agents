@@ -33,6 +33,30 @@ For per-tenant engine deployments, set `ENGINE_TENANTS_JSON` with a tenant → e
 connection map. Each tenant engine has its own queue, rate limit, key, and retention
 boundary. Tenants without an override use the default engine.
 
+## Account recovery and password changes
+
+Signed-in email/password accounts change their own password in **Settings →
+Account → Account & security**. The current session remains valid; other
+browser sessions and `ui-login` keys are revoked. Programmatic and OAuth API
+keys remain valid.
+
+If an operator is locked out, reset the password locally on the API host:
+
+```bash
+DATABASE_URL=postgresql://... pnpm account:reset-password --email admin@example.com
+# scripted, one password line on stdin:
+printf '%s\n' "$NEW_PASSWORD" | DATABASE_URL=postgresql://... pnpm account:reset-password --email admin@example.com --password-stdin
+```
+
+The tenant defaults to `SERVER_TENANT_ID`; add `--tenant <id>` when needed.
+The command uses hidden TTY input by default, validates the existing password
+policy, updates the scrypt hash, and revokes all browser sessions and
+`ui-login` keys for that account. It reports the account status (without
+changing it) and redacted counts as JSON. Exit codes: `0` success, `1`
+unexpected/database error, `2` invalid input/password, `3` account not found.
+Never pass passwords as command-line arguments. Email-based password reset is
+deferred until a mail transport exists.
+
 ## Health
 
 - `GET /health`
