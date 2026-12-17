@@ -57,6 +57,45 @@ unexpected/database error, `2` invalid input/password, `3` account not found.
 Never pass passwords as command-line arguments. Email-based password reset is
 deferred until a mail transport exists.
 
+## Agent lifecycle upgrade and recovery
+
+Agent groups (projects) are optional; operators never need to name
+environments for normal console/SDK use. Before enabling the Draft/Live
+console on an existing database, run the read-only inventory and retain its
+JSON output with release evidence:
+
+```bash
+DATABASE_URL=... pnpm lifecycle:inventory
+```
+
+The inventory reports default scope records, null/partial scopes, multiple
+active drafts, scoped/multiple pointers, legacy deployments without pointers,
+paused Live agents and conflicting bindings without exposing secrets. Resolve
+ambiguous records explicitly; do not guess Live from the newest version or
+delete drafts. Legacy `POST /v1/agents`, scoped `GET /v1/agents` and implicit
+latest-version session creation remain available only for legacy rows during
+the documented compatibility window.
+
+Recovery:
+
+- **Agent not deployed:** ordinary invocation returns `409 AGENT_NOT_DEPLOYED`.
+  Open the agent in the console or call the deploy operation; do not create a
+  deployment by hand.
+- **Stale draft conflict:** reload the agent, reconcile the newer revision and
+  save again. Never overwrite by forcing a revision.
+- **Failed deploy/gate:** the previous Live pointer is unchanged because deploy
+  is transactional. Fix the reported blockers (provider/tool/MCP/evidence) and
+  retry with the same reviewed revision/config digest.
+- **Rollback:** rolls back only the selected agent and preserves drafts. Existing
+  sessions stay pinned to their starting deployment; start a new conversation
+  for the rolled-back version.
+- **Group removal:** nonempty groups require explicit reassignment or
+  ungrouping. Agents with deployment history are blocked from group moves;
+  create a new agent in the destination group instead.
+
+See `docs/execution/create-deploy.md` for the full state machine, wire
+examples and deprecation plan.
+
 ## Health
 
 - `GET /health`
