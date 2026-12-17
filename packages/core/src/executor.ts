@@ -597,7 +597,10 @@ function isWorkerCrashError(error: unknown): boolean {
     if (current instanceof WorkerCrashError) return true;
     if (
       current instanceof Error &&
-      (current.name === "WorkerCrashError" || /simulated worker crash/i.test(current.message))
+      (current.name === "WorkerCrashError" ||
+        current.name === "ReplayCrashError" ||
+        (current as { code?: string }).code === "REPLAY_CRASH_INJECTED" ||
+        /simulated worker crash/i.test(current.message))
     ) return true;
     current = current instanceof Error ? (current as Error & { cause?: unknown }).cause : undefined;
   }

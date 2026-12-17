@@ -80,3 +80,13 @@ An agent version with `config.memoryBindingId` resolves its binding at run start
 ### Verification
 
 `test/memory-runtime-integration.test.ts` covers live recall, correction visibility, subject isolation, temporary sessions with zero recall activity, unbound agents and explicit failure when a required binding has no subject. `test/memory-control-plane.test.ts` covers the configuration contract.
+
+### Engine recovery evidence (MEM-23)
+
+`test/engine-api-e2e.test.ts` runs the managed-memory flow through the real `kasitek-execution-server` worker protocol (`EngineDispatcher` + `EngineWorker` + `EngineExecutionAdapter`) against the pinned Execution engine build. It verifies:
+
+- a bound agent receives the managed memory block through the engine and completes normally;
+- after a worker crash following the committed retrieval step, forgetting the record through `DELETE /v1/memory/records/{id}` before recovery means the resumed model request contains no `<managed_memory>` block and no forgotten value, while the record remains 404 and deletion cleanup remains pending;
+- after revoking the session principal's `memory:read` grant during a crash, recovery fails the run with zero new model calls.
+
+Only opaque revision references cross the engine step journal; resolved text is re-created from the live Memory store at the uncommitted model-call boundary. Run this proof with `DATABASE_URL=... pnpm --dir agents exec vitest run test/engine-api-e2e.test.ts -t "managed memory through the engine"` and the Execution engine binary available at `execution/target/debug/kasitek-execution-server` (`ENGINE_BINARY_REQUIRED=true` in CI).
