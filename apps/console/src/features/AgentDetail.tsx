@@ -20,7 +20,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { useConsole } from "../app/store";
-import { apiV1, errorMessage, notifyUnauthorized } from "../app/api";
+import { ApiError, apiV1, errorMessage, notifyUnauthorized } from "../app/api";
 import { openConsoleStream, type ConsoleStreamHandle } from "../app/stream";
 import type { AgentFixture } from "../data/fixtures";
 import { Badge, Button, Field, Modal } from "../components/ui";
@@ -84,6 +84,7 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
     model: string;
     tools: string[];
     knowledge: string[];
+    memoryBindingId: string;
   } | null>(null);
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -108,6 +109,7 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
           model: mapped.model,
           tools: [...mapped.tools],
           knowledge: [...mapped.knowledge],
+          memoryBindingId: mapped.memoryBindingId ?? "",
         });
         setSaveState("idle");
         setSaveError(null);
@@ -133,6 +135,7 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
       model: agent.model,
       tools: [...agent.tools],
       knowledge: [...agent.knowledge],
+      memoryBindingId: agent.memoryBindingId ?? "",
     });
   }, [agent, agentId]);
 
@@ -254,6 +257,7 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
         model: mapped.model,
         tools: [...mapped.tools],
         knowledge: [...mapped.knowledge],
+        memoryBindingId: mapped.memoryBindingId ?? "",
       });
       setConflict(null);
       setSaveState("idle");
@@ -658,6 +662,7 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
                       model: mapped.model,
                       tools: [...mapped.tools],
                       knowledge: [...mapped.knowledge],
+                      memoryBindingId: mapped.memoryBindingId ?? "",
                     });
                   } catch {
                     // Store already refreshed from discard response.
@@ -1363,12 +1368,14 @@ function AgentConfigure({
   onMoveProject,
 }: {
   agent: AgentFixture;
-  draft: { instructions: string; model: string; tools: string[]; knowledge: string[] };
+  draft: { instructions: string; model: string; tools: string[]; knowledge: string[]; memoryBindingId: string };
   saveState: "idle" | "saving" | "saved" | "error";
   canEdit: boolean;
   runtimeMode: "fixture" | "live";
   knowledgeOptions: Array<{ id: string; label: string }>;
-  onChange: (next: Partial<{ instructions: string; model: string; tools: string[]; knowledge: string[] }>) => void;
+  onChange: (
+    next: Partial<{ instructions: string; model: string; tools: string[]; knowledge: string[]; memoryBindingId: string }>,
+  ) => void;
   onToggleTool: (tool: string) => void;
   onDiscard: () => void;
   onDelete: () => void;
@@ -1385,9 +1392,47 @@ function AgentConfigure({
   const [projectChoice, setProjectChoice] = useState(agent.projectId ?? "");
   const [moveError, setMoveError] = useState<string | null>(null);
   const [moving, setMoving] = useState(false);
+  const [memoryBindings, setMemoryBindings] = useState<Array<{ id: string; name: string }>>([]);
+  const [memoryBindingsError, setMemoryBindingsError] = useState<string | null>(null);
   useEffect(() => {
     setProjectChoice(agent.projectId ?? "");
   }, [agent.projectId]);
+  useEffect(() => {
+    if (runtimeMode === "fixture") {
+      setMemoryBindings([
+        { id: "membind_dispatch", name: "Dispatch memory" },
+        { id: "membind_support", name: "Support memory (optional)" },
+      ]);
+      setMemoryBindingsError(null);
+      return;
+    }
+    let cancelled = false;
+    void apiV1<{ bindings?: Array<Record<string, unknown>> }>("GET", "/v1/memory/bindings")
+      .then((response) => {
+        if (cancelled) return;
+        setMemoryBindings(
+          (response.bindings ?? [])
+            .map((entry) => ({
+              id: String(entry.id ?? ""),
+              name: String(entry.name ?? "Memory binding"),
+            }))
+            .filter((entry) => entry.id),
+        );
+        setMemoryBindingsError(null);
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        setMemoryBindings([]);
+        setMemoryBindingsError(
+          error instanceof ApiError && error.status === 403
+            ? "Memory bindings are managed by a role with memory:manage permission."
+            : errorMessage(error),
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [runtimeMode]);
   useEffect(() => {
     setAdvancedText(JSON.stringify(agent.rawConfig ?? {}, null, 2));
     setDelegationText(JSON.stringify({ delegates: agent.rawConfig?.delegates ?? [], handoffs: agent.rawConfig?.handoffs ?? [] }, null, 2));
@@ -1515,6 +1560,35 @@ function AgentConfigure({
               >
                 {moving ? "Moving…" : "Move agent"}
               </Button>
+            </div>
+          </Field>
+          <Field
+            label="Memory binding"
+            optional
+            hint={
+              memoryBindingsError ??
+              "Approved store, category versions and retrieval policy from Memory settings. Leave empty to keep this agent without managed memory."
+            }
+          >
+            <div className="row wrap">
+              <select
+                className="select-input"
+                aria-label="Memory binding"
+                style={{ flex: "1 1 220px" }}
+                value={draft.memoryBindingId}
+                onChange={(event) => onChange({ memoryBindingId: event.target.value })}
+                disabled={!canEdit}
+              >
+                <option value="">No managed memory</option>
+                {draft.memoryBindingId && !memoryBindings.some((binding) => binding.id === draft.memoryBindingId) ? (
+                  <option value={draft.memoryBindingId}>{draft.memoryBindingId} (current)</option>
+                ) : null}
+                {memoryBindings.map((binding) => (
+                  <option key={binding.id} value={binding.id}>
+                    {binding.name}
+                  </option>
+                ))}
+              </select>
             </div>
           </Field>
           <div className="muted-box">
@@ -1931,6 +2005,7 @@ function mapRawConfigFields(config: Record<string, unknown>): {
   model: string;
   tools: string[];
   knowledge: string[];
+  memoryBindingId: string;
 } {
   const modelValue = config.model;
   const model =
@@ -1958,6 +2033,7 @@ function mapRawConfigFields(config: Record<string, unknown>): {
     model,
     tools,
     knowledge,
+    memoryBindingId: typeof config.memoryBindingId === "string" ? config.memoryBindingId : "",
   };
 }
 

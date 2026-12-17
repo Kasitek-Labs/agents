@@ -931,6 +931,99 @@ describe("React console live acceptance journeys", () => {
     }
   }, 60_000);
 
+  it("registers a memory store, publishes an immutable category, previews bindings and assigns one to an agent", async () => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+    try {
+      await newAccountContext(context, "memory-owner@example.com");
+      const page = await pageWithSession(context, "/ui/memory/stores");
+      await page.getByRole("heading", { level: 1, name: "Memory" }).waitFor({ timeout: 10_000 });
+      await page.getByRole("button", { name: "Register store" }).first().click();
+      let dialog = await openDialog(page);
+      await dialog.getByLabel("Store name").fill("Field in-memory");
+      await dialog.getByRole("button", { name: "Register store" }).click();
+      await page.locator(".toast", { hasText: "Field in-memory" }).waitFor({ timeout: 10_000 });
+      const storeCard = page.locator(".card", { hasText: "Field in-memory" });
+      await storeCard.getByRole("button", { name: "Test health" }).click();
+      await storeCard.getByText("Health: ready").waitFor({ timeout: 10_000 });
+
+      await page.getByRole("button", { name: "Categories", exact: true }).click();
+      await page.getByRole("button", { name: "Publish category" }).first().click();
+      dialog = await openDialog(page);
+      await dialog.getByLabel("Category ID").fill("appointment-preferences");
+      await dialog.getByRole("button", { name: "Publish immutable version" }).click();
+      await page.locator(".toast", { hasText: "appointment-preferences" }).waitFor({ timeout: 10_000 });
+      const categoryCard = page.locator(".card", { hasText: "appointment-preferences" });
+      await categoryCard.getByText("Immutable", { exact: false }).waitFor();
+      await categoryCard.getByRole("button", { name: "Versions" }).click();
+      await categoryCard.getByText("Published versions (read-only)").waitFor();
+
+      await page.getByRole("button", { name: "Bindings", exact: true }).click();
+      await page.getByRole("button", { name: "New binding" }).first().click();
+      dialog = await openDialog(page);
+      await dialog.getByLabel("Binding name").fill("Field memory");
+      await dialog.getByLabel("Memory store").selectOption({ label: "Field in-memory · in-memory" });
+      await dialog.getByRole("checkbox", { name: /appointment-preferences/ }).check();
+      await dialog.getByRole("button", { name: "Preview binding" }).click();
+      await dialog.getByText("Ready to publish").waitFor({ timeout: 10_000 });
+      await dialog.getByRole("button", { name: "Publish binding" }).click();
+      await page.locator(".toast", { hasText: "Field memory" }).waitFor({ timeout: 10_000 });
+      await page.locator(".card", { hasText: "Field memory" }).first().waitFor();
+
+      // Invalid binding: local validation blocks publish and shows a remedy.
+      await page.getByRole("button", { name: "New binding" }).first().click();
+      dialog = await openDialog(page);
+      await dialog.getByLabel("Binding name").fill("Blocked binding");
+      await dialog.getByLabel("Memory store").selectOption({ label: "Field in-memory · in-memory" });
+      await dialog.getByRole("button", { name: "Preview binding" }).click();
+      await dialog.getByText("Blocked", { exact: true }).waitFor({ timeout: 10_000 });
+      await dialog.getByText(/Remedy:/).waitFor();
+      expect(await dialog.getByRole("button", { name: "Publish binding" }).isDisabled()).toBe(true);
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await dialog.waitFor({ state: "detached" });
+
+      const bindingsResponse = await api("GET", "/v1/memory/bindings");
+      expect(bindingsResponse.status).toBe(200);
+      const bindingId = bindingsResponse.body.bindings[0].id as string;
+      const agent = await createSdkAgent("test-key", "Memory Agent", "Remember approved preferences.");
+      const agentPage = await pageWithSession(context, `/ui/agents/${agent.id}/configure`);
+      await agentPage.getByRole("heading", { level: 1, name: "Memory Agent" }).waitFor({ timeout: 10_000 });
+      const bindingSelect = agentPage.getByLabel("Memory binding");
+      await bindingSelect.waitFor();
+      await bindingSelect.selectOption({ label: "Field memory" });
+      await agentPage.getByText("Saved to draft").waitFor({ timeout: 10_000 });
+      const saved = await detail(agent.id);
+      expect(saved.draft.config.memoryBindingId).toBe(bindingId);
+      await bindingSelect.selectOption("");
+      await agentPage.getByText("Saved to draft").waitFor({ timeout: 10_000 });
+      const cleared = await detail(agent.id);
+      expect(cleared.draft.config.memoryBindingId).toBeUndefined();
+    } finally {
+      await context.close();
+    }
+  }, 90_000);
+
+  it("shows memory configuration without record access to a manager granted only memory:manage", async () => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+    try {
+      const account = await newAccountContext(context, "memory-manager@example.com");
+      await db.query(
+        `update principals set grants = $1::jsonb, role = 'user' where id = $2`,
+        [JSON.stringify(["memory:manage"]), account.principalId],
+      );
+      await db.query(`update ui_sessions set role = 'user' where principal_id = $1`, [account.principalId]);
+      const store = await api("POST", "/v1/memory/stores", { name: "Manager visible store", kind: "in-memory" });
+      expect(store.status, JSON.stringify(store.body)).toBe(201);
+      const page = await pageWithSession(context, "/ui/memory/stores");
+      await page.getByRole("heading", { level: 1, name: "Memory" }).waitFor({ timeout: 10_000 });
+      await page.getByText("Configuration only.").waitFor({ timeout: 10_000 });
+      await page.getByText("Manager visible store").waitFor();
+      await page.getByRole("button", { name: "Register store" }).first().waitFor();
+      expect(await page.locator("body").innerText()).not.toContain("Remembered records");
+    } finally {
+      await context.close();
+    }
+  }, 60_000);
+
   it("creates and inspects an evaluation target mapping and loads worker limits and judges", async () => {
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
     try {

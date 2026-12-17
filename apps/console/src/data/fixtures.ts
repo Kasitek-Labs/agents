@@ -44,6 +44,7 @@ export interface AgentFixture {
     invoke: boolean;
   };
   rawConfig?: Record<string, unknown>;
+  memoryBindingId?: string | null;
   history?: Array<Record<string, unknown>>;
   staleBase?: boolean;
   testStale?: boolean;

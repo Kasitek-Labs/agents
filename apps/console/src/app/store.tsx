@@ -82,6 +82,7 @@ export interface SaveDraftInput {
   model: string;
   tools: string[];
   knowledge: string[];
+  memoryBindingId?: string | null;
 }
 
 export type SaveDraftResult =
@@ -300,6 +301,7 @@ function mapAgentConfig(config: Record<string, unknown>): {
   model: string;
   tools: string[];
   knowledge: string[];
+  memoryBindingId: string;
 } {
   const modelValue = config.model;
   const model =
@@ -327,6 +329,7 @@ function mapAgentConfig(config: Record<string, unknown>): {
     model,
     tools,
     knowledge,
+    memoryBindingId: typeof config.memoryBindingId === "string" ? config.memoryBindingId : "",
   };
 }
 
@@ -437,6 +440,7 @@ function mapWorkspaceAgent(raw: Record<string, unknown>, detail?: Record<string,
     paused,
     can: asObject(agent.can) as AgentFixture["can"],
     rawConfig,
+    memoryBindingId: config.memoryBindingId,
     history: Array.isArray(detail?.history) ? (detail.history as Array<Record<string, unknown>>) : [],
     staleBase: Boolean(draftObject.staleBase),
     testStale: Boolean(draftObject.testStale),
@@ -1148,6 +1152,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
         if (draft.model !== agent.model) changes.push(`Model changed to ${draft.model}`);
         if (JSON.stringify(draft.tools) !== JSON.stringify(agent.tools)) changes.push("Tools updated");
         if (JSON.stringify(draft.knowledge) !== JSON.stringify(agent.knowledge)) changes.push("Knowledge updated");
+        if ((draft.memoryBindingId ?? "") !== (agent.memoryBindingId ?? "")) changes.push("Memory binding updated");
         const nextStatus = agent.liveVersion === null ? "draft" : "live_with_changes";
         setAllAgents((current) =>
           current.map((item) =>
@@ -1158,6 +1163,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
                   model: draft.model,
                   tools: draft.tools,
                   knowledge: draft.knowledge,
+                  memoryBindingId: draft.memoryBindingId ?? null,
                   status: nextStatus,
                   draftChanges: changes.length > 0 ? changes : item.draftChanges,
                   updatedAt: "Just now",
@@ -1180,6 +1186,8 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       else delete nextConfig.toolIds;
       if (draft.knowledge.length > 0) nextConfig.knowledgeBaseIds = draft.knowledge;
       else delete nextConfig.knowledgeBaseIds;
+      if (draft.memoryBindingId) nextConfig.memoryBindingId = draft.memoryBindingId;
+      else delete nextConfig.memoryBindingId;
       try {
         const response = await apiV1<{ draft?: Record<string, unknown>; revision?: number }>(
           "PUT",
@@ -1210,6 +1218,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
         if (draft.model !== agent.model) changes.push(`Model changed to ${draft.model}`);
         if (JSON.stringify(draft.tools) !== JSON.stringify(agent.tools)) changes.push("Tools updated");
         if (JSON.stringify(draft.knowledge) !== JSON.stringify(agent.knowledge)) changes.push("Knowledge updated");
+        if ((draft.memoryBindingId ?? "") !== (agent.memoryBindingId ?? "")) changes.push("Memory binding updated");
         setAllAgents((current) =>
           current.map((item) =>
             item.id === agentId
@@ -1219,6 +1228,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
                   model: draft.model,
                   tools: draft.tools,
                   knowledge: draft.knowledge,
+                  memoryBindingId: draft.memoryBindingId ?? null,
                   rawConfig: nextConfig,
                   draftRevision: revision,
                   draftVersion: revision,

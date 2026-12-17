@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   ChevronRight,
   CornerDownLeft,
+  Database,
   FlaskConical,
   Info,
   KeyRound,
@@ -36,6 +37,7 @@ import { AgentDetail } from "../features/AgentDetail";
 import { AuthScreen, LoadingScreen, OfflineScreen } from "../features/AuthScreen";
 import type { DeveloperTab } from "../features/DevelopersScreen";
 import type { SettingsTab } from "../features/SettingsScreen";
+import type { MemoryTab } from "../features/MemoryScreen";
 
 // Core agent journey stays eager; rarely visited operational slices are lazy-loaded.
 const ApprovalsScreen = lazy(() => import("../features/ApprovalsScreen").then((module) => ({ default: module.ApprovalsScreen })));
@@ -50,6 +52,7 @@ const KnowledgeScreen = lazy(() => import("../features/ResourceScreens").then((m
 const WorkflowsScreen = lazy(() => import("../features/ResourceScreens").then((module) => ({ default: module.WorkflowsScreen })));
 const EvaluationsScreen = lazy(() => import("../features/ResourceScreens").then((module) => ({ default: module.EvaluationsScreen })));
 const UsageScreen = lazy(() => import("../features/ResourceScreens").then((module) => ({ default: module.UsageScreen })));
+const MemoryScreen = lazy(() => import("../features/MemoryScreen").then((module) => ({ default: module.MemoryScreen })));
 
 interface NavItemDef {
   id: string;
@@ -182,6 +185,13 @@ export function ConsoleApp() {
             icon: Workflow,
             match: (current) => current.startsWith("/workflows"),
           },
+          {
+            id: "memory",
+            label: "Memory",
+            path: "/memory/stores",
+            icon: Database,
+            match: (current) => current === "/memory" || current.startsWith("/memory/"),
+          },
         ],
       },
       {
@@ -265,6 +275,7 @@ export function ConsoleApp() {
       applications: "Applications",
       knowledge: "Knowledge",
       workflows: "Workflows",
+      memory: "Memory",
       activity: "Activity",
       operations: "Operations",
       evaluations: "Evaluations",
@@ -344,6 +355,12 @@ export function ConsoleApp() {
         return <KnowledgeScreen />;
       case "workflows":
         return <WorkflowsScreen />;
+      case "memory": {
+        const rawTab = segments[1];
+        const tab: MemoryTab =
+          rawTab === "categories" || rawTab === "bindings" || rawTab === "stores" ? rawTab : "stores";
+        return <MemoryScreen tab={tab} />;
+      }
       case "activity": {
         const runId = segments[1];
         if (!runId) return <ActivityScreen />;
