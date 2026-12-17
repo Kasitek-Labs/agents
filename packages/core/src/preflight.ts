@@ -7,6 +7,11 @@ import { grantsSatisfy } from "./access.js";
 import { workspaceSpendUsd } from "./usage.js";
 import { documentAclAllows, isDocumentExpired } from "./knowledge/access.js";
 import { resolveWorkflowReference } from "./workflows/store.js";
+import {
+  MemoryControlPlaneError,
+  getMemoryBinding,
+  previewMemoryBinding,
+} from "./memory/control-plane.js";
 
 /**
  * Side-effect-free dependency preflight (AGT-21). Resolves every reference
@@ -36,6 +41,13 @@ export interface PreflightBindings {
   delegates: Array<{ logical: string; agentId: string; name: string }>;
   providerConfigured: boolean;
   webSearchEnabled: boolean;
+  memory?: {
+    bindingId: string;
+    storeId: string;
+    modes: string[];
+    defaultMode: string;
+    ready: boolean;
+  };
   workflows: Array<{
     ref: string;
     workflowId: string;
@@ -323,6 +335,102 @@ export async function preflightAgentDefinition(
   // Unsupported optional contracts can never be treated as ready.
   const metadata = isRecord(cfg.metadata) ? cfg.metadata : {};
   const context = isRecord(cfg.context) ? cfg.context : {};
+  if (cfg.memoryBindingId !== undefined) {
+    const memoryBindingId = cfg.memoryBindingId;
+    if (typeof memoryBindingId !== "string" || memoryBindingId.trim().length === 0) {
+      block(
+        "/config/memoryBindingId",
+        "INVALID_MEMORY_BINDING",
+        "memoryBindingId must be a non-blank logical binding reference",
+        "Provide a registered memory binding id or remove the field.",
+      );
+    } else {
+      capabilities.add("memory");
+      try {
+        const binding = await getMemoryBinding(db, scope.tenantId, memoryBindingId);
+        if (
+          binding.status !== "active" ||
+          binding.projectId !== scope.projectId ||
+          binding.environmentId !== scope.environmentId
+        ) {
+          block(
+            "/config/memoryBindingId",
+            "MEMORY_BINDING_NOT_AVAILABLE",
+            `memory binding "${memoryBindingId}" is not active in this scope`,
+            "Create or activate the binding in this project/environment.",
+          );
+        } else {
+          const preview = await previewMemoryBinding(
+            db,
+            {
+              tenantId: scope.tenantId,
+              projectId: scope.projectId,
+              environmentId: scope.environmentId,
+            },
+            {
+              name: binding.name,
+              storeId: binding.storeId,
+              categories: binding.categories,
+              allowedModes: binding.allowedModes,
+              defaultMode: binding.defaultMode,
+              outage: binding.outage,
+              required: binding.required,
+              allowRemoteQueryText: binding.allowRemoteQueryText,
+              limits: binding.limits,
+            },
+            { nameRequired: true },
+          );
+          if (!preview.ready) {
+            for (const blocker of preview.blockers) {
+              block(
+                `/config/memoryBindingId${blocker.path}`,
+                blocker.code,
+                blocker.message,
+                blocker.remedy,
+              );
+            }
+            for (const warning of preview.warnings) {
+              warn(
+                `/config/memoryBindingId${warning.path}`,
+                warning.code,
+                warning.message,
+                warning.remedy,
+              );
+            }
+          } else {
+            bindings.memory = {
+              bindingId: binding.id,
+              storeId: binding.storeId,
+              modes: preview.effective.modes,
+              defaultMode: preview.effective.defaultMode,
+              ready: true,
+            };
+            for (const warning of preview.warnings) {
+              warn(
+                `/config/memoryBindingId${warning.path}`,
+                warning.code,
+                warning.message,
+                warning.remedy,
+              );
+            }
+          }
+        }
+      } catch (error) {
+        if (error instanceof MemoryControlPlaneError) {
+          block(
+            "/config/memoryBindingId",
+            error.code === "MEMORY_BINDING_NOT_FOUND"
+              ? "MEMORY_BINDING_NOT_FOUND"
+              : error.code,
+            error.message,
+            "Register the memory binding in this scope before publishing.",
+          );
+        } else {
+          throw error;
+        }
+      }
+    }
+  }
   if (metadata.memory !== undefined || context.memory !== undefined || metadata.memoryEnabled === true) {
     capabilities.add("memory");
     block("/config/metadata/memory", "UNSUPPORTED_CAPABILITY", "memory contracts are not available in this workspace yet", "Remove the memory contract; memory-enabled variants ship in a later lane.");

@@ -440,6 +440,19 @@ import {
   type McpConnectionPatch,
   type McpConnectionService,
 } from "../../../packages/core/src/mcp/index.js";
+import {
+  MemoryControlPlaneError,
+  createMemoryBinding,
+  getMemoryBinding,
+  listMemoryBindings,
+  listMemoryCategories,
+  listMemoryCategoryVersions,
+  listMemoryStores,
+  previewMemoryBinding,
+  publishMemoryCategory,
+  registerMemoryStore,
+  testMemoryStore,
+} from "../../../packages/core/src/memory/control-plane.js";
 
 export interface AppDependencies {
   db: Database;
@@ -641,6 +654,23 @@ function knowledgeError(
   }
   reply.code(500);
   return { error: { code: "KNOWLEDGE_ERROR", message } };
+}
+
+function memoryControlError(
+  reply: FastifyReply,
+  error: unknown,
+): { error: { code: string; message: string; details?: unknown } } {
+  if (error instanceof MemoryControlPlaneError) {
+    reply.code(error.status);
+    return {
+      error: {
+        code: error.code,
+        message: error.message,
+        ...(error.details ? { details: error.details } : {}),
+      },
+    };
+  }
+  throw error;
 }
 
 function mcpError(
@@ -1258,6 +1288,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (path.startsWith("/v1/agents")) return method === "GET" ? "agents:read" : "agents:write";
     if (path.startsWith("/v1/tools")) return method === "GET" ? "tools:read" : "tools:write";
     if (path.startsWith("/v1/knowledge")) return method === "GET" ? "knowledge:read" : "knowledge:write";
+    if (path.startsWith("/v1/memory")) return method === "GET" ? "memory:read" : "memory:write";
     if (path.startsWith("/v1/mcp")) return method === "GET" ? "tools:read" : "tools:write";
     if (path.startsWith("/v1/sessions") || path.startsWith("/v1/runs")) return method === "GET" ? "runs:read" : "sessions:write";
     if (path.startsWith("/v1/approvals")) return "approvals:write";
@@ -1287,6 +1318,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     "tools:write",
     "knowledge:read",
     "knowledge:write",
+    "memory:read",
+    "memory:write",
     "sessions:write",
     "runs:read",
     "approvals:write",
@@ -16102,6 +16135,174 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       ...(query.sessionId ? { sessionId: query.sessionId } : {}),
       includeInternal: auth.role === "admin" && query.includeInternal === "true",
     }, metrics);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Memory control plane (MEM-20): stores, immutable categories and bindings
+  // ---------------------------------------------------------------------------
+  const memoryScopeFor = async (
+    request: FastifyRequest,
+    permission: "memory:read" | "memory:write",
+  ) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, permission, requestedScope(request));
+    return {
+      auth,
+      scope: {
+        tenantId: scope.tenantId,
+        projectId: scope.projectId,
+        environmentId: scope.environmentId,
+      },
+    };
+  };
+
+  app.post("/v1/memory/stores", async (request, reply) => {
+    try {
+      const { auth, scope } = await memoryScopeFor(request, "memory:write");
+      const store = await registerMemoryStore(deps.db, scope, request.body, auth.principalId);
+      await audit(deps.db, auth, "memory_store.create", "memory_store", store.id, {
+        name: store.name,
+        kind: store.kind,
+        modes: store.modes,
+      });
+      reply.code(201);
+      return { store };
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
+  });
+
+  app.get("/v1/memory/stores", async (request, reply) => {
+    try {
+      const { scope } = await memoryScopeFor(request, "memory:read");
+      return { stores: await listMemoryStores(deps.db, scope) };
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
+  });
+
+  app.post("/v1/memory/stores/:id/test", async (request, reply) => {
+    try {
+      const { auth, scope } = await memoryScopeFor(request, "memory:read");
+      const { id } = request.params as { id: string };
+      // Ensure the store belongs to the caller's resolved scope.
+      const stores = await listMemoryStores(deps.db, scope);
+      if (!stores.some((store) => store.id === id)) {
+        reply.code(404);
+        return { error: { code: "MEMORY_STORE_NOT_FOUND", message: "memory store not found" } };
+      }
+      const health = await testMemoryStore(deps.db, auth.tenantId, id);
+      await audit(deps.db, auth, "memory_store.test", "memory_store", id, {
+        status: health.status,
+      });
+      return { health };
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
+  });
+
+  app.post("/v1/memory/categories", async (request, reply) => {
+    try {
+      const { auth, scope } = await memoryScopeFor(request, "memory:write");
+      const category = await publishMemoryCategory(
+        deps.db,
+        scope.tenantId,
+        request.body,
+        auth.principalId,
+      );
+      await audit(
+        deps.db,
+        auth,
+        "memory_category.publish",
+        "memory_category",
+        category.id,
+        { categoryId: category.categoryId, version: category.version, digest: category.digest },
+      );
+      reply.code(201);
+      return { category };
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
+  });
+
+  app.get("/v1/memory/categories", async (request, reply) => {
+    try {
+      const { scope } = await memoryScopeFor(request, "memory:read");
+      return { categories: await listMemoryCategories(deps.db, scope.tenantId) };
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
+  });
+
+  app.get("/v1/memory/categories/:id/versions", async (request, reply) => {
+    try {
+      const { scope } = await memoryScopeFor(request, "memory:read");
+      const { id } = request.params as { id: string };
+      return {
+        categoryId: id,
+        versions: await listMemoryCategoryVersions(deps.db, scope.tenantId, id),
+      };
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
+  });
+
+  app.post("/v1/memory/bindings/preview", async (request, reply) => {
+    try {
+      const { scope } = await memoryScopeFor(request, "memory:read");
+      const preview = await previewMemoryBinding(deps.db, scope, request.body);
+      return { preview };
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
+  });
+
+  app.post("/v1/memory/bindings", async (request, reply) => {
+    try {
+      const { auth, scope } = await memoryScopeFor(request, "memory:write");
+      const binding = await createMemoryBinding(
+        deps.db,
+        scope,
+        request.body,
+        auth.principalId,
+      );
+      await audit(deps.db, auth, "memory_binding.create", "memory_binding", binding.id, {
+        name: binding.name,
+        storeId: binding.storeId,
+        modes: binding.allowedModes,
+      });
+      reply.code(201);
+      return { binding };
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
+  });
+
+  app.get("/v1/memory/bindings", async (request, reply) => {
+    try {
+      const { scope } = await memoryScopeFor(request, "memory:read");
+      return { bindings: await listMemoryBindings(deps.db, scope) };
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
+  });
+
+  app.get("/v1/memory/bindings/:id", async (request, reply) => {
+    try {
+      const { auth, scope } = await memoryScopeFor(request, "memory:read");
+      const { id } = request.params as { id: string };
+      const binding = await getMemoryBinding(deps.db, auth.tenantId, id);
+      if (
+        binding.projectId !== scope.projectId ||
+        binding.environmentId !== scope.environmentId
+      ) {
+        reply.code(404);
+        return { error: { code: "MEMORY_BINDING_NOT_FOUND", message: "memory binding not found" } };
+      }
+      return { binding };
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
   });
 
   return app;
