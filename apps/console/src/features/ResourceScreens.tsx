@@ -738,7 +738,29 @@ export function WorkflowsScreen() {
   const [formError, setFormError] = useState("");
   const [creating, setCreating] = useState(false);
   const [publishingId, setPublishingId] = useState<string | null>(null);
+  const [section, setSection] = useState<"definitions" | "triggers" | "runs">("definitions");
+  const [triggers, setTriggers] = useState<Array<Record<string, unknown>>>([]);
+  const [runs, setRuns] = useState<Array<Record<string, unknown>>>([]);
+  const [sectionLoading, setSectionLoading] = useState(false);
+  const [simulatingId, setSimulatingId] = useState<string | null>(null);
+  const [simulationResult, setSimulationResult] = useState<{ name: string; payload: unknown } | null>(null);
+  const [selectedRun, setSelectedRun] = useState<{ id: string; payload: unknown } | null>(null);
+  const [runDetailError, setRunDetailError] = useState<string | null>(null);
   const canManage = runtimeMode === "fixture" ? true : permissions.author;
+
+  const loadAuxLists = async () => {
+    setSectionLoading(true);
+    try {
+      const [triggerPayload, runPayload] = await Promise.allSettled([
+        apiV1<{ triggers?: Array<Record<string, unknown>> }>("GET", "/v1/workflow-triggers"),
+        apiV1<{ runs?: Array<Record<string, unknown>> }>("GET", "/v1/workflow-runs?limit=25"),
+      ]);
+      if (triggerPayload.status === "fulfilled") setTriggers(triggerPayload.value.triggers ?? []);
+      if (runPayload.status === "fulfilled") setRuns(runPayload.value.runs ?? []);
+    } finally {
+      setSectionLoading(false);
+    }
+  };
 
   const loadWorkflows = async () => {
     const payload = await apiV1<{ workflows?: Array<Record<string, unknown>> }>("GET", "/v1/workflows");
@@ -756,6 +778,7 @@ export function WorkflowsScreen() {
         };
       }),
     );
+    await loadAuxLists();
   };
 
   useEffect(() => {
@@ -835,6 +858,30 @@ export function WorkflowsScreen() {
     }
   };
 
+  const simulateWorkflow = async (workflow: LiveWorkflowRow) => {
+    if (simulatingId) return;
+    setSimulatingId(workflow.id);
+    try {
+      const result = await apiV1<unknown>("POST", `/v1/workflows/${encodeURIComponent(workflow.id)}/simulate`, {});
+      setSimulationResult({ name: workflow.name, payload: result });
+    } catch (error) {
+      pushToast(errorMessage(error), "danger");
+    } finally {
+      setSimulatingId(null);
+    }
+  };
+
+  const inspectRun = async (runId: string) => {
+    setRunDetailError(null);
+    setSelectedRun({ id: runId, payload: null });
+    try {
+      const result = await apiV1<unknown>("GET", `/v1/workflow-runs/${encodeURIComponent(runId)}`);
+      setSelectedRun({ id: runId, payload: result });
+    } catch (error) {
+      setRunDetailError(errorMessage(error));
+    }
+  };
+
   if (runtimeMode === "live") {
     return (
       <>
@@ -863,61 +910,190 @@ export function WorkflowsScreen() {
             </Button>
           </div>
         </div>
+        <div className="subtabs" role="tablist" aria-label="Workflow sections">
+          {(["definitions", "triggers", "runs"] as const).map((item) => (
+            <button
+              key={item}
+              type="button"
+              role="tab"
+              aria-selected={section === item}
+              className={`pill-filter ${section === item ? "active" : ""}`}
+              onClick={() => {
+                setSection(item);
+                if (item !== "definitions" && triggers.length === 0 && runs.length === 0) void loadAuxLists();
+              }}
+            >
+              {item === "definitions" ? "Definitions" : item === "triggers" ? "Triggers" : "Runs & inspector"}
+            </button>
+          ))}
+          <Button size="sm" variant="ghost" onClick={() => { void loadWorkflows(); void loadAuxLists(); }}>
+            Refresh
+          </Button>
+        </div>
         {liveError ? (
           <div className="callout callout-warning" style={{ marginBottom: 14 }}>
             <Info size={16} />
             <div>Workflows could not be loaded: {liveError}</div>
           </div>
         ) : null}
-        {loading ? (
-          <div className="empty-state" role="status"><h3>Loading workflows…</h3></div>
-        ) : workflows.length === 0 ? (
+        {section === "definitions" ? (
+          loading ? (
+            <div className="empty-state" role="status"><h3>Loading workflows…</h3></div>
+          ) : workflows.length === 0 ? (
+            <EmptyState
+              icon={<Workflow size={20} />}
+              title="No workflows yet"
+              description="Create and publish workflow definitions through the API or SDK. Pending approvals appear in Approvals."
+              action={
+                <Button variant="secondary" onClick={() => navigate("/developers/documentation")}>
+                  Read API documentation
+                </Button>
+              }
+            />
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Workflow</th><th>Status</th><th>Revision</th><th>Updated</th><th aria-label="Actions" /></tr>
+                </thead>
+                <tbody>
+                  {workflows.map((workflow) => (
+                    <tr key={workflow.id}>
+                      <td>
+                        <div className="cell-title">{workflow.name}</div>
+                        <div className="cell-sub mono">{workflow.id}</div>
+                      </td>
+                      <td><Badge tone={workflow.status === "published" ? "success" : "warning"}>{workflow.status}</Badge></td>
+                      <td>{workflow.revision || "—"}</td>
+                      <td>{workflow.updatedAt || "—"}</td>
+                      <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={simulatingId === workflow.id}
+                          onClick={() => void simulateWorkflow(workflow)}
+                        >
+                          {simulatingId === workflow.id ? "Simulating…" : "Simulate"}
+                        </Button>
+                        {workflow.status !== "published" ? (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={!canManage || publishingId === workflow.id}
+                            onClick={() => void publishWorkflow(workflow)}
+                          >
+                            {publishingId === workflow.id ? "Publishing…" : "Publish"}
+                          </Button>
+                        ) : (
+                          <span className="faint" style={{ fontSize: 12 }}>Published</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        ) : section === "triggers" ? (
+          sectionLoading ? (
+            <div className="empty-state" role="status"><h3>Loading triggers…</h3></div>
+          ) : triggers.length === 0 ? (
+            <EmptyState
+              icon={<Workflow size={20} />}
+              title="No workflow triggers yet"
+              description="Triggers bind a published workflow revision to an execution target and schedule or event source. Create triggers through the API; they appear here with activation and stop state."
+            />
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>Trigger</th><th>Kind</th><th>Status</th><th>Version</th><th>Next run</th></tr></thead>
+                <tbody>
+                  {triggers.map((trigger) => (
+                    <tr key={String(trigger.id)}>
+                      <td>
+                        <div className="cell-title">{String(trigger.name ?? "Trigger")}</div>
+                        <div className="cell-sub mono">{String(trigger.id ?? "")}</div>
+                      </td>
+                      <td>{String(trigger.kind ?? "—")}</td>
+                      <td><Badge tone={String(trigger.status) === "active" ? "success" : "warning"}>{String(trigger.status ?? "draft")}</Badge></td>
+                      <td>{String(trigger.currentVersion ?? trigger.latestVersion ?? "—")}</td>
+                      <td>{String(trigger.nextRunAt ?? "—")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        ) : sectionLoading ? (
+          <div className="empty-state" role="status"><h3>Loading workflow runs…</h3></div>
+        ) : runs.length === 0 ? (
           <EmptyState
             icon={<Workflow size={20} />}
-            title="No workflows yet"
-            description="Create and publish workflow definitions through the API or SDK. Pending approvals appear in Approvals."
-            action={
-              <Button variant="secondary" onClick={() => navigate("/developers/documentation")}>
-                Read API documentation
-              </Button>
-            }
+            title="No workflow runs yet"
+            description="Runs appear when a trigger or API call starts a published workflow. Open a run to inspect steps, waits and approvals."
           />
         ) : (
           <div className="table-wrap">
             <table>
-              <thead>
-                <tr><th>Workflow</th><th>Status</th><th>Revision</th><th>Updated</th><th aria-label="Actions" /></tr>
-              </thead>
+              <thead><tr><th>Run</th><th>Workflow</th><th>Status</th><th>Current step</th><th aria-label="Inspect" /></tr></thead>
               <tbody>
-                {workflows.map((workflow) => (
-                  <tr key={workflow.id}>
-                    <td>
-                      <div className="cell-title">{workflow.name}</div>
-                      <div className="cell-sub mono">{workflow.id}</div>
-                    </td>
-                    <td><Badge tone={workflow.status === "published" ? "success" : "warning"}>{workflow.status}</Badge></td>
-                    <td>{workflow.revision || "—"}</td>
-                    <td>{workflow.updatedAt || "—"}</td>
-                    <td style={{ textAlign: "right" }}>
-                      {workflow.status !== "published" ? (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={!canManage || publishingId === workflow.id}
-                          onClick={() => void publishWorkflow(workflow)}
-                        >
-                          {publishingId === workflow.id ? "Publishing…" : "Publish"}
+                {runs.map((run) => {
+                  const id = String(run.id ?? "");
+                  return (
+                    <tr key={id} className="clickable" onClick={() => void inspectRun(id)}>
+                      <td className="mono">{id.slice(0, 18)}</td>
+                      <td>{String(run.workflowId ?? "—")}</td>
+                      <td><Badge tone={run.status === "completed" ? "success" : run.status === "failed" ? "danger" : "warning"}>{String(run.status ?? "queued")}</Badge></td>
+                      <td>{String(run.currentStep ?? "—")}</td>
+                      <td style={{ textAlign: "right" }}>
+                        <Button size="sm" variant="ghost" onClick={(event) => { event.stopPropagation(); void inspectRun(id); }}>
+                          Inspect
                         </Button>
-                      ) : (
-                        <span className="faint" style={{ fontSize: 12 }}>Published</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
+        <Modal
+          open={simulationResult !== null}
+          title={simulationResult ? `Simulation · ${simulationResult.name}` : "Simulation"}
+          description="Server-side fixture simulation. No live workflow run, tool write or notification is created."
+          onClose={() => setSimulationResult(null)}
+          size="lg"
+        >
+          <pre className="code-block" style={{ marginTop: 0 }}>{JSON.stringify(simulationResult?.payload ?? {}, null, 2)}</pre>
+        </Modal>
+
+        <Modal
+          open={selectedRun !== null}
+          title={selectedRun ? `Workflow run ${selectedRun.id.slice(0, 12)}` : "Workflow run"}
+          description="Run inspection shows the server snapshot; pending approvals/inputs stay in Approvals."
+          onClose={() => setSelectedRun(null)}
+          size="lg"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setSelectedRun(null)}>Close</Button>
+              {selectedRun ? (
+                <Button variant="primary" onClick={() => navigate("/approvals")}>Open Approvals</Button>
+              ) : null}
+            </>
+          }
+        >
+          {runDetailError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{runDetailError}</div>
+            </div>
+          ) : selectedRun?.payload === null ? (
+            <p className="muted" role="status">Loading run snapshot…</p>
+          ) : (
+            <pre className="code-block" style={{ marginTop: 0 }}>{JSON.stringify(selectedRun?.payload ?? {}, null, 2)}</pre>
+          )}
+        </Modal>
+
         <Modal
           open={newOpen}
           title="New workflow"
@@ -1173,7 +1349,9 @@ export function EvaluationsScreen() {
     setCreating(true);
     setFormError("");
     try {
-      await apiV1("POST", `/v1/evaluations/${newKind}`, { name, payload });
+      if (newKind === "suites") await apiV1("POST", "/v1/evaluations/suites", { name, payload });
+      else if (newKind === "datasets") await apiV1("POST", "/v1/evaluations/datasets", { name, payload });
+      else await apiV1("POST", "/v1/evaluations/graders", { name, payload });
       await loadEvaluations();
       setNewOpen(false);
       setNewName("");
@@ -1190,9 +1368,10 @@ export function EvaluationsScreen() {
     if (!id || busyId) return;
     setBusyId(`${kind}:${id}`);
     try {
-      await apiV1("POST", `/v1/evaluations/${kind}/${encodeURIComponent(id)}/publish`, {
-        expectedRevision: Number(resource.latestRevision ?? 0),
-      });
+      const body = { expectedRevision: Number(resource.latestRevision ?? 0) };
+      if (kind === "suites") await apiV1("POST", `/v1/evaluations/suites/${encodeURIComponent(id)}/publish`, body);
+      else if (kind === "datasets") await apiV1("POST", `/v1/evaluations/datasets/${encodeURIComponent(id)}/publish`, body);
+      else await apiV1("POST", `/v1/evaluations/graders/${encodeURIComponent(id)}/publish`, body);
       await loadEvaluations();
       pushToast(`${String(resource.name ?? "Resource")} published.`);
     } catch (error) {

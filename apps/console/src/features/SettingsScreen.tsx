@@ -1159,6 +1159,8 @@ function GovernancePanel() {
   const [policyBusy, setPolicyBusy] = useState(false);
   const [auditEntries, setAuditEntries] = useState<Array<Record<string, unknown>>>([]);
   const [auditError, setAuditError] = useState<string | null>(null);
+  const [principals, setPrincipals] = useState<Array<Record<string, unknown>>>([]);
+  const [principalsError, setPrincipalsError] = useState<string | null>(null);
   const canManage = runtimeMode === "fixture" ? role !== "member" : isAdmin;
 
   useEffect(() => {
@@ -1194,6 +1196,23 @@ function GovernancePanel() {
       })
       .catch((error) => {
         if (!cancelled) setAuditError(errorMessage(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [runtimeMode]);
+
+  useEffect(() => {
+    if (runtimeMode !== "live") return;
+    let cancelled = false;
+    void apiV1<{ principals?: Array<Record<string, unknown>> }>("GET", "/v1/principals")
+      .then((payload) => {
+        if (cancelled) return;
+        setPrincipals(payload.principals ?? []);
+        setPrincipalsError(null);
+      })
+      .catch((error) => {
+        if (!cancelled) setPrincipalsError(errorMessage(error));
       });
     return () => {
       cancelled = true;
@@ -1356,6 +1375,42 @@ function GovernancePanel() {
           </div>
         </section>
       )}
+
+      {runtimeMode === "live" ? (
+        <section className="card card-pad">
+          <div className="card-head">
+            <div>
+              <h2 className="card-title">Principals and grants</h2>
+              <p className="card-subtitle">Workspace principals and their assigned grants.</p>
+            </div>
+            <ShieldCheck size={18} color="var(--muted)" />
+          </div>
+          {principalsError ? (
+            <div className="callout callout-warning" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>Principals could not be loaded: {principalsError}</div>
+            </div>
+          ) : principals.length === 0 ? (
+            <p className="muted" style={{ fontSize: 12.5 }}>No principals found.</p>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>Principal</th><th>Role</th><th>Grants</th><th>ID</th></tr></thead>
+                <tbody>
+                  {principals.map((principal) => (
+                    <tr key={String(principal.id)}>
+                      <td className="cell-title">{String(principal.name ?? principal.id ?? "Principal")}</td>
+                      <td><Badge tone={principal.role === "admin" ? "accent" : "neutral"}>{String(principal.role ?? "user")}</Badge></td>
+                      <td>{Array.isArray(principal.grants) && principal.grants.length > 0 ? principal.grants.join(", ") : "Workspace default"}</td>
+                      <td className="mono">{String(principal.id ?? "")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      ) : null}
 
       {runtimeMode === "live" ? (
         <section className="card card-pad">

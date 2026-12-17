@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -12,7 +12,7 @@ import {
 import { useConsole } from "../app/store";
 import { apiV1, errorMessage } from "../app/api";
 import type { ApplicationFixture } from "../data/fixtures";
-import { Badge, Button, EmptyState, Modal, PasswordField, cx } from "../components/ui";
+import { Badge, Button, EmptyState, Field, Modal, PasswordField, cx } from "../components/ui";
 
 interface CatalogApplication {
   id: string;
@@ -62,6 +62,86 @@ export function ApplicationsScreen() {
   const [connectError, setConnectError] = useState("");
   const [catalogChoice, setCatalogChoice] = useState(catalog[0]?.id ?? "");
   const canManage = runtimeMode === "fixture" ? role !== "member" : isAdmin;
+  const [manifests, setManifests] = useState<Array<Record<string, unknown>>>([]);
+  const [manifestError, setManifestError] = useState<string | null>(null);
+  const [registerOpen, setRegisterOpen] = useState(false);
+  const [manifestText, setManifestText] = useState("");
+  const [manifestValidation, setManifestValidation] = useState<string | null>(null);
+  const [manifestErrors, setManifestErrors] = useState<Array<{ path?: string; message?: string; code?: string }>>([]);
+  const [manifestBusy, setManifestBusy] = useState(false);
+
+  const loadManifests = async () => {
+    if (runtimeMode !== "live") return;
+    try {
+      const payload = await apiV1<{ applications?: Array<Record<string, unknown>> }>("GET", "/v1/applications?limit=100");
+      setManifests(payload.applications ?? []);
+      setManifestError(null);
+    } catch (error) {
+      setManifestError(errorMessage(error));
+    }
+  };
+
+  useEffect(() => {
+    if (runtimeMode !== "live") return;
+    void loadManifests();
+  }, [runtimeMode]);
+
+  const runValidateManifest = async (): Promise<boolean> => {
+    let manifest: unknown;
+    try {
+      manifest = JSON.parse(manifestText);
+    } catch {
+      setManifestErrors([{ path: "/", message: "Manifest is not valid JSON" }]);
+      setManifestValidation(null);
+      return false;
+    }
+    setManifestBusy(true);
+    try {
+      const result = await apiV1<{
+        valid?: boolean;
+        digest?: string;
+        errors?: Array<{ path?: string; message?: string; code?: string }>;
+      }>("POST", "/v1/applications/validate", { manifest });
+      setManifestErrors(result.errors ?? []);
+      setManifestValidation(result.valid ? `Valid manifest · digest ${String(result.digest ?? "").slice(0, 16)}…` : null);
+      return Boolean(result.valid);
+    } catch (error) {
+      setManifestErrors([{ message: errorMessage(error) }]);
+      return false;
+    } finally {
+      setManifestBusy(false);
+    }
+  };
+
+  const registerManifest = async () => {
+    if (manifestBusy) return;
+    let manifest: unknown;
+    try {
+      manifest = JSON.parse(manifestText);
+    } catch {
+      setManifestErrors([{ path: "/", message: "Manifest is not valid JSON" }]);
+      return;
+    }
+    setManifestBusy(true);
+    setManifestErrors([]);
+    try {
+      await apiV1("POST", "/v1/applications", { manifest });
+      await loadManifests();
+      setRegisterOpen(false);
+      setManifestText("");
+      setManifestValidation(null);
+      pushToast("Application manifest registered.");
+    } catch (error) {
+      const details =
+        error && typeof error === "object" && "details" in error
+          ? (error as { details?: { errors?: Array<{ path?: string; message?: string; code?: string }> } }).details?.errors
+          : undefined;
+      if (details && details.length > 0) setManifestErrors(details);
+      else setManifestErrors([{ message: errorMessage(error) }]);
+    } finally {
+      setManifestBusy(false);
+    }
+  };
 
   const attentionCount = applications.filter((application) => application.credentialStatus !== "connected").length;
   const filtered = useMemo(
@@ -128,6 +208,89 @@ export function ApplicationsScreen() {
           </Button>
         </div>
       </div>
+
+      {runtimeMode === "live" ? (
+        <section className="card card-pad" style={{ marginBottom: 16 }}>
+          <div className="row-between wrap" style={{ alignItems: "flex-start", marginBottom: 12 }}>
+            <div>
+              <h2 className="card-title">Registered applications</h2>
+              <p className="card-subtitle">Versioned application manifests with declared tools, schemas and events.</p>
+            </div>
+            <div className="row wrap">
+              <Button size="sm" variant="ghost" onClick={() => void loadManifests()}>Refresh</Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={!canManage}
+                title={!canManage ? "Workspace admin access is required to register manifests" : undefined}
+                onClick={() => {
+                  setManifestText("");
+                  setManifestErrors([]);
+                  setManifestValidation(null);
+                  setRegisterOpen(true);
+                }}
+              >
+                Register manifest
+              </Button>
+            </div>
+          </div>
+          {manifestError ? (
+            <div className="callout callout-warning" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>Application manifests could not be loaded: {manifestError}</div>
+            </div>
+          ) : manifests.length === 0 ? (
+            <p className="muted" style={{ fontSize: 12.5 }}>No application manifests registered yet.</p>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>Application</th><th>Version</th><th>Tools</th><th>Status</th><th aria-label="Actions" /></tr></thead>
+                <tbody>
+                  {manifests.map((manifest) => {
+                    const manifestBody = (manifest.manifest ?? {}) as Record<string, unknown>;
+                    const tools = Array.isArray(manifestBody.tools) ? manifestBody.tools.length : 0;
+                    const enabled = manifest.enabled !== false;
+                    return (
+                      <tr key={String(manifest.id)}>
+                        <td>
+                          <div className="cell-title">{String(manifestBody.title ?? manifestBody.name ?? manifest.name ?? "Application")}</div>
+                          <div className="cell-sub">{String(manifestBody.description ?? manifestBody.name ?? "")}</div>
+                        </td>
+                        <td className="mono">{String(manifest.version ?? manifestBody.version ?? "—")}</td>
+                        <td>{tools} tools</td>
+                        <td><Badge tone={enabled ? "success" : "neutral"}>{enabled ? "Enabled" : "Disabled"}</Badge></td>
+                        <td style={{ textAlign: "right" }}>
+                          {enabled ? (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={!canManage || manifestBusy}
+                              onClick={() => {
+                                setManifestBusy(true);
+                                void apiV1("POST", `/v1/applications/${encodeURIComponent(String(manifest.id))}/disable`, {})
+                                  .then(async () => {
+                                    await loadManifests();
+                                    pushToast("Application manifest disabled.");
+                                  })
+                                  .catch((error) => pushToast(errorMessage(error), "danger"))
+                                  .finally(() => setManifestBusy(false));
+                              }}
+                            >
+                              Disable
+                            </Button>
+                          ) : (
+                            <span className="faint" style={{ fontSize: 12 }}>Disabled</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      ) : null}
 
       {attentionCount > 0 ? (
         <div className="callout callout-warning" style={{ marginBottom: 16 }}>
@@ -327,6 +490,61 @@ export function ApplicationsScreen() {
             The connection is shared across the workspace. No agent version changes when an application is connected.
           </div>
         </div>
+      </Modal>
+
+      <Modal
+        open={registerOpen}
+        title="Register application manifest"
+        description="Paste a versioned application manifest JSON. Validate first, then register an immutable digest."
+        onClose={() => setRegisterOpen(false)}
+        size="lg"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setRegisterOpen(false)} disabled={manifestBusy}>Cancel</Button>
+            <Button variant="secondary" onClick={() => void runValidateManifest()} disabled={manifestBusy}>
+              Validate
+            </Button>
+            <Button variant="primary" onClick={() => void registerManifest()} disabled={manifestBusy || manifestText.trim() === ""}>
+              {manifestBusy ? "Working…" : "Register manifest"}
+            </Button>
+          </>
+        }
+      >
+        {manifestValidation ? (
+          <div className="callout callout-success" role="status" style={{ marginBottom: 12 }}>
+            <CheckCircle2 size={16} />
+            <div>{manifestValidation}</div>
+          </div>
+        ) : null}
+        {manifestErrors.length > 0 ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>
+              <strong>Validation failed</strong>
+              <ul className="plain-list" style={{ marginTop: 6 }}>
+                {manifestErrors.slice(0, 8).map((error, index) => (
+                  <li key={index} style={{ fontSize: 12.5 }}>
+                    <span className="mono">{error.path ?? error.code ?? "error"}</span>: {error.message ?? "invalid"}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        ) : null}
+        <Field label="Manifest (JSON)" hint="Declares application identity, tools, client tools, components, events and schemas.">
+          <textarea
+            className="textarea-input"
+            style={{ minHeight: 320, fontFamily: "var(--font-mono)", fontSize: 12 }}
+            value={manifestText}
+            onChange={(event) => {
+              setManifestText(event.target.value);
+              setManifestErrors([]);
+              setManifestValidation(null);
+            }}
+            spellCheck={false}
+            placeholder='{ "kind": "Application", "name": "field", "version": "1.0.0", ... }'
+          />
+        </Field>
       </Modal>
     </>
   );
