@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -11,6 +11,7 @@ import {
   UserPlus,
 } from "lucide-react";
 import { useConsole } from "../app/store";
+import { apiV1, errorMessage } from "../app/api";
 import { Badge, Button, Field, Modal, PasswordField, cx } from "../components/ui";
 
 export type SettingsTab = "account" | "team" | "providers" | "governance" | "system";
@@ -96,8 +97,17 @@ function validatePasswordChange(input: {
 }
 
 function AccountPanel() {
-  const { role, pushToast, navigate } = useConsole();
-  const [sessionMode, setSessionMode] = useState<"password" | "api-key">("password");
+  const {
+    role,
+    pushToast,
+    navigate,
+    runtimeMode,
+    session,
+    permissions,
+    changePassword,
+    refresh,
+  } = useConsole();
+  const [previewSessionMode, setPreviewSessionMode] = useState<"password" | "api-key">("password");
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -107,6 +117,25 @@ function AccountPanel() {
     { id: "session_current", label: "Chrome on Linux", detail: "This device · signed in now", current: true },
     { id: "session_tablet", label: "Safari on iPad", detail: "Last active yesterday", current: false },
   ]);
+  const sessionMode =
+    runtimeMode === "fixture" ? previewSessionMode : session?.hasPasswordAccount ? "password" : "api-key";
+  const canOpenApiKeys = runtimeMode === "fixture" ? true : permissions.manageWorkspace;
+  const displayName =
+    runtimeMode === "fixture"
+      ? "Mina Patel"
+      : session?.displayName?.trim() || session?.email?.split("@")[0] || session?.principalId || "Workspace member";
+  const displayEmail =
+    runtimeMode === "fixture" ? "mina@kasitek.example" : session?.email ?? session?.principalId ?? "";
+  const roleLabel =
+    runtimeMode === "fixture"
+      ? role === "owner"
+        ? "Owner"
+        : "Member · view only"
+      : session?.role === "admin"
+        ? "Owner / admin"
+        : permissions.author
+          ? "Builder"
+          : "Member";
 
   const submitPassword = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -116,20 +145,52 @@ function AccountPanel() {
       return;
     }
     setPasswordState({ kind: "saving" });
-    window.setTimeout(() => {
-      const otherSessions = sessions.filter((session) => !session.current).length;
-      const revocation =
-        otherSessions === 0
-          ? "No other sessions were open; 1 login key was signed out."
-          : `${otherSessions} other session${otherSessions === 1 ? "" : "s"} and 1 login key were signed out.`;
-      setPasswordState({ kind: "success", message: `Password changed. ${revocation}` });
-      setCurrentPassword("");
-      setNewPassword("");
-      setConfirmPassword("");
-      setFormKey((current) => current + 1);
-      setSessions((current) => current.filter((session) => session.current));
-      pushToast("Password changed. Other sessions were signed out.");
-    }, 650);
+    if (runtimeMode === "fixture") {
+      window.setTimeout(() => {
+        const otherSessions = sessions.filter((sessionItem) => !sessionItem.current).length;
+        const revocation =
+          otherSessions === 0
+            ? "No other sessions were open; 1 login key was signed out."
+            : `${otherSessions} other session${otherSessions === 1 ? "" : "s"} and 1 login key were signed out.`;
+        setPasswordState({ kind: "success", message: `Password changed. ${revocation}` });
+        setCurrentPassword("");
+        setNewPassword("");
+        setConfirmPassword("");
+        setFormKey((current) => current + 1);
+        setSessions((current) => current.filter((sessionItem) => sessionItem.current));
+        pushToast("Password changed. Other sessions were signed out.");
+      }, 650);
+      return;
+    }
+    void changePassword({ currentPassword, newPassword })
+      .then((result) => {
+        const parts: string[] = [];
+        parts.push(
+          result.revokedSessions === 0
+            ? "No other sessions were open"
+            : `${result.revokedSessions} other session${result.revokedSessions === 1 ? "" : "s"} signed out`,
+        );
+        parts.push(
+          result.revokedLoginKeys === 0
+            ? "no login keys revoked"
+            : `${result.revokedLoginKeys} login key${result.revokedLoginKeys === 1 ? "" : "s"} signed out`,
+        );
+        setPasswordState({ kind: "success", message: `Password changed. ${parts.join("; ")}.` });
+        setCurrentPassword("");
+        setNewPassword("");
+        setConfirmPassword("");
+        setFormKey((current) => current + 1);
+        setSessions((current) => current.filter((sessionItem) => sessionItem.current));
+        pushToast("Password changed. Other sessions were signed out.");
+      })
+      .catch((error) => {
+        const message =
+          error && typeof error === "object" && "status" in error && (error as { status?: number }).status === 401
+            ? "Your session expired. Sign in again to change your password."
+            : errorMessage(error);
+        setPasswordState({ kind: "error", message });
+        if (message.includes("expired")) void refresh();
+      });
   };
 
   return (
@@ -138,38 +199,51 @@ function AccountPanel() {
         <div className="row-between wrap" style={{ alignItems: "flex-start" }}>
           <div className="row" style={{ alignItems: "flex-start", gap: 12 }}>
             <span className="workspace-avatar" style={{ width: 38, height: 38, fontSize: 14 }} aria-hidden="true">
-              MP
+              {displayName.slice(0, 2).toUpperCase()}
             </span>
             <div>
-              <div className="card-title">Mina Patel</div>
-              <div className="cell-sub">mina@kasitek.example · KasiTek Labs</div>
+              <div className="card-title">{displayName}</div>
+              <div className="cell-sub">
+                {displayEmail}
+                {session?.tenantId && runtimeMode === "live" ? ` · tenant ${session.tenantId}` : " · KasiTek Labs"}
+              </div>
             </div>
           </div>
-          <Badge tone={role === "owner" ? "accent" : "neutral"}>
-            {role === "owner" ? "Owner" : "Member · view only"}
-          </Badge>
+          <Badge tone={isAdminLike(role, runtimeMode, session) ? "accent" : "neutral"}>{roleLabel}</Badge>
         </div>
-        <div className="row wrap" style={{ marginTop: 16 }}>
-          <span className="field-label">Preview session</span>
-          <div className="segmented" role="group" aria-label="Preview session type">
-            <button
-              type="button"
-              className={cx(sessionMode === "password" && "active")}
-              aria-pressed={sessionMode === "password"}
-              onClick={() => setSessionMode("password")}
-            >
-              Password session
-            </button>
-            <button
-              type="button"
-              className={cx(sessionMode === "api-key" && "active")}
-              aria-pressed={sessionMode === "api-key"}
-              onClick={() => setSessionMode("api-key")}
-            >
-              API-key-only session
-            </button>
+        {runtimeMode === "fixture" ? (
+          <div className="row wrap" style={{ marginTop: 16 }}>
+            <span className="field-label">Preview session</span>
+            <div className="segmented" role="group" aria-label="Preview session type">
+              <button
+                type="button"
+                className={cx(previewSessionMode === "password" && "active")}
+                aria-pressed={previewSessionMode === "password"}
+                onClick={() => setPreviewSessionMode("password")}
+              >
+                Password session
+              </button>
+              <button
+                type="button"
+                className={cx(previewSessionMode === "api-key" && "active")}
+                aria-pressed={previewSessionMode === "api-key"}
+                onClick={() => setPreviewSessionMode("api-key")}
+              >
+                API-key-only session
+              </button>
+            </div>
           </div>
-        </div>
+        ) : session ? (
+          <div className="row wrap" style={{ marginTop: 14 }}>
+            <span className="field-hint">
+              Session expires {new Date(session.expiresAt).toLocaleString()}. Changing your password signs out other
+              browser sessions and API-key login keys.
+            </span>
+            <Button size="sm" variant="secondary" onClick={() => void refresh()}>
+              Refresh account
+            </Button>
+          </div>
+        ) : null}
       </section>
 
       {sessionMode === "api-key" ? (
@@ -190,12 +264,16 @@ function AccountPanel() {
           </div>
           <p style={{ fontSize: 13, color: "var(--ink-2)", marginBottom: 12 }}>
             Sign out and sign in with your email and password to change it. To rotate or revoke the key used by this
-            integration, open Developers → API keys.
+            integration, manage keys in Developers.
           </p>
           <div className="row wrap">
-            <Button variant="secondary" onClick={() => navigate("/developers/api-keys")}>
-              <KeyRound size={14} /> Open API keys
-            </Button>
+            {canOpenApiKeys ? (
+              <Button variant="secondary" onClick={() => navigate("/developers/api-keys")}>
+                <KeyRound size={14} /> Open API keys
+              </Button>
+            ) : (
+              <span className="field-hint">Ask a workspace owner to help rotate or revoke keys.</span>
+            )}
           </div>
         </section>
       ) : (
@@ -274,39 +352,58 @@ function AccountPanel() {
           </div>
           <ShieldCheck size={18} color="var(--muted)" />
         </div>
-        <div className="stack" style={{ gap: 8 }}>
-          {sessions.map((session) => (
-            <div key={session.id} className="muted-box row-between" style={{ flexWrap: "wrap" }}>
-              <div>
-                <div className="row wrap" style={{ gap: 7 }}>
-                  <span className="cell-title">{session.label}</span>
-                  {session.current ? <Badge tone="success">Current session</Badge> : null}
-                </div>
-                <div className="cell-sub">{session.detail}</div>
+        {runtimeMode === "live" && session ? (
+          <div className="muted-box row-between" style={{ flexWrap: "wrap" }}>
+            <div>
+              <div className="row wrap" style={{ gap: 7 }}>
+                <span className="cell-title">{session.displayName ?? session.email ?? "Current session"}</span>
+                <Badge tone="success">Current session</Badge>
               </div>
-              {session.current ? (
-                <span className="faint" style={{ fontSize: 12 }}>Active now</span>
-              ) : (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => {
-                    setSessions((current) => current.filter((item) => item.id !== session.id));
-                    pushToast("Session revoked. That device must sign in again.");
-                  }}
-                >
-                  Sign out
-                </Button>
-              )}
+              <div className="cell-sub">
+                {session.email ?? session.principalId} · expires {new Date(session.expiresAt).toLocaleString()}
+              </div>
             </div>
-          ))}
-          {sessions.length === 1 ? (
-            <p className="field-hint">Only this device is signed in.</p>
-          ) : null}
-        </div>
+            <span className="faint" style={{ fontSize: 12 }}>Active now</span>
+          </div>
+        ) : (
+          <div className="stack" style={{ gap: 8 }}>
+            {sessions.map((sessionItem) => (
+              <div key={sessionItem.id} className="muted-box row-between" style={{ flexWrap: "wrap" }}>
+                <div>
+                  <div className="row wrap" style={{ gap: 7 }}>
+                    <span className="cell-title">{sessionItem.label}</span>
+                    {sessionItem.current ? <Badge tone="success">Current session</Badge> : null}
+                  </div>
+                  <div className="cell-sub">{sessionItem.detail}</div>
+                </div>
+                {sessionItem.current ? (
+                  <span className="faint" style={{ fontSize: 12 }}>Active now</span>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      setSessions((current) => current.filter((item) => item.id !== sessionItem.id));
+                      pushToast("Session revoked. That device must sign in again.");
+                    }}
+                  >
+                    Sign out
+                  </Button>
+                )}
+              </div>
+            ))}
+            {sessions.length === 1 ? (
+              <p className="field-hint">Only this device is signed in.</p>
+            ) : null}
+          </div>
+        )}
       </section>
     </>
   );
+}
+
+function isAdminLike(role: "owner" | "member", runtimeMode: "fixture" | "live", session: { role: "admin" | "user" } | null) {
+  return runtimeMode === "fixture" ? role === "owner" : session?.role === "admin";
 }
 
 interface TeamRow {
@@ -319,7 +416,7 @@ interface TeamRow {
 }
 
 function TeamPanel() {
-  const { members, role, pushToast } = useConsole();
+  const { members, role, pushToast, runtimeMode, isAdmin } = useConsole();
   const [rows, setRows] = useState<TeamRow[]>(() =>
     members.map((member) => ({
       id: member.id,
@@ -329,38 +426,89 @@ function TeamPanel() {
       lastActive: member.lastActive,
     })),
   );
+  const [liveInvites, setLiveInvites] = useState<TeamRow[]>([]);
+  const [inviteLink, setInviteLink] = useState<string | null>(null);
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [inviteError, setInviteError] = useState("");
   const [inviteOpen, setInviteOpen] = useState(false);
   const [email, setEmail] = useState("");
   const [inviteRole, setInviteRole] = useState("Builder");
   const [emailError, setEmailError] = useState("");
-  const canManage = role !== "member";
+  const canManage = runtimeMode === "fixture" ? role !== "member" : isAdmin;
 
-  const submitInvite = () => {
+  const displayedRows: TeamRow[] =
+    runtimeMode === "fixture"
+      ? rows
+      : [
+          ...members.map((member) => ({
+            id: member.id,
+            name: member.name,
+            email: member.email,
+            role: member.role,
+            lastActive: member.lastActive,
+          })),
+          ...liveInvites,
+        ];
+
+  const submitInvite = async () => {
+    if (inviteBusy) return;
     const trimmed = email.trim().toLowerCase();
+    setInviteError("");
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
       setEmailError("Enter a valid email address.");
       return;
     }
-    if (rows.some((row) => row.email.toLowerCase() === trimmed)) {
+    if (displayedRows.some((row) => row.email.toLowerCase() === trimmed)) {
       setEmailError("That email is already a member or has a pending invitation.");
       return;
     }
-    setRows((current) => [
-      ...current,
-      {
-        id: `invite_${Date.now()}`,
-        name: trimmed.split("@")[0] ?? "Invited teammate",
-        email: trimmed,
-        role: inviteRole,
-        lastActive: "Invitation pending",
-        invited: true,
-      },
-    ]);
-    setInviteOpen(false);
-    setEmail("");
-    setInviteRole("Builder");
-    setEmailError("");
-    pushToast(`Invitation sent to ${trimmed} as ${inviteRole}.`);
+    if (runtimeMode === "fixture") {
+      setRows((current) => [
+        ...current,
+        {
+          id: `invite_${Date.now()}`,
+          name: trimmed.split("@")[0] ?? "Invited teammate",
+          email: trimmed,
+          role: inviteRole,
+          lastActive: "Invitation pending",
+          invited: true,
+        },
+      ]);
+      setInviteOpen(false);
+      setEmail("");
+      setInviteRole("Builder");
+      setEmailError("");
+      pushToast(`Invitation sent to ${trimmed} as ${inviteRole}.`);
+      return;
+    }
+    setInviteBusy(true);
+    try {
+      const payload = await apiV1<{ inviteUrl?: string; email?: string; role?: string }>(
+        "POST",
+        "/v1/users/invitations",
+        { email: trimmed, role: inviteRole === "Admin" ? "admin" : "user" },
+      );
+      setInviteLink(payload.inviteUrl ?? null);
+      setLiveInvites((current) => [
+        ...current,
+        {
+          id: `invite_${Date.now()}`,
+          name: trimmed.split("@")[0] ?? "Invited teammate",
+          email: trimmed,
+          role: inviteRole,
+          lastActive: "Invitation pending",
+          invited: true,
+        },
+      ]);
+      setInviteOpen(false);
+      setEmail("");
+      setInviteRole("Builder");
+      pushToast(`Invitation created for ${trimmed}. Copy the invite link and share it securely.`);
+    } catch (error) {
+      setInviteError(errorMessage(error));
+    } finally {
+      setInviteBusy(false);
+    }
   };
 
   return (
@@ -379,6 +527,7 @@ function TeamPanel() {
               setEmail("");
               setInviteRole("Builder");
               setEmailError("");
+              setInviteError("");
               setInviteOpen(true);
             }}
           >
@@ -393,6 +542,32 @@ function TeamPanel() {
           </div>
         ) : null}
 
+        {inviteLink ? (
+          <div className="secret-reveal" style={{ marginBottom: 14 }} role="status">
+            <div className="row-between wrap" style={{ alignItems: "flex-start" }}>
+              <div>
+                <strong>Invitation link created</strong>
+                <div className="cell-sub">Share this link with the invited teammate. It is shown until you dismiss it.</div>
+              </div>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(inviteLink).then(() => pushToast("Invite link copied."));
+                }}
+              >
+                Copy link
+              </Button>
+            </div>
+            <code>{inviteLink}</code>
+            <div className="row wrap">
+              <Button size="sm" variant="secondary" onClick={() => setInviteLink(null)}>
+                I&apos;ve shared this link
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
         <div className="table-wrap">
           <table>
             <thead>
@@ -404,7 +579,14 @@ function TeamPanel() {
               </tr>
             </thead>
             <tbody>
-              {rows.map((row) => (
+              {displayedRows.length === 0 ? (
+                <tr>
+                  <td colSpan={4}>
+                    <span className="muted" style={{ fontSize: 12.5 }}>No team members found.</span>
+                  </td>
+                </tr>
+              ) : null}
+              {displayedRows.map((row) => (
                 <tr key={row.id}>
                   <td>
                     <div className="cell-title">{row.name}</div>
@@ -432,9 +614,9 @@ function TeamPanel() {
         <div className="muted-box" style={{ marginTop: 14 }}>
           <div className="field-label" style={{ marginBottom: 6 }}>Role summary</div>
           <ul className="diff-list">
-            <li className="added">Owners manage workspace access, providers, governance, keys and connections.</li>
-            <li className="changed">Admins and builders can create and edit agents, connections and developer resources.</li>
-            <li className="warning">Members can inspect the workspace and use approved test paths without changing settings.</li>
+            <li className="added">Admins manage workspace access, providers, governance, keys and connections.</li>
+            <li className="changed">Workspace members can author and test agents when they hold the matching grants.</li>
+            <li className="warning">Restricted keys and roles can inspect only the resources they are authorized to read.</li>
           </ul>
         </div>
       </section>
@@ -442,19 +624,25 @@ function TeamPanel() {
       <Modal
         open={inviteOpen}
         title="Invite a teammate"
-        description="They receive an email invitation. Access starts only after they accept and sign in."
+        description="They receive an invitation link. Access starts only after they accept and sign in."
         onClose={() => setInviteOpen(false)}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setInviteOpen(false)}>
+            <Button variant="secondary" onClick={() => setInviteOpen(false)} disabled={inviteBusy}>
               Cancel
             </Button>
-            <Button variant="primary" onClick={submitInvite}>
-              Send invitation
+            <Button variant="primary" onClick={() => void submitInvite()} disabled={inviteBusy}>
+              {inviteBusy ? "Sending…" : "Send invitation"}
             </Button>
           </>
         }
       >
+        {inviteError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{inviteError}</div>
+          </div>
+        ) : null}
         <Field label="Email" error={emailError}>
           <input
             className="text-input"
@@ -468,7 +656,7 @@ function TeamPanel() {
             autoFocus
           />
         </Field>
-        <Field label="Role" hint="Roles can be changed later by an owner.">
+        <Field label="Role" hint="Email invitations create a workspace user; admin grants workspace management.">
           <select
             className="select-input"
             style={{ width: "100%" }}
@@ -494,8 +682,14 @@ interface ProviderRow {
   models?: string;
 }
 
+interface ProviderPreset {
+  id: string;
+  name: string;
+  defaultBaseUrl?: string;
+}
+
 function ProvidersPanel() {
-  const { role, pushToast } = useConsole();
+  const { role, pushToast, runtimeMode, isAdmin } = useConsole();
   const [providers, setProviders] = useState<ProviderRow[]>([
     {
       id: "openai",
@@ -512,16 +706,81 @@ function ProvidersPanel() {
       connected: false,
     },
   ]);
+  const [presets, setPresets] = useState<ProviderPreset[]>([
+    { id: "openai", name: "OpenAI", defaultBaseUrl: "https://api.openai.com/v1" },
+    { id: "openrouter", name: "OpenRouter", defaultBaseUrl: "https://openrouter.ai/api/v1" },
+  ]);
+  const [liveConnected, setLiveConnected] = useState<{
+    provider: string;
+    name?: string;
+    baseUrl?: string;
+    model?: string;
+  } | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [providerId, setProviderId] = useState("openrouter");
   const [apiKey, setApiKey] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [keyError, setKeyError] = useState("");
-  const canManage = role !== "member";
+  const [saving, setSaving] = useState(false);
+  const canManage = runtimeMode === "fixture" ? role !== "member" : isAdmin;
+
+  useEffect(() => {
+    if (runtimeMode !== "live") return;
+    let cancelled = false;
+    void apiV1<{ provider?: Record<string, unknown> | null; presets?: ProviderPreset[] }>("GET", "/v1/providers")
+      .then((payload) => {
+        if (cancelled) return;
+        if (Array.isArray(payload.presets) && payload.presets.length > 0) {
+          const relevant = payload.presets.filter((preset) => preset.id === "openai" || preset.id === "openrouter");
+          setPresets(relevant.length > 0 ? relevant : payload.presets.slice(0, 2));
+        }
+        if (payload.provider && typeof payload.provider === "object") {
+          const object = payload.provider as Record<string, unknown>;
+          setLiveConnected({
+            provider: String(object.provider ?? object.id ?? "openai"),
+            ...(typeof object.name === "string" ? { name: object.name } : {}),
+            ...(typeof object.baseUrl === "string" ? { baseUrl: object.baseUrl } : {}),
+            ...(typeof object.model === "string" ? { model: object.model } : {}),
+          });
+        } else {
+          setLiveConnected(null);
+        }
+        setLoadError(null);
+      })
+      .catch((error) => {
+        if (!cancelled) setLoadError(errorMessage(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [runtimeMode]);
+
+  const displayProviders: ProviderRow[] =
+    runtimeMode === "live"
+      ? presets.slice(0, 2).map((preset) => {
+          const connected = liveConnected?.provider === preset.id;
+          return {
+            id: preset.id,
+            name: preset.name,
+            description:
+              preset.id === "openai"
+                ? "GPT models for planning, drafting and tool use."
+                : "Route requests across compatible hosted models with one key.",
+            connected,
+            ...(connected
+              ? {
+                  keyHint: "Stored on server",
+                  models: liveConnected?.model || liveConnected?.baseUrl || "Connected provider",
+                }
+              : {}),
+          };
+        })
+      : providers;
 
   const openProvider = (id: string) => {
     if (!canManage) {
-      pushToast("Only owners can add or replace provider keys.", "info");
+      pushToast("Only workspace admins can add or replace provider keys.", "info");
       return;
     }
     setProviderId(id);
@@ -531,30 +790,60 @@ function ProvidersPanel() {
     setDialogOpen(true);
   };
 
-  const submitProvider = () => {
+  const submitProvider = async () => {
+    if (saving) return;
     const trimmed = apiKey.trim();
     if (trimmed.length < 8) {
       setKeyError("Paste the provider API key (at least 8 characters).");
       return;
     }
-    const suffix = trimmed.slice(-4);
-    setProviders((current) =>
-      current.map((provider) =>
-        provider.id === providerId
-          ? {
-              ...provider,
-              connected: true,
-              keyHint: `••••${suffix}`,
-              models: provider.models ?? "Model list loads from the provider",
-            }
-          : provider,
-      ),
-    );
-    const selected = providers.find((provider) => provider.id === providerId);
-    setDialogOpen(false);
-    setApiKey("");
-    setBaseUrl("");
-    pushToast(`${selected?.name ?? "Provider"} saved. Model pickers now include its models.`);
+    setSaving(true);
+    setKeyError("");
+    if (runtimeMode === "fixture") {
+      const suffix = trimmed.slice(-4);
+      setProviders((current) =>
+        current.map((provider) =>
+          provider.id === providerId
+            ? {
+                ...provider,
+                connected: true,
+                keyHint: `••••${suffix}`,
+                models: provider.models ?? "Model list loads from the provider",
+              }
+            : provider,
+        ),
+      );
+      const selected = providers.find((provider) => provider.id === providerId);
+      setDialogOpen(false);
+      setApiKey("");
+      setBaseUrl("");
+      setSaving(false);
+      pushToast(`${selected?.name ?? "Provider"} saved. Model pickers now include its models.`);
+      return;
+    }
+    try {
+      const preset = presets.find((item) => item.id === providerId);
+      const response = await apiV1<{ provider?: Record<string, unknown> }>("PUT", "/v1/providers", {
+        provider: providerId,
+        baseUrl: baseUrl.trim() || preset?.defaultBaseUrl || "",
+        apiKey: trimmed,
+      });
+      const saved = (response.provider ?? {}) as Record<string, unknown>;
+      setLiveConnected({
+        provider: String(saved.provider ?? providerId),
+        ...(typeof saved.name === "string" ? { name: saved.name } : {}),
+        ...(typeof saved.baseUrl === "string" ? { baseUrl: saved.baseUrl } : {}),
+        ...(typeof saved.model === "string" ? { model: saved.model } : {}),
+      });
+      setDialogOpen(false);
+      setApiKey("");
+      setBaseUrl("");
+      pushToast(`${preset?.name ?? providerId} saved. Agents can now reference its models.`);
+    } catch (error) {
+      setKeyError(errorMessage(error));
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -572,8 +861,14 @@ function ProvidersPanel() {
             <div>Your current role can see which providers are connected but cannot add or replace keys.</div>
           </div>
         ) : null}
+        {loadError ? (
+          <div className="callout callout-warning" style={{ marginBottom: 14 }}>
+            <AlertTriangle size={16} />
+            <div>Provider settings could not be loaded: {loadError}</div>
+          </div>
+        ) : null}
         <div className="section-grid">
-          {providers.map((provider) => (
+          {displayProviders.map((provider) => (
             <div key={provider.id} className="muted-box stack" style={{ gap: 10 }}>
               <div className="row-between" style={{ alignItems: "flex-start", flexWrap: "wrap" }}>
                 <div>
@@ -588,7 +883,7 @@ function ProvidersPanel() {
                 <div className="kv-list" style={{ gap: 6 }}>
                   <div className="kv-row" style={{ paddingBottom: 4 }}>
                     <span className="kv-key">API key</span>
-                    <span className="kv-val mono">{provider.keyHint}</span>
+                    <span className="kv-val">{provider.keyHint}</span>
                   </div>
                   <div className="kv-row" style={{ borderBottom: 0, paddingBottom: 0 }}>
                     <span className="kv-key">Models</span>
@@ -619,7 +914,7 @@ function ProvidersPanel() {
       <Modal
         open={dialogOpen}
         title={
-          providers.find((provider) => provider.id === providerId)?.connected
+          displayProviders.find((provider) => provider.id === providerId)?.connected
             ? "Replace provider key"
             : "Connect provider"
         }
@@ -627,11 +922,11 @@ function ProvidersPanel() {
         onClose={() => setDialogOpen(false)}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setDialogOpen(false)}>
+            <Button variant="secondary" onClick={() => setDialogOpen(false)} disabled={saving}>
               Cancel
             </Button>
-            <Button variant="primary" onClick={submitProvider}>
-              Save provider
+            <Button variant="primary" onClick={() => void submitProvider()} disabled={saving}>
+              {saving ? "Saving…" : "Save provider"}
             </Button>
           </>
         }
@@ -643,7 +938,7 @@ function ProvidersPanel() {
             value={providerId}
             onChange={(event) => setProviderId(event.target.value)}
           >
-            {providers.map((provider) => (
+            {displayProviders.map((provider) => (
               <option key={provider.id} value={provider.id}>
                 {provider.name}
               </option>
@@ -662,14 +957,14 @@ function ProvidersPanel() {
           autoComplete="off"
           placeholder="Paste the provider API key"
           error={keyError}
-          hint="Shown only while you paste. After saving, only the last four characters appear."
+          hint="Shown only while you paste. After saving, the raw key is never returned to the browser."
         />
         <Field label="Base URL" optional hint="Only needed for a self-hosted or compatible provider endpoint.">
           <input
             className="text-input"
             value={baseUrl}
             onChange={(event) => setBaseUrl(event.target.value)}
-            placeholder="https://api.openai.com/v1"
+            placeholder={presets.find((preset) => preset.id === providerId)?.defaultBaseUrl ?? "https://api.openai.com/v1"}
           />
         </Field>
       </Modal>
@@ -678,14 +973,40 @@ function ProvidersPanel() {
 }
 
 function GovernancePanel() {
-  const { role, pushToast, navigate } = useConsole();
+  const { role, pushToast, navigate, runtimeMode, isAdmin } = useConsole();
   const [policies, setPolicies] = useState({
     requireApproval: true,
     redactToolArguments: true,
     restrictReplay: true,
     allowMemberUsage: false,
   });
-  const canManage = role !== "member";
+  const [livePolicy, setLivePolicy] = useState<{ requireEvidence: boolean; maxAgeSeconds: number | null } | null>(null);
+  const [maxAgeInput, setMaxAgeInput] = useState("");
+  const [policyError, setPolicyError] = useState<string | null>(null);
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const canManage = runtimeMode === "fixture" ? role !== "member" : isAdmin;
+
+  useEffect(() => {
+    if (runtimeMode !== "live") return;
+    let cancelled = false;
+    void apiV1<{ policy?: { requireEvidence?: boolean; maxAgeSeconds?: number | null } }>("GET", "/v1/release-policies")
+      .then((payload) => {
+        if (cancelled) return;
+        const policy = payload.policy ?? {};
+        setLivePolicy({
+          requireEvidence: Boolean(policy.requireEvidence),
+          maxAgeSeconds: typeof policy.maxAgeSeconds === "number" ? policy.maxAgeSeconds : null,
+        });
+        setMaxAgeInput(typeof policy.maxAgeSeconds === "number" ? String(policy.maxAgeSeconds) : "");
+        setPolicyError(null);
+      })
+      .catch((error) => {
+        if (!cancelled) setPolicyError(errorMessage(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [runtimeMode]);
 
   const rows: Array<{
     key: keyof typeof policies;
@@ -714,44 +1035,135 @@ function GovernancePanel() {
     },
   ];
 
+  const saveLivePolicy = async () => {
+    if (!livePolicy || policyBusy) return;
+    let maxAgeSeconds: number | null = null;
+    if (maxAgeInput.trim()) {
+      const parsed = Number(maxAgeInput.trim());
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        setPolicyError("Max evidence age must be a positive whole number of seconds.");
+        return;
+      }
+      maxAgeSeconds = parsed;
+    }
+    setPolicyBusy(true);
+    setPolicyError(null);
+    try {
+      await apiV1("PUT", "/v1/release-policies", {
+        requireEvidence: livePolicy.requireEvidence,
+        maxAgeSeconds,
+      });
+      setLivePolicy({ requireEvidence: livePolicy.requireEvidence, maxAgeSeconds });
+      setMaxAgeInput(maxAgeSeconds ? String(maxAgeSeconds) : "");
+      pushToast("Release policy saved.");
+    } catch (error) {
+      setPolicyError(errorMessage(error));
+    } finally {
+      setPolicyBusy(false);
+    }
+  };
+
   return (
     <>
-      <section className="card card-pad">
-        <div className="card-head">
+      {runtimeMode === "live" ? (
+        <section className="card card-pad">
+          <div className="card-head">
+            <div>
+              <h2 className="card-title">Governance</h2>
+              <p className="card-subtitle">Workspace release policy enforced by the server at deploy and rollback.</p>
+            </div>
+            <ShieldCheck size={18} color="var(--muted)" />
+          </div>
+          {!canManage ? (
+            <div className="callout callout-info" style={{ marginBottom: 14 }}>
+              <ShieldCheck size={16} />
+              <div>Your current role can view governance settings but cannot change them.</div>
+            </div>
+          ) : null}
+          {policyError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 14 }}>
+              <AlertTriangle size={16} />
+              <div>{policyError}</div>
+            </div>
+          ) : null}
+          {!livePolicy ? (
+            <p className="muted" style={{ fontSize: 12.5 }}>Loading release policy…</p>
+          ) : (
+            <>
+              <label className="toggle-row" style={{ cursor: canManage ? "pointer" : "not-allowed" }}>
+                <span style={{ minWidth: 0 }}>
+                  <span className="cell-title" style={{ display: "block" }}>Require release evidence before deployment</span>
+                  <span className="cell-sub" style={{ display: "block" }}>
+                    Deploy and rollback re-check evidence gates at commit time and leave Live unchanged when blocked.
+                  </span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={livePolicy.requireEvidence}
+                  disabled={!canManage}
+                  aria-label="Require release evidence before deployment"
+                  onChange={(event) => setLivePolicy({ ...livePolicy, requireEvidence: event.target.checked })}
+                />
+              </label>
+              <div className="field" style={{ marginTop: 12, maxWidth: 320 }}>
+                <label className="field-label" htmlFor="release-max-age">Maximum evidence age (seconds)</label>
+                <input
+                  id="release-max-age"
+                  className="text-input"
+                  inputMode="numeric"
+                  value={maxAgeInput}
+                  disabled={!canManage}
+                  onChange={(event) => setMaxAgeInput(event.target.value)}
+                  placeholder="No limit"
+                />
+                <span className="field-hint">Leave blank for no expiry limit. Applies to future deploy and rollback checks.</span>
+              </div>
+              <div className="row wrap" style={{ marginTop: 12 }}>
+                <Button variant="primary" onClick={() => void saveLivePolicy()} disabled={!canManage || policyBusy}>
+                  {policyBusy ? "Saving…" : "Save policy"}
+                </Button>
+              </div>
+            </>
+          )}
+        </section>
+      ) : (
+        <section className="card card-pad">
+          <div className="card-head">
+            <div>
+              <h2 className="card-title">Governance</h2>
+              <p className="card-subtitle">Workspace-wide safety defaults. Agent-level policies still apply at execution time.</p>
+            </div>
+            <ShieldCheck size={18} color="var(--muted)" />
+          </div>
+          {!canManage ? (
+            <div className="callout callout-info" style={{ marginBottom: 14 }}>
+              <ShieldCheck size={16} />
+              <div>Your current role can view governance settings but cannot change them.</div>
+            </div>
+          ) : null}
           <div>
-            <h2 className="card-title">Governance</h2>
-            <p className="card-subtitle">Workspace-wide safety defaults. Agent-level policies still apply at execution time.</p>
+            {rows.map((row) => (
+              <label key={row.key} className="toggle-row" style={{ cursor: canManage ? "pointer" : "not-allowed" }}>
+                <span style={{ minWidth: 0 }}>
+                  <span className="cell-title" style={{ display: "block" }}>{row.label}</span>
+                  <span className="cell-sub" style={{ display: "block" }}>{row.description}</span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={policies[row.key]}
+                  disabled={!canManage}
+                  aria-label={row.label}
+                  onChange={(event) => {
+                    const checked = event.target.checked;
+                    setPolicies((current) => ({ ...current, [row.key]: checked }));
+                    pushToast(`${row.label} ${checked ? "enabled" : "disabled"}.`);
+                  }}
+                />
+              </label>
+            ))}
           </div>
-          <ShieldCheck size={18} color="var(--muted)" />
-        </div>
-        {!canManage ? (
-          <div className="callout callout-info" style={{ marginBottom: 14 }}>
-            <ShieldCheck size={16} />
-            <div>Your current role can view governance settings but cannot change them.</div>
-          </div>
-        ) : null}
-        <div>
-          {rows.map((row) => (
-            <label key={row.key} className="toggle-row" style={{ cursor: canManage ? "pointer" : "not-allowed" }}>
-              <span style={{ minWidth: 0 }}>
-                <span className="cell-title" style={{ display: "block" }}>{row.label}</span>
-                <span className="cell-sub" style={{ display: "block" }}>{row.description}</span>
-              </span>
-              <input
-                type="checkbox"
-                checked={policies[row.key]}
-                disabled={!canManage}
-                aria-label={row.label}
-                onChange={(event) => {
-                  const checked = event.target.checked;
-                  setPolicies((current) => ({ ...current, [row.key]: checked }));
-                  pushToast(`${row.label} ${checked ? "enabled" : "disabled"}.`);
-                }}
-              />
-            </label>
-          ))}
-        </div>
-      </section>
+        </section>
+      )}
 
       <section className="card card-pad">
         <div className="card-head">
@@ -780,8 +1192,35 @@ function GovernancePanel() {
 }
 
 function SystemPanel() {
-  const { role, navigate, fixtureMode } = useConsole();
-  const canView = role !== "member";
+  const { role, navigate, fixtureMode, runtimeMode, isAdmin } = useConsole();
+  const [system, setSystem] = useState<Record<string, unknown> | null>(null);
+  const [health, setHealth] = useState<Record<string, unknown> | null>(null);
+  const [systemError, setSystemError] = useState<string | null>(null);
+  const canView = runtimeMode === "fixture" ? role !== "member" : isAdmin;
+
+  useEffect(() => {
+    if (runtimeMode !== "live" || !canView) return;
+    let cancelled = false;
+    void Promise.allSettled([
+      apiV1<Record<string, unknown>>("GET", "/v1/system"),
+      apiV1<{ health?: Record<string, unknown> }>("GET", "/v1/operations/health"),
+    ]).then(([systemResult, healthResult]) => {
+      if (cancelled) return;
+      if (systemResult.status === "fulfilled") {
+        setSystem(systemResult.value);
+        setSystemError(null);
+      } else {
+        setSystemError(errorMessage(systemResult.reason));
+      }
+      if (healthResult.status === "fulfilled") {
+        setHealth(asHealthObject(healthResult.value));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [canView, runtimeMode]);
+
   return (
     <>
       <section className="card card-pad">
@@ -796,9 +1235,15 @@ function SystemPanel() {
           <Button variant="secondary" onClick={() => navigate("/operations")}>
             Open Operations <ChevronRight size={14} />
           </Button>
-          <Button variant="ghost" onClick={() => navigate("/activity/run_8492")}>
-            Inspect fixture failed run
-          </Button>
+          {runtimeMode === "fixture" ? (
+            <Button variant="ghost" onClick={() => navigate("/activity/run_8492")}>
+              Inspect fixture failed run
+            </Button>
+          ) : (
+            <Button variant="ghost" onClick={() => navigate("/activity")}>
+              Open Activity
+            </Button>
+          )}
         </div>
       </section>
 
@@ -815,6 +1260,54 @@ function SystemPanel() {
             <ShieldCheck size={16} />
             <div>System diagnostics require owner access. Your role can still open Activity and Operations.</div>
           </div>
+        ) : runtimeMode === "live" ? (
+          <>
+            {systemError ? (
+              <div className="callout callout-warning" style={{ marginBottom: 12 }}>
+                <AlertTriangle size={16} />
+                <div>System information could not be loaded: {systemError}</div>
+              </div>
+            ) : null}
+            <details className="muted-box">
+              <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 13 }}>
+                Runtime and console diagnostics
+              </summary>
+              <div className="kv-list" style={{ marginTop: 12 }}>
+                <div className="kv-row">
+                  <span className="kv-key">Console</span>
+                  <span className="kv-val">React console · live</span>
+                </div>
+                <div className="kv-row">
+                  <span className="kv-key">Database</span>
+                  <span className="kv-val">{String(system?.database ?? "—")}</span>
+                </div>
+                <div className="kv-row">
+                  <span className="kv-key">Migrations applied</span>
+                  <span className="kv-val">{String(system?.migrations ?? "—")}</span>
+                </div>
+                <div className="kv-row">
+                  <span className="kv-key">Execution mode</span>
+                  <span className="kv-val">{String(system?.executionMode ?? "—")}</span>
+                </div>
+                <div className="kv-row">
+                  <span className="kv-key">Model provider</span>
+                  <span className="kv-val">{system?.provider ? String((system.provider as Record<string, unknown>).provider ?? "configured") : "Not configured"}</span>
+                </div>
+                <div className="kv-row">
+                  <span className="kv-key">Queue depth</span>
+                  <span className="kv-val">
+                    {health
+                      ? `${String((health.queues as Record<string, unknown> | undefined)?.agentRuns ?? "—")}`
+                      : "—"}
+                  </span>
+                </div>
+                <div className="kv-row">
+                  <span className="kv-key">Feature policy</span>
+                  <span className="kv-val">Real business writes remain gated by policy and approvals</span>
+                </div>
+              </div>
+            </details>
+          </>
         ) : (
           <>
             <div className="callout callout-info" style={{ marginBottom: 12 }}>
@@ -864,4 +1357,8 @@ function SystemPanel() {
       </div>
     </>
   );
+}
+
+function asHealthObject(payload: { health?: Record<string, unknown> }): Record<string, unknown> | null {
+  return payload && typeof payload.health === "object" ? payload.health : null;
 }

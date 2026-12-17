@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -12,12 +12,14 @@ import {
   FlaskConical,
   Info,
   KeyRound,
+  LogOut,
   Menu,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
   Plug,
   Rocket,
+  RefreshCw,
   Search,
   Settings,
   ShieldCheck,
@@ -31,17 +33,23 @@ import { useConsole, type FixtureMode, type ViewRole } from "./store";
 import { Avatar, cx } from "../components/ui";
 import { AgentsDirectory } from "../features/AgentsDirectory";
 import { AgentDetail } from "../features/AgentDetail";
-import { ActivityScreen, OperationsScreen, RunInspector } from "../features/ActivityScreen";
-import { ApplicationsScreen, ApplicationDetail } from "../features/ApplicationsScreen";
-import { DevelopersScreen, type DeveloperTab } from "../features/DevelopersScreen";
-import { SettingsScreen, type SettingsTab } from "../features/SettingsScreen";
-import { ApprovalsScreen } from "../features/ApprovalsScreen";
-import {
-  EvaluationsScreen,
-  KnowledgeScreen,
-  UsageScreen,
-  WorkflowsScreen,
-} from "../features/ResourceScreens";
+import { AuthScreen, LoadingScreen, OfflineScreen } from "../features/AuthScreen";
+import type { DeveloperTab } from "../features/DevelopersScreen";
+import type { SettingsTab } from "../features/SettingsScreen";
+
+// Core agent journey stays eager; rarely visited operational slices are lazy-loaded.
+const ApprovalsScreen = lazy(() => import("../features/ApprovalsScreen").then((module) => ({ default: module.ApprovalsScreen })));
+const ApplicationsScreen = lazy(() => import("../features/ApplicationsScreen").then((module) => ({ default: module.ApplicationsScreen })));
+const ApplicationDetail = lazy(() => import("../features/ApplicationsScreen").then((module) => ({ default: module.ApplicationDetail })));
+const ActivityScreen = lazy(() => import("../features/ActivityScreen").then((module) => ({ default: module.ActivityScreen })));
+const OperationsScreen = lazy(() => import("../features/ActivityScreen").then((module) => ({ default: module.OperationsScreen })));
+const RunInspector = lazy(() => import("../features/ActivityScreen").then((module) => ({ default: module.RunInspector })));
+const DevelopersScreen = lazy(() => import("../features/DevelopersScreen").then((module) => ({ default: module.DevelopersScreen })));
+const SettingsScreen = lazy(() => import("../features/SettingsScreen").then((module) => ({ default: module.SettingsScreen })));
+const KnowledgeScreen = lazy(() => import("../features/ResourceScreens").then((module) => ({ default: module.KnowledgeScreen })));
+const WorkflowsScreen = lazy(() => import("../features/ResourceScreens").then((module) => ({ default: module.WorkflowsScreen })));
+const EvaluationsScreen = lazy(() => import("../features/ResourceScreens").then((module) => ({ default: module.EvaluationsScreen })));
+const UsageScreen = lazy(() => import("../features/ResourceScreens").then((module) => ({ default: module.UsageScreen })));
 
 interface NavItemDef {
   id: string;
@@ -94,6 +102,15 @@ export function ConsoleApp() {
     runs,
     toast,
     dismissToast,
+    runtimeMode,
+    connectionState,
+    session,
+    loadError,
+    bootstrap,
+    refresh,
+    logout,
+    isAdmin,
+    permissions,
   } = useConsole();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -390,6 +407,30 @@ export function ConsoleApp() {
     );
   };
 
+  if (runtimeMode === "live" && connectionState === "loading") {
+    return <LoadingScreen />;
+  }
+  if (runtimeMode === "live" && connectionState === "offline") {
+    return <OfflineScreen message={loadError} onRetry={() => void bootstrap()} />;
+  }
+  if (runtimeMode === "live" && connectionState === "unauthenticated") {
+    return <AuthScreen />;
+  }
+
+  const sessionName =
+    session?.displayName?.trim() || session?.email?.split("@")[0] || (isAdmin ? "Workspace owner" : "Workspace member");
+  const sessionEmail = session?.email ?? (runtimeMode === "fixture" ? "mina@kasitek.example" : session?.principalId ?? "");
+  const sessionRoleLabel =
+    runtimeMode === "fixture"
+      ? role === "owner"
+        ? "Owner"
+        : "Member · view only"
+      : isAdmin
+        ? "Owner / admin"
+        : permissions.author
+          ? "Builder"
+          : "Member · view only";
+
   return (
     <div className={cx("console-shell", sidebarCollapsed && "sidebar-collapsed")}>
       {mobileNavOpen ? (
@@ -416,7 +457,7 @@ export function ConsoleApp() {
               {sidebarCollapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
             </button>
           </div>
-          <div className="workspace-switcher" title="KasiTek Labs workspace">
+          <div className="workspace-switcher" title={session ? `Workspace ${session.tenantId}` : "Workspace"}>
             <span className="workspace-avatar" aria-hidden="true">KL</span>
             <span className="ws-copy">
               <span className="ws-label">KasiTek Labs</span>
@@ -438,15 +479,26 @@ export function ConsoleApp() {
             type="button"
             className="account-chip"
             style={{ border: 0, background: "transparent", width: "100%", textAlign: "left" }}
-            title="Account and security"
+            title={sessionEmail ? `Account and security · ${sessionEmail}` : "Account and security"}
             onClick={() => navigate("/settings/account")}
           >
-            <Avatar name="Mina Patel" />
+            <Avatar name={sessionName} />
             <span className="account-copy" style={{ minWidth: 0 }}>
-              <span className="account-name">Mina Patel</span>
-              <span className="account-role">{role === "owner" ? "Owner" : "Member · view only"}</span>
+              <span className="account-name">{sessionName}</span>
+              <span className="account-role">{sessionRoleLabel}</span>
             </span>
           </button>
+          {runtimeMode === "live" ? (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm signout-button"
+              onClick={() => void logout()}
+              title="Sign out"
+            >
+              <LogOut size={14} />
+              <span>Sign out</span>
+            </button>
+          ) : null}
         </div>
       </aside>
 
@@ -472,27 +524,39 @@ export function ConsoleApp() {
           </button>
           <div className="topbar-spacer" />
           <div className="topbar-actions">
-            <div className="prototype-controls" aria-label="Prototype fixture controls">
-              <label htmlFor="fixture-mode">Fixtures</label>
-              <select
-                id="fixture-mode"
-                value={fixtureMode}
-                onChange={(event) => setFixtureMode(event.target.value as FixtureMode)}
+            {runtimeMode === "fixture" ? (
+              <div className="prototype-controls" aria-label="Prototype fixture controls">
+                <label htmlFor="fixture-mode">Fixtures</label>
+                <select
+                  id="fixture-mode"
+                  value={fixtureMode}
+                  onChange={(event) => setFixtureMode(event.target.value as FixtureMode)}
+                >
+                  <option value="populated">Populated</option>
+                  <option value="empty">Empty</option>
+                  <option value="large">Large · 250</option>
+                </select>
+                <label htmlFor="view-role">Role</label>
+                <select
+                  id="view-role"
+                  value={role}
+                  onChange={(event) => setRole(event.target.value as ViewRole)}
+                >
+                  <option value="owner">Owner</option>
+                  <option value="member">Member</option>
+                </select>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => void refresh()}
+                aria-label="Refresh workspace data"
+                title="Refresh workspace data"
               >
-                <option value="populated">Populated</option>
-                <option value="empty">Empty</option>
-                <option value="large">Large · 250</option>
-              </select>
-              <label htmlFor="view-role">Role</label>
-              <select
-                id="view-role"
-                value={role}
-                onChange={(event) => setRole(event.target.value as ViewRole)}
-              >
-                <option value="owner">Owner</option>
-                <option value="member">Member</option>
-              </select>
-            </div>
+                <RefreshCw size={16} />
+              </button>
+            )}
             <button
               type="button"
               className="icon-btn"
@@ -504,7 +568,17 @@ export function ConsoleApp() {
             </button>
           </div>
         </header>
-        <main className="page">{renderScreen()}</main>
+        <main className="page">
+          <Suspense
+            fallback={
+              <div className="empty-state" role="status">
+                <h3>Loading console view…</h3>
+              </div>
+            }
+          >
+            {renderScreen()}
+          </Suspense>
+        </main>
       </div>
 
       {commandOpen ? (

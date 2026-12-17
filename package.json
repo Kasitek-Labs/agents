@@ -2,15 +2,15 @@
   "name": "@kasitek/agents",
   "private": true,
   "version": "0.1.0",
-  "description": "KasiTek Agents — self-hostable platform for deploying, managing, and operating AI agents.",
+  "description": "KasiTek Agents \u2014 self-hostable platform for deploying, managing, and operating AI agents.",
   "license": "SUL-1.0",
   "type": "module",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
-    "build": "rm -rf dist && node scripts/sync-ui-vendor.mjs && tsc -p tsconfig.json && node scripts/copy-migrations.mjs",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "rm -rf dist && node scripts/sync-ui-vendor.mjs && tsc -p tsconfig.json && node scripts/copy-migrations.mjs && pnpm run build:console",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p apps/console/tsconfig.json --noEmit",
     "test": "vitest run",
     "dev:api": "tsx apps/api/src/api-main.ts",
     "dev:worker": "tsx apps/worker/src/worker-main.ts",
@@ -59,7 +59,9 @@
     "sync:ui-vendor": "node scripts/sync-ui-vendor.mjs",
     "migrate:mcp": "tsx scripts/migrate-mcp-connections.ts",
     "rollback:mcp": "tsx scripts/rollback-mcp-connections.ts",
-    "smoke:mcp": "bash scripts/mcp-compose-smoke.sh"
+    "smoke:mcp": "bash scripts/mcp-compose-smoke.sh",
+    "build:console": "tsc -p apps/console/tsconfig.json --noEmit && vite build --config apps/console/vite.config.ts",
+    "dev:console": "vite --config apps/console/vite.config.ts"
   },
   "dependencies": {
     "@kasitek/runtime": "^0.1.0",
@@ -80,16 +82,23 @@
     "@eslint/js": "^10.0.1",
     "@types/node": "^24.0.0",
     "@types/pg": "^8.11.10",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
     "@types/turndown": "^5.0.6",
+    "@vitejs/plugin-react": "^4.3.4",
     "dompurify": "^3.5.1",
     "eslint": "^10.16.0",
+    "lucide-react": "^0.468.0",
     "marked": "^18.4.0",
     "openapi-fetch": "^0.17.0",
     "openapi-typescript": "^7.13.0",
     "playwright": "^1.65.2",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.74.0",
+    "vite": "^6.0.0",
     "vitest": "^4.0.0"
   },
   "packageManager": "pnpm@10.30.1+sha512.3590e550d5384caa39bd5c7c739f72270234b2f6059e13018f975c313b1eb9fefcc09714048765d4d9efe961382c312e624572c0420762bdc5d5940cdf9be73a",

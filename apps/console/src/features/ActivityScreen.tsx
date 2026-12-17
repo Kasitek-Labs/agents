@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -20,6 +20,8 @@ import {
   X,
 } from "lucide-react";
 import { useConsole } from "../app/store";
+import { apiV1, errorMessage, notifyUnauthorized } from "../app/api";
+import { openConsoleStream } from "../app/stream";
 import type { RunFixture, RunStepFixture } from "../data/fixtures";
 import { Badge, Button, EmptyState, cx } from "../components/ui";
 
@@ -268,8 +270,36 @@ function stepIcon(step: RunStepFixture) {
 }
 
 export function RunInspector({ runId }: { runId: string }) {
-  const { runs, allAgents, allApplications, navigate, pushToast } = useConsole();
+  const { runs, allAgents, allApplications, navigate, pushToast, runtimeMode, refresh } = useConsole();
   const [retryQueued, setRetryQueued] = useState(false);
+  const [streamState, setStreamState] = useState<"idle" | "connecting" | "open" | "reconnecting" | "closed">("idle");
+
+  useEffect(() => {
+    if (runtimeMode !== "live") return;
+    const controller = new AbortController();
+    let refreshTimer: number | null = null;
+    const handle = openConsoleStream({
+      url: `/ui/api/v1/run-timelines/${encodeURIComponent(runId)}/stream`,
+      signal: controller.signal,
+      maxRetries: 3,
+      baseDelayMs: 800,
+      onStateChange: (state) => setStreamState(state),
+      onUnauthorized: () => notifyUnauthorized(),
+      onEvent: (event) => {
+        const type = event.event ?? (event.parsed && typeof event.parsed === "object" ? String((event.parsed as { type?: string }).type ?? "") : "");
+        if (/completed|failed|cancelled|terminal/i.test(type)) {
+          if (refreshTimer) window.clearTimeout(refreshTimer);
+          refreshTimer = window.setTimeout(() => void refresh(), 150);
+        }
+      },
+    });
+    return () => {
+      controller.abort();
+      handle.close();
+      if (refreshTimer) window.clearTimeout(refreshTimer);
+    };
+  }, [refresh, runId, runtimeMode]);
+
   const run = runs.find((item) => item.id === runId);
 
   if (!run) {
@@ -353,6 +383,11 @@ export function RunInspector({ runId }: { runId: string }) {
           </p>
         </div>
         <div className="page-actions">
+          {runtimeMode === "live" ? (
+            <Badge tone={streamState === "open" ? "success" : streamState === "reconnecting" ? "warning" : "neutral"}>
+              Stream: {streamState === "idle" || streamState === "connecting" ? "connecting" : streamState}
+            </Badge>
+          ) : null}
           <Button variant="secondary" onClick={copyDetails}>
             <Copy size={14} /> Copy details
           </Button>
@@ -507,7 +542,32 @@ export function RunInspector({ runId }: { runId: string }) {
             </section>
           ) : null}
 
-          {run.status === "failed" ? (
+          {run.status === "failed" && runtimeMode === "live" ? (
+            <section className="card card-pad">
+              <h2 className="card-title" style={{ marginBottom: 4 }}>Recovery</h2>
+              <p className="card-subtitle" style={{ marginBottom: 10 }}>
+                Review the redacted event timeline and resolve pending approvals or inputs in context.
+              </p>
+              <div className="callout callout-info" style={{ marginBottom: 12 }}>
+                <Info size={16} />
+                <div>
+                  The server exposes recovery actions only when your role and the effect state allow them. Resolve
+                  pending approvals or workflow signals first; do not blindly replay uncertain tool effects.
+                </div>
+              </div>
+              <div className="row wrap">
+                <Button variant="secondary" onClick={() => navigate("/approvals")}>
+                  <ShieldCheck size={14} /> Open Approvals
+                </Button>
+                <Button variant="secondary" onClick={() => navigate(`/agents/${run.agentId}/playground`)}>
+                  <Play size={14} /> Test in Playground
+                </Button>
+                <Button variant="ghost" onClick={() => navigate("/operations")}>
+                  Operations
+                </Button>
+              </div>
+            </section>
+          ) : run.status === "failed" ? (
             <section className="card card-pad">
               <h2 className="card-title" style={{ marginBottom: 4 }}>Recovery</h2>
               <p className="card-subtitle" style={{ marginBottom: 10 }}>
@@ -607,6 +667,239 @@ const initialDeadJobs: DeadJobFixture[] = [
 ];
 
 export function OperationsScreen() {
+  const { runtimeMode } = useConsole();
+  return runtimeMode === "live" ? <LiveOperationsScreen /> : <FixtureOperationsScreen />;
+}
+
+function LiveOperationsScreen() {
+  const { navigate, pushToast } = useConsole();
+  const [health, setHealth] = useState<Record<string, unknown> | null>(null);
+  const [incidents, setIncidents] = useState<Array<Record<string, unknown>>>([]);
+  const [deadJobs, setDeadJobs] = useState<Array<Record<string, unknown>>>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [correlation, setCorrelation] = useState("");
+  const [lookupResult, setLookupResult] = useState<unknown>(null);
+  const [loading, setLoading] = useState(true);
+
+  const load = () => {
+    setLoading(true);
+    void Promise.allSettled([
+      apiV1<{ health?: Record<string, unknown> }>("GET", "/v1/operations/health"),
+      apiV1<{ incidents?: Array<Record<string, unknown>> }>("GET", "/v1/operations/incidents"),
+      apiV1<{ jobs?: Array<Record<string, unknown>> }>("GET", "/v1/outbox?status=dead"),
+    ]).then(([healthResult, incidentsResult, jobsResult]) => {
+      if (healthResult.status === "fulfilled") setHealth(healthResult.value.health ?? null);
+      if (incidentsResult.status === "fulfilled") setIncidents(incidentsResult.value.incidents ?? []);
+      if (jobsResult.status === "fulfilled") setDeadJobs(jobsResult.value.jobs ?? []);
+      const failed = [healthResult, incidentsResult, jobsResult].find((entry) => entry.status === "rejected");
+      setError(failed && failed.status === "rejected" ? errorMessage(failed.reason) : null);
+      setLoading(false);
+    });
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  const lookup = async () => {
+    const query = correlation.trim();
+    if (!query) {
+      pushToast("Enter a run ID, session ID or correlation ID to look up.", "info");
+      return;
+    }
+    try {
+      const result = await apiV1<unknown>("GET", `/v1/operations/incidents/lookup?q=${encodeURIComponent(query)}`);
+      setLookupResult(result);
+      const first = Array.isArray((result as { incidents?: unknown[] })?.incidents)
+        ? ((result as { incidents?: Array<Record<string, unknown>> }).incidents ?? [])[0]
+        : undefined;
+      if (first && typeof first.runId === "string") {
+        navigate(`/activity/${first.runId}`);
+      }
+    } catch (cause) {
+      pushToast(errorMessage(cause), "danger");
+    }
+  };
+
+  const queues = (health?.queues ?? {}) as Record<string, Record<string, unknown>>;
+  const agentRuns = queues.agentRuns ?? {};
+  const outbox = queues.outbox ?? {};
+
+  return (
+    <>
+      <div className="page-head">
+        <div className="page-title-block">
+          <h1 className="page-title">Activity</h1>
+          <p className="page-subtitle">
+            Runs, conversations and operational recovery. Operations health, queues, dead jobs, incidents and
+            correlation lookup live here; detailed diagnostics stay under Settings → System.
+          </p>
+        </div>
+        <div className="page-actions">
+          <Button variant="secondary" onClick={() => navigate("/activity")}>Open runs</Button>
+          <Button variant="secondary" onClick={load}>Refresh</Button>
+        </div>
+      </div>
+      <ActivityOperationsTabs active="operations" />
+      {error ? (
+        <div className="callout callout-warning" style={{ marginBottom: 14 }}>
+          <AlertTriangle size={16} />
+          <div>Operations data could not be fully loaded: {error}</div>
+        </div>
+      ) : null}
+      {loading && !health ? (
+        <div className="empty-state" role="status"><h3>Loading operations…</h3></div>
+      ) : (
+        <div className="stack">
+          <div className="stat-row">
+            <div className="stat-card">
+              <div className="stat-label">Agent runs</div>
+              <div className="stat-value">{String(agentRuns.total ?? 0)}</div>
+              <div className="stat-sub">
+                {String(agentRuns.running ?? 0)} running · {String(agentRuns.failed ?? 0)} failed
+              </div>
+            </div>
+            <div className="stat-card">
+              <div className="stat-label">Outbox queue</div>
+              <div className="stat-value">{String(outbox.pending ?? 0)}</div>
+              <div className="stat-sub">{String(outbox.dead ?? 0)} dead · {String(outbox.running ?? 0)} running</div>
+            </div>
+            <div className="stat-card">
+              <div className="stat-label">Dead jobs</div>
+              <div className="stat-value">{deadJobs.length}</div>
+              <div className="stat-sub">Requires explicit recovery</div>
+            </div>
+          </div>
+
+          <section className="card card-pad">
+            <div className="card-head">
+              <div>
+                <h2 className="card-title">Dead jobs</h2>
+                <p className="card-subtitle">Replay/requeue is explicit, audited and never repeats completed business writes.</p>
+              </div>
+              <Badge tone={deadJobs.length > 0 ? "warning" : "success"}>
+                {deadJobs.length > 0 ? `${deadJobs.length} waiting` : "Queue clear"}
+              </Badge>
+            </div>
+            {deadJobs.length === 0 ? (
+              <div className="muted-box"><p className="muted" style={{ fontSize: 12.5 }}>No dead jobs need attention.</p></div>
+            ) : (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr><th>Job</th><th>Attempts</th><th>Last error</th><th aria-label="Retry" /></tr>
+                  </thead>
+                  <tbody>
+                    {deadJobs.map((job) => {
+                      const id = String(job.id ?? "");
+                      return (
+                        <tr key={id}>
+                          <td><div className="cell-title mono">{id}</div><div className="cell-sub mono">{String(job.kind ?? job.job_type ?? "job")}</div></td>
+                          <td>{String(job.attempts ?? 0)}</td>
+                          <td>{String(job.last_error ?? job.lastError ?? "—")}</td>
+                          <td style={{ textAlign: "right" }}>
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => {
+                                void apiV1("POST", `/v1/outbox/${encodeURIComponent(id)}/replay`, {})
+                                  .then(() => {
+                                    pushToast(`${id} queued for replay. Audit entry recorded.`);
+                                    load();
+                                  })
+                                  .catch((cause) => pushToast(errorMessage(cause), "danger"));
+                              }}
+                            >
+                              <RefreshCw size={13} /> Replay job
+                            </Button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          <div className="section-grid">
+            <section className="card card-pad">
+              <div className="card-head">
+                <div>
+                  <h2 className="card-title">Correlation lookup</h2>
+                  <p className="card-subtitle">Trace a run, session or correlation ID across the timeline.</p>
+                </div>
+              </div>
+              <form
+                className="row wrap"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void lookup();
+                }}
+              >
+                <div className="search-field" style={{ maxWidth: "none", flex: "1 1 220px" }}>
+                  <input
+                    className="search-input"
+                    aria-label="Correlation ID"
+                    placeholder="Run, session or request ID"
+                    value={correlation}
+                    onChange={(event) => setCorrelation(event.target.value)}
+                  />
+                </div>
+                <Button type="submit" variant="secondary">Look up</Button>
+              </form>
+              {lookupResult ? (
+                <div className="muted-box" style={{ marginTop: 10 }}>
+                  <div className="field-label" style={{ marginBottom: 4 }}>Lookup result</div>
+                  <pre className="code-block" style={{ marginTop: 0 }}>{JSON.stringify(lookupResult, null, 2)}</pre>
+                </div>
+              ) : null}
+            </section>
+
+            <section className="card card-pad">
+              <div className="card-head">
+                <div>
+                  <h2 className="card-title">Incidents</h2>
+                  <p className="card-subtitle">Active or recently resolved interruptions.</p>
+                </div>
+              </div>
+              {incidents.length === 0 ? (
+                <div className="muted-box"><p className="muted" style={{ fontSize: 12.5 }}>No open incidents.</p></div>
+              ) : (
+                <div className="stack" style={{ gap: 8 }}>
+                  {incidents.slice(0, 5).map((incident, index) => (
+                    <div key={String(incident.id ?? index)} className="muted-box">
+                      <div className="cell-title">
+                        {String(incident.summary ?? incident.title ?? incident.kind ?? "Incident")}
+                      </div>
+                      <div className="cell-sub">
+                        {String(incident.status ?? "open")}
+                        {typeof incident.runId === "string" ? (
+                          <>
+                            {" "}·{" "}
+                            <button
+                              type="button"
+                              className="chip-btn"
+                              onClick={() => navigate(`/activity/${incident.runId as string}`)}
+                            >
+                              Open run
+                            </button>
+                          </>
+                        ) : null}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+function FixtureOperationsScreen() {
   const { fixtureMode, allApplications, runs, navigate, pushToast } = useConsole();
   const [deadJobs, setDeadJobs] = useState<DeadJobFixture[]>(initialDeadJobs);
   const [correlation, setCorrelation] = useState("");

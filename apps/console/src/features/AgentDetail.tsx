@@ -20,6 +20,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { useConsole } from "../app/store";
+import { errorMessage } from "../app/api";
 import type { AgentFixture } from "../data/fixtures";
 import { Badge, Button, Field, Modal } from "../components/ui";
 import { agentStatusMeta, statusTone } from "./AgentsDirectory";
@@ -33,52 +34,119 @@ interface ChatMessage {
   trace?: string;
 }
 
+const playgroundCache = new Map<string, ChatMessage[]>();
+if (typeof window !== "undefined") {
+  window.addEventListener("kasitek:logout", () => playgroundCache.clear());
+}
+
 export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }) {
   const {
     allAgents,
     allApplications,
     runs,
+    knowledgeBases,
     navigate,
-    updateAgent,
+    loadAgentDetail,
+    saveAgentDraft,
     deployAgent,
     rollbackAgent,
+    pauseAgent,
+    resumeAgent,
+    runDraftTest,
     role,
+    runtimeMode,
+    permissions,
     pushToast,
   } = useConsole();
   const agent = allAgents.find((item) => item.id === agentId);
+  const [detailLoading, setDetailLoading] = useState(true);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [deployOpen, setDeployOpen] = useState(false);
+  const [deploying, setDeploying] = useState(false);
+  const [deployError, setDeployError] = useState<string | null>(null);
   const [rollbackVersion, setRollbackVersion] = useState<number | null>(null);
+  const [rollbackBusy, setRollbackBusy] = useState(false);
+  const [rollbackError, setRollbackError] = useState<string | null>(null);
   const [configDraft, setConfigDraft] = useState<{
     instructions: string;
     model: string;
     tools: string[];
     knowledge: string[];
   } | null>(null);
-  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [conflict, setConflict] = useState<{
+    message: string;
+    currentRevision?: number;
+    currentConfigHash?: string;
+  } | null>(null);
   const saveTimer = useRef<number | null>(null);
+  const initializedFor = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!agent) return;
+    let cancelled = false;
+    setDetailError(null);
+    setDetailLoading(true);
+    void loadAgentDetail(agentId)
+      .then((mapped) => {
+        if (cancelled) return;
+        initializedFor.current = agentId;
+        setConfigDraft({
+          instructions: mapped.instructions,
+          model: mapped.model,
+          tools: [...mapped.tools],
+          knowledge: [...mapped.knowledge],
+        });
+        setSaveState("idle");
+        setSaveError(null);
+        setConflict(null);
+      })
+      .catch((error) => {
+        if (!cancelled) setDetailError(errorMessage(error));
+      })
+      .finally(() => {
+        if (!cancelled) setDetailLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    };
+  }, [agentId, loadAgentDetail]);
+
+  useEffect(() => {
+    if (!agent || initializedFor.current === agentId) return;
+    initializedFor.current = agentId;
     setConfigDraft({
       instructions: agent.instructions,
       model: agent.model,
       tools: [...agent.tools],
       knowledge: [...agent.knowledge],
     });
-    setSaveState("idle");
-  }, [agentId]);
+  }, [agent, agentId]);
 
   useEffect(() => {
-    return () => {
-      if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    if (saveState !== "saving") return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
     };
-  }, []);
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [saveState]);
 
   if (!agent) {
+    if (detailLoading) {
+      return (
+        <div className="empty-state" role="status">
+          <h3>Loading agent…</h3>
+          <p>Fetching agent configuration and versions.</p>
+        </div>
+      );
+    }
     return (
       <div className="empty-state">
-        <h3>Agent not found</h3>
-        <p>The agent may have been removed or you may not have access to it.</p>
+        <h3>{detailError ? "Agent unavailable" : "Agent not found"}</h3>
+        <p>{detailError ?? "The agent may have been removed or you may not have access to it."}</p>
         <div className="empty-actions">
           <Button variant="secondary" onClick={() => navigate("/agents")}>
             <ArrowLeft size={15} /> Back to agents
@@ -92,7 +160,11 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
   const relatedApps = allApplications.filter((app) => app.usedBy.includes(agent.name));
   const relatedRuns = runs.filter((run) => run.agentId === agent.id);
   const hasPendingChanges = agent.status === "live_with_changes" || agent.status === "blocked";
-  const canEdit = role !== "member";
+  const canEdit =
+    runtimeMode === "fixture" ? role !== "member" : permissions.author && (agent.can?.author ?? true);
+  const canDeploy =
+    runtimeMode === "fixture" ? canEdit : permissions.deploy && (agent.can?.deploy ?? true);
+  const canTest = runtimeMode === "fixture" ? canEdit : permissions.test && (agent.can?.test ?? true);
   const tabs: Array<{ id: AgentTab; label: string; icon: typeof Activity }> = [
     { id: "overview", label: "Overview", icon: Activity },
     { id: "playground", label: "Playground", icon: Play },
@@ -101,28 +173,52 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
     { id: "versions", label: "Versions", icon: History },
   ];
 
+  const applySaveResult = (result: Awaited<ReturnType<typeof saveAgentDraft>>) => {
+    if (result.ok) {
+      setSaveState("saved");
+      setSaveError(null);
+      setConflict(null);
+      return;
+    }
+    setSaveState("error");
+    setSaveError(result.message);
+    if (result.conflict) {
+      setConflict({
+        message: result.message,
+        ...(result.conflict.currentRevision !== undefined
+          ? { currentRevision: result.conflict.currentRevision }
+          : {}),
+        ...(result.conflict.currentConfigHash !== undefined
+          ? { currentConfigHash: result.conflict.currentConfigHash }
+          : {}),
+      });
+    }
+  };
+
+  const runSave = async (
+    merged: NonNullable<typeof configDraft>,
+    options?: { revision?: number; expectedConfigHash?: string | null },
+  ) => {
+    setSaveState("saving");
+    try {
+      const result = await saveAgentDraft(agent.id, merged, options);
+      applySaveResult(result);
+    } catch (error) {
+      setSaveState("error");
+      setSaveError(errorMessage(error));
+    }
+  };
+
   const updateConfig = (next: Partial<NonNullable<typeof configDraft>>) => {
     if (!configDraft || !canEdit) return;
     const merged = { ...configDraft, ...next };
     setConfigDraft(merged);
     setSaveState("saving");
+    setSaveError(null);
+    setConflict(null);
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => {
-      const changes: string[] = [];
-      if (merged.instructions !== agent.instructions) changes.push("Instructions updated");
-      if (merged.model !== agent.model) changes.push(`Model changed to ${merged.model}`);
-      if (JSON.stringify(merged.tools) !== JSON.stringify(agent.tools)) changes.push("Tools updated");
-      if (JSON.stringify(merged.knowledge) !== JSON.stringify(agent.knowledge)) changes.push("Knowledge updated");
-      updateAgent(agent.id, {
-        instructions: merged.instructions,
-        model: merged.model,
-        tools: merged.tools,
-        knowledge: merged.knowledge,
-        status: agent.liveVersion === null ? "draft" : "live_with_changes",
-        draftChanges: changes.length > 0 ? changes : agent.draftChanges,
-        updatedAt: "Just now",
-      });
-      setSaveState("saved");
+      void runSave(merged);
     }, 650);
   };
 
@@ -134,6 +230,45 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
         : [...configDraft.tools, tool],
     });
   };
+
+  const reloadLatestDraft = async () => {
+    setSaveState("saving");
+    setSaveError(null);
+    try {
+      const mapped = await loadAgentDetail(agentId);
+      setConfigDraft({
+        instructions: mapped.instructions,
+        model: mapped.model,
+        tools: [...mapped.tools],
+        knowledge: [...mapped.knowledge],
+      });
+      setConflict(null);
+      setSaveState("idle");
+      pushToast("Reloaded the latest saved draft.");
+    } catch (error) {
+      setSaveState("error");
+      setSaveError(errorMessage(error));
+    }
+  };
+
+  const overwriteWithLocalEdits = async () => {
+    if (!configDraft || !conflict) return;
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    await runSave(configDraft, {
+      ...(conflict.currentRevision !== undefined ? { revision: conflict.currentRevision } : {}),
+      ...(conflict.currentConfigHash !== undefined ? { expectedConfigHash: conflict.currentConfigHash } : {}),
+    });
+  };
+
+  const knowledgeOptions =
+    runtimeMode === "fixture"
+      ? [
+          { id: "Growth playbooks", label: "Growth playbooks" },
+          { id: "Brand voice", label: "Brand voice" },
+          { id: "Support macros", label: "Support macros" },
+          { id: "Appointment policy", label: "Appointment policy" },
+        ]
+      : knowledgeBases.map((kb) => ({ id: kb.id, label: kb.name }));
 
   return (
     <>
@@ -159,12 +294,34 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
           </div>
         </div>
         <div className="page-actions">
+          {agent.liveVersion !== null && runtimeMode === "live" ? (
+            <Button
+              variant="secondary"
+              disabled={!canDeploy}
+              title={!canDeploy ? "Deploy access is required to pause or resume Live" : undefined}
+              onClick={() => {
+                const action = agent.paused ? resumeAgent(agent.id) : pauseAgent(agent.id);
+                void action.then((result) => {
+                  if (result.ok) {
+                    pushToast(agent.paused ? "Live resumed for new sessions." : "Live paused. New dispatches wait until resumed.");
+                  } else {
+                    pushToast(result.message, "danger");
+                  }
+                });
+              }}
+            >
+              {agent.paused ? "Resume Live" : "Pause Live"}
+            </Button>
+          ) : null}
           {hasPendingChanges || agent.liveVersion === null ? (
             <Button
               variant="primary"
-              onClick={() => setDeployOpen(true)}
-              disabled={!canEdit}
-              title={!canEdit ? "Writer access is required to deploy" : undefined}
+              onClick={() => {
+                setDeployError(null);
+                setDeployOpen(true);
+              }}
+              disabled={!canDeploy || Boolean(agent.blocker)}
+              title={!canDeploy ? "Deploy access is required to deploy changes" : undefined}
             >
               <UploadCloud size={15} /> Deploy changes
             </Button>
@@ -194,6 +351,15 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
         </div>
       ) : null}
 
+      {detailError ? (
+        <div className="callout callout-warning" style={{ marginBottom: 16 }}>
+          <AlertTriangle size={16} />
+          <div>
+            <strong>Could not refresh agent detail.</strong> {detailError}
+          </div>
+        </div>
+      ) : null}
+
       <div className="tabs" role="tablist" aria-label="Agent sections">
         {tabs.map((item) => {
           const Icon = item.icon;
@@ -218,22 +384,63 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
           agent={agent}
           relatedApps={relatedApps}
           relatedRuns={relatedRuns}
-          onDeploy={() => setDeployOpen(true)}
+          onDeploy={() => {
+            if (!canDeploy) {
+              pushToast("Deploy access is required to deploy changes.", "info");
+              return;
+            }
+            setDeployError(null);
+            setDeployOpen(true);
+          }}
           onPlayground={() => navigate(`/agents/${agent.id}/playground`)}
           onConfigure={() => navigate(`/agents/${agent.id}/configure`)}
           canEdit={canEdit}
         />
       )}
-      {tab === "playground" && <AgentPlayground agent={agent} />}
-      {tab === "configure" && configDraft && (
-        <AgentConfigure
+      {tab === "playground" && (
+        <AgentPlayground
           agent={agent}
-          draft={configDraft}
-          saveState={saveState}
-          canEdit={canEdit}
-          onChange={updateConfig}
-          onToggleTool={toggleTool}
+          canTest={canTest}
+          runtimeMode={runtimeMode}
+          runDraftTest={runDraftTest}
         />
+      )}
+      {tab === "configure" && configDraft && (
+        <>
+          {conflict ? (
+            <div className="callout callout-warning" role="alert" style={{ marginBottom: 14 }}>
+              <AlertTriangle size={16} />
+              <div>
+                <strong>Draft conflict:</strong> {conflict.message}
+                <div className="row wrap" style={{ marginTop: 9 }}>
+                  <Button size="sm" variant="secondary" onClick={() => void reloadLatestDraft()}>
+                    Reload latest draft
+                  </Button>
+                  <Button size="sm" variant="primary" onClick={() => void overwriteWithLocalEdits()}>
+                    Overwrite with my edits
+                  </Button>
+                </div>
+              </div>
+            </div>
+          ) : saveState === "error" && saveError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 14 }}>
+              <AlertTriangle size={16} />
+              <div>
+                <strong>Draft not saved.</strong> {saveError}
+              </div>
+            </div>
+          ) : null}
+          <AgentConfigure
+            agent={agent}
+            draft={configDraft}
+            saveState={saveState}
+            canEdit={canEdit}
+            runtimeMode={runtimeMode}
+            knowledgeOptions={knowledgeOptions}
+            onChange={updateConfig}
+            onToggleTool={toggleTool}
+          />
+        </>
       )}
       {tab === "activity" && (
         <AgentActivity
@@ -245,12 +452,14 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
       {tab === "versions" && (
         <AgentVersions
           agent={agent}
-          canEdit={canEdit}
+          canEdit={canDeploy}
+          runtimeMode={runtimeMode}
           onRollback={(version) => {
-            if (!canEdit) {
-              pushToast("Writer access is required to roll back an agent.", "info");
+            if (!canDeploy) {
+              pushToast("Deploy access is required to roll back an agent.", "info");
               return;
             }
+            setRollbackError(null);
             setRollbackVersion(version);
           }}
         />
@@ -259,14 +468,33 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
       <DeployDialog
         agent={agent}
         open={deployOpen}
-        canDeploy={canEdit && !agent.blocker}
-        onClose={() => setDeployOpen(false)}
-        onConfirm={() => {
-          if (!canEdit) return;
-          const deployedVersion = agent.draftVersion;
-          deployAgent(agent.id);
+        canDeploy={
+          runtimeMode === "fixture" ? canEdit && !agent.blocker : canDeploy && !deploying
+        }
+        submitting={deploying}
+        error={deployError}
+        runtimeMode={runtimeMode}
+        onClose={() => {
+          if (deploying) return;
           setDeployOpen(false);
-          pushToast(`${agent.name} Live is now v${deployedVersion}. Previous conversations stay pinned.`);
+          setDeployError(null);
+        }}
+        onConfirm={() => {
+          if (!canDeploy || deploying) return;
+          setDeploying(true);
+          setDeployError(null);
+          setDeployOpen(true);
+          void deployAgent(agent.id).then((result) => {
+            setDeploying(false);
+            if (result.ok) {
+              setDeployOpen(false);
+              pushToast(`${agent.name} Live is now v${result.version}. Previous conversations stay pinned.`);
+            } else {
+              setDeployError(
+                `${result.message}${result.code ? ` (${result.code})` : ""}${result.requestId ? ` · request ${result.requestId}` : ""}`,
+              );
+            }
+          });
         }}
       />
 
@@ -274,22 +502,38 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
         open={rollbackVersion !== null}
         title={`Roll back Live to v${rollbackVersion ?? ""}?`}
         description="Only this agent's Live version changes. Draft work, other agents and history are preserved."
-        onClose={() => setRollbackVersion(null)}
+        onClose={() => {
+          if (rollbackBusy) return;
+          setRollbackVersion(null);
+          setRollbackError(null);
+        }}
         size="sm"
         footer={
           <>
-            <Button variant="secondary" onClick={() => setRollbackVersion(null)}>Cancel</Button>
+            <Button variant="secondary" onClick={() => setRollbackVersion(null)} disabled={rollbackBusy}>
+              Cancel
+            </Button>
             <Button
               variant="primary"
+              disabled={rollbackBusy || rollbackVersion === null}
               onClick={() => {
-                if (rollbackVersion !== null) {
-                  rollbackAgent(agent.id, rollbackVersion);
-                  pushToast(`${agent.name} Live is now v${rollbackVersion}. Existing conversations stay pinned.`);
-                }
-                setRollbackVersion(null);
+                if (rollbackVersion === null) return;
+                setRollbackBusy(true);
+                setRollbackError(null);
+                void rollbackAgent(agent.id, rollbackVersion).then((result) => {
+                  setRollbackBusy(false);
+                  if (result.ok) {
+                    setRollbackVersion(null);
+                    pushToast(`${agent.name} Live is now v${result.version}. Existing conversations stay pinned.`);
+                  } else {
+                    setRollbackError(
+                      `${result.message}${result.code ? ` (${result.code})` : ""}${result.requestId ? ` · request ${result.requestId}` : ""}`,
+                    );
+                  }
+                });
               }}
             >
-              Roll back Live
+              {rollbackBusy ? "Rolling back…" : "Roll back Live"}
             </Button>
           </>
         }
@@ -298,6 +542,12 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
           New sessions will use v{rollbackVersion ?? ""} after activation. Existing sessions remain pinned to their
           original deployment.
         </p>
+        {rollbackError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginTop: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{rollbackError}</div>
+          </div>
+        ) : null}
       </Modal>
     </>
   );
@@ -481,46 +731,96 @@ function AgentOverview({
   );
 }
 
-function AgentPlayground({ agent }: { agent: AgentFixture }) {
+function AgentPlayground({
+  agent,
+  canTest,
+  runtimeMode,
+  runDraftTest,
+}: {
+  agent: AgentFixture;
+  canTest: boolean;
+  runtimeMode: "fixture" | "live";
+  runDraftTest: (agentId: string, draftId: string | null, content: string) => Promise<{
+    output: string;
+    status: string;
+    runId?: string;
+    testRunId?: string;
+  }>;
+}) {
   const { pushToast } = useConsole();
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    {
-      id: "m1",
-      role: "user",
-      content: "Draft a weekly plan for our returning-visitor campaign. Keep spend capped at the current level.",
-    },
-    {
-      id: "m2",
-      role: "assistant",
-      content:
-        "Here's a 7-day plan for returning visitors. It keeps the current $160/week cap and asks for approval before any budget change.\n\n1. Reconnect the highest-intent segment with a short reminder.\n2. Refresh the pricing page highlight.\n3. Prepare one follow-up for visitors who didn't convert.",
-      trace: "analytics.read · simulated · 420ms · 2 records",
-    },
-  ]);
+  const cacheKey = agent.id;
+  const defaultMessages: ChatMessage[] =
+    runtimeMode === "fixture"
+      ? [
+          {
+            id: "m1",
+            role: "user",
+            content: "Draft a weekly plan for our returning-visitor campaign. Keep spend capped at the current level.",
+          },
+          {
+            id: "m2",
+            role: "assistant",
+            content:
+              "Here's a 7-day plan for returning visitors. It keeps the current $160/week cap and asks for approval before any budget change.\n\n1. Reconnect the highest-intent segment with a short reminder.\n2. Refresh the pricing page highlight.\n3. Prepare one follow-up for visitors who didn't convert.",
+            trace: "analytics.read · simulated · 420ms · 2 records",
+          },
+        ]
+      : [];
+  const [messages, setMessages] = useState<ChatMessage[]>(() => playgroundCache.get(cacheKey) ?? defaultMessages);
+  const loadedKey = useRef(cacheKey);
+  useEffect(() => {
+    if (loadedKey.current !== cacheKey) {
+      loadedKey.current = cacheKey;
+      setMessages(playgroundCache.get(cacheKey) ?? defaultMessages);
+    }
+  }, [cacheKey, runtimeMode]);
+  useEffect(() => {
+    playgroundCache.set(cacheKey, messages);
+  }, [cacheKey, messages]);
   const [input, setInput] = useState("");
   const [running, setRunning] = useState(false);
   const [mode, setMode] = useState<"draft" | "live">("draft");
+  const [chatError, setChatError] = useState<string | null>(null);
 
-  const send = () => {
+  const send = async () => {
     const text = input.trim();
-    if (!text || running) return;
+    if (!text || running || !canTest || mode !== "draft") return;
     const userMessage: ChatMessage = { id: `u${Date.now()}`, role: "user", content: text };
     setMessages((current) => [...current, userMessage]);
     setInput("");
+    setChatError(null);
     setRunning(true);
-    window.setTimeout(() => {
-      setMessages((current) => [
-        ...current,
-        {
-          id: `a${Date.now()}`,
-          role: "assistant",
-          content:
-            "I can prepare that against the current draft. Any write action is simulated in this test conversation and will ask for approval first.",
-          trace: "Draft v" + agent.draftVersion + " · sandboxed · 610ms",
-        },
-      ]);
+    try {
+      if (runtimeMode === "fixture") {
+        await new Promise((resolve) => window.setTimeout(resolve, 550));
+        setMessages((current) => [
+          ...current,
+          {
+            id: `a${Date.now()}`,
+            role: "assistant",
+            content:
+              "I can prepare that against the current draft. Any write action is simulated in this test conversation and will ask for approval first.",
+            trace: "Draft v" + agent.draftVersion + " · sandboxed · 610ms",
+          },
+        ]);
+      } else {
+        const result = await runDraftTest(agent.id, agent.draftId ?? null, text);
+        setMessages((current) => [
+          ...current,
+          {
+            id: `a${Date.now()}`,
+            role: "assistant",
+            content: result.output,
+            trace: `Fixture sandbox · Draft v${agent.draftVersion}${result.runId ? ` · run ${result.runId.slice(0, 8)}` : ""} · ${result.status}`,
+          },
+        ]);
+      }
+    } catch (error) {
+      setChatError(errorMessage(error));
+      pushToast(errorMessage(error), "danger");
+    } finally {
       setRunning(false);
-    }, 550);
+    }
   };
 
   return (
@@ -533,6 +833,13 @@ function AgentPlayground({ agent }: { agent: AgentFixture }) {
           {agent.blocker ? ` ${agent.blocker}` : ""}
         </div>
       </div>
+
+      {!canTest ? (
+        <div className="callout callout-info">
+          <ShieldCheck size={16} />
+          <div>Your role can inspect this Playground but needs test access to run prompts against the draft.</div>
+        </div>
+      ) : null}
 
       <div className="playground-layout">
         <aside className="stack">
@@ -547,7 +854,13 @@ function AgentPlayground({ agent }: { agent: AgentFixture }) {
               <button type="button" className={mode === "draft" ? "active" : ""} onClick={() => setMode("draft")}>
                 Draft v{agent.draftVersion}
               </button>
-              <button type="button" className={mode === "live" ? "active" : ""} onClick={() => setMode("live")} disabled={!agent.liveVersion}>
+              <button
+                type="button"
+                className={mode === "live" ? "active" : ""}
+                onClick={() => setMode("live")}
+                disabled={!agent.liveVersion || runtimeMode === "live"}
+                title={runtimeMode === "live" ? "Live target is read-only in this console" : undefined}
+              >
                 Live v{agent.liveVersion ?? "—"}
               </button>
             </div>
@@ -567,14 +880,18 @@ function AgentPlayground({ agent }: { agent: AgentFixture }) {
           </section>
           <section className="card card-pad">
             <h2 className="card-title" style={{ marginBottom: 8 }}>Attached tools</h2>
-            <ul className="plain-list">
-              {agent.tools.map((tool) => (
-                <li key={tool} className="row" style={{ fontSize: 12.5 }}>
-                  <Wrench size={13} color="var(--muted)" />
-                  <span className="mono">{tool}</span>
-                </li>
-              ))}
-            </ul>
+            {agent.tools.length === 0 ? (
+              <p className="muted" style={{ fontSize: 12.5 }}>No tools attached to this draft yet.</p>
+            ) : (
+              <ul className="plain-list">
+                {agent.tools.map((tool) => (
+                  <li key={tool} className="row" style={{ fontSize: 12.5 }}>
+                    <Wrench size={13} color="var(--muted)" />
+                    <span className="mono">{tool}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </section>
         </aside>
 
@@ -587,6 +904,14 @@ function AgentPlayground({ agent }: { agent: AgentFixture }) {
             <Badge tone="accent"><CircleDashed size={11} /> Sandboxed</Badge>
           </div>
           <div className="chat-log" aria-live="polite">
+            {messages.length === 0 && !running ? (
+              <div className="muted-box">
+                <p className="muted" style={{ fontSize: 12.5 }}>
+                  Send a prompt to test Draft v{agent.draftVersion}. Responses run in the server sandbox and never
+                  touch Live traffic or real external tools.
+                </p>
+              </div>
+            ) : null}
             {messages.map((message) => (
               <div key={message.id} className={`chat-msg ${message.role}`}>
                 <div className="chat-bubble">{message.content}</div>
@@ -604,6 +929,14 @@ function AgentPlayground({ agent }: { agent: AgentFixture }) {
                 <div className="chat-bubble muted">Running against Draft v{agent.draftVersion}…</div>
               </div>
             ) : null}
+            {chatError ? (
+              <div className="callout callout-danger" role="alert">
+                <AlertTriangle size={16} />
+                <div>
+                  <strong>Test run failed.</strong> {chatError}
+                </div>
+              </div>
+            ) : null}
           </div>
           <div className="chat-suggestions">
             <button type="button" className="chip-btn" onClick={() => setInput("Show me the evidence behind the plan.")}>
@@ -612,25 +945,34 @@ function AgentPlayground({ agent }: { agent: AgentFixture }) {
             <button type="button" className="chip-btn" onClick={() => setInput("What will require approval before it can run?")}>
               Check approvals
             </button>
-            <button type="button" className="chip-btn" onClick={() => pushToast("Saved a checkpoint of this test conversation.")}>
-              Save checkpoint
-            </button>
+            {runtimeMode === "fixture" ? (
+              <button type="button" className="chip-btn" onClick={() => pushToast("Saved a checkpoint of this test conversation.")}>
+                Save checkpoint
+              </button>
+            ) : null}
           </div>
           <div className="chat-composer">
             <textarea
               aria-label="Test message"
-              placeholder="Test a prompt against this draft…"
+              placeholder={
+                !canTest
+                  ? "Test access is required to run prompts"
+                  : mode === "live"
+                    ? "Switch to Draft to test prompts"
+                    : `Test a prompt against Draft v${agent.draftVersion}…`
+              }
               value={input}
+              disabled={!canTest || mode !== "draft" || running}
               onChange={(event) => setInput(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
-                  send();
+                  void send();
                 }
               }}
             />
-            <Button variant="primary" onClick={send} disabled={!input.trim() || running}>
-              <Send size={15} /> Send
+            <Button variant="primary" onClick={() => void send()} disabled={!input.trim() || running || !canTest || mode !== "draft"}>
+              <Send size={15} /> {running ? "Running…" : "Send"}
             </Button>
           </div>
         </section>
@@ -644,17 +986,21 @@ function AgentConfigure({
   draft,
   saveState,
   canEdit,
+  runtimeMode,
+  knowledgeOptions,
   onChange,
   onToggleTool,
 }: {
   agent: AgentFixture;
   draft: { instructions: string; model: string; tools: string[]; knowledge: string[] };
-  saveState: "idle" | "saving" | "saved";
+  saveState: "idle" | "saving" | "saved" | "error";
   canEdit: boolean;
+  runtimeMode: "fixture" | "live";
+  knowledgeOptions: Array<{ id: string; label: string }>;
   onChange: (next: Partial<{ instructions: string; model: string; tools: string[]; knowledge: string[] }>) => void;
   onToggleTool: (tool: string) => void;
 }) {
-  const availableTools = [
+  const fixtureTools = [
     "crm.search_campaigns",
     "analytics.read",
     "analytics.search_queries",
@@ -663,7 +1009,17 @@ function AgentConfigure({
     "helpdesk.search",
     "helpdesk.apply_macro",
   ];
-  const collections = ["Growth playbooks", "Brand voice", "Support macros", "Appointment policy"];
+  const availableTools =
+    runtimeMode === "fixture"
+      ? fixtureTools
+      : Array.from(new Set([...agent.tools, ...draft.tools]));
+  const modelOptions = Array.from(
+    new Set(
+      [draft.model, agent.model, "openai/gpt-4.1-mini", "openai/gpt-4.1", "anthropic/claude-sonnet", "deterministic"].filter(
+        Boolean,
+      ),
+    ),
+  );
   return (
     <div className="stack">
       <div className="row-between">
@@ -676,6 +1032,8 @@ function AgentConfigure({
             <Badge tone="neutral"><CircleDashed size={11} /> Saving…</Badge>
           ) : saveState === "saved" ? (
             <Badge tone="success"><Check size={11} /> Saved to draft</Badge>
+          ) : saveState === "error" ? (
+            <Badge tone="danger">Not saved</Badge>
           ) : (
             <Badge tone="neutral">Revision {agent.draftVersion}</Badge>
           )}
@@ -690,7 +1048,11 @@ function AgentConfigure({
       <div className="section-grid" style={{ gridTemplateColumns: "minmax(0, 1.15fr) minmax(0, 0.85fr)" }}>
         <section className="card card-pad">
           <h3 className="card-title" style={{ marginBottom: 12 }}>Role and model</h3>
-          <Field label="Instructions" hint="The role prompt. Write what the agent should do and what requires approval.">
+          <Field
+            label="Instructions"
+            hint="The role prompt. Write what the agent should do and what requires approval."
+            error={!draft.instructions.trim() ? "Instructions cannot be empty." : undefined}
+          >
             <textarea
               className="textarea-input"
               value={draft.instructions}
@@ -707,9 +1069,9 @@ function AgentConfigure({
               disabled={!canEdit}
               style={{ width: "100%" }}
             >
-              <option value="openai/gpt-4.1-mini">openai/gpt-4.1-mini</option>
-              <option value="openai/gpt-4.1">openai/gpt-4.1</option>
-              <option value="anthropic/claude-sonnet">anthropic/claude-sonnet</option>
+              {modelOptions.map((model) => (
+                <option key={model} value={model}>{model}</option>
+              ))}
             </select>
           </Field>
           <div className="muted-box">
@@ -723,39 +1085,49 @@ function AgentConfigure({
           <section className="card card-pad">
             <h3 className="card-title" style={{ marginBottom: 10 }}>Tools</h3>
             <p className="card-subtitle" style={{ marginBottom: 8 }}>Selected tools can be used during a run. Permission checks still apply.</p>
-            {availableTools.map((tool) => (
-              <label key={tool} className="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={draft.tools.includes(tool)}
-                  onChange={() => onToggleTool(tool)}
-                  disabled={!canEdit}
-                />
-                <span className="mono">{tool}</span>
-              </label>
-            ))}
+            {availableTools.length === 0 ? (
+              <p className="muted" style={{ fontSize: 12.5 }}>No tools are attached to this draft.</p>
+            ) : (
+              availableTools.map((tool) => (
+                <label key={tool} className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={draft.tools.includes(tool)}
+                    onChange={() => onToggleTool(tool)}
+                    disabled={!canEdit}
+                  />
+                  <span className="mono">{tool}</span>
+                </label>
+              ))
+            )}
           </section>
           <section className="card card-pad">
             <h3 className="card-title" style={{ marginBottom: 10 }}>Knowledge</h3>
             <p className="card-subtitle" style={{ marginBottom: 8 }}>Collections are searched before the model answers.</p>
-            {collections.map((collection) => (
-              <label key={collection} className="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={draft.knowledge.includes(collection)}
-                  onChange={() => {
-                    if (!canEdit) return;
-                    onChange({
-                      knowledge: draft.knowledge.includes(collection)
-                        ? draft.knowledge.filter((item) => item !== collection)
-                        : [...draft.knowledge, collection],
-                    });
-                  }}
-                  disabled={!canEdit}
-                />
-                <span>{collection}</span>
-              </label>
-            ))}
+            {knowledgeOptions.length === 0 ? (
+              <p className="muted" style={{ fontSize: 12.5 }}>
+                No knowledge collections in this workspace yet. Create collections under Knowledge first.
+              </p>
+            ) : (
+              knowledgeOptions.map((collection) => (
+                <label key={collection.id} className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={draft.knowledge.includes(collection.id)}
+                    onChange={() => {
+                      if (!canEdit) return;
+                      onChange({
+                        knowledge: draft.knowledge.includes(collection.id)
+                          ? draft.knowledge.filter((item) => item !== collection.id)
+                          : [...draft.knowledge, collection.id],
+                      });
+                    }}
+                    disabled={!canEdit}
+                  />
+                  <span>{collection.label}</span>
+                </label>
+              ))
+            )}
           </section>
         </div>
       </div>
@@ -813,10 +1185,12 @@ function AgentActivity({
 function AgentVersions({
   agent,
   canEdit,
+  runtimeMode,
   onRollback,
 }: {
   agent: AgentFixture;
   canEdit: boolean;
+  runtimeMode: "fixture" | "live";
   onRollback: (version: number) => void;
 }) {
   return (
@@ -834,6 +1208,13 @@ function AgentVersions({
             <tr><th>Version</th><th>State</th><th>Created</th><th>Summary</th><th>Evidence</th><th /></tr>
           </thead>
           <tbody>
+            {agent.versions.length === 0 ? (
+              <tr>
+                <td colSpan={6}>
+                  <span className="muted" style={{ fontSize: 12.5 }}>No versions recorded for this agent yet.</span>
+                </td>
+              </tr>
+            ) : null}
             {agent.versions.map((version) => (
               <tr key={version.version}>
                 <td><span className="mono">v{version.version}</span></td>
@@ -853,11 +1234,14 @@ function AgentVersions({
                 <td>{version.summary}</td>
                 <td><Badge tone={version.evidence.includes("passed") && !version.evidence.includes("stale") ? "success" : "neutral"}>{version.evidence}</Badge></td>
                 <td style={{ textAlign: "right" }}>
-                  {version.status !== "live" && agent.liveVersion !== null ? (
+                  {version.status !== "live" &&
+                  (runtimeMode === "fixture" || version.status === "superseded") &&
+                  agent.liveVersion !== null ? (
                     <Button
                       size="sm"
                       variant="secondary"
                       disabled={!canEdit}
+                      title={!canEdit ? "Deploy access is required to roll back" : undefined}
                       onClick={() => onRollback(version.version)}
                     >
                       <RotateCcw size={13} /> Roll back
@@ -877,12 +1261,18 @@ function DeployDialog({
   agent,
   open,
   canDeploy,
+  submitting,
+  error,
+  runtimeMode,
   onClose,
   onConfirm,
 }: {
   agent: AgentFixture;
   open: boolean;
   canDeploy: boolean;
+  submitting: boolean;
+  error: string | null;
+  runtimeMode: "fixture" | "live";
   onClose: () => void;
   onConfirm: () => void;
 }) {
@@ -901,9 +1291,10 @@ function DeployDialog({
       size="lg"
       footer={
         <>
-          <Button variant="secondary" onClick={onClose}>Cancel</Button>
-          <Button variant="primary" onClick={onConfirm} disabled={!canDeploy}>
-            <UploadCloud size={15} /> {isDraftOnly ? "Publish Live v1" : `Deploy v${agent.draftVersion}`}
+          <Button variant="secondary" onClick={onClose} disabled={submitting}>Cancel</Button>
+          <Button variant="primary" onClick={onConfirm} disabled={!canDeploy || submitting}>
+            <UploadCloud size={15} />{" "}
+            {submitting ? "Deploying…" : isDraftOnly ? "Publish Live v1" : `Deploy v${agent.draftVersion}`}
           </Button>
         </>
       }
@@ -914,18 +1305,42 @@ function DeployDialog({
           <div><strong>Blocked:</strong> {agent.blocker}</div>
         </div>
       ) : null}
+      {error ? (
+        <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+          <AlertTriangle size={16} />
+          <div>
+            <strong>Deploy rejected. Live is unchanged.</strong> {error}
+          </div>
+        </div>
+      ) : null}
       <div className="section-grid" style={{ marginBottom: 12 }}>
         <div className="muted-box">
           <div className="field-label">Candidate</div>
-          <div style={{ marginTop: 6, fontWeight: 650 }}>Draft v{agent.draftVersion} → Live v{agent.draftVersion}</div>
+          <div style={{ marginTop: 6, fontWeight: 650 }}>
+            Draft v{agent.draftVersion} → {isDraftOnly ? "Live v1" : `Live v${agent.draftVersion}`}
+          </div>
           <div className="cell-sub">Model: {agent.model}</div>
         </div>
         <div className="muted-box">
           <div className="field-label">Evaluation evidence</div>
           <div style={{ marginTop: 6 }}>
-            <Badge tone="success"><CheckCircle2 size={12} /> 6 / 6 smoke tests passed</Badge>
+            {runtimeMode === "fixture" ? (
+              <Badge tone="success"><CheckCircle2 size={12} /> 6 / 6 smoke tests passed</Badge>
+            ) : agent.lastTestRun ? (
+              <Badge tone={agent.lastTestRun.status === "completed" ? "success" : "warning"}>
+                <CheckCircle2 size={12} /> Last draft test: {agent.lastTestRun.status}
+              </Badge>
+            ) : (
+              <Badge tone="neutral">No draft test recorded yet</Badge>
+            )}
           </div>
-          <div className="cell-sub">Reviewed 12 min ago · deterministic suite</div>
+          <div className="cell-sub">
+            {runtimeMode === "fixture"
+              ? "Reviewed 12 min ago · deterministic suite"
+              : agent.testStale
+                ? "Draft changed since the last test · server rechecks gates at deploy"
+                : "Server re-validates preflight, MCP and release gates at deploy"}
+          </div>
         </div>
       </div>
       <div style={{ marginBottom: 12 }}>
@@ -934,9 +1349,11 @@ function DeployDialog({
           {changes.length > 0 ? (
             changes.map((change) => <li key={change} className="changed">{change}</li>)
           ) : (
-            <li className="changed">Initial draft published as the first Live version</li>
+            <li className="changed">
+              {isDraftOnly ? "Initial draft published as the first Live version" : `Draft v${agent.draftVersion} becomes Live`}
+            </li>
           )}
-          <li className="added">Tools: {agent.tools.length} attached · unchanged permissions</li>
+          <li className="added">Tools: {agent.tools.length} attached · permissions unchanged</li>
           <li className="added">Knowledge: {agent.knowledge.length} collections · unchanged</li>
         </ul>
       </div>

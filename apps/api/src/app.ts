@@ -563,6 +563,51 @@ async function readUiAsset(name: string): Promise<string> {
   throw new Error(`UI asset not found: ${name}`);
 }
 
+/**
+ * Security headers for the React console. Keep the strict self-hosted CSP;
+ * style-src-attr is the narrowest allowance for React inline style attributes
+ * in prototype components while style elements and scripts remain same-origin.
+ */
+function applyReactUiSecurityHeaders(reply: FastifyReply): void {
+  applyUiSecurityHeaders(reply);
+  reply.header(
+    "content-security-policy",
+    "default-src 'self'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  );
+}
+
+const consoleAssetMime: Record<string, string> = {
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
+
+async function readConsoleAsset(name: string): Promise<Buffer> {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name) || name.includes("..")) {
+    throw new Error(`Invalid console asset: ${name}`);
+  }
+  const candidates = [
+    new URL(`../../../apps/console/dist/${name}`, import.meta.url),
+    new URL(`../../../../apps/console/dist/${name}`, import.meta.url),
+  ];
+  for (const candidate of candidates) {
+    try {
+      return await readFile(candidate);
+    } catch {
+      // try the next candidate path
+    }
+  }
+  throw new Error(`Console asset not found: ${name}`);
+}
+
 function uiError(reply: FastifyReply, status: number, code: string, message: string): { error: { code: string; message: string; requestId: string } } {
   reply.code(status);
   return { error: { code, message, requestId: reply.request.id } };
@@ -955,6 +1000,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       }
     });
   }
+  const consoleMode: "react" | "legacy" = deps.config.ui?.console ?? "legacy";
   const knowledge =
     deps.knowledge ??
     createKnowledgeService(deps.db, deps.config, { workerId: deps.config.workerId });
@@ -1046,7 +1092,39 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   // Uniform envelope for unmatched routes (Fastify's default 404 is not
   // shaped like our other errors).
-  app.setNotFoundHandler((request, reply) => {
+  app.setNotFoundHandler(async (request, reply) => {
+    if (consoleMode === "react" && (request.method === "GET" || request.method === "HEAD")) {
+      const pathname = (request.url.split("?")[0] ?? "").replace(/\/+$/, "") || "/";
+      const reservedPrefixes = [
+        "/ui/api",
+        "/ui/assets",
+        "/ui/vendor",
+        "/ui/oauth",
+        "/ui/login",
+        "/ui/register",
+        "/ui/session",
+        "/ui/account",
+        "/ui/auth",
+        "/ui/activity",
+        "/ui/run-events",
+        "/ui/run-timelines",
+        "/ui/evaluations/runs",
+      ];
+      const accept = String(request.headers.accept ?? "");
+      const htmlNavigation =
+        accept.includes("text/html") || request.headers["sec-fetch-mode"] === "navigate";
+      const looksLikeAsset = /\.[A-Za-z0-9]+$/.test(pathname);
+      if (
+        pathname.startsWith("/ui/") &&
+        htmlNavigation &&
+        !looksLikeAsset &&
+        !reservedPrefixes.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`))
+      ) {
+        applyReactUiSecurityHeaders(reply);
+        reply.type("text/html; charset=utf-8");
+        return readConsoleAsset("index.html");
+      }
+    }
     reply.code(404).send({
       error: {
         code: "NOT_FOUND",
@@ -1464,10 +1542,33 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { revoked: true };
   });
 
-  app.get("/ui", async (_request, reply) => {
+  const serveConsoleIndex = async (reply: FastifyReply): Promise<string | Buffer> => {
+    if (consoleMode === "react") {
+      applyReactUiSecurityHeaders(reply);
+      reply.type("text/html; charset=utf-8");
+      return readConsoleAsset("index.html");
+    }
     applyUiSecurityHeaders(reply);
     reply.type("text/html; charset=utf-8");
     return readUiAsset("index.html");
+  };
+  app.get("/ui", async (_request, reply) => serveConsoleIndex(reply));
+  app.get("/ui/", async (_request, reply) => serveConsoleIndex(reply));
+  app.get("/ui/assets/:file", async (request, reply) => {
+    if (consoleMode !== "react") return uiError(reply, 404, "NOT_FOUND", "Console asset not found");
+    const { file } = request.params as { file: string };
+    const extension = file.includes(".") ? file.slice(file.lastIndexOf(".")).toLowerCase() : "";
+    const contentType = consoleAssetMime[extension];
+    if (!contentType) return uiError(reply, 404, "NOT_FOUND", "Console asset not found");
+    try {
+      const asset = await readConsoleAsset(`assets/${file}`);
+      applyReactUiSecurityHeaders(reply);
+      reply.header("cache-control", "public, max-age=31536000, immutable");
+      reply.type(contentType);
+      return asset;
+    } catch {
+      return uiError(reply, 404, "NOT_FOUND", "Console asset not found");
+    }
   });
   app.get("/ui/app.js", async (_request, reply) => {
     applyUiSecurityHeaders(reply);

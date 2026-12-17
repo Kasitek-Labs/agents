@@ -10,6 +10,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { useConsole } from "../app/store";
+import { errorMessage } from "../app/api";
 import type { ApplicationFixture } from "../data/fixtures";
 import { Badge, Button, EmptyState, Modal, PasswordField, cx } from "../components/ui";
 
@@ -54,10 +55,13 @@ function credentialTone(status: ApplicationFixture["credentialStatus"]) {
 }
 
 export function ApplicationsScreen() {
-  const { applications, navigate, role, pushToast, connectApplication, fixtureMode } = useConsole();
+  const { applications, navigate, role, pushToast, connectApplication, fixtureMode, runtimeMode, isAdmin } = useConsole();
   const [filter, setFilter] = useState<"all" | "attention" | "connected">("all");
   const [connectOpen, setConnectOpen] = useState(false);
+  const [connectBusy, setConnectBusy] = useState(false);
+  const [connectError, setConnectError] = useState("");
   const [catalogChoice, setCatalogChoice] = useState(catalog[0]?.id ?? "");
+  const canManage = runtimeMode === "fixture" ? role !== "member" : isAdmin;
 
   const attentionCount = applications.filter((application) => application.credentialStatus !== "connected").length;
   const filtered = useMemo(
@@ -71,27 +75,36 @@ export function ApplicationsScreen() {
   );
 
   const openConnect = () => {
-    if (role === "member") {
+    if (!canManage) {
       pushToast("Owner or admin access is required to connect an application.", "info");
       return;
     }
     setCatalogChoice(catalog[0]?.id ?? "");
+    setConnectError("");
     setConnectOpen(true);
   };
 
-  const submitConnect = () => {
+  const submitConnect = async () => {
     const selected = catalog.find((item) => item.id === catalogChoice);
-    if (!selected) return;
-    const created = connectApplication({
-      name: selected.name,
-      description: selected.description,
-      auth: selected.auth,
-      kind: selected.kind,
-      permissions: selected.permissions,
-    });
-    setConnectOpen(false);
-    pushToast(`${created.name} connected. Attach it to an agent from Configure.`);
-    navigate(`/applications/${created.id}`);
+    if (!selected || connectBusy) return;
+    setConnectBusy(true);
+    setConnectError("");
+    try {
+      const created = await connectApplication({
+        name: selected.name,
+        description: selected.description,
+        auth: selected.auth,
+        kind: selected.kind,
+        permissions: selected.permissions,
+      });
+      setConnectOpen(false);
+      pushToast(`${created.name} connected. Attach it to an agent from Configure.`);
+      navigate(`/applications/${created.id}`);
+    } catch (error) {
+      setConnectError(errorMessage(error));
+    } finally {
+      setConnectBusy(false);
+    }
   };
 
   return (
@@ -108,8 +121,8 @@ export function ApplicationsScreen() {
           <Button
             variant="primary"
             onClick={openConnect}
-            disabled={role === "member"}
-            title={role === "member" ? "Owner or admin access is required" : undefined}
+            disabled={!canManage}
+            title={!canManage ? "Owner or admin access is required" : undefined}
           >
             <Plus size={15} /> Connect application
           </Button>
@@ -134,7 +147,7 @@ export function ApplicationsScreen() {
           title="No applications connected"
           description="Connect a business system once, then attach its tools to any agent. Credentials are stored on the server and never shown to the model."
           action={
-            <Button variant="primary" onClick={openConnect} disabled={role === "member"}>
+            <Button variant="primary" onClick={openConnect} disabled={!canManage}>
               <Plus size={15} /> Connect application
             </Button>
           }
@@ -261,15 +274,21 @@ export function ApplicationsScreen() {
         onClose={() => setConnectOpen(false)}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setConnectOpen(false)}>
+            <Button variant="secondary" onClick={() => setConnectOpen(false)} disabled={connectBusy}>
               Cancel
             </Button>
-            <Button variant="primary" onClick={submitConnect} disabled={!catalogChoice}>
-              Connect securely
+            <Button variant="primary" onClick={() => void submitConnect()} disabled={!catalogChoice || connectBusy}>
+              {connectBusy ? "Connecting…" : "Connect securely"}
             </Button>
           </>
         }
       >
+        {connectError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{connectError}</div>
+          </div>
+        ) : null}
         <div className="stack" role="radiogroup" aria-label="Application catalog">
           {catalog.map((item) => {
             const selected = catalogChoice === item.id;
@@ -314,9 +333,11 @@ export function ApplicationsScreen() {
 }
 
 export function ApplicationDetail({ applicationId }: { applicationId: string }) {
-  const { applications, allAgents, navigate, role, pushToast, reconnectApplication } = useConsole();
+  const { applications, allAgents, navigate, role, pushToast, reconnectApplication, runtimeMode, isAdmin } = useConsole();
   const application = applications.find((item) => item.id === applicationId);
   const [credentialDialog, setCredentialDialog] = useState<"reconnect" | "rotate" | null>(null);
+  const [credentialBusy, setCredentialBusy] = useState(false);
+  const [credentialError, setCredentialError] = useState<string | null>(null);
 
   if (!application) {
     return (
@@ -337,7 +358,7 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
     .map((name) => allAgents.find((agent) => agent.name === name))
     .filter((agent): agent is NonNullable<typeof agent> => Boolean(agent));
   const isConnected = application.credentialStatus === "connected";
-  const canManage = role !== "member";
+  const canManage = runtimeMode === "fixture" ? role !== "member" : isAdmin;
 
   return (
     <>
@@ -367,7 +388,10 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
               variant="secondary"
               disabled={!canManage}
               title={!canManage ? "Owner or admin access is required" : undefined}
-              onClick={() => setCredentialDialog("rotate")}
+              onClick={() => {
+                setCredentialError(null);
+                setCredentialDialog("rotate");
+              }}
             >
               <KeyRound size={14} /> Rotate credential
             </Button>
@@ -376,7 +400,10 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
               variant="primary"
               disabled={!canManage}
               title={!canManage ? "Owner or admin access is required" : undefined}
-              onClick={() => setCredentialDialog("reconnect")}
+              onClick={() => {
+                setCredentialError(null);
+                setCredentialDialog("reconnect");
+              }}
             >
               <KeyRound size={14} /> Reconnect credential
             </Button>
@@ -526,7 +553,10 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
               <Button
                 variant={isConnected ? "secondary" : "primary"}
                 disabled={!canManage}
-                onClick={() => setCredentialDialog(isConnected ? "rotate" : "reconnect")}
+                onClick={() => {
+                  setCredentialError(null);
+                  setCredentialDialog(isConnected ? "rotate" : "reconnect");
+                }}
               >
                 <KeyRound size={14} /> {isConnected ? "Rotate credential" : "Reconnect credential"}
               </Button>
@@ -556,19 +586,34 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
         key={application.id}
         application={application}
         mode={credentialDialog}
+        submitting={credentialBusy}
+        error={credentialError}
         affectedAgents={affectedAgents.map((agent) => agent.name)}
-        onClose={() => setCredentialDialog(null)}
-        onConfirm={() => {
-          if (!credentialDialog) return;
-          reconnectApplication(application.id);
+        onClose={() => {
+          if (credentialBusy) return;
           setCredentialDialog(null);
-          pushToast(
-            application.id === "app_field_manager"
-              ? "Field Manager reconnected. Appointment Recovery is ready to review and deploy."
-              : `${application.name} credential ${credentialDialog === "rotate" ? "rotated" : "reconnected"}. ${
-                  affectedAgents.length
-                } affected agent${affectedAgents.length === 1 ? "" : "s"} updated.`,
-          );
+          setCredentialError(null);
+        }}
+        onConfirm={() => {
+          if (!credentialDialog || credentialBusy) return;
+          setCredentialBusy(true);
+          setCredentialError(null);
+          const mode = credentialDialog;
+          void reconnectApplication(application.id).then((result) => {
+            setCredentialBusy(false);
+            if (!result.ok) {
+              setCredentialError(result.message);
+              return;
+            }
+            setCredentialDialog(null);
+            pushToast(
+              application.id === "app_field_manager"
+                ? "Field Manager reconnected. Appointment Recovery is ready to review and deploy."
+                : `${application.name} credential ${mode === "rotate" ? "rotated" : "reconnected"}. ${
+                    affectedAgents.length
+                  } affected agent${affectedAgents.length === 1 ? "" : "s"} updated.`,
+            );
+          });
         }}
       />
     </>
@@ -578,12 +623,16 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
 function CredentialDialog({
   application,
   mode,
+  submitting,
+  error,
   affectedAgents,
   onClose,
   onConfirm,
 }: {
   application: ApplicationFixture;
   mode: "reconnect" | "rotate" | null;
+  submitting: boolean;
+  error: string | null;
   affectedAgents: string[];
   onClose: () => void;
   onConfirm: () => void;
@@ -624,6 +673,7 @@ function CredentialDialog({
         <>
           <Button
             variant="secondary"
+            disabled={submitting}
             onClick={() => {
               setToken("");
               setTokenError("");
@@ -632,12 +682,18 @@ function CredentialDialog({
           >
             Cancel
           </Button>
-          <Button variant="primary" onClick={submit}>
-            {actionLabel}
+          <Button variant="primary" onClick={submit} disabled={submitting}>
+            {submitting ? "Saving…" : actionLabel}
           </Button>
         </>
       }
     >
+      {error ? (
+        <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+          <AlertTriangle size={16} />
+          <div>{error}</div>
+        </div>
+      ) : null}
       {usesToken ? (
         <>
           <div className="subtabs" role="radiogroup" aria-label="Credential method">

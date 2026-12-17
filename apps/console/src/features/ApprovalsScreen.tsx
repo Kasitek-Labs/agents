@@ -13,6 +13,49 @@ import { Badge, Button, EmptyState, Modal, cx } from "../components/ui";
 
 type ApprovalFilter = "pending" | "all" | "resolved";
 
+function InteractionFields({
+  fields,
+  values,
+  onChange,
+}: {
+  fields: NonNullable<ApprovalFixture["fields"]>;
+  values: Record<string, string>;
+  onChange: (name: string, value: string) => void;
+}) {
+  return (
+    <>
+      {fields.map((field) => (
+        <label key={field.name} className="field">
+          <span className="field-label">
+            {field.name}
+            {field.required ? <span className="field-optional">Required</span> : null}
+          </span>
+          {field.options && field.options.length > 0 ? (
+            <select
+              className="select-input"
+              style={{ width: "100%" }}
+              value={values[field.name] ?? ""}
+              onChange={(event) => onChange(field.name, event.target.value)}
+            >
+              <option value="">Choose…</option>
+              {field.options.map((option) => (
+                <option key={option} value={option}>{option}</option>
+              ))}
+            </select>
+          ) : (
+            <input
+              className="text-input"
+              value={values[field.name] ?? ""}
+              onChange={(event) => onChange(field.name, event.target.value)}
+              placeholder={`Enter ${field.name}`}
+            />
+          )}
+        </label>
+      ))}
+    </>
+  );
+}
+
 function approvalStatusBadge(status: ApprovalFixture["status"]) {
   if (status === "approved") return <Badge tone="success">Approved</Badge>;
   if (status === "rejected") return <Badge tone="danger">Rejected</Badge>;
@@ -20,13 +63,27 @@ function approvalStatusBadge(status: ApprovalFixture["status"]) {
 }
 
 export function ApprovalsScreen() {
-  const { approvals, allAgents, role, decideApproval, navigate, pushToast, fixtureMode } = useConsole();
+  const {
+    approvals,
+    allAgents,
+    role,
+    decideApproval,
+    navigate,
+    pushToast,
+    fixtureMode,
+    runtimeMode,
+    permissions,
+    refresh,
+  } = useConsole();
   const [filter, setFilter] = useState<ApprovalFilter>("pending");
   const [decisionTarget, setDecisionTarget] = useState<{
     approval: ApprovalFixture;
     decision: "approved" | "rejected";
   } | null>(null);
-  const canDecide = role !== "member";
+  const [decisionBusy, setDecisionBusy] = useState(false);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
+  const [interactionValues, setInteractionValues] = useState<Record<string, string>>({});
+  const canDecide = runtimeMode === "fixture" ? role !== "member" : permissions.approve;
 
   const pending = useMemo(() => approvals.filter((approval) => approval.status === "pending"), [approvals]);
   const resolved = useMemo(() => approvals.filter((approval) => approval.status !== "pending"), [approvals]);
@@ -169,29 +226,64 @@ export function ApprovalsScreen() {
                 </dl>
 
                 {isPending ? (
-                  <div className="row wrap" style={{ marginTop: 14, alignItems: "center" }}>
-                    <Button
-                      variant="primary"
-                      disabled={!canDecide}
-                      title={!canDecide ? "Operator access is required to decide approvals" : undefined}
-                      onClick={() => setDecisionTarget({ approval, decision: "approved" })}
-                    >
-                      <CheckCircle2 size={15} /> Approve
-                    </Button>
-                    <Button
-                      variant="secondary"
-                      disabled={!canDecide}
-                      title={!canDecide ? "Operator access is required to decide approvals" : undefined}
-                      onClick={() => setDecisionTarget({ approval, decision: "rejected" })}
-                    >
-                      <XCircle size={15} /> Reject
-                    </Button>
-                    <span className="field-hint">
-                      {canDecide
-                        ? "You will review the impact once more before confirming."
-                        : "View-only role: ask an operator or owner to decide."}
-                    </span>
-                  </div>
+                  (() => {
+                    const eligible =
+                      canDecide &&
+                      approval.eligible !== false &&
+                      !approval.selfApprovalBlocked &&
+                      (approval.kind !== "interaction" || (approval.fields?.length ?? 0) >= 0);
+                    const reason = !canDecide
+                      ? "View-only role: ask an operator or owner to decide."
+                      : approval.selfApprovalBlocked
+                        ? "You requested this action; another eligible approver must decide."
+                        : approval.eligible === false
+                          ? "Your principal is not an eligible responder for this request."
+                          : approval.kind === "interaction"
+                            ? "You will review and submit the response once; repeat submissions are ignored."
+                            : "You will review the impact once more before confirming.";
+                    return (
+                      <div className="row wrap" style={{ marginTop: 14, alignItems: "center" }}>
+                        <Button
+                          variant="primary"
+                          disabled={!eligible}
+                          title={!eligible ? reason : undefined}
+                          onClick={() => {
+                            setDecisionError(null);
+                            setDecisionTarget({ approval, decision: "approved" });
+                            const defaults: Record<string, string> = {};
+                            for (const field of approval.fields ?? []) {
+                              defaults[field.name] = field.options?.[0] ?? "";
+                            }
+                            setInteractionValues(defaults);
+                          }}
+                        >
+                          {approval.kind === "interaction" ? (
+                            <>
+                              <CheckCircle2 size={15} /> Respond
+                            </>
+                          ) : (
+                            <>
+                              <CheckCircle2 size={15} /> Approve
+                            </>
+                          )}
+                        </Button>
+                        {approval.kind === "workflow" ? (
+                          <Button
+                            variant="secondary"
+                            disabled={!eligible}
+                            title={!eligible ? reason : undefined}
+                            onClick={() => {
+                              setDecisionError(null);
+                              setDecisionTarget({ approval, decision: "rejected" });
+                            }}
+                          >
+                            <XCircle size={15} /> Reject
+                          </Button>
+                        ) : null}
+                        <span className="field-hint">{reason}</span>
+                      </div>
+                    );
+                  })()
                 ) : (
                   <div className="callout callout-info" style={{ marginTop: 14 }}>
                     <Info size={16} />
@@ -210,36 +302,104 @@ export function ApprovalsScreen() {
 
       <Modal
         open={decisionTarget !== null}
-        title={decisionTarget?.decision === "approved" ? "Approve this request?" : "Reject this request?"}
+        title={
+          decisionTarget
+            ? decisionTarget.approval.kind === "interaction"
+              ? "Submit human input?"
+              : decisionTarget.decision === "approved"
+                ? "Approve this request?"
+                : "Reject this request?"
+            : "Decision"
+        }
         description="This decision is final and recorded in the audit log."
-        onClose={() => setDecisionTarget(null)}
+        onClose={() => {
+          if (decisionBusy) return;
+          setDecisionTarget(null);
+          setDecisionError(null);
+        }}
         size="sm"
         footer={
           <>
-            <Button variant="secondary" onClick={() => setDecisionTarget(null)}>
+            <Button variant="secondary" onClick={() => setDecisionTarget(null)} disabled={decisionBusy}>
               Cancel
             </Button>
             <Button
               variant={decisionTarget?.decision === "approved" ? "primary" : "danger"}
+              disabled={decisionBusy}
               onClick={() => {
-                if (!decisionTarget) return;
+                if (!decisionTarget || decisionBusy) return;
                 const { approval, decision } = decisionTarget;
-                decideApproval(approval.id, decision);
-                setDecisionTarget(null);
-                pushToast(
-                  decision === "approved"
-                    ? `“${approval.title}” approved. The waiting step can continue.`
-                    : `“${approval.title}” rejected. No external action will run.`,
-                );
+                if (approval.kind === "interaction") {
+                  const missing = (approval.fields ?? []).filter(
+                    (field) => field.required && !(interactionValues[field.name] ?? "").trim(),
+                  );
+                  if (missing.length > 0) {
+                    setDecisionError(`Fill required field${missing.length === 1 ? "" : "s"}: ${missing.map((field) => field.name).join(", ")}`);
+                    return;
+                  }
+                }
+                const response =
+                  approval.kind === "interaction"
+                    ? Object.fromEntries(
+                        Object.entries(interactionValues).filter(([, value]) => value.trim() !== ""),
+                      )
+                    : undefined;
+                setDecisionBusy(true);
+                setDecisionError(null);
+                void decideApproval(approval.id, decision, response).then(async (result) => {
+                  setDecisionBusy(false);
+                  if (result.ok) {
+                    setDecisionTarget(null);
+                    pushToast(
+                      approval.kind === "interaction"
+                        ? `Response committed for “${approval.title}”.`
+                        : decision === "approved"
+                          ? `“${approval.title}” approved. The waiting step can continue.`
+                          : `“${approval.title}” rejected. No external action will run.`,
+                    );
+                    return;
+                  }
+                  if (result.code && /STALE|CONFLICT|GONE|EXPIRED|ALREADY|NOT_FOUND/.test(result.code)) {
+                    setDecisionTarget(null);
+                    pushToast(result.message, "danger");
+                    await refresh();
+                    return;
+                  }
+                  setDecisionError(result.message);
+                });
               }}
             >
-              {decisionTarget?.decision === "approved" ? "Approve request" : "Reject request"}
+              {decisionBusy
+                ? "Submitting…"
+                : decisionTarget?.approval.kind === "interaction"
+                  ? "Submit response"
+                  : decisionTarget?.decision === "approved"
+                    ? "Approve request"
+                    : "Reject request"}
             </Button>
           </>
         }
       >
         {decisionTarget ? (
           <>
+            {decisionError ? (
+              <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+                <AlertTriangle size={16} />
+                <div>{decisionError}</div>
+              </div>
+            ) : null}
+            {decisionTarget.approval.kind === "interaction" && (decisionTarget.approval.fields?.length ?? 0) > 0 ? (
+              <p className="field-hint" style={{ marginBottom: 10 }}>
+                The run is waiting for these fields. Submission commits this response once.
+              </p>
+            ) : null}
+            {decisionTarget.approval.kind === "interaction" && (decisionTarget.approval.fields?.length ?? 0) > 0 ? (
+              <InteractionFields
+                fields={decisionTarget.approval.fields ?? []}
+                values={interactionValues}
+                onChange={(name, value) => setInteractionValues((current) => ({ ...current, [name]: value }))}
+              />
+            ) : null}
             <div className="muted-box" style={{ marginBottom: 12 }}>
               <div className="cell-title">{decisionTarget.approval.title}</div>
               <div className="cell-sub">
@@ -262,11 +422,11 @@ export function ApprovalsScreen() {
                 <ShieldCheck size={16} />
               )}
               <div>
-                {decisionTarget.decision === "approved"
-                  ? decisionTarget.approval.kind === "workflow"
+                {decisionTarget.approval.kind === "interaction"
+                  ? "Submitting commits this human input once. Duplicate submissions from another device are ignored or rejected as stale."
+                  : decisionTarget.decision === "approved"
                     ? "Approval lets the waiting workflow step continue with the impact above. It does not approve any other step."
-                    : "Approval commits this human input once. Repeat submissions from another device are ignored."
-                  : "Rejection stops this request. The agent may continue with a safe fallback, but the external action will not run."}
+                    : "Rejection stops this request. The agent may continue with a safe fallback, but the external action will not run."}
               </div>
             </div>
           </>

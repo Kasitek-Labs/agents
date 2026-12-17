@@ -11,6 +11,8 @@ export interface EngineConnectionConfig {
 
 export interface UiConfig {
   enabled?: boolean;
+  /** Console client served at /ui. Defaults to the React console when loaded from env; omitted manual configs stay on legacy for compatibility. */
+  console?: "react" | "legacy";
   sessionSecret: string;
   sessionTtlSeconds: number;
   secureCookies: boolean;
@@ -185,6 +187,7 @@ const envSchema = z.object({
   UI_SESSION_SECRET: z.string().min(32).optional(),
   UI_SESSION_TTL_SECONDS: z.coerce.number().int().positive().default(28_800),
   UI_SECURE_COOKIES: z.enum(["true", "false"]).optional(),
+  UI_CONSOLE: z.enum(["react", "legacy"]).optional(),
   REGISTRATION_MODE: z.enum(["setup", "invite", "open", "closed"]).default("setup"),
   SECRETS_KEY: z.preprocess(
     (value) => (value === "" ? undefined : value),
@@ -380,6 +383,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
     ...(engines ? { engines } : {}),
     ui: {
       enabled: parsed.UI_ENABLED === "true",
+      console: parsed.UI_CONSOLE ?? "react",
       sessionSecret: parsed.UI_SESSION_SECRET ?? "dev-ui-session-secret-change-me",
       sessionTtlSeconds: parsed.UI_SESSION_TTL_SECONDS,
       secureCookies: parsed.UI_SECURE_COOKIES

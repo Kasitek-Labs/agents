@@ -8,6 +8,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { useConsole } from "../app/store";
+import { errorMessage } from "../app/api";
 import type { AgentFixture, AgentStatus } from "../data/fixtures";
 import { Badge, Button, EmptyState, Field, Modal } from "../components/ui";
 
@@ -49,10 +50,22 @@ export function statusTone(status: AgentStatus) {
 }
 
 export function AgentsDirectory() {
-  const { agents, projects, navigate, role, createAgent, pushToast, fixtureMode } = useConsole();
+  const {
+    agents,
+    projects,
+    navigate,
+    role,
+    createAgent,
+    pushToast,
+    fixtureMode,
+    runtimeMode,
+    permissions,
+    dataLoading,
+  } = useConsole();
   const [query, setQuery] = useState("");
   const [projectFilter, setProjectFilter] = useState<string>("all");
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
   const [project, setProject] = useState<string>("");
   const [instructions, setInstructions] = useState("");
@@ -80,8 +93,10 @@ export function AgentsDirectory() {
     });
   }, [agents, projectFilter, query]);
 
+  const canCreate = runtimeMode === "fixture" ? role !== "member" : permissions.author;
+
   const openNewAgent = () => {
-    if (role === "member") {
+    if (!canCreate) {
       pushToast("Builder or owner access is required to create agents.", "info");
       return;
     }
@@ -93,23 +108,42 @@ export function AgentsDirectory() {
     setDialogOpen(true);
   };
 
-  const submitNewAgent = () => {
+  const submitNewAgent = async () => {
+    if (creating) return;
     if (!name.trim()) {
       setFormError("Give the agent a name.");
       return;
     }
-    const agent = createAgent({
-      name,
-      project: project || null,
-      instructions: instructions.trim() || "You are a helpful assistant. Ground answers in approved tools and ask before taking external actions.",
-      model,
-    });
-    setDialogOpen(false);
-    pushToast(`${agent.name} created as a draft. Test it before deploying.`);
-    navigate(`/agents/${agent.id}/overview`);
+    setCreating(true);
+    try {
+      const agent = await createAgent({
+        name,
+        project: project || null,
+        instructions:
+          instructions.trim() ||
+          "You are a helpful assistant. Ground answers in approved tools and ask before taking external actions.",
+        model,
+      });
+      setDialogOpen(false);
+      pushToast(`${agent.name} created as a draft. Test it before deploying.`);
+      navigate(`/agents/${agent.id}/overview`);
+    } catch (error) {
+      setFormError(errorMessage(error));
+    } finally {
+      setCreating(false);
+    }
   };
 
-  if (agents.length === 0 && fixtureMode === "empty") {
+  if (dataLoading && runtimeMode === "live" && agents.length === 0) {
+    return (
+      <div className="empty-state" role="status">
+        <h3>Loading agents…</h3>
+        <p>Fetching the workspace inventory from the server.</p>
+      </div>
+    );
+  }
+
+  if (agents.length === 0 && (fixtureMode === "empty" || runtimeMode === "live")) {
     return (
       <>
         <div className="page-head">
@@ -171,7 +205,8 @@ export function AgentsDirectory() {
           model={model}
           setModel={setModel}
           formError={formError}
-          onSubmit={submitNewAgent}
+          onSubmit={() => void submitNewAgent()}
+          submitting={creating}
         />
       </>
     );
@@ -187,7 +222,12 @@ export function AgentsDirectory() {
           </p>
         </div>
         <div className="page-actions">
-          <Button variant="primary" onClick={openNewAgent} disabled={role === "member"}>
+          <Button
+            variant="primary"
+            onClick={openNewAgent}
+            disabled={!canCreate}
+            title={!canCreate ? "Builder access is required to create agents" : undefined}
+          >
             <Plus size={15} /> New agent
           </Button>
         </div>
@@ -357,7 +397,8 @@ export function AgentsDirectory() {
         model={model}
         setModel={setModel}
         formError={formError}
-        onSubmit={submitNewAgent}
+        onSubmit={() => void submitNewAgent()}
+        submitting={creating}
       />
     </>
   );
@@ -377,6 +418,7 @@ function NewAgentDialog({
   setModel,
   formError,
   onSubmit,
+  submitting = false,
 }: {
   open: boolean;
   onClose: () => void;
@@ -391,6 +433,7 @@ function NewAgentDialog({
   setModel: (value: string) => void;
   formError: string;
   onSubmit: () => void;
+  submitting?: boolean;
 }) {
   return (
     <Modal
@@ -401,7 +444,9 @@ function NewAgentDialog({
       footer={
         <>
           <Button variant="secondary" onClick={onClose}>Cancel</Button>
-          <Button variant="primary" onClick={onSubmit}>Create draft</Button>
+          <Button variant="primary" onClick={onSubmit} disabled={submitting}>
+            {submitting ? "Creating…" : "Create draft"}
+          </Button>
         </>
       }
     >

@@ -1,6 +1,8 @@
 .git
 node_modules
 dist
+apps/console/node_modules
+apps/console/dist
 data
 sdk/typescript/node_modules
 sdk/typescript/dist

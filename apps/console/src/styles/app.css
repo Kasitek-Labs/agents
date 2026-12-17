@@ -2121,3 +2121,66 @@ tbody tr.selected {
     scroll-behavior: auto !important;
   }
 }
+
+/* Auth screens */
+.auth-shell {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 32px 18px;
+  background: var(--bg);
+}
+
+.auth-card {
+  width: min(440px, 100%);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+  padding: 26px;
+}
+
+.auth-heading {
+  margin: 20px 0 16px;
+}
+
+.auth-heading h1 {
+  font-size: 21px;
+  letter-spacing: -0.02em;
+  margin-bottom: 6px;
+}
+
+.auth-heading p {
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.auth-switchers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.signout-button {
+  width: 100%;
+  justify-content: flex-start;
+  margin-top: 2px;
+}
+
+.sidebar-collapsed .signout-button {
+  justify-content: center;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.sidebar-collapsed .signout-button span {
+  display: none;
+}
+
+.workspace-label-live {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
