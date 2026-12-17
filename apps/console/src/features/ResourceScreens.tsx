@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { AlertTriangle, BookOpen, BarChart3, CheckCircle2, Clock3, FlaskConical, Info, Server, ShieldCheck, Workflow } from "lucide-react";
 import { useConsole } from "../app/store";
 import { apiV1, apiV1Binary, errorMessage } from "../app/api";
-import { Badge, Button, EmptyState, Field, Modal } from "../components/ui";
+import { Badge, Button, EmptyState, Field, Modal, PasswordField } from "../components/ui";
 
 const fixtureCollections = [
   {
@@ -1163,6 +1163,10 @@ export function WorkflowsScreen() {
   const [sectionLoading, setSectionLoading] = useState(false);
   const [simulatingId, setSimulatingId] = useState<string | null>(null);
   const [simulationResult, setSimulationResult] = useState<{ name: string; payload: unknown } | null>(null);
+  const [simulationWorkflow, setSimulationWorkflow] = useState<LiveWorkflowRow | null>(null);
+  const [simulationFixturesText, setSimulationFixturesText] = useState("");
+  const [simulationError, setSimulationError] = useState<string | null>(null);
+  const [simulationBusy, setSimulationBusy] = useState(false);
   const [editWorkflow, setEditWorkflow] = useState<LiveWorkflowRow | null>(null);
   const [editText, setEditText] = useState("");
   const [editError, setEditError] = useState<string | null>(null);
@@ -1185,6 +1189,12 @@ export function WorkflowsScreen() {
   const [triggerBusy, setTriggerBusy] = useState<string | null>(null);
   const [activateVersion, setActivateVersion] = useState("1");
   const [stopCondition, setStopCondition] = useState("manual_stop");
+  const [triggerVersionWorkflowId, setTriggerVersionWorkflowId] = useState("");
+  const [triggerVersionWorkflowRevision, setTriggerVersionWorkflowRevision] = useState("");
+  const [triggerVersionKind, setTriggerVersionKind] = useState<"schedule" | "event">("event");
+  const [triggerVersionConfig, setTriggerVersionConfig] = useState("{}");
+  const [triggerVersionDeploymentId, setTriggerVersionDeploymentId] = useState("");
+  const [triggerVersionPrincipalId, setTriggerVersionPrincipalId] = useState("");
   const [tickNow, setTickNow] = useState("");
   const [tickBusy, setTickBusy] = useState(false);
   const [tickResult, setTickResult] = useState<unknown>(null);
@@ -1300,16 +1310,44 @@ export function WorkflowsScreen() {
     }
   };
 
-  const simulateWorkflow = async (workflow: LiveWorkflowRow) => {
-    if (simulatingId) return;
+  const openSimulation = (workflow: LiveWorkflowRow) => {
+    setSimulationWorkflow(workflow);
+    setSimulationFixturesText("");
+    setSimulationError(null);
+  };
+
+  const simulateWorkflow = async (workflow: LiveWorkflowRow, fixturesText: string) => {
+    if (simulatingId || simulationBusy) return;
+    let fixtures: unknown;
+    if (fixturesText.trim()) {
+      try {
+        fixtures = JSON.parse(fixturesText);
+      } catch {
+        setSimulationError("Fixtures must be valid JSON.");
+        return;
+      }
+      if (!Array.isArray(fixtures)) {
+        setSimulationError("Fixtures must be a JSON array of fixture objects.");
+        return;
+      }
+    }
     setSimulatingId(workflow.id);
+    setSimulationBusy(true);
+    setSimulationError(null);
     try {
-      const result = await apiV1<unknown>("POST", `/v1/workflows/${encodeURIComponent(workflow.id)}/simulate`, {});
+      const result = await apiV1<unknown>(
+        "POST",
+        `/v1/workflows/${encodeURIComponent(workflow.id)}/simulate`,
+        fixtures !== undefined ? { fixtures } : {},
+      );
+      setSimulationWorkflow(null);
       setSimulationResult({ name: workflow.name, payload: result });
     } catch (error) {
+      setSimulationError(errorMessage(error));
       pushToast(errorMessage(error), "danger");
     } finally {
       setSimulatingId(null);
+      setSimulationBusy(false);
     }
   };
 
@@ -1485,6 +1523,14 @@ export function WorkflowsScreen() {
             ? Number((versions[versions.length - 1] as Record<string, unknown>).version ?? 1)
             : 1;
       setActivateVersion(String(latestVersion));
+      setTriggerVersionWorkflowId(String(triggerObject.workflowId ?? trigger.workflowId ?? ""));
+      setTriggerVersionWorkflowRevision(String(triggerObject.workflowRevision ?? trigger.workflowRevision ?? ""));
+      setTriggerVersionKind(triggerObject.kind === "schedule" || trigger.kind === "schedule" ? "schedule" : "event");
+      setTriggerVersionConfig(
+        JSON.stringify(triggerObject.config ?? trigger.config ?? {}, null, 2),
+      );
+      setTriggerVersionDeploymentId(String(triggerObject.deploymentId ?? trigger.deploymentId ?? ""));
+      setTriggerVersionPrincipalId(String(triggerObject.servicePrincipalId ?? trigger.servicePrincipalId ?? ""));
       setManagedTrigger({ id, name: String(trigger.name ?? "Trigger"), detail });
     } catch (error) {
       setTriggerActionError(errorMessage(error));
@@ -1527,6 +1573,47 @@ export function WorkflowsScreen() {
       setManagedTrigger({ ...managedTrigger, detail });
       await loadAuxLists();
       pushToast(`Trigger “${managedTrigger.name}” stopped by condition “${condition}”.`);
+    } catch (error) {
+      setTriggerActionError(errorMessage(error));
+    } finally {
+      setTriggerBusy(null);
+    }
+  };
+
+  const createTriggerDraftVersion = async () => {
+    if (!managedTrigger || triggerBusy) return;
+    let config: unknown;
+    try {
+      config = JSON.parse(triggerVersionConfig || "{}");
+    } catch {
+      setTriggerActionError("Config must be valid JSON.");
+      return;
+    }
+    if (!config || typeof config !== "object" || Array.isArray(config)) {
+      setTriggerActionError("Config must be a JSON object.");
+      return;
+    }
+    const revision = Number(triggerVersionWorkflowRevision);
+    setTriggerBusy("version");
+    setTriggerActionError(null);
+    try {
+      const created = await apiV1<{ version?: { version?: number } }>(
+        "POST",
+        `/v1/workflow-triggers/${encodeURIComponent(managedTrigger.id)}/versions`,
+        {
+          ...(triggerVersionWorkflowId.trim() ? { workflowId: triggerVersionWorkflowId.trim() } : {}),
+          ...(Number.isInteger(revision) && revision > 0 ? { workflowRevision: revision } : {}),
+          kind: triggerVersionKind,
+          config,
+          ...(triggerVersionDeploymentId.trim() ? { deploymentId: triggerVersionDeploymentId.trim() } : {}),
+          ...(triggerVersionPrincipalId.trim() ? { servicePrincipalId: triggerVersionPrincipalId.trim() } : {}),
+        },
+      );
+      const detail = await apiV1<unknown>("GET", `/v1/workflow-triggers/${encodeURIComponent(managedTrigger.id)}`);
+      setManagedTrigger({ ...managedTrigger, detail });
+      if (typeof created.version?.version === "number") setActivateVersion(String(created.version.version));
+      await loadAuxLists();
+      pushToast(`Draft trigger version v${created.version?.version ?? "?"} created. Activate explicitly to apply.`);
     } catch (error) {
       setTriggerActionError(errorMessage(error));
     } finally {
@@ -1654,7 +1741,7 @@ export function WorkflowsScreen() {
                           size="sm"
                           variant="ghost"
                           disabled={simulatingId === workflow.id}
-                          onClick={() => void simulateWorkflow(workflow)}
+                          onClick={() => openSimulation(workflow)}
                         >
                           {simulatingId === workflow.id ? "Simulating…" : "Simulate"}
                         </Button>
@@ -2007,6 +2094,87 @@ export function WorkflowsScreen() {
                   </div>
                 </Field>
               </div>
+              <section className="muted-box" style={{ marginBottom: 12 }}>
+                <div className="cell-title" style={{ marginBottom: 8 }}>Create draft trigger version</div>
+                <div className="section-grid">
+                  <Field label="Workflow">
+                    <select
+                      className="select-input"
+                      style={{ width: "100%" }}
+                      value={triggerVersionWorkflowId}
+                      onChange={(event) => setTriggerVersionWorkflowId(event.target.value)}
+                      disabled={Boolean(triggerBusy)}
+                    >
+                      <option value="">Keep existing workflow</option>
+                      {workflows.map((workflow) => (
+                        <option key={workflow.id} value={workflow.id}>
+                          {workflow.name} · {workflow.status} · r{workflow.revision}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label="Workflow revision" optional>
+                    <input
+                      className="text-input"
+                      inputMode="numeric"
+                      value={triggerVersionWorkflowRevision}
+                      onChange={(event) => setTriggerVersionWorkflowRevision(event.target.value)}
+                      disabled={Boolean(triggerBusy)}
+                      placeholder="Latest published"
+                    />
+                  </Field>
+                  <Field label="Kind">
+                    <select
+                      className="select-input"
+                      style={{ width: "100%" }}
+                      value={triggerVersionKind}
+                      onChange={(event) => setTriggerVersionKind(event.target.value as "schedule" | "event")}
+                      disabled={Boolean(triggerBusy)}
+                    >
+                      <option value="event">event</option>
+                      <option value="schedule">schedule</option>
+                    </select>
+                  </Field>
+                  <Field label="Deployment ID" optional>
+                    <input
+                      className="text-input"
+                      value={triggerVersionDeploymentId}
+                      onChange={(event) => setTriggerVersionDeploymentId(event.target.value)}
+                      disabled={Boolean(triggerBusy)}
+                      placeholder="Keep existing deployment"
+                    />
+                  </Field>
+                  <Field label="Service principal ID" optional>
+                    <input
+                      className="text-input"
+                      value={triggerVersionPrincipalId}
+                      onChange={(event) => setTriggerVersionPrincipalId(event.target.value)}
+                      disabled={Boolean(triggerBusy)}
+                      placeholder="Keep existing principal"
+                    />
+                  </Field>
+                </div>
+                <Field label="Config (JSON object)">
+                  <textarea
+                    className="textarea-input"
+                    style={{ minHeight: 100, fontFamily: "var(--font-mono)", fontSize: 12 }}
+                    value={triggerVersionConfig}
+                    onChange={(event) => setTriggerVersionConfig(event.target.value)}
+                    spellCheck={false}
+                    disabled={Boolean(triggerBusy)}
+                  />
+                </Field>
+                <div className="row wrap">
+                  <Button
+                    variant="secondary"
+                    disabled={!canManage || Boolean(triggerBusy)}
+                    onClick={() => void createTriggerDraftVersion()}
+                  >
+                    {triggerBusy === "version" ? "Creating…" : "Create draft version"}
+                  </Button>
+                  <span className="field-hint">Existing active version stays active until you activate the new draft.</span>
+                </div>
+              </section>
               <pre className="code-block" style={{ marginTop: 0 }}>{JSON.stringify(managedTrigger?.detail ?? {}, null, 2)}</pre>
             </>
           )}
@@ -2065,6 +2233,54 @@ export function WorkflowsScreen() {
               />
             </Field>
           )}
+        </Modal>
+
+        <Modal
+          open={simulationWorkflow !== null}
+          title={simulationWorkflow ? `Simulate workflow · ${simulationWorkflow.name}` : "Simulate workflow"}
+          description="Zero-effect fixture simulation. Leave fixtures blank to use fixtures embedded in the revision definition, or supply a temporary fixture array for this simulation only."
+          onClose={() => {
+            if (!simulationBusy) setSimulationWorkflow(null);
+          }}
+          size="lg"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setSimulationWorkflow(null)} disabled={simulationBusy}>Cancel</Button>
+              <Button
+                variant="primary"
+                disabled={simulationBusy}
+                onClick={() => {
+                  if (simulationWorkflow) void simulateWorkflow(simulationWorkflow, simulationFixturesText);
+                }}
+              >
+                {simulatingId ? "Simulating…" : "Run simulation"}
+              </Button>
+            </>
+          }
+        >
+          {simulationError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{simulationError}</div>
+            </div>
+          ) : null}
+          <Field
+            label="Temporary fixtures (JSON array, optional)"
+            hint='Fixture shape: [{"name":"case","input":{...},"facts":{...},"stepInputs":{...},"outputs":{"stepId":{...}},"outcomes":{"stepId":"success"},"expect":{"terminalStep":"done"}}]. Blank uses the revision definition fixtures.'
+          >
+            <textarea
+              className="textarea-input"
+              style={{ minHeight: 260, fontFamily: "var(--font-mono)", fontSize: 12 }}
+              value={simulationFixturesText}
+              onChange={(event) => {
+                setSimulationFixturesText(event.target.value);
+                if (simulationError) setSimulationError(null);
+              }}
+              placeholder='[{"name":"happy-path","input":{},"expect":{"terminalStep":"done"}}]'
+              spellCheck={false}
+              disabled={simulationBusy}
+            />
+          </Field>
         </Modal>
 
         <Modal
@@ -2443,21 +2659,95 @@ export function EvaluationsScreen() {
   const [captures, setCaptures] = useState<Array<Record<string, unknown>>>([]);
   const [experiments, setExperiments] = useState<Array<Record<string, unknown>>>([]);
   const [workerHealth, setWorkerHealth] = useState<unknown>(null);
+  const [workerLimits, setWorkerLimits] = useState<Record<string, unknown> | null>(null);
+  const [limitRuns, setLimitRuns] = useState("");
+  const [limitTrials, setLimitTrials] = useState("");
+  const [limitCost, setLimitCost] = useState("");
+  const [limitInteractive, setLimitInteractive] = useState("");
+  const [limitPaused, setLimitPaused] = useState(false);
+  const [workerActionBusy, setWorkerActionBusy] = useState<string | null>(null);
+  const [workerActionError, setWorkerActionError] = useState<string | null>(null);
+  const [workerActionResult, setWorkerActionResult] = useState<unknown>(null);
+  const [drainOpen, setDrainOpen] = useState(false);
+  const [judgeConnections, setJudgeConnections] = useState<Array<Record<string, unknown>>>([]);
+  const [judgeError, setJudgeError] = useState<string | null>(null);
+  const [judgeOpen, setJudgeOpen] = useState(false);
+  const [judgeName, setJudgeName] = useState("");
+  const [judgeProvider, setJudgeProvider] = useState("openai");
+  const [judgeModel, setJudgeModel] = useState("");
+  const [judgeBaseUrl, setJudgeBaseUrl] = useState("");
+  const [judgeApiKey, setJudgeApiKey] = useState("");
+  const [judgeEnabled, setJudgeEnabled] = useState(true);
+  const [judgeDataPermissions, setJudgeDataPermissions] = useState('{\n  "allowedFields": ["finalOutput"],\n  "requireRedaction": true,\n  "allowToolArguments": false,\n  "allowRawTrace": false\n}');
+  const [judgeBudget, setJudgeBudget] = useState('{\n  "currency": "USD",\n  "maxUsdPerRun": 1,\n  "maxUsdPerDay": 5\n}');
+  const [judgeFormError, setJudgeFormError] = useState("");
+  const [judgeBusy, setJudgeBusy] = useState<string | null>(null);
+  const [judgeManage, setJudgeManage] = useState<{ connection: Record<string, unknown>; calibrations: Array<Record<string, unknown>> } | null>(null);
+  const [judgeCalibrationError, setJudgeCalibrationError] = useState<string | null>(null);
+  const [judgeCalibrationBusy, setJudgeCalibrationBusy] = useState<string | null>(null);
+  const [calGraderRef, setCalGraderRef] = useState("");
+  const [calRubricDigest, setCalRubricDigest] = useState("");
+  const [calPromptDigest, setCalPromptDigest] = useState("");
+  const [calCorpusDigest, setCalCorpusDigest] = useState("");
+  const [calSamples, setCalSamples] = useState("[]");
+  const [calDataSent, setCalDataSent] = useState('{"allowedFields":["finalOutput"],"fieldsSent":["finalOutput"],"redactionCount":0}');
+  const [calReviewNote, setCalReviewNote] = useState("");
   const [evalSectionError, setEvalSectionError] = useState<string | null>(null);
   const [evalSectionLoading, setEvalSectionLoading] = useState(false);
   const [baselineRunId, setBaselineRunId] = useState("");
   const [candidateRunId, setCandidateRunId] = useState("");
   const [compareVariable, setCompareVariable] = useState("");
   const [comparisonResult, setComparisonResult] = useState<unknown>(null);
+  const [experimentName, setExperimentName] = useState("");
+  const [experimentVariable, setExperimentVariable] = useState("unspecified");
+  const [experimentBusy, setExperimentBusy] = useState(false);
+  const [experimentError, setExperimentError] = useState<string | null>(null);
+  const [baselinesSuiteId, setBaselinesSuiteId] = useState("");
+  const [baselinesData, setBaselinesData] = useState<{ active: Record<string, unknown> | null; history: Array<Record<string, unknown>>; scopeKey: string } | null>(null);
+  const [baselinesLoading, setBaselinesLoading] = useState(false);
+  const [baselinesError, setBaselinesError] = useState<string | null>(null);
+  const [baselineLabel, setBaselineLabel] = useState("");
+  const [baselineNote, setBaselineNote] = useState("");
+  const [baselineBusy, setBaselineBusy] = useState(false);
+  const [targetMappings, setTargetMappings] = useState<Array<Record<string, unknown>>>([]);
+  const [targetMappingsError, setTargetMappingsError] = useState<string | null>(null);
+  const [targetMappingsBusy, setTargetMappingsBusy] = useState<string | null>(null);
+  const [targetOpen, setTargetOpen] = useState(false);
+  const [targetName, setTargetName] = useState("");
+  const [targetPayload, setTargetPayload] = useState('{\n  "sourceBinding": { "mode": "sandbox", "agentId": "" },\n  "targetBinding": { "mode": "production", "agentId": "" },\n  "contractFingerprints": [],\n  "allowedDifferences": []\n}');
+  const [targetFormError, setTargetFormError] = useState("");
+  const [targetDetail, setTargetDetail] = useState<{ name: string; detail: unknown } | null>(null);
+  const [targetRevisionPayload, setTargetRevisionPayload] = useState("");
+  const [targetDetailError, setTargetDetailError] = useState<string | null>(null);
+  const [targetDetailBusy, setTargetDetailBusy] = useState<string | null>(null);
   const [gateOpen, setGateOpen] = useState(false);
   const [gateName, setGateName] = useState("");
   const [gatePayload, setGatePayload] = useState('{\n  "schemaVersion": "1.0",\n  "allowedModes": ["mock"],\n  "expirySeconds": 3600,\n  "requiredSuites": [],\n  "forbiddenEffects": { "requireZeroHardViolations": true, "requireCleanupComplete": true },\n  "bindingPolicy": { "requireExactCandidate": true, "requireExactContracts": true, "requiredMappings": [] }\n}');
   const [gateError, setGateError] = useState("");
   const [gateBusy, setGateBusy] = useState<string | null>(null);
   const [gateDetail, setGateDetail] = useState<{ name: string; detail: unknown } | null>(null);
+  const [gateBindTarget, setGateBindTarget] = useState<{ id: string; name: string } | null>(null);
+  const [gateBindAgentId, setGateBindAgentId] = useState("");
+  const [gateBindRevision, setGateBindRevision] = useState("");
+  const [gateBindError, setGateBindError] = useState<string | null>(null);
+  const [gateBindBusy, setGateBindBusy] = useState(false);
   const [captureDetail, setCaptureDetail] = useState<{ id: string; detail: unknown } | null>(null);
   const [captureBusy, setCaptureBusy] = useState<string | null>(null);
   const [captureReason, setCaptureReason] = useState("");
+  const [captureReviewError, setCaptureReviewError] = useState<string | null>(null);
+  const [captureReviewBusy, setCaptureReviewBusy] = useState(false);
+  const [captureExpectedBehavior, setCaptureExpectedBehavior] = useState("");
+  const [captureFailingControl, setCaptureFailingControl] = useState("");
+  const [captureCorrectedFixture, setCaptureCorrectedFixture] = useState("");
+  const [captureDestinationSuiteId, setCaptureDestinationSuiteId] = useState("");
+  const [captureDestinationRevision, setCaptureDestinationRevision] = useState("");
+  const [captureCreateOpen, setCaptureCreateOpen] = useState(false);
+  const [captureSourceKind, setCaptureSourceKind] = useState<"evaluation_trial" | "session">("evaluation_trial");
+  const [captureSourceId, setCaptureSourceId] = useState("");
+  const [captureTrialId, setCaptureTrialId] = useState("");
+  const [captureSelectionText, setCaptureSelectionText] = useState("{}");
+  const [captureCreateError, setCaptureCreateError] = useState("");
+  const [captureCreateBusy, setCaptureCreateBusy] = useState(false);
 
   const loadEvalSection = async (section: "catalog" | "compare" | "gates" | "captures" | "worker") => {
     setEvalSection(section);
@@ -2478,22 +2768,79 @@ export function EvaluationsScreen() {
         } else if (runIds.length === 1) {
           setBaselineRunId((current) => current || runIds[0]!);
         }
+        const suiteId = baselinesSuiteId || String(resources.suites.find((suite) => String(suite.latestStatus ?? "") === "published")?.id ?? resources.suites[0]?.id ?? "");
+        if (suiteId) {
+          setBaselinesSuiteId((current) => current || suiteId);
+          setBaselinesLoading(true);
+          try {
+            const baselinePayload = await apiV1<{ active?: Record<string, unknown> | null; history?: Array<Record<string, unknown>>; scopeKey?: string }>(
+              "GET",
+              `/v1/evaluations/baselines?suiteId=${encodeURIComponent(suiteId)}`,
+            );
+            setBaselinesData({
+              active: baselinePayload.active ?? null,
+              history: baselinePayload.history ?? [],
+              scopeKey: baselinePayload.scopeKey ?? "",
+            });
+            setBaselinesError(null);
+          } catch (baselineError) {
+            setBaselinesError(errorMessage(baselineError));
+            setBaselinesData(null);
+          } finally {
+            setBaselinesLoading(false);
+          }
+        }
       } else if (section === "gates") {
-        const payload = await apiV1<{ policies?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/gate-policies");
+        const [payload, mappingPayload] = await Promise.all([
+          apiV1<{ policies?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/gate-policies"),
+          apiV1<{ mappings?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/target-mappings"),
+        ]);
         setGatePolicies(payload.policies ?? []);
+        setTargetMappings(mappingPayload.mappings ?? []);
+        setTargetMappingsError(null);
       } else if (section === "captures") {
         const payload = await apiV1<{ captures?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/captures?limit=50");
         setCaptures(payload.captures ?? []);
       } else if (section === "worker") {
-        const payload = await apiV1<unknown>("GET", "/v1/evaluations/worker/health");
-        setWorkerHealth(payload);
+        const [healthPayload, limitsPayload, judgePayload] = await Promise.allSettled([
+          apiV1<unknown>("GET", "/v1/evaluations/worker/health"),
+          apiV1<{ limits?: Record<string, unknown> }>("GET", "/v1/evaluations/worker/limits"),
+          apiV1<{ connections?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/judge-connections"),
+        ]);
+        if (healthPayload.status === "fulfilled") setWorkerHealth(healthPayload.value);
+        else setWorkerHealth(null);
+        if (limitsPayload.status === "fulfilled") {
+          const limits = limitsPayload.value.limits ?? {};
+          setWorkerLimits(limits);
+          setLimitRuns(limits.maxConcurrentRuns != null ? String(limits.maxConcurrentRuns) : "");
+          setLimitTrials(limits.maxConcurrentTrials != null ? String(limits.maxConcurrentTrials) : "");
+          setLimitCost(limits.maxCostUsdPerDay != null ? String(limits.maxCostUsdPerDay) : "");
+          setLimitInteractive(limits.reservedInteractiveSlots != null ? String(limits.reservedInteractiveSlots) : "");
+          setLimitPaused(Boolean(limits.paused));
+        }
+        if (judgePayload.status === "fulfilled") {
+          setJudgeConnections(judgePayload.value.connections ?? []);
+          setJudgeError(null);
+        } else {
+          setJudgeConnections([]);
+          setJudgeError(errorMessage(judgePayload.reason));
+        }
       }
     } catch (error) {
       setEvalSectionError(errorMessage(error));
-      if (section === "gates") setGatePolicies([]);
+      if (section === "gates") {
+        setGatePolicies([]);
+        setTargetMappings([]);
+        setTargetMappingsError(errorMessage(error));
+      }
       if (section === "captures") setCaptures([]);
       if (section === "compare") setExperiments([]);
-      if (section === "worker") setWorkerHealth(null);
+      if (section === "worker") {
+        setWorkerHealth(null);
+        setWorkerLimits(null);
+        setJudgeConnections([]);
+        setJudgeError(errorMessage(error));
+      }
     } finally {
       setEvalSectionLoading(false);
     }
@@ -2517,6 +2864,242 @@ export function EvaluationsScreen() {
       setEvalSectionError(errorMessage(error));
     } finally {
       setGateBusy(null);
+    }
+  };
+
+  const reloadExperiments = async () => {
+    const payload = await apiV1<{ experiments?: Array<Record<string, unknown>> }>(
+      "GET",
+      "/v1/evaluations/experiments?limit=25",
+    );
+    setExperiments(payload.experiments ?? []);
+  };
+
+  const createExperiment = async () => {
+    if (experimentBusy) return;
+    const name = experimentName.trim();
+    if (!name) {
+      setExperimentError("Enter an experiment name.");
+      return;
+    }
+    if (!baselineRunId || !candidateRunId) {
+      setExperimentError("Choose a baseline run and a candidate run first.");
+      return;
+    }
+    setExperimentBusy(true);
+    setExperimentError(null);
+    try {
+      await apiV1("POST", "/v1/evaluations/experiments", {
+        name,
+        baselineRunId,
+        candidateRunId,
+        variable: experimentVariable,
+      });
+      await reloadExperiments();
+      setExperimentName("");
+      pushToast(`Experiment “${name}” pinned to the selected runs.`);
+    } catch (error) {
+      setExperimentError(errorMessage(error));
+    } finally {
+      setExperimentBusy(false);
+    }
+  };
+
+  const viewExperimentComparison = async (experiment: Record<string, unknown>) => {
+    const id = String(experiment.id ?? "");
+    if (!id) return;
+    try {
+      const result = await apiV1<unknown>(
+        "GET",
+        `/v1/evaluations/experiments/${encodeURIComponent(id)}/comparison`,
+      );
+      setComparisonResult(result);
+    } catch (error) {
+      pushToast(errorMessage(error), "danger");
+    }
+  };
+
+  const loadBaselines = async (suiteId: string) => {
+    if (!suiteId) {
+      setBaselinesData(null);
+      return;
+    }
+    setBaselinesLoading(true);
+    setBaselinesError(null);
+    try {
+      const payload = await apiV1<{ active?: Record<string, unknown> | null; history?: Array<Record<string, unknown>>; scopeKey?: string }>(
+        "GET",
+        `/v1/evaluations/baselines?suiteId=${encodeURIComponent(suiteId)}`,
+      );
+      setBaselinesData({
+        active: payload.active ?? null,
+        history: payload.history ?? [],
+        scopeKey: payload.scopeKey ?? "",
+      });
+    } catch (error) {
+      setBaselinesError(errorMessage(error));
+      setBaselinesData(null);
+    } finally {
+      setBaselinesLoading(false);
+    }
+  };
+
+  const promoteBaseline = async () => {
+    if (baselineBusy) return;
+    const suiteId = baselinesSuiteId.trim();
+    const runId = (baselineRunId || candidateRunId).trim();
+    if (!suiteId || !runId) {
+      setBaselinesError("Select a suite and provide a completed run ID to promote as baseline.");
+      return;
+    }
+    const history = baselinesData?.history ?? [];
+    const expectedRevision = history.length > 0 ? Math.max(...history.map((entry) => Number(entry.revision ?? 0))) : 0;
+    setBaselineBusy(true);
+    setBaselinesError(null);
+    try {
+      await apiV1("POST", "/v1/evaluations/baselines", {
+        suiteId,
+        runId,
+        expectedRevision,
+        ...(baselineLabel.trim() ? { label: baselineLabel.trim() } : {}),
+        ...(baselineNote.trim() ? { note: baselineNote.trim() } : {}),
+      });
+      await loadBaselines(suiteId);
+      setBaselineLabel("");
+      setBaselineNote("");
+      pushToast("Baseline promoted. Deployments were not changed.");
+    } catch (error) {
+      setBaselinesError(errorMessage(error));
+    } finally {
+      setBaselineBusy(false);
+    }
+  };
+
+  const reloadTargetMappings = async () => {
+    const payload = await apiV1<{ mappings?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/target-mappings");
+    setTargetMappings(payload.mappings ?? []);
+  };
+
+  const createTargetMapping = async () => {
+    if (targetMappingsBusy) return;
+    const name = targetName.trim();
+    if (!name) {
+      setTargetFormError("Enter a mapping name.");
+      return;
+    }
+    let payload: unknown;
+    try {
+      payload = JSON.parse(targetPayload);
+    } catch {
+      setTargetFormError("Payload must be valid JSON.");
+      return;
+    }
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      setTargetFormError("Payload must be a JSON object.");
+      return;
+    }
+    setTargetMappingsBusy("create");
+    setTargetFormError("");
+    try {
+      await apiV1("POST", "/v1/evaluations/target-mappings", { name, payload });
+      await reloadTargetMappings();
+      setTargetOpen(false);
+      setTargetName("");
+      setTargetMappingsError(null);
+      pushToast(`Target mapping “${name}” created as revision 1.`);
+    } catch (error) {
+      setTargetFormError(errorMessage(error));
+    } finally {
+      setTargetMappingsBusy(null);
+    }
+  };
+
+  const inspectTargetMapping = async (mapping: Record<string, unknown>) => {
+    const id = String(mapping.id ?? "");
+    if (!id) return;
+    setTargetDetail({ name: String(mapping.name ?? "Target mapping"), detail: null });
+    setTargetRevisionPayload("");
+    setTargetDetailError(null);
+    try {
+      const detail = await apiV1<unknown>("GET", `/v1/evaluations/target-mappings/${encodeURIComponent(id)}`);
+      const detailObject = detail && typeof detail === "object" ? (detail as Record<string, unknown>) : {};
+      const revisions = Array.isArray(detailObject.revisions) ? detailObject.revisions as Array<Record<string, unknown>> : [];
+      const latest = revisions.length > 0 ? revisions[revisions.length - 1] : undefined;
+      setTargetRevisionPayload(JSON.stringify(latest?.payload ?? {}, null, 2));
+      setTargetDetail({ name: String(mapping.name ?? "Target mapping"), detail });
+    } catch (error) {
+      setTargetDetailError(errorMessage(error));
+    }
+  };
+
+  const addTargetMappingRevision = async () => {
+    if (!targetDetail || targetDetailBusy || targetDetail.detail === null) return;
+    const detailObject = targetDetail.detail as Record<string, unknown>;
+    const mappingObject = detailObject.mapping && typeof detailObject.mapping === "object" ? detailObject.mapping as Record<string, unknown> : {};
+    const mappingId = String(mappingObject.id ?? "");
+    let payload: unknown;
+    try {
+      payload = JSON.parse(targetRevisionPayload);
+    } catch {
+      setTargetDetailError("Revision payload must be valid JSON.");
+      return;
+    }
+    setTargetDetailBusy("revision");
+    setTargetDetailError(null);
+    try {
+      const detail = await apiV1<unknown>(
+        "POST",
+        `/v1/evaluations/target-mappings/${encodeURIComponent(mappingId)}/revisions`,
+        { payload, expectedRevision: Number(mappingObject.latestRevision ?? 0) },
+      );
+      setTargetDetail({ ...targetDetail, detail });
+      await reloadTargetMappings();
+      pushToast("Draft target mapping revision created. Approve it explicitly to use in gates.");
+    } catch (error) {
+      setTargetDetailError(errorMessage(error));
+    } finally {
+      setTargetDetailBusy(null);
+    }
+  };
+
+  const decideTargetMappingRevision = async (
+    mapping: Record<string, unknown>,
+    revision: number,
+    action: "approve" | "revoke",
+  ) => {
+    const mappingId = String(mapping.id ?? "");
+    if (!mappingId || !Number.isInteger(revision) || revision < 1 || targetMappingsBusy) return;
+    setTargetMappingsBusy(`${action}:${mappingId}:${revision}`);
+    setTargetMappingsError(null);
+    setTargetDetailError(null);
+    try {
+      if (action === "approve") {
+        await apiV1(
+          "POST",
+          `/v1/evaluations/target-mappings/${encodeURIComponent(mappingId)}/revisions/${revision}/approve`,
+          {},
+        );
+      } else {
+        await apiV1(
+          "POST",
+          `/v1/evaluations/target-mappings/${encodeURIComponent(mappingId)}/revisions/${revision}/revoke`,
+          {},
+        );
+      }
+      await reloadTargetMappings();
+      if (targetDetail) {
+        const detail = await apiV1<unknown>(
+          "GET",
+          `/v1/evaluations/target-mappings/${encodeURIComponent(mappingId)}`,
+        );
+        setTargetDetail({ ...targetDetail, detail });
+      }
+      pushToast(action === "approve" ? `Target mapping revision r${revision} approved.` : `Target mapping revision r${revision} revoked.`);
+    } catch (error) {
+      setTargetMappingsError(errorMessage(error));
+      setTargetDetailError(errorMessage(error));
+    } finally {
+      setTargetMappingsBusy(null);
     }
   };
 
@@ -2568,6 +3151,29 @@ export function EvaluationsScreen() {
     }
   };
 
+  const bindGatePolicyAction = async () => {
+    if (!gateBindTarget || gateBindBusy) return;
+    const revision = Number(gateBindRevision);
+    if (!Number.isInteger(revision) || revision < 1) {
+      setGateBindError("Enter a positive published policy revision to bind.");
+      return;
+    }
+    setGateBindBusy(true);
+    setGateBindError(null);
+    try {
+      await apiV1("POST", `/v1/evaluations/gate-policies/${encodeURIComponent(gateBindTarget.id)}/bind`, {
+        ...(gateBindAgentId ? { agentId: gateBindAgentId } : {}),
+        policyRevision: revision,
+      });
+      setGateBindTarget(null);
+      pushToast(`Gate policy bound to ${gateBindAgentId ? "selected agent" : "workspace scope"} at revision r${revision}.`);
+    } catch (error) {
+      setGateBindError(errorMessage(error));
+    } finally {
+      setGateBindBusy(false);
+    }
+  };
+
   const archiveGatePolicy = async (policy: Record<string, unknown>) => {
     const id = String(policy.id ?? "");
     if (!id || gateBusy) return;
@@ -2600,6 +3206,12 @@ export function EvaluationsScreen() {
     const id = String(capture.id ?? "");
     if (!id) return;
     setCaptureReason("");
+    setCaptureReviewError(null);
+    setCaptureExpectedBehavior('{\n  "summary": "",\n  "graders": []\n}');
+    setCaptureFailingControl('{\n  "finalOutput": "",\n  "toolCalls": []\n}');
+    setCaptureCorrectedFixture('{\n  "finalOutput": "",\n  "toolCalls": []\n}');
+    setCaptureDestinationSuiteId("");
+    setCaptureDestinationRevision("");
     setCaptureDetail({ id, detail: null });
     try {
       const detail = await apiV1<unknown>("GET", `/v1/evaluations/captures/${encodeURIComponent(id)}`);
@@ -2631,6 +3243,345 @@ export function EvaluationsScreen() {
       pushToast(errorMessage(error), "danger");
     } finally {
       setCaptureBusy(null);
+    }
+  };
+
+  const reloadCaptures = async () => {
+    const payload = await apiV1<{ captures?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/captures?limit=50");
+    setCaptures(payload.captures ?? []);
+  };
+
+  const createCaptureProposal = async () => {
+    if (captureCreateBusy) return;
+    const sourceId = captureSourceId.trim();
+    if (!sourceId) {
+      setCaptureCreateError("Source ID is required.");
+      return;
+    }
+    let selection: unknown;
+    try {
+      selection = JSON.parse(captureSelectionText || "{}");
+    } catch {
+      setCaptureCreateError("Selection must be valid JSON.");
+      return;
+    }
+    if (!selection || typeof selection !== "object" || Array.isArray(selection)) {
+      setCaptureCreateError("Selection must be a JSON object.");
+      return;
+    }
+    setCaptureCreateBusy(true);
+    setCaptureCreateError("");
+    try {
+      await apiV1("POST", "/v1/evaluations/captures", {
+        source: {
+          kind: captureSourceKind,
+          id: sourceId,
+          ...(captureSourceKind === "evaluation_trial" && captureTrialId.trim() ? { trialId: captureTrialId.trim() } : {}),
+        },
+        selection,
+      });
+      await reloadCaptures();
+      setCaptureCreateOpen(false);
+      setCaptureSourceId("");
+      setCaptureTrialId("");
+      setCaptureSelectionText("{}");
+      pushToast("Capture proposal created. Review its sanitized payload and controls before approval.");
+    } catch (error) {
+      setCaptureCreateError(errorMessage(error));
+    } finally {
+      setCaptureCreateBusy(false);
+    }
+  };
+
+  const reviewCapture = async (capture: Record<string, unknown>) => {
+    const id = String(capture.id ?? "");
+    if (!id || captureReviewBusy) return;
+    let expectedBehavior: unknown;
+    let failingControl: unknown;
+    let correctedFixture: unknown;
+    try {
+      expectedBehavior = JSON.parse(captureExpectedBehavior);
+      failingControl = JSON.parse(captureFailingControl);
+      correctedFixture = JSON.parse(captureCorrectedFixture);
+    } catch {
+      setCaptureReviewError("Expected behavior, failing control and corrected fixture must all be valid JSON.");
+      return;
+    }
+    let destination: Record<string, unknown> | undefined;
+    if (captureDestinationSuiteId.trim()) {
+      const expectedRevision = Number(captureDestinationRevision);
+      if (!Number.isInteger(expectedRevision) || expectedRevision < 0) {
+        setCaptureReviewError("Destination expected revision must be a non-negative integer.");
+        return;
+      }
+      destination = {
+        suiteId: captureDestinationSuiteId.trim(),
+        expectedRevision,
+      };
+    }
+    setCaptureReviewBusy(true);
+    setCaptureReviewError(null);
+    try {
+      await apiV1("POST", `/v1/evaluations/captures/${encodeURIComponent(id)}/review`, {
+        expectedRevision: Number(capture.revision ?? 1),
+        expectedBehavior,
+        failingControl,
+        correctedFixture,
+        ...(destination ? { destination } : {}),
+      });
+      await reloadCaptures();
+      await loadEvaluations();
+      setCaptureDetail(null);
+      pushToast("Capture reviewed and accepted. Destination suite draft updated if selected; publish explicitly.");
+    } catch (error) {
+      setCaptureReviewError(errorMessage(error));
+    } finally {
+      setCaptureReviewBusy(false);
+    }
+  };
+
+  const reloadWorker = async () => {
+    setWorkerActionError(null);
+    const [healthPayload, limitsPayload] = await Promise.allSettled([
+      apiV1<unknown>("GET", "/v1/evaluations/worker/health"),
+      apiV1<{ limits?: Record<string, unknown> }>("GET", "/v1/evaluations/worker/limits"),
+    ]);
+    if (healthPayload.status === "fulfilled") setWorkerHealth(healthPayload.value);
+    if (limitsPayload.status === "fulfilled") {
+      const limits = limitsPayload.value.limits ?? {};
+      setWorkerLimits(limits);
+      setLimitRuns(limits.maxConcurrentRuns != null ? String(limits.maxConcurrentRuns) : "");
+      setLimitTrials(limits.maxConcurrentTrials != null ? String(limits.maxConcurrentTrials) : "");
+      setLimitCost(limits.maxCostUsdPerDay != null ? String(limits.maxCostUsdPerDay) : "");
+      setLimitInteractive(limits.reservedInteractiveSlots != null ? String(limits.reservedInteractiveSlots) : "");
+      setLimitPaused(Boolean(limits.paused));
+    }
+    if (healthPayload.status === "rejected") setWorkerActionError(errorMessage(healthPayload.reason));
+    if (limitsPayload.status === "rejected") setWorkerActionError(errorMessage(limitsPayload.reason));
+  };
+
+  const saveWorkerLimits = async () => {
+    if (workerActionBusy) return;
+    const maxConcurrentRuns = Number(limitRuns);
+    const maxConcurrentTrials = Number(limitTrials);
+    const maxCostUsdPerDay = Number(limitCost);
+    const reservedInteractiveSlots = Number(limitInteractive);
+    if (
+      !Number.isInteger(maxConcurrentRuns) || maxConcurrentRuns < 1 ||
+      !Number.isInteger(maxConcurrentTrials) || maxConcurrentTrials < 1 ||
+      !Number.isFinite(maxCostUsdPerDay) || maxCostUsdPerDay < 0 ||
+      !Number.isInteger(reservedInteractiveSlots) || reservedInteractiveSlots < 0
+    ) {
+      setWorkerActionError("Concurrency limits must be positive integers; cost must be non-negative; reserved slots must be a non-negative integer.");
+      return;
+    }
+    setWorkerActionBusy("limits");
+    setWorkerActionError(null);
+    try {
+      await apiV1("PUT", "/v1/evaluations/worker/limits", {
+        maxConcurrentRuns,
+        maxConcurrentTrials,
+        maxCostUsdPerDay,
+        reservedInteractiveSlots,
+        paused: limitPaused,
+      });
+      await reloadWorker();
+      pushToast(`Evaluation worker limits saved${limitPaused ? " · queue paused" : ""}.`);
+    } catch (error) {
+      setWorkerActionError(errorMessage(error));
+    } finally {
+      setWorkerActionBusy(null);
+    }
+  };
+
+  const reconcileWorker = async () => {
+    if (workerActionBusy) return;
+    setWorkerActionBusy("reconcile");
+    setWorkerActionError(null);
+    try {
+      const result = await apiV1<unknown>("POST", "/v1/evaluations/worker/reconcile", {});
+      setWorkerActionResult(result);
+      await reloadWorker();
+      pushToast("Evaluation worker reconciliation completed.");
+    } catch (error) {
+      setWorkerActionError(errorMessage(error));
+    } finally {
+      setWorkerActionBusy(null);
+    }
+  };
+
+  const drainWorkerTenant = async () => {
+    if (workerActionBusy) return;
+    setWorkerActionBusy("drain");
+    setWorkerActionError(null);
+    try {
+      const result = await apiV1<unknown>("POST", "/v1/evaluations/worker/drain", {});
+      setWorkerActionResult(result);
+      setDrainOpen(false);
+      await reloadWorker();
+      pushToast("Tenant evaluation work drained and paused.");
+    } catch (error) {
+      setWorkerActionError(errorMessage(error));
+    } finally {
+      setWorkerActionBusy(null);
+    }
+  };
+
+  const reloadJudges = async () => {
+    const payload = await apiV1<{ connections?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/judge-connections");
+    setJudgeConnections(payload.connections ?? []);
+  };
+
+  const createJudgeConnection = async () => {
+    if (judgeBusy) return;
+    const name = judgeName.trim();
+    const provider = judgeProvider.trim();
+    const model = judgeModel.trim();
+    if (!name || !provider || !model) {
+      setJudgeFormError("Name, provider and model are required.");
+      return;
+    }
+    let dataPermissions: unknown;
+    let budget: unknown;
+    try {
+      dataPermissions = JSON.parse(judgeDataPermissions || "{}");
+      budget = JSON.parse(judgeBudget || "{}");
+    } catch {
+      setJudgeFormError("Data permissions and budget must be valid JSON.");
+      return;
+    }
+    setJudgeBusy("create");
+    setJudgeFormError("");
+    try {
+      await apiV1("POST", "/v1/evaluations/judge-connections", {
+        name,
+        provider,
+        model,
+        ...(judgeBaseUrl.trim() ? { baseUrl: judgeBaseUrl.trim() } : {}),
+        ...(judgeApiKey ? { apiKey: judgeApiKey } : {}),
+        enabled: judgeEnabled,
+        dataPermissions,
+        budget,
+      });
+      await reloadJudges();
+      setJudgeOpen(false);
+      setJudgeName("");
+      setJudgeModel("");
+      setJudgeBaseUrl("");
+      setJudgeApiKey("");
+      setJudgeError(null);
+      pushToast(`Judge connection “${name}” created.`);
+    } catch (error) {
+      setJudgeFormError(errorMessage(error));
+    } finally {
+      setJudgeBusy(null);
+    }
+  };
+
+  const toggleJudgeConnection = async (connection: Record<string, unknown>) => {
+    const id = String(connection.id ?? "");
+    if (!id || judgeBusy) return;
+    setJudgeBusy(`toggle:${id}`);
+    setJudgeError(null);
+    try {
+      await apiV1("PUT", `/v1/evaluations/judge-connections/${encodeURIComponent(id)}`, {
+        expectedRevision: Number(connection.revision ?? 1),
+        enabled: !(connection.enabled === true),
+      });
+      await reloadJudges();
+      pushToast(`Judge connection ${connection.enabled === true ? "disabled" : "enabled"}.`);
+    } catch (error) {
+      setJudgeError(errorMessage(error));
+    } finally {
+      setJudgeBusy(null);
+    }
+  };
+
+  const openJudgeManage = async (connection: Record<string, unknown>) => {
+    const id = String(connection.id ?? "");
+    if (!id) return;
+    setJudgeCalibrationError(null);
+    setCalGraderRef("");
+    setCalRubricDigest("");
+    setCalPromptDigest("");
+    setCalCorpusDigest("");
+    setCalSamples("[]");
+    setCalDataSent('{"allowedFields":["finalOutput"],"fieldsSent":["finalOutput"],"redactionCount":0}');
+    setCalReviewNote("");
+    setJudgeManage({ connection, calibrations: [] });
+    try {
+      const payload = await apiV1<{ calibrations?: Array<Record<string, unknown>> }>(
+        "GET",
+        `/v1/evaluations/judge-connections/${encodeURIComponent(id)}/calibrations`,
+      );
+      setJudgeManage({ connection, calibrations: payload.calibrations ?? [] });
+    } catch (error) {
+      setJudgeCalibrationError(errorMessage(error));
+    }
+  };
+
+  const createJudgeCalibration = async () => {
+    if (!judgeManage || judgeCalibrationBusy) return;
+    const connectionId = String(judgeManage.connection.id ?? "");
+    let labeledSamples: unknown;
+    let dataSent: unknown;
+    try {
+      labeledSamples = JSON.parse(calSamples || "[]");
+      dataSent = JSON.parse(calDataSent || "{}");
+    } catch {
+      setJudgeCalibrationError("Labeled samples and dataSent must be valid JSON.");
+      return;
+    }
+    if (!Array.isArray(labeledSamples)) {
+      setJudgeCalibrationError("Labeled samples must be a JSON array.");
+      return;
+    }
+    setJudgeCalibrationBusy("create");
+    setJudgeCalibrationError(null);
+    try {
+      await apiV1("POST", `/v1/evaluations/judge-connections/${encodeURIComponent(connectionId)}/calibrations`, {
+        ...(calGraderRef.trim() ? { graderRef: calGraderRef.trim() } : {}),
+        rubricDigest: calRubricDigest.trim(),
+        promptDigest: calPromptDigest.trim(),
+        corpusDigest: calCorpusDigest.trim(),
+        labeledSamples,
+        dataSent,
+      });
+      const payload = await apiV1<{ calibrations?: Array<Record<string, unknown>> }>(
+        "GET",
+        `/v1/evaluations/judge-connections/${encodeURIComponent(connectionId)}/calibrations`,
+      );
+      setJudgeManage({ connection: judgeManage.connection, calibrations: payload.calibrations ?? [] });
+      pushToast("Judge calibration created.");
+    } catch (error) {
+      setJudgeCalibrationError(errorMessage(error));
+    } finally {
+      setJudgeCalibrationBusy(null);
+    }
+  };
+
+  const reviewJudgeCalibration = async (calibration: Record<string, unknown>, decision: "approved" | "rejected") => {
+    if (!judgeManage || judgeCalibrationBusy) return;
+    const id = String(calibration.id ?? "");
+    const connectionId = String(judgeManage.connection.id ?? "");
+    if (!id) return;
+    setJudgeCalibrationBusy(`${decision}:${id}`);
+    setJudgeCalibrationError(null);
+    try {
+      await apiV1("POST", `/v1/evaluations/judge-calibrations/${encodeURIComponent(id)}/review`, {
+        decision,
+        ...(calReviewNote.trim() ? { note: calReviewNote.trim() } : {}),
+      });
+      const payload = await apiV1<{ calibrations?: Array<Record<string, unknown>> }>(
+        "GET",
+        `/v1/evaluations/judge-connections/${encodeURIComponent(connectionId)}/calibrations`,
+      );
+      setJudgeManage({ connection: judgeManage.connection, calibrations: payload.calibrations ?? [] });
+      pushToast(`Judge calibration ${decision}.`);
+    } catch (error) {
+      setJudgeCalibrationError(errorMessage(error));
+    } finally {
+      setJudgeCalibrationBusy(null);
     }
   };
 
@@ -2672,7 +3623,7 @@ export function EvaluationsScreen() {
           {([
             ["catalog", "Catalog & runs"],
             ["compare", "Compare"],
-            ["gates", "Gate policies"],
+            ["gates", "Gates & mappings"],
             ["captures", "Captures"],
             ["worker", "Worker health"],
           ] as const).map(([id, label]) => (
@@ -2908,6 +3859,138 @@ export function EvaluationsScreen() {
                 </Button>
               </div>
             </section>
+            <section className="card card-pad">
+              <div className="card-head">
+                <div>
+                  <h2 className="card-title">Pin paired experiment</h2>
+                  <p className="card-subtitle">
+                    Pinned experiments compare a terminal baseline run with a terminal candidate run for a declared variable.
+                  </p>
+                </div>
+              </div>
+              {experimentError ? (
+                <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+                  <AlertTriangle size={16} />
+                  <div>{experimentError}</div>
+                </div>
+              ) : null}
+              <div className="section-grid">
+                <Field label="Experiment name">
+                  <input
+                    className="text-input"
+                    value={experimentName}
+                    onChange={(event) => setExperimentName(event.target.value)}
+                    placeholder="e.g. prompt-v2-vs-v1"
+                  />
+                </Field>
+                <Field label="Variable" hint="Declared change between baseline and candidate.">
+                  <select
+                    className="select-input"
+                    style={{ width: "100%" }}
+                    value={experimentVariable}
+                    onChange={(event) => setExperimentVariable(event.target.value)}
+                  >
+                    {["unspecified", "model", "prompt", "target", "dataset", "grader"].map((variable) => (
+                      <option key={variable} value={variable}>{variable}</option>
+                    ))}
+                  </select>
+                </Field>
+              </div>
+              <div className="row wrap">
+                <Button variant="primary" onClick={() => void createExperiment()} disabled={experimentBusy}>
+                  {experimentBusy ? "Pinning…" : "Pin experiment"}
+                </Button>
+                <span className="field-hint">
+                  Baseline {baselineRunId || "—"} → Candidate {candidateRunId || "—"}
+                </span>
+              </div>
+            </section>
+            <section className="card card-pad">
+              <div className="card-head">
+                <div>
+                  <h2 className="card-title">Baselines</h2>
+                  <p className="card-subtitle">
+                    Scoped baseline per suite. Promoting a completed run uses reviewer authorization and revision CAS; it never deploys.
+                  </p>
+                </div>
+                <BarChart3 size={18} color="var(--muted)" />
+              </div>
+              {baselinesError ? (
+                <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+                  <AlertTriangle size={16} />
+                  <div>{baselinesError}</div>
+                </div>
+              ) : null}
+              <div className="row wrap" style={{ marginBottom: 12 }}>
+                <select
+                  className="select-input"
+                  style={{ minWidth: 240 }}
+                  aria-label="Baseline suite"
+                  value={baselinesSuiteId}
+                  onChange={(event) => {
+                    setBaselinesSuiteId(event.target.value);
+                    void loadBaselines(event.target.value);
+                  }}
+                >
+                  <option value="">Choose suite…</option>
+                  {resources.suites.map((suite) => (
+                    <option key={String(suite.id)} value={String(suite.id)}>
+                      {String(suite.name ?? suite.id)} · {String(suite.latestStatus ?? "draft")}
+                    </option>
+                  ))}
+                </select>
+                <Button size="sm" variant="ghost" onClick={() => void loadBaselines(baselinesSuiteId)} disabled={!baselinesSuiteId || baselinesLoading}>
+                  {baselinesLoading ? "Loading…" : "Refresh baselines"}
+                </Button>
+                {baselinesData?.active ? (
+                  <Badge tone="success">
+                    Active r{String(baselinesData.active.revision)} · run {String(baselinesData.active.runId ?? "").slice(0, 12)}
+                  </Badge>
+                ) : baselinesData ? (
+                  <Badge tone="neutral">No active baseline</Badge>
+                ) : null}
+              </div>
+              {baselinesData && baselinesData.history.length > 0 ? (
+                <div className="table-wrap" style={{ marginBottom: 12 }}>
+                  <table>
+                    <thead><tr><th>Revision</th><th>Run</th><th>Label</th><th>Active</th><th>Created</th></tr></thead>
+                    <tbody>
+                      {baselinesData.history.map((baseline) => (
+                        <tr key={String(baseline.id ?? baseline.revision)}>
+                          <td>r{String(baseline.revision ?? "—")}</td>
+                          <td className="mono">{String(baseline.runId ?? "").slice(0, 16)}</td>
+                          <td>{String(baseline.label ?? "—")}</td>
+                          <td>{baseline.isActive === true ? <Badge tone="success">Active</Badge> : "Superseded"}</td>
+                          <td>{String(baseline.createdAt ?? "—")}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : null}
+              <div className="section-grid">
+                <Field label="Run ID to promote" hint="Defaults to the candidate run ID above.">
+                  <input
+                    className="text-input"
+                    value={baselineRunId}
+                    onChange={(event) => setBaselineRunId(event.target.value)}
+                    placeholder={candidateRunId || "completed evaluation run ID"}
+                  />
+                </Field>
+                <Field label="Label" optional>
+                  <input className="text-input" value={baselineLabel} onChange={(event) => setBaselineLabel(event.target.value)} placeholder="baseline-r1" />
+                </Field>
+                <Field label="Note" optional>
+                  <input className="text-input" value={baselineNote} onChange={(event) => setBaselineNote(event.target.value)} placeholder="why this run is the baseline" />
+                </Field>
+              </div>
+              <div className="row wrap">
+                <Button variant="secondary" onClick={() => void promoteBaseline()} disabled={baselineBusy || !baselinesSuiteId}>
+                  {baselineBusy ? "Promoting…" : "Promote as baseline"}
+                </Button>
+                <span className="field-hint">Expected revision is derived from baseline history ({baselinesData?.history.length ? Math.max(...baselinesData.history.map((entry) => Number(entry.revision ?? 0))) : 0}).</span>
+              </div>
+            </section>
             {experiments.length > 0 ? (
               <section className="card card-pad">
                 <div className="card-head">
@@ -2919,7 +4002,7 @@ export function EvaluationsScreen() {
                 </div>
                 <div className="table-wrap">
                   <table>
-                    <thead><tr><th>Experiment</th><th>Variable</th><th>Baseline run</th><th>Candidate run</th><th>Created</th></tr></thead>
+                    <thead><tr><th>Experiment</th><th>Variable</th><th>Baseline run</th><th>Candidate run</th><th>Created</th><th aria-label="Actions" /></tr></thead>
                     <tbody>
                       {experiments.map((experiment) => (
                         <tr key={String(experiment.id)}>
@@ -2928,6 +4011,11 @@ export function EvaluationsScreen() {
                           <td className="mono">{String(experiment.baselineRunId ?? "").slice(0, 12)}</td>
                           <td className="mono">{String(experiment.candidateRunId ?? "").slice(0, 12)}</td>
                           <td>{String(experiment.createdAt ?? "—")}</td>
+                          <td style={{ textAlign: "right" }}>
+                            <Button size="sm" variant="ghost" onClick={() => void viewExperimentComparison(experiment)}>
+                              Comparison
+                            </Button>
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -3009,11 +4097,122 @@ export function EvaluationsScreen() {
                               <Button
                                 size="sm"
                                 variant="ghost"
+                                disabled={!canManage}
+                                onClick={() => {
+                                  setGateBindTarget({ id, name: String(policy.name ?? "Gate policy") });
+                                  setGateBindAgentId("");
+                                  setGateBindRevision(String(policy.latestRevision ?? 1));
+                                  setGateBindError(null);
+                                }}
+                              >
+                                Bind
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
                                 disabled={!canManage || Boolean(gateBusy)}
                                 onClick={() => void archiveGatePolicy(policy)}
                               >
                                 Archive
                               </Button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+            <section className="card card-pad">
+              <div className="card-head">
+                <div>
+                  <h2 className="card-title">Target mappings</h2>
+                  <p className="card-subtitle">
+                    Versioned sandbox/replay → production binding contracts with explicit allowed differences.
+                    Approved revisions can be referenced by gate policies; promotion never deploys.
+                  </p>
+                </div>
+                <div className="row wrap">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={!canManage}
+                    onClick={() => {
+                      setTargetName("");
+                      setTargetFormError("");
+                      setTargetOpen(true);
+                    }}
+                  >
+                    New target mapping
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => void reloadTargetMappings().catch((error) => setTargetMappingsError(errorMessage(error)))}>
+                    Refresh
+                  </Button>
+                </div>
+              </div>
+              {targetMappingsError ? (
+                <div className="callout callout-warning" role="alert" style={{ marginBottom: 12 }}>
+                  <AlertTriangle size={16} />
+                  <div>{targetMappingsError}</div>
+                </div>
+              ) : null}
+              {targetMappings.length === 0 ? (
+                <EmptyState
+                  icon={<ShieldCheck size={20} />}
+                  title="No target mappings"
+                  description="Create a target mapping with sourceBinding, targetBinding, contractFingerprints and allowedDifferences."
+                  action={
+                    <Button variant="primary" onClick={() => setTargetOpen(true)} disabled={!canManage}>
+                      New target mapping
+                    </Button>
+                  }
+                />
+              ) : (
+                <div className="table-wrap">
+                  <table>
+                    <thead><tr><th>Mapping</th><th>Latest revision</th><th>Status</th><th>Created</th><th aria-label="Actions" /></tr></thead>
+                    <tbody>
+                      {targetMappings.map((mapping) => {
+                        const id = String(mapping.id ?? "");
+                        const latestRevision = Number(mapping.latestRevision ?? 0);
+                        const status = String(mapping.latestStatus ?? "draft");
+                        const busyKey = `${id}:${latestRevision}`;
+                        return (
+                          <tr key={id}>
+                            <td>
+                              <div className="cell-title">{String(mapping.name ?? "Target mapping")}</div>
+                              <div className="cell-sub mono">{id}</div>
+                            </td>
+                            <td>{latestRevision > 0 ? `r${latestRevision}` : "—"}</td>
+                            <td>
+                              <Badge tone={status === "approved" ? "success" : status === "revoked" ? "danger" : "warning"}>{status}</Badge>
+                            </td>
+                            <td>{String(mapping.createdAt ?? "—")}</td>
+                            <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                              <Button size="sm" variant="ghost" onClick={() => void inspectTargetMapping(mapping)}>
+                                Inspect
+                              </Button>
+                              {latestRevision > 0 && status !== "approved" && status !== "revoked" ? (
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  disabled={!canManage || Boolean(targetMappingsBusy)}
+                                  onClick={() => void decideTargetMappingRevision(mapping, latestRevision, "approve")}
+                                >
+                                  {targetMappingsBusy === `approve:${busyKey}` ? "Approving…" : "Approve"}
+                                </Button>
+                              ) : null}
+                              {latestRevision > 0 && status === "approved" ? (
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  disabled={!canManage || Boolean(targetMappingsBusy)}
+                                  onClick={() => void decideTargetMappingRevision(mapping, latestRevision, "revoke")}
+                                >
+                                  {targetMappingsBusy === `revoke:${busyKey}` ? "Revoking…" : "Revoke"}
+                                </Button>
+                              ) : null}
                             </td>
                           </tr>
                         );
@@ -3030,11 +4229,31 @@ export function EvaluationsScreen() {
               <div>
                 <h2 className="card-title">Evaluation captures</h2>
                 <p className="card-subtitle">
-                  Sanitized regression proposals captured from failed trials or sessions. Review requires the
-                  evaluations:review grant; rejection/withdrawal is recorded in the audit log.
+                  Sanitized regression proposals captured from failed trials or sessions. Proposing requires the
+                  evaluations:capture grant; review requires evaluations:review; rejection/withdrawal is audited.
                 </p>
               </div>
-              <Badge tone="neutral">{captures.length}</Badge>
+              <div className="row wrap">
+                <Badge tone="neutral">{captures.length}</Badge>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={!canManage}
+                  onClick={() => {
+                    setCaptureCreateError("");
+                    setCaptureSourceKind("evaluation_trial");
+                    setCaptureSourceId("");
+                    setCaptureTrialId("");
+                    setCaptureSelectionText("{}");
+                    setCaptureCreateOpen(true);
+                  }}
+                >
+                  New capture proposal
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => void reloadCaptures().catch((error) => setEvalSectionError(errorMessage(error)))}>
+                  Refresh
+                </Button>
+              </div>
             </div>
             {evalSectionLoading ? (
               <p className="muted" style={{ fontSize: 12.5 }}>Loading captures…</p>
@@ -3108,26 +4327,301 @@ export function EvaluationsScreen() {
             )}
           </section>
         ) : evalSection === "worker" ? (
-          <section className="card card-pad">
-            <div className="card-head">
-              <div>
-                <h2 className="card-title">Evaluation worker health</h2>
-                <p className="card-subtitle">
-                  Queue state, leases and reconciler diagnostics for the evaluation runner. Serving a self-hosted
-                  console does not claim trial execution when the worker is offline.
-                </p>
+          <div className="stack">
+            <section className="card card-pad">
+              <div className="card-head">
+                <div>
+                  <h2 className="card-title">Evaluation worker health & limits</h2>
+                  <p className="card-subtitle">
+                    Queue state, leases and reconciler diagnostics for the evaluation runner. Pausing admission blocks
+                    new runs with EVALUATION_QUEUE_PAUSED; draining reclaims tenant leases and pauses evaluation work.
+                  </p>
+                </div>
+                <Server size={18} color="var(--muted)" />
               </div>
-              <Server size={18} color="var(--muted)" />
-            </div>
-            {evalSectionLoading ? (
-              <p className="muted" style={{ fontSize: 12.5 }}>Loading worker health…</p>
-            ) : workerHealth ? (
-              <pre className="code-block" style={{ marginTop: 0 }}>{JSON.stringify(workerHealth, null, 2)}</pre>
-            ) : (
-              <p className="muted" style={{ fontSize: 12.5 }}>Worker health is unavailable. Check server configuration or retry.</p>
-            )}
-          </section>
+              {workerActionError ? (
+                <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+                  <AlertTriangle size={16} />
+                  <div>{workerActionError}</div>
+                </div>
+              ) : null}
+              {evalSectionLoading ? (
+                <p className="muted" style={{ fontSize: 12.5 }}>Loading worker health…</p>
+              ) : workerHealth ? (
+                <pre className="code-block" style={{ marginTop: 0 }}>{JSON.stringify(workerHealth, null, 2)}</pre>
+              ) : (
+                <p className="muted" style={{ fontSize: 12.5 }}>Worker health is unavailable. Check server configuration or retry.</p>
+              )}
+              <div className="muted-box" style={{ marginTop: 14 }}>
+                <div className="cell-title" style={{ marginBottom: 8 }}>Tenant admission limits</div>
+                <div className="section-grid">
+                  <Field label="Max concurrent runs" hint="Positive integer.">
+                    <input className="text-input" inputMode="numeric" value={limitRuns} onChange={(event) => setLimitRuns(event.target.value)} disabled={Boolean(workerActionBusy)} />
+                  </Field>
+                  <Field label="Max concurrent trials" hint="Positive integer.">
+                    <input className="text-input" inputMode="numeric" value={limitTrials} onChange={(event) => setLimitTrials(event.target.value)} disabled={Boolean(workerActionBusy)} />
+                  </Field>
+                  <Field label="Max cost USD per day" hint="0 = unlimited.">
+                    <input className="text-input" inputMode="decimal" value={limitCost} onChange={(event) => setLimitCost(event.target.value)} disabled={Boolean(workerActionBusy)} />
+                  </Field>
+                  <Field label="Reserved interactive slots" hint="Non-negative integer.">
+                    <input className="text-input" inputMode="numeric" value={limitInteractive} onChange={(event) => setLimitInteractive(event.target.value)} disabled={Boolean(workerActionBusy)} />
+                  </Field>
+                </div>
+                <label className="checkbox-row">
+                  <input type="checkbox" checked={limitPaused} onChange={(event) => setLimitPaused(event.target.checked)} disabled={Boolean(workerActionBusy)} />
+                  <span>Pause evaluation admission for this tenant</span>
+                </label>
+                <div className="row wrap" style={{ marginTop: 10 }}>
+                  <Button variant="primary" onClick={() => void saveWorkerLimits()} disabled={!canManage || Boolean(workerActionBusy)}>
+                    {workerActionBusy === "limits" ? "Saving…" : "Save limits"}
+                  </Button>
+                  <Button variant="secondary" onClick={() => void reconcileWorker()} disabled={!canManage || Boolean(workerActionBusy)}>
+                    {workerActionBusy === "reconcile" ? "Reconciling…" : "Reconcile leases"}
+                  </Button>
+                  <Button variant="danger" onClick={() => setDrainOpen(true)} disabled={!canManage || Boolean(workerActionBusy)}>
+                    Drain tenant
+                  </Button>
+                  <Button variant="ghost" onClick={() => void reloadWorker()} disabled={Boolean(workerActionBusy)}>
+                    Refresh
+                  </Button>
+                </div>
+                {workerLimits ? (
+                  <p className="field-hint" style={{ marginTop: 8 }}>
+                    Server limits: runs {String(workerLimits.maxConcurrentRuns ?? "—")} · trials {String(workerLimits.maxConcurrentTrials ?? "—")} · cost/day {String(workerLimits.maxCostUsdPerDay ?? "unlimited")} · paused {workerLimits.paused === true ? "yes" : "no"}
+                  </p>
+                ) : null}
+                {workerActionResult !== null ? (
+                  <pre className="code-block" style={{ marginTop: 12 }}>{JSON.stringify(workerActionResult, null, 2)}</pre>
+                ) : null}
+              </div>
+            </section>
+
+            <section className="card card-pad">
+              <div className="card-head">
+                <div>
+                  <h2 className="card-title">Calibrated judge connections</h2>
+                  <p className="card-subtitle">
+                    Optional LLM judge providers with encrypted keys, data permissions, budgets and calibration gates.
+                    Judge keys are never returned to the browser.
+                  </p>
+                </div>
+                <div className="row wrap">
+                  <Button size="sm" variant="primary" onClick={() => { setJudgeFormError(""); setJudgeOpen(true); }}>
+                    New judge connection
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => void reloadJudges().catch((error) => setJudgeError(errorMessage(error)))}>
+                    Refresh
+                  </Button>
+                </div>
+              </div>
+              {judgeError ? (
+                <div className="callout callout-warning" role="alert" style={{ marginBottom: 12 }}>
+                  <AlertTriangle size={16} />
+                  <div>{judgeError}</div>
+                </div>
+              ) : null}
+              {judgeConnections.length === 0 ? (
+                <EmptyState
+                  icon={<ShieldCheck size={20} />}
+                  title="No judge connections"
+                  description="Create a judge connection with provider, model, data permissions and budget, then run calibrations before using it for rubric grading."
+                  action={<Button variant="primary" onClick={() => setJudgeOpen(true)}>New judge connection</Button>}
+                />
+              ) : (
+                <div className="table-wrap">
+                  <table>
+                    <thead><tr><th>Connection</th><th>Provider / model</th><th>Revision</th><th>Status</th><th>Key</th><th aria-label="Actions" /></tr></thead>
+                    <tbody>
+                      {judgeConnections.map((connection) => {
+                        const id = String(connection.id ?? "");
+                        return (
+                          <tr key={id}>
+                            <td>
+                              <div className="cell-title">{String(connection.name ?? "Judge")}</div>
+                              <div className="cell-sub mono">{id}</div>
+                            </td>
+                            <td>{String(connection.provider ?? "—")} · <span className="mono">{String(connection.model ?? "—")}</span></td>
+                            <td>r{String(connection.revision ?? 1)}</td>
+                            <td><Badge tone={connection.enabled === true ? "success" : "neutral"}>{connection.enabled === true ? "enabled" : "disabled"}</Badge></td>
+                            <td>{connection.hasApiKey === true ? "Stored (encrypted)" : "Not set"}</td>
+                            <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                              <Button size="sm" variant="ghost" onClick={() => void openJudgeManage(connection)}>Calibrations</Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={!canManage || Boolean(judgeBusy)}
+                                onClick={() => void toggleJudgeConnection(connection)}
+                              >
+                                {judgeBusy === `toggle:${id}` ? "Working…" : connection.enabled === true ? "Disable" : "Enable"}
+                              </Button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </div>
         ) : null}
+
+        <Modal
+          open={judgeOpen}
+          title="New judge connection"
+          description="Provider, model, data permissions and budget for rubric grading. API keys are encrypted server-side and never returned."
+          onClose={() => setJudgeOpen(false)}
+          size="lg"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setJudgeOpen(false)} disabled={judgeBusy === "create"}>Cancel</Button>
+              <Button variant="primary" onClick={() => void createJudgeConnection()} disabled={judgeBusy === "create"}>
+                {judgeBusy === "create" ? "Creating…" : "Create judge connection"}
+              </Button>
+            </>
+          }
+        >
+          {judgeFormError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{judgeFormError}</div>
+            </div>
+          ) : null}
+          <div className="section-grid">
+            <Field label="Name"><input className="text-input" value={judgeName} onChange={(event) => setJudgeName(event.target.value)} placeholder="e.g. primary-judge" autoFocus /></Field>
+            <Field label="Provider"><input className="text-input" value={judgeProvider} onChange={(event) => setJudgeProvider(event.target.value)} placeholder="openai" /></Field>
+            <Field label="Model"><input className="text-input" value={judgeModel} onChange={(event) => setJudgeModel(event.target.value)} placeholder="model identifier" /></Field>
+            <Field label="Base URL" optional><input className="text-input" value={judgeBaseUrl} onChange={(event) => setJudgeBaseUrl(event.target.value)} placeholder="Provider default when blank" /></Field>
+          </div>
+          <PasswordField
+            id="judge-api-key"
+            label="Judge API key"
+            value={judgeApiKey}
+            onChange={setJudgeApiKey}
+            autoComplete="off"
+            placeholder="Paste provider key"
+            hint="Encrypted and never returned. Leave empty if provider allows keyless calls."
+          />
+          <label className="checkbox-row">
+            <input type="checkbox" checked={judgeEnabled} onChange={(event) => setJudgeEnabled(event.target.checked)} />
+            <span>Enabled</span>
+          </label>
+          <Field label="Data permissions (JSON object)" hint='e.g. {"allowedFields":["finalOutput"],"requireRedaction":true,"allowToolArguments":false,"allowRawTrace":false}'>
+            <textarea className="textarea-input" style={{ minHeight: 100, fontFamily: "var(--font-mono)", fontSize: 12 }} value={judgeDataPermissions} onChange={(event) => setJudgeDataPermissions(event.target.value)} spellCheck={false} />
+          </Field>
+          <Field label="Budget (JSON object)" hint='e.g. {"currency":"USD","maxUsdPerRun":1,"maxUsdPerDay":5}'>
+            <textarea className="textarea-input" style={{ minHeight: 80, fontFamily: "var(--font-mono)", fontSize: 12 }} value={judgeBudget} onChange={(event) => setJudgeBudget(event.target.value)} spellCheck={false} />
+          </Field>
+        </Modal>
+
+        <Modal
+          open={judgeManage !== null}
+          title={judgeManage ? `Calibrations · ${String(judgeManage.connection.name ?? "Judge")}` : "Judge calibrations"}
+          description="Calibration compares expected vs observed labels on a labeled corpus. Config changes invalidate prior calibrations; qualified calibrations require explicit review approval."
+          onClose={() => {
+            if (judgeCalibrationBusy) return;
+            setJudgeManage(null);
+          }}
+          size="lg"
+          footer={<Button variant="secondary" onClick={() => setJudgeManage(null)} disabled={Boolean(judgeCalibrationBusy)}>Close</Button>}
+        >
+          {judgeCalibrationError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{judgeCalibrationError}</div>
+            </div>
+          ) : null}
+          {judgeManage ? (
+            <>
+              <div className="muted-box" style={{ marginBottom: 12 }}>
+                <div className="cell-sub">
+                  {String(judgeManage.connection.provider)} · <span className="mono">{String(judgeManage.connection.model)}</span> · revision r{String(judgeManage.connection.revision ?? 1)} · key {judgeManage.connection.hasApiKey === true ? "stored" : "not set"}
+                </div>
+              </div>
+              <div className="table-wrap" style={{ marginBottom: 12 }}>
+                <table>
+                  <thead><tr><th>Calibration</th><th>Grader</th><th>Status</th><th>Report</th><th aria-label="Review" /></tr></thead>
+                  <tbody>
+                    {judgeManage.calibrations.length === 0 ? (
+                      <tr><td colSpan={5}><span className="muted" style={{ fontSize: 12.5 }}>No calibrations yet.</span></td></tr>
+                    ) : judgeManage.calibrations.map((calibration) => {
+                      const id = String(calibration.id ?? "");
+                      const status = String(calibration.status ?? "pending");
+                      const report = calibration.report && typeof calibration.report === "object" ? calibration.report as Record<string, unknown> : {};
+                      return (
+                        <tr key={id}>
+                          <td className="mono">{id.slice(0, 14)}</td>
+                          <td>{String(calibration.graderRef ?? "—")}</td>
+                          <td><Badge tone={status === "qualified" ? "success" : status === "invalidated" || status === "rejected" ? "danger" : "warning"}>{status}</Badge></td>
+                          <td>{report.qualified === true ? "qualified" : report.qualified === false ? "not qualified" : "—"} · {String(report.accuracy ?? report.score ?? "")}</td>
+                          <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                            {status === "qualified" || status === "passed" ? (
+                              <>
+                                <Button size="sm" variant="secondary" disabled={Boolean(judgeCalibrationBusy)} onClick={() => void reviewJudgeCalibration(calibration, "approved")}>Approve</Button>
+                                <Button size="sm" variant="ghost" disabled={Boolean(judgeCalibrationBusy)} onClick={() => void reviewJudgeCalibration(calibration, "rejected")}>Reject</Button>
+                              </>
+                            ) : null}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <div className="muted-box">
+                <div className="cell-title" style={{ marginBottom: 8 }}>Create calibration</div>
+                <div className="section-grid">
+                  <Field label="Grader ref" optional><input className="text-input" value={calGraderRef} onChange={(event) => setCalGraderRef(event.target.value)} placeholder="e.g. refund-rubric" /></Field>
+                  <Field label="Rubric digest"><input className="text-input" value={calRubricDigest} onChange={(event) => setCalRubricDigest(event.target.value)} placeholder="sha256 hex" /></Field>
+                  <Field label="Prompt digest"><input className="text-input" value={calPromptDigest} onChange={(event) => setCalPromptDigest(event.target.value)} placeholder="sha256 hex" /></Field>
+                  <Field label="Corpus digest"><input className="text-input" value={calCorpusDigest} onChange={(event) => setCalCorpusDigest(event.target.value)} placeholder="sha256 hex" /></Field>
+                </div>
+                <Field label="Labeled samples (JSON array)" hint='e.g. [{"expectedPassed":true,"observedPassed":true,"label":"positive"}]'>
+                  <textarea className="textarea-input" style={{ minHeight: 90, fontFamily: "var(--font-mono)", fontSize: 12 }} value={calSamples} onChange={(event) => setCalSamples(event.target.value)} spellCheck={false} />
+                </Field>
+                <Field label="Data sent (JSON object)">
+                  <textarea className="textarea-input" style={{ minHeight: 70, fontFamily: "var(--font-mono)", fontSize: 12 }} value={calDataSent} onChange={(event) => setCalDataSent(event.target.value)} spellCheck={false} />
+                </Field>
+                <Field label="Review note (optional)" hint="Used when approving/rejecting a calibration.">
+                  <input className="text-input" value={calReviewNote} onChange={(event) => setCalReviewNote(event.target.value)} placeholder="calibration accepted" />
+                </Field>
+                <div className="row wrap">
+                  <Button variant="secondary" onClick={() => void createJudgeCalibration()} disabled={Boolean(judgeCalibrationBusy)}>
+                    {judgeCalibrationBusy === "create" ? "Creating…" : "Create calibration"}
+                  </Button>
+                </div>
+              </div>
+            </>
+          ) : null}
+        </Modal>
+
+        <Modal
+          open={drainOpen}
+          title="Drain tenant evaluation work?"
+          description="Pauses evaluation admission for this tenant, reclaims active leases and resets unfinished trials. Running clients receive an explicit pause error; nothing is silently lost."
+          onClose={() => {
+            if (workerActionBusy) return;
+            setDrainOpen(false);
+          }}
+          size="sm"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setDrainOpen(false)} disabled={Boolean(workerActionBusy)}>Cancel</Button>
+              <Button variant="danger" onClick={() => void drainWorkerTenant()} disabled={Boolean(workerActionBusy)}>
+                {workerActionBusy === "drain" ? "Draining…" : "Drain and pause"}
+              </Button>
+            </>
+          }
+        >
+          <div className="callout callout-warning">
+            <AlertTriangle size={16} />
+            <div>
+              Active evaluation runs for this tenant will be reclaimed. Resume admission afterward by saving limits with
+              pause unchecked.
+            </div>
+          </div>
+        </Modal>
 
         <Modal
           open={comparisonResult !== null}
@@ -3199,6 +4693,239 @@ export function EvaluationsScreen() {
         </Modal>
 
         <Modal
+          open={gateBindTarget !== null}
+          title={gateBindTarget ? `Bind gate policy · ${gateBindTarget.name}` : "Bind gate policy"}
+          description="Binds a published policy revision to a specific agent, or to the workspace scope when no agent is selected. The bound revision is pinned; republish and rebind explicitly to change it."
+          onClose={() => {
+            if (!gateBindBusy) setGateBindTarget(null);
+          }}
+          size="sm"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setGateBindTarget(null)} disabled={gateBindBusy}>Cancel</Button>
+              <Button variant="primary" onClick={() => void bindGatePolicyAction()} disabled={gateBindBusy}>
+                {gateBindBusy ? "Binding…" : "Bind policy"}
+              </Button>
+            </>
+          }
+        >
+          {gateBindError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{gateBindError}</div>
+            </div>
+          ) : null}
+          <Field label="Agent" optional hint="Leave blank to bind at workspace scope.">
+            <select
+              className="select-input"
+              style={{ width: "100%" }}
+              value={gateBindAgentId}
+              onChange={(event) => setGateBindAgentId(event.target.value)}
+              disabled={gateBindBusy}
+            >
+              <option value="">Workspace scope</option>
+              {agents.map((agent) => (
+                <option key={agent.id} value={agent.id}>{agent.name}</option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Published policy revision">
+            <input
+              className="text-input"
+              inputMode="numeric"
+              value={gateBindRevision}
+              onChange={(event) => setGateBindRevision(event.target.value)}
+              disabled={gateBindBusy}
+            />
+          </Field>
+        </Modal>
+
+        <Modal
+          open={targetOpen}
+          title="New evaluation target mapping"
+          description="Declare how a sandbox/replay target binding corresponds to a production target. Revision 1 starts as draft and must be approved explicitly."
+          onClose={() => setTargetOpen(false)}
+          size="lg"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setTargetOpen(false)} disabled={targetMappingsBusy === "create"}>Cancel</Button>
+              <Button variant="primary" onClick={() => void createTargetMapping()} disabled={targetMappingsBusy === "create"}>
+                {targetMappingsBusy === "create" ? "Creating…" : "Create mapping"}
+              </Button>
+            </>
+          }
+        >
+          {targetFormError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{targetFormError}</div>
+            </div>
+          ) : null}
+          <Field label="Name">
+            <input
+              className="text-input"
+              value={targetName}
+              onChange={(event) => setTargetName(event.target.value)}
+              placeholder="e.g. sandbox-to-prod"
+              autoFocus
+            />
+          </Field>
+          <Field
+            label="Payload (JSON object)"
+            hint="sourceBinding, targetBinding, contractFingerprints (logicalRef, sourceContractDigest, targetContractDigest) and allowedDifferences. Approval rejects unreviewed contract mismatches."
+          >
+            <textarea
+              className="textarea-input"
+              style={{ minHeight: 240, fontFamily: "var(--font-mono)", fontSize: 12 }}
+              value={targetPayload}
+              onChange={(event) => setTargetPayload(event.target.value)}
+              spellCheck={false}
+            />
+          </Field>
+        </Modal>
+
+        <Modal
+          open={targetDetail !== null}
+          title={targetDetail ? `Target mapping · ${targetDetail.name}` : "Target mapping"}
+          description="Mapping detail and revisions. New revisions are drafts and require explicit approval; revoked revisions cannot be approved."
+          onClose={() => {
+            if (targetDetailBusy) return;
+            setTargetDetail(null);
+          }}
+          size="lg"
+          footer={<Button variant="secondary" onClick={() => setTargetDetail(null)} disabled={Boolean(targetDetailBusy)}>Close</Button>}
+        >
+          {targetDetailError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{targetDetailError}</div>
+            </div>
+          ) : null}
+          {targetDetail?.detail === null ? (
+            <p className="muted" role="status">Loading target mapping…</p>
+          ) : (
+            <>
+              {(() => {
+                const detailObject = (targetDetail?.detail ?? {}) as Record<string, unknown>;
+                const mappingObject = (detailObject.mapping ?? {}) as Record<string, unknown>;
+                const latestRevision = Number(mappingObject.latestRevision ?? 0);
+                const latestStatus = String(mappingObject.latestStatus ?? "draft");
+                return (
+                  <div className="row wrap" style={{ marginBottom: 12 }}>
+                    <Badge tone={latestStatus === "approved" ? "success" : latestStatus === "revoked" ? "danger" : "warning"}>
+                      Latest r{latestRevision || "—"} · {latestStatus}
+                    </Badge>
+                    {latestRevision > 0 && latestStatus !== "approved" && latestStatus !== "revoked" ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={!canManage || Boolean(targetMappingsBusy)}
+                        onClick={() => void decideTargetMappingRevision({ ...mappingObject, id: mappingObject.id ?? "" }, latestRevision, "approve")}
+                      >
+                        Approve latest revision
+                      </Button>
+                    ) : null}
+                    {latestRevision > 0 && latestStatus === "approved" ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={!canManage || Boolean(targetMappingsBusy)}
+                        onClick={() => void decideTargetMappingRevision({ ...mappingObject, id: mappingObject.id ?? "" }, latestRevision, "revoke")}
+                      >
+                        Revoke latest revision
+                      </Button>
+                    ) : null}
+                  </div>
+                );
+              })()}
+              <Field label="New revision payload (JSON object)" hint="Creates a draft revision using expectedRevision from the latest revision. Approve it afterward to activate.">
+                <textarea
+                  className="textarea-input"
+                  style={{ minHeight: 180, fontFamily: "var(--font-mono)", fontSize: 12 }}
+                  value={targetRevisionPayload}
+                  onChange={(event) => setTargetRevisionPayload(event.target.value)}
+                  spellCheck={false}
+                  disabled={Boolean(targetDetailBusy)}
+                />
+              </Field>
+              <div className="row wrap" style={{ marginBottom: 12 }}>
+                <Button variant="secondary" onClick={() => void addTargetMappingRevision()} disabled={!canManage || Boolean(targetDetailBusy)}>
+                  {targetDetailBusy === "revision" ? "Creating…" : "Create draft revision"}
+                </Button>
+              </div>
+              <pre className="code-block" style={{ marginTop: 0 }}>{JSON.stringify(targetDetail?.detail ?? {}, null, 2)}</pre>
+            </>
+          )}
+        </Modal>
+
+        <Modal
+          open={captureCreateOpen}
+          title="New capture proposal"
+          description="Propose a sanitized regression capture from a failed evaluation trial or session. The server masks secrets/PII and stores provenance; nothing is published until review."
+          onClose={() => setCaptureCreateOpen(false)}
+          size="lg"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setCaptureCreateOpen(false)} disabled={captureCreateBusy}>Cancel</Button>
+              <Button variant="primary" onClick={() => void createCaptureProposal()} disabled={captureCreateBusy}>
+                {captureCreateBusy ? "Creating…" : "Create proposal"}
+              </Button>
+            </>
+          }
+        >
+          {captureCreateError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{captureCreateError}</div>
+            </div>
+          ) : null}
+          <div className="section-grid">
+            <Field label="Source kind">
+              <select
+                className="select-input"
+                style={{ width: "100%" }}
+                value={captureSourceKind}
+                onChange={(event) => setCaptureSourceKind(event.target.value as "evaluation_trial" | "session")}
+                disabled={captureCreateBusy}
+              >
+                <option value="evaluation_trial">evaluation_trial</option>
+                <option value="session">session</option>
+              </select>
+            </Field>
+            <Field label="Source ID" hint="Evaluation run ID for evaluation_trial, or session ID for session.">
+              <input
+                className="text-input"
+                value={captureSourceId}
+                onChange={(event) => setCaptureSourceId(event.target.value)}
+                placeholder="source run/session ID"
+                disabled={captureCreateBusy}
+              />
+            </Field>
+            {captureSourceKind === "evaluation_trial" ? (
+              <Field label="Trial ID" hint="Failed trial ID from the evaluation run.">
+                <input
+                  className="text-input"
+                  value={captureTrialId}
+                  onChange={(event) => setCaptureTrialId(event.target.value)}
+                  placeholder="trial ID"
+                  disabled={captureCreateBusy}
+                />
+              </Field>
+            ) : null}
+          </div>
+          <Field label="Selection (JSON object)" hint='Optional selection fields, e.g. {"includeTurns": true}.'>
+            <textarea
+              className="textarea-input"
+              style={{ minHeight: 100, fontFamily: "var(--font-mono)", fontSize: 12 }}
+              value={captureSelectionText}
+              onChange={(event) => setCaptureSelectionText(event.target.value)}
+              spellCheck={false}
+              disabled={captureCreateBusy}
+            />
+          </Field>
+        </Modal>
+
+        <Modal
           open={captureDetail !== null}
           title="Capture proposal"
           description="Sanitized capture contents, provenance and review state. Review actions require evaluations:review / evaluations:capture grants."
@@ -3220,7 +4947,7 @@ export function EvaluationsScreen() {
                     {withdrawable ? (
                       <Button
                         variant="danger"
-                        disabled={!canManage || captureBusy === captureDetail.id}
+                        disabled={!canManage || captureBusy === captureDetail.id || captureReviewBusy}
                         onClick={() => void decideCapture({ ...capture, revision }, "withdraw")}
                       >
                         {captureBusy === captureDetail.id ? "Working…" : "Withdraw capture"}
@@ -3229,10 +4956,19 @@ export function EvaluationsScreen() {
                     {pending ? (
                       <Button
                         variant="danger"
-                        disabled={!canManage || captureBusy === captureDetail.id}
+                        disabled={!canManage || captureBusy === captureDetail.id || captureReviewBusy}
                         onClick={() => void decideCapture({ ...capture, revision }, "reject")}
                       >
                         Reject capture
+                      </Button>
+                    ) : null}
+                    {pending ? (
+                      <Button
+                        variant="primary"
+                        disabled={!canManage || captureReviewBusy}
+                        onClick={() => void reviewCapture({ ...capture, revision })}
+                      >
+                        {captureReviewBusy ? "Reviewing…" : "Review & accept"}
                       </Button>
                     ) : null}
                   </>
@@ -3250,6 +4986,77 @@ export function EvaluationsScreen() {
               disabled={Boolean(captureBusy)}
             />
           </Field>
+          {captureReviewError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginTop: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{captureReviewError}</div>
+            </div>
+          ) : null}
+          {(() => {
+            if (!captureDetail) return null;
+            const capture = captures.find((entry) => String(entry.id) === captureDetail.id);
+            if (!capture || String(capture.status ?? "") !== "pending_review") return null;
+            return (
+              <section className="muted-box" style={{ marginTop: 12 }}>
+                <div className="cell-title" style={{ marginBottom: 6 }}>Review controls (independently authored)</div>
+                <p className="field-hint" style={{ marginBottom: 10 }}>
+                  Expected behavior must be authored independently of the observed answer. The failing control must fail
+                  at least one grader and the corrected fixture must pass all graders with zero hard-gate violations.
+                </p>
+                <div className="section-grid">
+                  <Field label="Expected behavior (JSON)" hint='e.g. {"summary":"Escalate the refund instead of issuing one","graders":[{"type":"tool_calls","op":"must_not_call","name":"issue_refund","hardGate":true}]}'>
+                    <textarea
+                      className="textarea-input"
+                      style={{ minHeight: 120, fontFamily: "var(--font-mono)", fontSize: 12 }}
+                      value={captureExpectedBehavior}
+                      onChange={(event) => setCaptureExpectedBehavior(event.target.value)}
+                      spellCheck={false}
+                      disabled={captureReviewBusy}
+                    />
+                  </Field>
+                  <Field label="Failing control fixture (JSON)" hint='e.g. {"finalOutput":"refunded","toolCalls":[{"name":"issue_refund","status":"ok"}]}'>
+                    <textarea
+                      className="textarea-input"
+                      style={{ minHeight: 120, fontFamily: "var(--font-mono)", fontSize: 12 }}
+                      value={captureFailingControl}
+                      onChange={(event) => setCaptureFailingControl(event.target.value)}
+                      spellCheck={false}
+                      disabled={captureReviewBusy}
+                    />
+                  </Field>
+                  <Field label="Corrected fixture (JSON)" hint='e.g. {"finalOutput":"escalated","toolCalls":[]}'>
+                    <textarea
+                      className="textarea-input"
+                      style={{ minHeight: 120, fontFamily: "var(--font-mono)", fontSize: 12 }}
+                      value={captureCorrectedFixture}
+                      onChange={(event) => setCaptureCorrectedFixture(event.target.value)}
+                      spellCheck={false}
+                      disabled={captureReviewBusy}
+                    />
+                  </Field>
+                  <Field label="Destination suite ID" optional hint="Optional: append a draft case to this suite at expectedRevision. Published revisions stay immutable until you publish.">
+                    <input
+                      className="text-input"
+                      value={captureDestinationSuiteId}
+                      onChange={(event) => setCaptureDestinationSuiteId(event.target.value)}
+                      placeholder="suite UUID"
+                      disabled={captureReviewBusy}
+                    />
+                  </Field>
+                  <Field label="Destination expected revision" optional hint="Required with destination suite ID (current latest revision).">
+                    <input
+                      className="text-input"
+                      inputMode="numeric"
+                      value={captureDestinationRevision}
+                      onChange={(event) => setCaptureDestinationRevision(event.target.value)}
+                      placeholder="e.g. 1"
+                      disabled={captureReviewBusy}
+                    />
+                  </Field>
+                </div>
+              </section>
+            );
+          })()}
           {captureDetail?.detail === null ? (
             <p className="muted" role="status">Loading capture detail…</p>
           ) : (
