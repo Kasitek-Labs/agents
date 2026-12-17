@@ -82,6 +82,20 @@ beforeEach(async () => {
     role: "admin",
     apiKey: "test-key-b",
   });
+  await seedIdentity(db, {
+    tenantId: "tenant-a",
+    principalId: "manager-a",
+    role: "user",
+    grants: ["memory:manage"],
+    apiKey: "manager-key",
+  });
+  await seedIdentity(db, {
+    tenantId: "tenant-a",
+    principalId: "viewer-a",
+    role: "user",
+    grants: ["memory:read"],
+    apiKey: "viewer-key",
+  });
   await db.query(
     `insert into secret_refs(id, tenant_id, name, provider, reference)
      values ('sec-db-a', 'tenant-a', 'memory-db', 'env', 'MEMORY_DB_PASSWORD_A'),
@@ -354,5 +368,59 @@ describe("MEM-20 memory control plane", () => {
     expect(wrongTenant.body.plan.blockers.map((item: any) => item.code)).toContain(
       "MEMORY_BINDING_NOT_FOUND",
     );
+  });
+
+  it("enforces separate manage/read permissions, revocation and redacted audit metadata", async () => {
+    const created = await request(
+      "POST",
+      "/v1/memory/stores",
+      { name: "managed-store", kind: "in-memory" },
+      "manager-key",
+    );
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const health = await request(
+      "POST",
+      `/v1/memory/stores/${created.body.store.id}/test`,
+      {},
+      "manager-key",
+    );
+    expect(health.status).toBe(200);
+    expect(health.body.health.status).toBe("ready");
+
+    // A record-read grant cannot manage configuration/health, and a manage grant cannot be assumed to read facts.
+    const viewerCreate = await request(
+      "POST",
+      "/v1/memory/stores",
+      { name: "viewer-store", kind: "in-memory" },
+      "viewer-key",
+    );
+    expect(viewerCreate.status).toBe(403);
+    expect(viewerCreate.body.error.code).toBe("FORBIDDEN");
+    const viewerList = await request("GET", "/v1/memory/stores", undefined, "viewer-key");
+    expect(viewerList.status).toBe(403);
+
+    // Revocation blocks the next operation immediately.
+    await db.query(
+      `update api_keys set revoked_at = now() where principal_id = 'manager-a'`,
+    );
+    const revoked = await request(
+      "POST",
+      "/v1/memory/stores",
+      { name: "after-revoke", kind: "in-memory" },
+      "manager-key",
+    );
+    expect(revoked.status).toBe(401);
+
+    // Audit metadata carries safe identifiers only, never raw values, lookup text or secrets.
+    const auditRows = await db.query<{ metadata: Record<string, unknown> }>(
+      `select metadata from audit_log where tenant_id = 'tenant-a' and action like 'memory_%' order by id`,
+    );
+    expect(auditRows.length).toBeGreaterThan(0);
+    for (const row of auditRows) {
+      expect(row.metadata).not.toHaveProperty("value");
+      expect(row.metadata).not.toHaveProperty("queryText");
+      expect(row.metadata).not.toHaveProperty("secretRef");
+      expect(JSON.stringify(row.metadata)).not.toContain("MEMORY_DB_PASSWORD_A");
+    }
   });
 });
