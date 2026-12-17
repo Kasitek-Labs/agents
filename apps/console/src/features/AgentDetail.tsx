@@ -59,6 +59,8 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
     resumeAgent,
     discardDraft,
     deleteAgent,
+    moveAgent,
+    projects,
     runDraftTest,
     role,
     runtimeMode,
@@ -208,7 +210,7 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
 
   const runSave = async (
     merged: NonNullable<typeof configDraft>,
-    options?: { revision?: number; expectedConfigHash?: string | null },
+    options?: { revision?: number; expectedConfigHash?: string | null; config?: Record<string, unknown> },
   ) => {
     setSaveState("saving");
     try {
@@ -269,6 +271,29 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
       ...(conflict.currentRevision !== undefined ? { revision: conflict.currentRevision } : {}),
       ...(conflict.currentConfigHash !== undefined ? { expectedConfigHash: conflict.currentConfigHash } : {}),
     });
+  };
+
+  const saveAdvancedDefinition = async (text: string): Promise<string | null> => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return "Definition must be valid JSON.";
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return "Definition must be a JSON object.";
+    }
+    const config = parsed as Record<string, unknown>;
+    const nextFields = mapRawConfigFields(config);
+    setConfigDraft(nextFields);
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    const result = await saveAgentDraft(agent.id, nextFields, { config });
+    applySaveResult(result);
+    if (result.ok) {
+      pushToast("Advanced definition saved to draft.");
+      return null;
+    }
+    return result.message;
   };
 
   const knowledgeOptions =
@@ -458,6 +483,16 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
             onDelete={() => {
               setDestructiveError(null);
               setDestructiveAction("delete");
+            }}
+            onSaveAdvanced={saveAdvancedDefinition}
+            projects={projects}
+            onMoveProject={async (projectId) => {
+              const result = await moveAgent(agent.id, projectId);
+              if (result.ok) {
+                pushToast(projectId ? "Agent moved to the selected project group." : "Agent ungrouped.");
+                return null;
+              }
+              return `${result.message}${result.code ? ` (${result.code})` : ""}`;
             }}
           />
         </>
@@ -1323,6 +1358,9 @@ function AgentConfigure({
   onToggleTool,
   onDiscard,
   onDelete,
+  onSaveAdvanced,
+  projects,
+  onMoveProject,
 }: {
   agent: AgentFixture;
   draft: { instructions: string; model: string; tools: string[]; knowledge: string[] };
@@ -1334,7 +1372,22 @@ function AgentConfigure({
   onToggleTool: (tool: string) => void;
   onDiscard: () => void;
   onDelete: () => void;
+  onSaveAdvanced: (text: string) => Promise<string | null>;
+  projects: Array<{ id: string; name: string; description: string }>;
+  onMoveProject: (projectId: string | null) => Promise<string | null>;
 }) {
+  const [advancedText, setAdvancedText] = useState(() => JSON.stringify(agent.rawConfig ?? {}, null, 2));
+  const [advancedError, setAdvancedError] = useState<string | null>(null);
+  const [advancedBusy, setAdvancedBusy] = useState(false);
+  const [projectChoice, setProjectChoice] = useState(agent.projectId ?? "");
+  const [moveError, setMoveError] = useState<string | null>(null);
+  const [moving, setMoving] = useState(false);
+  useEffect(() => {
+    setProjectChoice(agent.projectId ?? "");
+  }, [agent.projectId]);
+  useEffect(() => {
+    setAdvancedText(JSON.stringify(agent.rawConfig ?? {}, null, 2));
+  }, [agent.rawConfig, agent.draftVersion]);
   const fixtureTools = [
     "crm.search_campaigns",
     "analytics.read",
@@ -1400,6 +1453,7 @@ function AgentConfigure({
           >
             <textarea
               className="textarea-input"
+              aria-label="Instructions"
               value={draft.instructions}
               onChange={(event) => onChange({ instructions: event.target.value })}
               disabled={!canEdit}
@@ -1418,6 +1472,46 @@ function AgentConfigure({
                 <option key={model} value={model}>{model}</option>
               ))}
             </select>
+          </Field>
+          <Field
+            label="Project group"
+            optional
+            hint="Projects are optional filters. Agents with deployment history cannot be moved; ungrouping is always safe for draft-only agents."
+            error={moveError ?? undefined}
+          >
+            <div className="row wrap">
+              <select
+                className="select-input"
+                style={{ flex: "1 1 180px" }}
+                value={projectChoice}
+                onChange={(event) => {
+                  setProjectChoice(event.target.value);
+                  if (moveError) setMoveError(null);
+                }}
+                disabled={!canEdit || moving}
+              >
+                <option value="">No project (ungrouped)</option>
+                {projects.map((project) => (
+                  <option key={project.id} value={project.id}>{project.name}</option>
+                ))}
+              </select>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={!canEdit || moving || projectChoice === (agent.projectId ?? "")}
+                onClick={() => {
+                  setMoving(true);
+                  setMoveError(null);
+                  void onMoveProject(projectChoice || null)
+                    .then((error) => {
+                      if (error) setMoveError(error);
+                    })
+                    .finally(() => setMoving(false));
+                }}
+              >
+                {moving ? "Moving…" : "Move agent"}
+              </Button>
+            </div>
           </Field>
           <div className="muted-box">
             <div className="row" style={{ fontSize: 12.5 }}>
@@ -1476,6 +1570,51 @@ function AgentConfigure({
           </section>
         </div>
       </div>
+      <details className="muted-box">
+        <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 13 }}>
+          Advanced definition (JSON)
+        </summary>
+        <p className="field-hint" style={{ margin: "8px 0" }}>
+          Edit the full agent definition. Unsupported fields are preserved on round-trip; saving still targets the Draft
+          and never changes Live until deployed.
+        </p>
+        <textarea
+          className="textarea-input"
+          aria-label="Advanced agent definition JSON"
+          style={{ fontFamily: "var(--font-mono)", fontSize: 12, minHeight: 220 }}
+          value={advancedText}
+          onChange={(event) => {
+            setAdvancedText(event.target.value);
+            if (advancedError) setAdvancedError(null);
+          }}
+          disabled={!canEdit || advancedBusy}
+          spellCheck={false}
+        />
+        {advancedError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginTop: 8 }}>
+            <AlertTriangle size={16} />
+            <div>{advancedError}</div>
+          </div>
+        ) : null}
+        <div className="row wrap" style={{ marginTop: 10 }}>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={!canEdit || advancedBusy}
+            onClick={() => {
+              setAdvancedBusy(true);
+              setAdvancedError(null);
+              void onSaveAdvanced(advancedText)
+                .then((error) => {
+                  if (error) setAdvancedError(error);
+                })
+                .finally(() => setAdvancedBusy(false));
+            }}
+          >
+            {advancedBusy ? "Saving…" : "Save advanced definition"}
+          </Button>
+        </div>
+      </details>
     </div>
   );
 }
@@ -1711,6 +1850,41 @@ function DeployDialog({
       </div>
     </Modal>
   );
+}
+
+function mapRawConfigFields(config: Record<string, unknown>): {
+  instructions: string;
+  model: string;
+  tools: string[];
+  knowledge: string[];
+} {
+  const modelValue = config.model;
+  const model =
+    typeof modelValue === "string"
+      ? modelValue
+      : modelValue && typeof modelValue === "object" && typeof (modelValue as Record<string, unknown>).model === "string"
+        ? String((modelValue as Record<string, unknown>).model)
+        : "";
+  const toolsRaw = Array.isArray(config.toolIds) ? config.toolIds : Array.isArray(config.tools) ? config.tools : [];
+  const tools = toolsRaw
+    .map((entry) => {
+      if (typeof entry === "string") return entry;
+      if (entry && typeof entry === "object") {
+        const object = entry as Record<string, unknown>;
+        return typeof object.name === "string" ? object.name : typeof object.id === "string" ? object.id : "";
+      }
+      return "";
+    })
+    .filter(Boolean);
+  const knowledge = Array.isArray(config.knowledgeBaseIds)
+    ? config.knowledgeBaseIds.filter((entry): entry is string => typeof entry === "string")
+    : [];
+  return {
+    instructions: typeof config.instructions === "string" ? config.instructions : "",
+    model,
+    tools,
+    knowledge,
+  };
 }
 
 export function agentStatusTone(agent: AgentFixture) {

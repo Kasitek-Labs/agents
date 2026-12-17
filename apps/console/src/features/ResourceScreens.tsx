@@ -56,7 +56,69 @@ export function KnowledgeScreen() {
   const [uploadError, setUploadError] = useState("");
   const [uploading, setUploading] = useState(false);
   const [uploadStatus, setUploadStatus] = useState("");
+  const [uploadMode, setUploadMode] = useState<"text" | "file">("text");
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [selectedKb, setSelectedKb] = useState<string | null>(null);
+  const [documents, setDocuments] = useState<Array<Record<string, unknown>>>([]);
+  const [documentsLoading, setDocumentsLoading] = useState(false);
+  const [documentsError, setDocumentsError] = useState<string | null>(null);
+  const [docActionError, setDocActionError] = useState<string | null>(null);
+  const [deleteDocTarget, setDeleteDocTarget] = useState<Record<string, unknown> | null>(null);
+  const [docActionBusy, setDocActionBusy] = useState(false);
   const canManage = runtimeMode === "fixture" ? true : permissions.author;
+
+  const loadDocuments = async (kbId: string) => {
+    setSelectedKb(kbId);
+    setDocumentsLoading(true);
+    setDocumentsError(null);
+    setDocActionError(null);
+    try {
+      const payload = await apiV1<{ documents?: Array<Record<string, unknown>> }>(
+        "GET",
+        `/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents?limit=50&includeExpired=true`,
+      );
+      setDocuments(payload.documents ?? []);
+    } catch (error) {
+      setDocumentsError(errorMessage(error));
+      setDocuments([]);
+    } finally {
+      setDocumentsLoading(false);
+    }
+  };
+
+  const reindexDocument = async (documentId: string) => {
+    if (!selectedKb || docActionBusy) return;
+    setDocActionBusy(true);
+    setDocActionError(null);
+    try {
+      await apiV1("POST", `/v1/knowledge-bases/${encodeURIComponent(selectedKb)}/documents/${encodeURIComponent(documentId)}/reindex`, {});
+      pushToast("Reindex requested. Ingestion progress updates on refresh.");
+      await loadDocuments(selectedKb);
+      await refresh();
+    } catch (error) {
+      setDocActionError(errorMessage(error));
+    } finally {
+      setDocActionBusy(false);
+    }
+  };
+
+  const deleteDocument = async () => {
+    if (!selectedKb || !deleteDocTarget || docActionBusy) return;
+    const documentId = String(deleteDocTarget.id ?? "");
+    setDocActionBusy(true);
+    setDocActionError(null);
+    try {
+      await apiV1("DELETE", `/v1/knowledge-bases/${encodeURIComponent(selectedKb)}/documents/${encodeURIComponent(documentId)}`);
+      setDeleteDocTarget(null);
+      await loadDocuments(selectedKb);
+      await refresh();
+      pushToast("Document deleted from the collection.");
+    } catch (error) {
+      setDocActionError(errorMessage(error));
+    } finally {
+      setDocActionBusy(false);
+    }
+  };
 
   const openUpload = (kbId?: string) => {
     setTargetKb(kbId ?? knowledgeBases[0]?.id ?? "");
@@ -64,6 +126,8 @@ export function KnowledgeScreen() {
     setDocText("");
     setUploadError("");
     setUploadStatus("");
+    setUploadMode("text");
+    setUploadFile(null);
     setUploadOpen(true);
   };
 
@@ -89,19 +153,35 @@ export function KnowledgeScreen() {
     }
   };
 
-  const uploadText = async () => {
+  const uploadDocument = async () => {
     if (uploading) return;
     if (!targetKb) {
       setUploadError("Choose a collection first.");
       return;
     }
-    const text = docText.trim();
-    if (!text) {
-      setUploadError("Paste some text to add to the collection.");
-      return;
+    let bytes: Uint8Array;
+    let filename: string;
+    let mimeType: string;
+    if (uploadMode === "file") {
+      if (!uploadFile) {
+        setUploadError("Choose a file to upload.");
+        return;
+      }
+      bytes = new Uint8Array(await uploadFile.arrayBuffer());
+      filename = uploadFile.name;
+      mimeType = uploadFile.type || "application/octet-stream";
+    } else {
+      const text = docText.trim();
+      if (!text) {
+        setUploadError("Paste some text to add to the collection.");
+        return;
+      }
+      filename = `${(docTitle.trim() || "note").replace(/[^A-Za-z0-9._-]+/g, "-")}.txt`;
+      bytes = new TextEncoder().encode(text);
+      mimeType = "text/plain";
     }
-    const filename = `${(docTitle.trim() || "note").replace(/[^A-Za-z0-9._-]+/g, "-")}.txt`;
-    const bytes = new TextEncoder().encode(text);
+    const partSize = 8 * 1024 * 1024;
+    const partsTotal = Math.max(1, Math.ceil(bytes.length / partSize));
     setUploading(true);
     setUploadError("");
     setUploadStatus("Creating upload session…");
@@ -109,19 +189,23 @@ export function KnowledgeScreen() {
       const sessionResponse = await apiV1<{ uploadSession?: { id?: string }; id?: string }>(
         "POST",
         `/v1/knowledge-bases/${encodeURIComponent(targetKb)}/upload-sessions`,
-        { filename, mimeType: "text/plain", sizeBytes: bytes.length, partsTotal: 1 },
+        { filename, mimeType, sizeBytes: bytes.length, partsTotal },
       );
       const sessionId = sessionResponse.uploadSession?.id ?? sessionResponse.id;
       if (!sessionId) throw new Error("Upload session was not created.");
-      setUploadStatus("Uploading text…");
-      await apiV1Binary(
-        "PUT",
-        `/v1/knowledge-bases/${encodeURIComponent(targetKb)}/upload-sessions/${encodeURIComponent(sessionId)}?part=1`,
-        new Blob([bytes], { type: "text/plain" }),
-        "text/plain",
-      );
+      for (let partNumber = 1; partNumber <= partsTotal; partNumber += 1) {
+        const startOffset = (partNumber - 1) * partSize;
+        const endOffset = Math.min(bytes.length, startOffset + partSize);
+        setUploadStatus(`Uploading ${filename} (${partNumber}/${partsTotal})…`);
+        await apiV1Binary(
+          "PUT",
+          `/v1/knowledge-bases/${encodeURIComponent(targetKb)}/upload-sessions/${encodeURIComponent(sessionId)}?part=${partNumber}`,
+          new Blob([bytes.slice(startOffset, endOffset)], { type: mimeType }),
+          mimeType,
+        );
+      }
       setUploadStatus("Completing upload…");
-      await apiV1(
+      const completed = await apiV1<{ job?: { id?: string } }>(
         "POST",
         `/v1/knowledge-bases/${encodeURIComponent(targetKb)}/upload-sessions/${encodeURIComponent(sessionId)}/complete`,
         {},
@@ -133,7 +217,11 @@ export function KnowledgeScreen() {
           "GET",
           `/v1/knowledge-bases/${encodeURIComponent(targetKb)}/jobs?limit=25`,
         );
-        const done = (jobs.jobs ?? []).find((job) => ["done", "failed", "dead", "cancelled"].includes(String(job.status)));
+        const done = (jobs.jobs ?? []).find(
+          (job) =>
+            (!completed.job?.id || job.id === completed.job.id) &&
+            ["done", "failed", "dead", "cancelled"].includes(String(job.status)),
+        );
         if (done) {
           finished = true;
           if (String(done.status) !== "done") {
@@ -144,9 +232,11 @@ export function KnowledgeScreen() {
         await new Promise((resolve) => window.setTimeout(resolve, 400));
       }
       await refresh();
+      await loadDocuments(targetKb);
       setUploadOpen(false);
       setDocText("");
       setDocTitle("");
+      setUploadFile(null);
       pushToast(finished ? "Document indexed and ready to attach." : "Upload accepted. Indexing continues on the server.");
     } catch (error) {
       setUploadError(errorMessage(error));
@@ -234,14 +324,21 @@ export function KnowledgeScreen() {
                       </Badge>
                     </td>
                     <td>{collection.updatedAt}</td>
-                    <td style={{ textAlign: "right" }}>
+                    <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => void loadDocuments(collection.id)}
+                      >
+                        Documents
+                      </Button>
                       <Button
                         size="sm"
                         variant="secondary"
                         disabled={!canManage}
                         onClick={() => openUpload(collection.id)}
                       >
-                        Add text
+                        Add
                       </Button>
                     </td>
                   </tr>
@@ -250,6 +347,90 @@ export function KnowledgeScreen() {
             </table>
           </div>
         )}
+
+        {selectedKb ? (
+          <section className="card card-pad" style={{ marginTop: 16 }}>
+            <div className="card-head">
+              <div>
+                <h2 className="card-title">
+                  Documents in {knowledgeBases.find((item) => item.id === selectedKb)?.name ?? "collection"}
+                </h2>
+                <p className="card-subtitle">Inspect ingestion status, reindex or delete documents.</p>
+              </div>
+              <div className="row wrap">
+                <Button size="sm" variant="ghost" onClick={() => void loadDocuments(selectedKb)}>
+                  Refresh
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => setSelectedKb(null)}>
+                  Close
+                </Button>
+              </div>
+            </div>
+            {docActionError ? (
+              <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+                <AlertTriangle size={16} />
+                <div>{docActionError}</div>
+              </div>
+            ) : null}
+            {documentsError ? (
+              <div className="callout callout-warning" style={{ marginBottom: 12 }}>
+                <AlertTriangle size={16} />
+                <div>Documents could not be loaded: {documentsError}</div>
+              </div>
+            ) : documentsLoading ? (
+              <p className="muted" style={{ fontSize: 12.5 }}>Loading documents…</p>
+            ) : documents.length === 0 ? (
+              <div className="muted-box"><p className="muted" style={{ fontSize: 12.5 }}>No documents in this collection yet.</p></div>
+            ) : (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr><th>Document</th><th>Status</th><th>Chunks</th><th>Updated</th><th aria-label="Actions" /></tr>
+                  </thead>
+                  <tbody>
+                    {documents.map((document) => {
+                      const id = String(document.id ?? "");
+                      const status = String(document.status ?? "unknown");
+                      return (
+                        <tr key={id}>
+                          <td>
+                            <div className="cell-title">{String(document.filename ?? document.title ?? document.name ?? id)}</div>
+                            <div className="cell-sub mono">{id.slice(0, 18)}</div>
+                          </td>
+                          <td>
+                            <Badge tone={status === "ready" || status === "indexed" ? "success" : status === "failed" || status === "quarantined" ? "danger" : "warning"}>
+                              {status}
+                            </Badge>
+                          </td>
+                          <td>{String(document.chunkCount ?? document.chunks ?? "—")}</td>
+                          <td>{String(document.updatedAt ?? document.createdAt ?? "—")}</td>
+                          <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={!canManage || docActionBusy}
+                              onClick={() => void reindexDocument(id)}
+                            >
+                              Reindex
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={!canManage || docActionBusy}
+                              onClick={() => setDeleteDocTarget(document)}
+                            >
+                              Delete
+                            </Button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        ) : null}
 
         <Modal
           open={createOpen}
@@ -287,15 +468,15 @@ export function KnowledgeScreen() {
 
         <Modal
           open={uploadOpen}
-          title="Add text to knowledge"
-          description="Paste plain text/markdown. The server chunks, embeds and indexes it asynchronously."
+          title="Add to knowledge"
+          description="Paste text/markdown or upload a document. The server chunks, embeds and indexes it asynchronously."
           onClose={() => setUploadOpen(false)}
           footer={
             <>
               <Button variant="secondary" onClick={() => setUploadOpen(false)} disabled={uploading}>
                 Cancel
               </Button>
-              <Button variant="primary" onClick={() => void uploadText()} disabled={uploading || !targetKb}>
+              <Button variant="primary" onClick={() => void uploadDocument()} disabled={uploading || !targetKb}>
                 {uploading ? "Adding…" : "Add document"}
               </Button>
             </>
@@ -321,25 +502,83 @@ export function KnowledgeScreen() {
               ))}
             </select>
           </Field>
-          <Field label="Document title" optional>
-            <input
-              className="text-input"
-              value={docTitle}
-              onChange={(event) => setDocTitle(event.target.value)}
-              placeholder="e.g. Renewal policy"
+          <div className="segmented" role="group" aria-label="Upload source" style={{ marginBottom: 12 }}>
+            <button
+              type="button"
+              className={uploadMode === "text" ? "active" : ""}
+              onClick={() => setUploadMode("text")}
               disabled={uploading}
-            />
-          </Field>
-          <Field label="Text" hint="Plain text or Markdown. Large files should use the API upload flow.">
-            <textarea
-              className="textarea-input"
-              value={docText}
-              onChange={(event) => setDocText(event.target.value)}
-              rows={8}
+            >
+              Paste text
+            </button>
+            <button
+              type="button"
+              className={uploadMode === "file" ? "active" : ""}
+              onClick={() => setUploadMode("file")}
               disabled={uploading}
-              placeholder="Paste the approved policy content…"
-            />
-          </Field>
+            >
+              Upload file
+            </button>
+          </div>
+          {uploadMode === "text" ? (
+            <>
+              <Field label="Document title" optional>
+                <input
+                  className="text-input"
+                  value={docTitle}
+                  onChange={(event) => setDocTitle(event.target.value)}
+                  placeholder="e.g. Renewal policy"
+                  disabled={uploading}
+                />
+              </Field>
+              <Field label="Text" hint="Plain text or Markdown.">
+                <textarea
+                  className="textarea-input"
+                  value={docText}
+                  onChange={(event) => setDocText(event.target.value)}
+                  rows={8}
+                  disabled={uploading}
+                  placeholder="Paste the approved policy content…"
+                />
+              </Field>
+            </>
+          ) : (
+            <Field label="File" hint="Supported types follow server configuration (PDF, DOCX, PPTX, text, markdown, HTML, CSV, JSON, images/OCR). Large files upload in 8 MB parts.">
+              <input
+                type="file"
+                onChange={(event) => setUploadFile(event.target.files?.[0] ?? null)}
+                disabled={uploading}
+                aria-label="Knowledge file"
+              />
+            </Field>
+          )}
+        </Modal>
+
+        <Modal
+          open={deleteDocTarget !== null}
+          title="Delete document?"
+          description="Deleting removes the document and its indexed chunks from this collection. Agents referencing the collection stop seeing it."
+          onClose={() => {
+            if (!docActionBusy) setDeleteDocTarget(null);
+          }}
+          size="sm"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setDeleteDocTarget(null)} disabled={docActionBusy}>
+                Cancel
+              </Button>
+              <Button variant="danger" onClick={() => void deleteDocument()} disabled={docActionBusy}>
+                {docActionBusy ? "Deleting…" : "Delete document"}
+              </Button>
+            </>
+          }
+        >
+          <div className="muted-box">
+            <div className="cell-title">
+              {String(deleteDocTarget?.filename ?? deleteDocTarget?.title ?? deleteDocTarget?.id ?? "Document")}
+            </div>
+            <div className="cell-sub">This action is recorded in the workspace audit log.</div>
+          </div>
         </Modal>
       </>
     );

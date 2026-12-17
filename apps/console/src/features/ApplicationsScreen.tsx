@@ -10,7 +10,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { useConsole } from "../app/store";
-import { errorMessage } from "../app/api";
+import { apiV1, errorMessage } from "../app/api";
 import type { ApplicationFixture } from "../data/fixtures";
 import { Badge, Button, EmptyState, Modal, PasswordField, cx } from "../components/ui";
 
@@ -338,6 +338,8 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
   const [credentialDialog, setCredentialDialog] = useState<"reconnect" | "rotate" | null>(null);
   const [credentialBusy, setCredentialBusy] = useState(false);
   const [credentialError, setCredentialError] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<string | null>(null);
 
   if (!application) {
     return (
@@ -380,6 +382,35 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
           <p className="page-subtitle">{application.description}</p>
         </div>
         <div className="page-actions">
+          {runtimeMode === "live" ? (
+            <Button
+              variant="secondary"
+              disabled={!canManage || testing}
+              title={!canManage ? "Owner or admin access is required to test a connection" : undefined}
+              onClick={() => {
+                setTesting(true);
+                setTestResult(null);
+                void apiV1<{ result?: { ok?: boolean; status?: string; message?: string } }>(
+                  "POST",
+                  `/v1/connections/${encodeURIComponent(application.id)}/test`,
+                  {},
+                )
+                  .then((response) => {
+                    const result = response.result ?? {};
+                    const summary = `${result.ok === false ? "Test failed" : "Test succeeded"}${result.status ? ` · ${result.status}` : ""}${result.message ? ` · ${result.message}` : ""}`;
+                    setTestResult(summary);
+                    pushToast(summary, result.ok === false ? "danger" : "success");
+                  })
+                  .catch((error) => {
+                    setTestResult(errorMessage(error));
+                    pushToast(errorMessage(error), "danger");
+                  })
+                  .finally(() => setTesting(false));
+              }}
+            >
+              {testing ? "Testing…" : "Test connection"}
+            </Button>
+          ) : null}
           <Button variant="secondary" onClick={() => navigate("/applications")}>
             <ArrowLeft size={14} /> All applications
           </Button>
@@ -410,6 +441,13 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
           )}
         </div>
       </div>
+
+      {testResult ? (
+        <div className={`callout ${testResult.startsWith("Test failed") ? "callout-danger" : "callout-info"}`} style={{ marginBottom: 16 }} role="status">
+          <Plug size={16} />
+          <div>{testResult}</div>
+        </div>
+      ) : null}
 
       {!isConnected ? (
         <div className="callout callout-danger" style={{ marginBottom: 16 }}>

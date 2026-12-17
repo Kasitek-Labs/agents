@@ -311,8 +311,7 @@ describe("React console live acceptance journeys", () => {
       await newAccountContext(context, "lifecycle@example.com");
       const page1 = await pageWithSession(context, `/ui/agents/${campaign.id}/configure`);
       await page1.getByRole("heading", { level: 1, name: "Campaign Strategist" }).waitFor({ timeout: 10_000 });
-      const textarea = page1.locator("textarea.textarea-input");
-      await textarea.waitFor();
+      await page1.getByLabel("Instructions").waitFor();
 
       // Directory grouping and discovery.
       await page1.getByRole("button", { name: "Agents", exact: true }).first().click();
@@ -332,10 +331,10 @@ describe("React console live acceptance journeys", () => {
 
       // Concurrent edit conflict between two tabs.
       await page1.getByRole("tab", { name: "Configure" }).click();
-      const edit1 = page1.locator("textarea.textarea-input");
+      const edit1 = page1.getByLabel("Instructions");
       await edit1.waitFor();
       const page2 = await pageWithSession(context, `/ui/agents/${campaign.id}/configure`);
-      const edit2 = page2.locator("textarea.textarea-input");
+      const edit2 = page2.getByLabel("Instructions");
       await edit2.waitFor();
       await edit1.fill("Edited by operator A.");
       await page1.getByText("Saved to draft").waitFor({ timeout: 8_000 });
@@ -347,7 +346,7 @@ describe("React console live acceptance journeys", () => {
       await page2.getByText("Draft conflict").waitFor({ timeout: 8_000 });
       await page2.getByRole("button", { name: "Reload latest draft" }).click();
       await page2.waitForFunction(
-        () => (document.querySelector("textarea.textarea-input") as HTMLTextAreaElement | null)?.value === "Edited by operator A.",
+        () => (document.querySelector('textarea[aria-label="Instructions"]') as HTMLTextAreaElement | null)?.value === "Edited by operator A.",
       );
       await page2.close();
 

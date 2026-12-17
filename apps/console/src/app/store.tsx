@@ -185,7 +185,7 @@ interface ConsoleStore {
   saveAgentDraft: (
     agentId: string,
     draft: SaveDraftInput,
-    options?: { revision?: number; expectedConfigHash?: string | null },
+    options?: { revision?: number; expectedConfigHash?: string | null; config?: Record<string, unknown> },
   ) => Promise<SaveDraftResult>;
   deployAgent: (id: string) => Promise<DeployResult>;
   rollbackAgent: (id: string, version: number) => Promise<RollbackResult>;
@@ -193,6 +193,7 @@ interface ConsoleStore {
   resumeAgent: (id: string) => Promise<ActionResult>;
   discardDraft: (id: string) => Promise<ActionResult>;
   deleteAgent: (id: string) => Promise<ActionResult>;
+  moveAgent: (id: string, projectId: string | null) => Promise<ActionResult>;
   createAgent: (input: { name: string; project: string | null; instructions: string; model: string }) => Promise<AgentFixture>;
   runDraftTest: (agentId: string, draftId: string | null, content: string) => Promise<PlaygroundRunResult>;
   decideApproval: (id: string, decision: "approved" | "rejected", response?: Record<string, unknown>) => Promise<ActionResult>;
@@ -1137,7 +1138,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     async (
       agentId: string,
       draft: SaveDraftInput,
-      options?: { revision?: number; expectedConfigHash?: string | null },
+      options?: { revision?: number; expectedConfigHash?: string | null; config?: Record<string, unknown> },
     ): Promise<SaveDraftResult> => {
       if (runtimeMode === "fixture") {
         const agent = liveAgentsRef.current.find((item) => item.id === agentId);
@@ -1168,7 +1169,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       }
       const agent = liveAgentsRef.current.find((item) => item.id === agentId);
       if (!agent) return { ok: false, code: "NOT_FOUND", message: "Agent not found" };
-      const baseConfig = agent.rawConfig ?? {};
+      const baseConfig = options?.config ?? agent.rawConfig ?? {};
       const existingModel = asObject(baseConfig.model);
       const nextConfig: Record<string, unknown> = {
         ...baseConfig,
@@ -1515,6 +1516,29 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       }
     },
     [runtimeMode],
+  );
+
+  const moveAgent = useCallback(
+    async (id: string, projectId: string | null): Promise<ActionResult> => {
+      if (runtimeMode === "fixture") {
+        const projectName = projectId ? projects.find((project) => project.id === projectId)?.name ?? null : null;
+        setAllAgents((current) =>
+          current.map((item) => (item.id === id ? { ...item, projectId, project: projectName } : item)),
+        );
+        return { ok: true };
+      }
+      try {
+        await apiV1("PATCH", `/v1/workspace/agents/${encodeURIComponent(id)}`, { projectId });
+        await loadAgentDetail(id);
+        return { ok: true };
+      } catch (error) {
+        if (error instanceof ApiError) {
+          return { ok: false, code: error.code, message: error.message, ...(error.requestId ? { requestId: error.requestId } : {}) };
+        }
+        return { ok: false, code: "ERROR", message: errorMessage(error) };
+      }
+    },
+    [loadAgentDetail, projects, runtimeMode],
   );
 
   const createAgent = useCallback(
@@ -1958,6 +1982,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       resumeAgent,
       discardDraft,
       deleteAgent,
+      moveAgent,
       createAgent,
       runDraftTest,
       decideApproval,
@@ -2015,6 +2040,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       resumeAgent,
       discardDraft,
       deleteAgent,
+      moveAgent,
       createAgent,
       runDraftTest,
       decideApproval,

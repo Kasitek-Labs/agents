@@ -723,6 +723,17 @@ function ProvidersPanel() {
   const [baseUrl, setBaseUrl] = useState("");
   const [keyError, setKeyError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [webSearch, setWebSearch] = useState<{
+    provider: string;
+    enabled: boolean;
+    providers: Array<{ id: string; name: string; hasApiKey?: boolean }>;
+  } | null>(null);
+  const [webProvider, setWebProvider] = useState("tavily");
+  const [webEnabled, setWebEnabled] = useState(false);
+  const [webApiKey, setWebApiKey] = useState("");
+  const [webBusy, setWebBusy] = useState(false);
+  const [webStatus, setWebStatus] = useState("");
+  const [webError, setWebError] = useState<string | null>(null);
   const canManage = runtimeMode === "fixture" ? role !== "member" : isAdmin;
 
   useEffect(() => {
@@ -755,6 +766,81 @@ function ProvidersPanel() {
       cancelled = true;
     };
   }, [runtimeMode]);
+
+  useEffect(() => {
+    if (runtimeMode !== "live" || !isAdmin) return;
+    let cancelled = false;
+    void apiV1<{
+      provider?: string;
+      enabled?: boolean;
+      providers?: Array<{ id: string; name: string; hasApiKey?: boolean }>;
+    }>("GET", "/v1/web-search")
+      .then((payload) => {
+        if (cancelled) return;
+        setWebSearch({
+          provider: payload.provider ?? "tavily",
+          enabled: Boolean(payload.enabled),
+          providers: payload.providers ?? [],
+        });
+        setWebProvider(payload.provider ?? "tavily");
+        setWebEnabled(Boolean(payload.enabled));
+        setWebError(null);
+      })
+      .catch((error) => {
+        if (!cancelled) setWebError(errorMessage(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, runtimeMode]);
+
+  const saveWebSearch = async () => {
+    if (webBusy) return;
+    setWebBusy(true);
+    setWebError(null);
+    setWebStatus("");
+    try {
+      const payload = await apiV1<{
+        provider?: string;
+        enabled?: boolean;
+        providers?: Array<{ id: string; name: string; hasApiKey?: boolean }>;
+      }>("PUT", "/v1/web-search", {
+        provider: webProvider,
+        enabled: webEnabled,
+        ...(webApiKey.trim() ? { apiKey: webApiKey.trim() } : {}),
+      });
+      setWebSearch({
+        provider: payload.provider ?? webProvider,
+        enabled: Boolean(payload.enabled),
+        providers: payload.providers ?? webSearch?.providers ?? [],
+      });
+      setWebApiKey("");
+      pushToast("Web search settings saved.");
+    } catch (error) {
+      setWebError(errorMessage(error));
+    } finally {
+      setWebBusy(false);
+    }
+  };
+
+  const testWebSearch = async () => {
+    if (webBusy) return;
+    setWebBusy(true);
+    setWebError(null);
+    setWebStatus("Testing web search provider…");
+    try {
+      const result = await apiV1<{ resultCount?: number }>("POST", "/v1/web-search/test", {
+        provider: webProvider,
+        ...(webApiKey.trim() ? { apiKey: webApiKey.trim() } : {}),
+      });
+      setWebStatus(`Connection succeeded · ${Number(result.resultCount ?? 0)} sample results returned.`);
+    } catch (error) {
+      setWebStatus("");
+      setWebError(errorMessage(error));
+    } finally {
+      setWebBusy(false);
+    }
+  };
 
   const displayProviders: ProviderRow[] =
     runtimeMode === "live"
@@ -910,6 +996,93 @@ function ProvidersPanel() {
           ))}
         </div>
       </section>
+
+      {runtimeMode === "live" ? (
+        <section className="card card-pad">
+          <div className="card-head">
+            <div>
+              <h2 className="card-title">Web search provider</h2>
+              <p className="card-subtitle">
+                Optional built-in web_search / web_fetch tools. Keys stay server-side; free-text search still follows
+                agent governance and approval policies.
+              </p>
+            </div>
+            <ShieldCheck size={18} color="var(--muted)" />
+          </div>
+          {!canManage ? (
+            <div className="callout callout-info">
+              <ShieldCheck size={16} />
+              <div>Workspace admins manage web search provider credentials.</div>
+            </div>
+          ) : !webSearch ? (
+            <p className="muted" style={{ fontSize: 12.5 }}>{webError ? `Web search settings unavailable: ${webError}` : "Loading web search settings…"}</p>
+          ) : (
+            <>
+              {webError ? (
+                <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+                  <AlertTriangle size={16} />
+                  <div>{webError}</div>
+                </div>
+              ) : null}
+              {webStatus ? <p className="field-hint" role="status" style={{ marginBottom: 10 }}>{webStatus}</p> : null}
+              <div className="section-grid">
+                <Field label="Provider">
+                  <select
+                    className="select-input"
+                    style={{ width: "100%" }}
+                    value={webProvider}
+                    onChange={(event) => setWebProvider(event.target.value)}
+                    disabled={webBusy}
+                  >
+                    {webSearch.providers.map((provider) => (
+                      <option key={provider.id} value={provider.id}>
+                        {provider.name}{provider.hasApiKey ? " · key saved" : " · key required"}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <div className="field">
+                  <span className="field-label">Status</span>
+                  <label className="row" style={{ gap: 8, paddingTop: 8, fontSize: 13 }}>
+                    <input
+                      type="checkbox"
+                      checked={webEnabled}
+                      onChange={(event) => setWebEnabled(event.target.checked)}
+                      disabled={webBusy}
+                    />
+                    Enable web search for agents that select it
+                  </label>
+                </div>
+              </div>
+              <PasswordField
+                key={webProvider}
+                id="web-search-api-key"
+                label="Provider API key"
+                value={webApiKey}
+                onChange={(value) => {
+                  setWebApiKey(value);
+                  if (webError) setWebError(null);
+                }}
+                autoComplete="off"
+                placeholder={
+                  webSearch.providers.find((provider) => provider.id === webProvider)?.hasApiKey
+                    ? "Key saved — enter a new key to replace it"
+                    : "Paste the web search provider key"
+                }
+                hint="Leave blank to keep an existing saved key. Raw keys are never returned to the browser."
+              />
+              <div className="row wrap">
+                <Button variant="primary" onClick={() => void saveWebSearch()} disabled={webBusy}>
+                  {webBusy ? "Working…" : "Save web search"}
+                </Button>
+                <Button variant="secondary" onClick={() => void testWebSearch()} disabled={webBusy}>
+                  Test connection
+                </Button>
+              </div>
+            </>
+          )}
+        </section>
+      ) : null}
 
       <Modal
         open={dialogOpen}
