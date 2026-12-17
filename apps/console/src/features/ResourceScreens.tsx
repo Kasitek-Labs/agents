@@ -74,6 +74,13 @@ export function KnowledgeScreen() {
   const [retentionError, setRetentionError] = useState<string | null>(null);
   const [retentionBusy, setRetentionBusy] = useState(false);
   const [downloadStatus, setDownloadStatus] = useState<string | null>(null);
+  const [chunksTarget, setChunksTarget] = useState<{ name: string; payload: unknown } | null>(null);
+  const [chunksError, setChunksError] = useState<string | null>(null);
+  const [jobsOpen, setJobsOpen] = useState(false);
+  const [jobs, setJobs] = useState<Array<Record<string, unknown>>>([]);
+  const [jobsError, setJobsError] = useState<string | null>(null);
+  const [jobsLoading, setJobsLoading] = useState(false);
+  const [jobsBusy, setJobsBusy] = useState<string | null>(null);
   const canManage = runtimeMode === "fixture" ? true : permissions.author;
 
   const loadDocuments = async (kbId: string) => {
@@ -339,6 +346,60 @@ export function KnowledgeScreen() {
     }
   };
 
+  const openChunks = async (document: Record<string, unknown>) => {
+    if (!selectedKb) return;
+    const id = String(document.id ?? "");
+    setChunksTarget({ name: String(document.filename ?? document.title ?? id), payload: null });
+    setChunksError(null);
+    try {
+      const payload = await apiV1<unknown>(
+        "GET",
+        `/v1/knowledge-bases/${encodeURIComponent(selectedKb)}/documents/${encodeURIComponent(id)}/chunks?limit=50`,
+      );
+      setChunksTarget({ name: String(document.filename ?? document.title ?? id), payload });
+    } catch (error) {
+      setChunksError(errorMessage(error));
+    }
+  };
+
+  const loadJobs = async () => {
+    if (!selectedKb) return;
+    setJobsLoading(true);
+    setJobsError(null);
+    try {
+      const payload = await apiV1<{ jobs?: Array<Record<string, unknown>> }>(
+        "GET",
+        `/v1/knowledge-bases/${encodeURIComponent(selectedKb)}/jobs?limit=25`,
+      );
+      setJobs(payload.jobs ?? []);
+    } catch (error) {
+      setJobsError(errorMessage(error));
+    } finally {
+      setJobsLoading(false);
+    }
+  };
+
+  const openJobs = () => {
+    setJobsOpen(true);
+    void loadJobs();
+  };
+
+  const cancelJob = async (jobId: string) => {
+    if (!selectedKb || jobsBusy) return;
+    setJobsBusy(jobId);
+    setJobsError(null);
+    try {
+      await apiV1("POST", `/v1/knowledge-bases/${encodeURIComponent(selectedKb)}/jobs/${encodeURIComponent(jobId)}/cancel`, {});
+      pushToast("Ingestion job cancelled.");
+      await loadJobs();
+      await refresh();
+    } catch (error) {
+      setJobsError(errorMessage(error));
+    } finally {
+      setJobsBusy(null);
+    }
+  };
+
   if (runtimeMode === "live") {
     return (
       <>
@@ -452,6 +513,9 @@ export function KnowledgeScreen() {
                 <p className="card-subtitle">Inspect ingestion status, reindex or delete documents.</p>
               </div>
               <div className="row wrap">
+                <Button size="sm" variant="secondary" onClick={openJobs}>
+                  Jobs
+                </Button>
                 <Button size="sm" variant="ghost" onClick={() => void loadDocuments(selectedKb)}>
                   Refresh
                 </Button>
@@ -534,6 +598,13 @@ export function KnowledgeScreen() {
                               onClick={() => void downloadDocument(id)}
                             >
                               Download
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => void openChunks(document)}
+                            >
+                              Chunks
                             </Button>
                             <Button
                               size="sm"
@@ -812,6 +883,94 @@ export function KnowledgeScreen() {
               disabled={retentionBusy}
             />
           </Field>
+        </Modal>
+
+        <Modal
+          open={chunksTarget !== null}
+          title={chunksTarget ? `Chunks · ${chunksTarget.name}` : "Document chunks"}
+          description="Indexed chunk text returned by the knowledge service. Chunks honor document ACL and retention checks."
+          onClose={() => {
+            setChunksTarget(null);
+            setChunksError(null);
+          }}
+          size="lg"
+          footer={<Button variant="secondary" onClick={() => setChunksTarget(null)}>Close</Button>}
+        >
+          {chunksError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{chunksError}</div>
+            </div>
+          ) : chunksTarget?.payload === null ? (
+            <p className="muted" role="status">Loading chunks…</p>
+          ) : (
+            <pre className="code-block" style={{ marginTop: 0 }}>{JSON.stringify(chunksTarget?.payload ?? {}, null, 2)}</pre>
+          )}
+        </Modal>
+
+        <Modal
+          open={jobsOpen}
+          title="Ingestion and embedding jobs"
+          description="Recent knowledge jobs for this collection. Cancel queued/running jobs explicitly; completed jobs cannot be cancelled."
+          onClose={() => {
+            if (!jobsBusy) setJobsOpen(false);
+          }}
+          size="lg"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setJobsOpen(false)} disabled={Boolean(jobsBusy)}>Close</Button>
+              <Button variant="ghost" onClick={() => void loadJobs()} disabled={jobsLoading || Boolean(jobsBusy)}>Refresh</Button>
+            </>
+          }
+        >
+          {jobsError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{jobsError}</div>
+            </div>
+          ) : null}
+          {jobsLoading && jobs.length === 0 ? (
+            <p className="muted" role="status">Loading jobs…</p>
+          ) : jobs.length === 0 ? (
+            <div className="muted-box"><p className="muted" style={{ fontSize: 12.5 }}>No knowledge jobs recorded for this collection.</p></div>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>Job</th><th>Type</th><th>Status</th><th>Progress</th><th aria-label="Cancel" /></tr></thead>
+                <tbody>
+                  {jobs.map((job) => {
+                    const id = String(job.id ?? "");
+                    const status = String(job.status ?? "queued");
+                    const cancellable = ["queued", "running", "pending"].includes(status);
+                    return (
+                      <tr key={id}>
+                        <td className="mono">{id.slice(0, 18)}</td>
+                        <td>{String(job.type ?? "ingest")}</td>
+                        <td>
+                          <Badge tone={status === "done" ? "success" : status === "failed" || status === "dead" ? "danger" : status === "cancelled" ? "neutral" : "warning"}>
+                            {status}
+                          </Badge>
+                        </td>
+                        <td>{String(job.progress ?? 0)}% {job.error ? `· ${String(job.error)}` : ""}</td>
+                        <td style={{ textAlign: "right" }}>
+                          {cancellable ? (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={!canManage || jobsBusy === id}
+                              onClick={() => void cancelJob(id)}
+                            >
+                              {jobsBusy === id ? "Cancelling…" : "Cancel"}
+                            </Button>
+                          ) : null}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </Modal>
 
         <Modal

@@ -55,7 +55,7 @@ function credentialTone(status: ApplicationFixture["credentialStatus"]) {
 }
 
 export function ApplicationsScreen() {
-  const { applications, navigate, role, pushToast, connectApplication, fixtureMode, runtimeMode, isAdmin } = useConsole();
+  const { applications, navigate, role, pushToast, connectApplication, fixtureMode, runtimeMode, isAdmin, refresh } = useConsole();
   const [filter, setFilter] = useState<"all" | "attention" | "connected">("all");
   const [connectOpen, setConnectOpen] = useState(false);
   const [connectBusy, setConnectBusy] = useState(false);
@@ -89,6 +89,13 @@ export function ApplicationsScreen() {
   });
   const [mcpFormError, setMcpFormError] = useState<string | null>(null);
   const [mcpCreating, setMcpCreating] = useState(false);
+  const [httpOpen, setHttpOpen] = useState(false);
+  const [httpName, setHttpName] = useState("");
+  const [httpBaseUrl, setHttpBaseUrl] = useState("");
+  const [httpHealthPath, setHttpHealthPath] = useState("/health");
+  const [httpSecretRefId, setHttpSecretRefId] = useState("");
+  const [httpError, setHttpError] = useState<string | null>(null);
+  const [httpBusy, setHttpBusy] = useState(false);
 
   const loadManifests = async () => {
     if (runtimeMode !== "live") return;
@@ -198,6 +205,37 @@ export function ApplicationsScreen() {
       pushToast(errorMessage(error), "danger");
     } finally {
       setMcpBusyId(null);
+    }
+  };
+
+  const createHttpConnection = async () => {
+    if (httpBusy) return;
+    const name = httpName.trim();
+    const baseUrl = httpBaseUrl.trim();
+    if (!name || !baseUrl) {
+      setHttpError("Name and base URL are required.");
+      return;
+    }
+    setHttpBusy(true);
+    setHttpError(null);
+    try {
+      await apiV1("POST", "/v1/http-connections", {
+        name,
+        baseUrl,
+        healthPath: httpHealthPath.trim() || "/health",
+        ...(httpSecretRefId.trim() ? { secretRefId: httpSecretRefId.trim() } : {}),
+      });
+      await refresh();
+      setHttpOpen(false);
+      setHttpName("");
+      setHttpBaseUrl("");
+      setHttpHealthPath("/health");
+      setHttpSecretRefId("");
+      pushToast(`HTTP connection “${name}” created.`);
+    } catch (error) {
+      setHttpError(errorMessage(error));
+    } finally {
+      setHttpBusy(false);
     }
   };
 
@@ -361,6 +399,19 @@ export function ApplicationsScreen() {
           </p>
         </div>
         <div className="page-actions">
+          {runtimeMode === "live" ? (
+            <Button
+              variant="secondary"
+              disabled={!canManage}
+              title={!canManage ? "Workspace admin access is required to create HTTP connections" : undefined}
+              onClick={() => {
+                setHttpError(null);
+                setHttpOpen(true);
+              }}
+            >
+              New HTTP connection
+            </Button>
+          ) : null}
           <Button
             variant="primary"
             onClick={openConnect}
@@ -899,6 +950,43 @@ export function ApplicationsScreen() {
           <div>Review the tool snapshot diff before accepting. Removing a tool blocks deployment of versions that bind it.</div>
         </div>
         <pre className="code-block" style={{ marginTop: 0 }}>{JSON.stringify(mcpDiscovery?.payload ?? {}, null, 2)}</pre>
+      </Modal>
+
+      <Modal
+        open={httpOpen}
+        title="New managed HTTP connection"
+        description="Register a scoped outbound HTTP service with an optional health check and secret reference. Tokens stay server-side."
+        onClose={() => setHttpOpen(false)}
+        size="lg"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setHttpOpen(false)} disabled={httpBusy}>Cancel</Button>
+            <Button variant="primary" onClick={() => void createHttpConnection()} disabled={httpBusy}>
+              {httpBusy ? "Creating…" : "Create HTTP connection"}
+            </Button>
+          </>
+        }
+      >
+        {httpError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{httpError}</div>
+          </div>
+        ) : null}
+        <div className="section-grid">
+          <Field label="Name">
+            <input className="text-input" value={httpName} onChange={(event) => setHttpName(event.target.value)} placeholder="e.g. Billing service" autoFocus />
+          </Field>
+          <Field label="Base URL">
+            <input className="text-input" value={httpBaseUrl} onChange={(event) => setHttpBaseUrl(event.target.value)} placeholder="https://billing.example.com" />
+          </Field>
+          <Field label="Health path" optional hint="Defaults to /health; used by Test connection.">
+            <input className="text-input" value={httpHealthPath} onChange={(event) => setHttpHealthPath(event.target.value)} placeholder="/health" />
+          </Field>
+          <Field label="Secret reference ID" optional hint="Optional secret_refs ID bound as bearer auth; rotate later from connection detail.">
+            <input className="text-input" value={httpSecretRefId} onChange={(event) => setHttpSecretRefId(event.target.value)} placeholder="secret ref ID" />
+          </Field>
+        </div>
       </Modal>
 
       <Modal
