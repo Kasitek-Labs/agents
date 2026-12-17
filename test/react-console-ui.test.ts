@@ -257,7 +257,14 @@ describe("React console live acceptance journeys", () => {
       agentDetail = await detail(agentId);
       expect(agentDetail.live?.version).toBe(1);
       await page.getByText("Live v1").first().waitFor();
-      await page.screenshot({ path: "/tmp/opencode/console-live-agent-live.png", fullPage: true });
+
+      // Live Playground streams a real session pinned to Live v1.
+      await page.getByRole("tab", { name: "Playground" }).click();
+      await page.getByRole("button", { name: "Live v1", exact: true }).click();
+      await page.getByRole("textbox", { name: "Test message" }).fill("hello live-playground");
+      await page.getByRole("button", { name: "Send" }).click();
+      await page.getByText("deterministic:hello live-playground").waitFor({ timeout: 20_000 });
+      await page.screenshot({ path: "/tmp/opencode/console-live-playground-live.png", fullPage: true });
 
       // Change password with real /ui/account/password route.
       await page.getByRole("button", { name: "Settings", exact: true }).first().click();

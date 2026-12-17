@@ -20,7 +20,8 @@ import {
   Wrench,
 } from "lucide-react";
 import { useConsole } from "../app/store";
-import { errorMessage } from "../app/api";
+import { apiV1, errorMessage, notifyUnauthorized } from "../app/api";
+import { openConsoleStream, type ConsoleStreamHandle } from "../app/stream";
 import type { AgentFixture } from "../data/fixtures";
 import { Badge, Button, Field, Modal } from "../components/ui";
 import { agentStatusMeta, statusTone } from "./AgentsDirectory";
@@ -35,8 +36,12 @@ interface ChatMessage {
 }
 
 const playgroundCache = new Map<string, ChatMessage[]>();
+const playgroundSessions = new Map<string, string>();
 if (typeof window !== "undefined") {
-  window.addEventListener("kasitek:logout", () => playgroundCache.clear());
+  window.addEventListener("kasitek:logout", () => {
+    playgroundCache.clear();
+    playgroundSessions.clear();
+  });
 }
 
 export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }) {
@@ -170,6 +175,7 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
   const canDeploy =
     runtimeMode === "fixture" ? canEdit : permissions.deploy && (agent.can?.deploy ?? true);
   const canTest = runtimeMode === "fixture" ? canEdit : permissions.test && (agent.can?.test ?? true);
+  const canInvoke = runtimeMode === "fixture" ? canEdit : permissions.invoke && (agent.can?.invoke ?? true);
   const tabs: Array<{ id: AgentTab; label: string; icon: typeof Activity }> = [
     { id: "overview", label: "Overview", icon: Activity },
     { id: "playground", label: "Playground", icon: Play },
@@ -406,6 +412,7 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
         <AgentPlayground
           agent={agent}
           canTest={canTest}
+          canInvoke={canInvoke}
           runtimeMode={runtimeMode}
           runDraftTest={runDraftTest}
         />
@@ -833,11 +840,13 @@ function AgentOverview({
 function AgentPlayground({
   agent,
   canTest,
+  canInvoke,
   runtimeMode,
   runDraftTest,
 }: {
   agent: AgentFixture;
   canTest: boolean;
+  canInvoke: boolean;
   runtimeMode: "fixture" | "live";
   runDraftTest: (agentId: string, draftId: string | null, content: string) => Promise<{
     output: string;
@@ -847,7 +856,7 @@ function AgentPlayground({
   }>;
 }) {
   const { pushToast } = useConsole();
-  const cacheKey = agent.id;
+  const cacheKey = `${agent.id}:${runtimeMode === "fixture" ? "fixture" : "live"}`;
   const defaultMessages: ChatMessage[] =
     runtimeMode === "fixture"
       ? [
@@ -880,10 +889,160 @@ function AgentPlayground({
   const [running, setRunning] = useState(false);
   const [mode, setMode] = useState<"draft" | "live">("draft");
   const [chatError, setChatError] = useState<string | null>(null);
+  const [lastLivePrompt, setLastLivePrompt] = useState<string | null>(null);
+  const streamRef = useRef<ConsoleStreamHandle | null>(null);
+  const activeRunRef = useRef<string | null>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      streamRef.current?.close();
+      streamAbortRef.current?.abort();
+    };
+  }, []);
+
+  const stopLiveRun = () => {
+    const runId = activeRunRef.current;
+    streamRef.current?.close();
+    streamRef.current = null;
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    activeRunRef.current = null;
+    setRunning(false);
+    if (runId) {
+      void apiV1("POST", `/v1/runs/${encodeURIComponent(runId)}/cancel`, {}).catch(() => undefined);
+    }
+    setMessages((current) =>
+      current.map((message) =>
+        message.id === `live-${runId}` ? { ...message, trace: `${message.trace ?? "Live stream"} · stopped` } : message,
+      ),
+    );
+  };
+
+  const sendLive = async (text: string) => {
+    setChatError(null);
+    setLastLivePrompt(text);
+    let assistantId = "";
+    try {
+      let sessionId = playgroundSessions.get(agent.id);
+      if (!sessionId) {
+        const session = await apiV1<{ sessionId?: string; id?: string; session?: { sessionId?: string } }>(
+          "POST",
+          "/v1/sessions",
+          { agentId: agent.id, title: "Playground Live conversation" },
+        );
+        sessionId = session.sessionId ?? session.session?.sessionId ?? session.id;
+        if (sessionId) playgroundSessions.set(agent.id, sessionId);
+      }
+      if (!sessionId) throw new Error("The server did not return a session ID.");
+      const sent = await apiV1<{ runId?: string }>(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/messages`,
+        { content: text },
+      );
+      const runId = sent.runId;
+      if (!runId) throw new Error("The server did not return a run ID for this message.");
+      activeRunRef.current = runId;
+      assistantId = `live-${runId}`;
+      setMessages((current) => [
+        ...current,
+        {
+          id: assistantId,
+          role: "assistant",
+          content: "",
+          trace: `Live v${agent.liveVersion ?? "—"} · streaming · run ${runId.slice(0, 8)}`,
+        },
+      ]);
+      const abortController = new AbortController();
+      streamAbortRef.current = abortController;
+      streamRef.current = openConsoleStream({
+        url: `/ui/run-events/stream?runId=${encodeURIComponent(runId)}`,
+        signal: abortController.signal,
+        maxRetries: 2,
+        baseDelayMs: 500,
+        onUnauthorized: () => notifyUnauthorized(),
+        onEvent: (event) => {
+          const frame = (event.parsed ?? {}) as Record<string, unknown>;
+          const frameData = frame && typeof frame.data === "object" && frame.data !== null ? (frame.data as Record<string, unknown>) : frame;
+          const type = event.event ?? String(frame.type ?? frameData.type ?? "");
+          if (frameData.runId && String(frameData.runId) !== runId) return;
+          if (type === "text.delta" && typeof frameData.delta === "string") {
+            setMessages((current) =>
+              current.map((message) =>
+                message.id === assistantId ? { ...message, content: message.content + (frameData.delta as string) } : message,
+              ),
+            );
+          } else if (type.startsWith("tool.")) {
+            const toolName =
+              (typeof frameData.toolName === "string" && frameData.toolName) ||
+              (typeof frameData.tool === "string" && frameData.tool) ||
+              "tool";
+            const toolState = type.split(".")[1] ?? "event";
+            setMessages((current) =>
+              current.map((message) =>
+                message.id === assistantId
+                  ? { ...message, trace: `Live v${agent.liveVersion ?? "—"} · ${toolName} ${toolState}` }
+                  : message,
+              ),
+            );
+          } else if (type.includes("approval") || type.includes("interaction")) {
+            setMessages((current) =>
+              current.map((message) =>
+                message.id === assistantId
+                  ? { ...message, trace: `${message.trace ?? ""} · waiting for human input (open Approvals)` }
+                  : message,
+              ),
+            );
+          } else if (type === "run.completed") {
+            setRunning(false);
+            activeRunRef.current = null;
+            setMessages((current) =>
+              current.map((message) =>
+                message.id === assistantId
+                  ? { ...message, trace: `Live v${agent.liveVersion ?? "—"} · completed · run ${runId.slice(0, 8)}` }
+                  : message,
+              ),
+            );
+            streamRef.current?.close();
+          } else if (type === "run.failed" || type === "run.cancelled") {
+            setRunning(false);
+            activeRunRef.current = null;
+            setChatError(`Live run ${type === "run.failed" ? "failed" : "was cancelled"}.`);
+            setMessages((current) =>
+              current.map((message) =>
+                message.id === assistantId
+                  ? { ...message, trace: `Live v${agent.liveVersion ?? "—"} · ${type.replace("run.", "")} · run ${runId.slice(0, 8)}` }
+                  : message,
+              ),
+            );
+            streamRef.current?.close();
+          }
+        },
+      });
+    } catch (error) {
+      setRunning(false);
+      setChatError(errorMessage(error));
+      pushToast(errorMessage(error), "danger");
+      if (assistantId) {
+        setMessages((current) => current.filter((message) => message.id !== assistantId));
+      }
+    }
+  };
 
   const send = async () => {
     const text = input.trim();
-    if (!text || running || !canTest || mode !== "draft") return;
+    if (!text || running) return;
+    if (mode === "live") {
+      if (!canInvoke || runtimeMode === "fixture") return;
+      const userMessage: ChatMessage = { id: `u${Date.now()}`, role: "user", content: text };
+      setMessages((current) => [...current, userMessage]);
+      setInput("");
+      setChatError(null);
+      setRunning(true);
+      await sendLive(text);
+      return;
+    }
+    if (!canTest) return;
     const userMessage: ChatMessage = { id: `u${Date.now()}`, role: "user", content: text };
     setMessages((current) => [...current, userMessage]);
     setInput("");
@@ -924,14 +1083,24 @@ function AgentPlayground({
 
   return (
     <div className="stack">
-      <div className="callout callout-warning">
-        <ShieldCheck size={16} />
-        <div>
-          <strong>Playground defaults to Draft v{agent.draftVersion} in safe test mode.</strong> Writes and external
-          actions are simulated. Nothing here changes Live traffic.
-          {agent.blocker ? ` ${agent.blocker}` : ""}
+      {mode === "live" ? (
+        <div className="callout callout-danger">
+          <AlertTriangle size={16} />
+          <div>
+            <strong>Live v{agent.liveVersion} streamed session.</strong> Messages use the real Live deployment and its
+            approvals/policies. Writes still require approval; this conversation is pinned to Live v{agent.liveVersion}.
+          </div>
         </div>
-      </div>
+      ) : (
+        <div className="callout callout-warning">
+          <ShieldCheck size={16} />
+          <div>
+            <strong>Playground defaults to Draft v{agent.draftVersion} in safe test mode.</strong> Writes and external
+            actions are simulated. Nothing here changes Live traffic.
+            {agent.blocker ? ` ${agent.blocker}` : ""}
+          </div>
+        </div>
+      )}
 
       {!canTest ? (
         <div className="callout callout-info">
@@ -957,8 +1126,14 @@ function AgentPlayground({
                 type="button"
                 className={mode === "live" ? "active" : ""}
                 onClick={() => setMode("live")}
-                disabled={!agent.liveVersion || runtimeMode === "live"}
-                title={runtimeMode === "live" ? "Live target is read-only in this console" : undefined}
+                disabled={!agent.liveVersion || (runtimeMode === "live" && !canInvoke)}
+                title={
+                  !agent.liveVersion
+                    ? "Deploy this agent before starting a Live conversation"
+                    : runtimeMode === "live" && !canInvoke
+                      ? "Invoke access is required for Live Playground sessions"
+                      : undefined
+                }
               >
                 Live v{agent.liveVersion ?? "—"}
               </button>
@@ -966,7 +1141,9 @@ function AgentPlayground({
             {mode === "live" ? (
               <div className="callout callout-info" style={{ marginTop: 10, padding: 10 }}>
                 <div style={{ fontSize: 12.5 }}>
-                  You are inspecting Live v{agent.liveVersion}. New edits still target the Draft candidate.
+                  {runtimeMode === "live"
+                    ? `Live v${agent.liveVersion} uses the real deployment. Switch to Draft for safe simulated tests.`
+                    : `You are inspecting Live v${agent.liveVersion}. New edits still target the Draft candidate.`}
                 </div>
               </div>
             ) : null}
@@ -998,9 +1175,17 @@ function AgentPlayground({
           <div className="chat-head">
             <div>
               <div className="cell-title">Test conversation</div>
-              <div className="cell-sub">Draft v{agent.draftVersion} · test session · not visible to customers</div>
+              <div className="cell-sub">
+                {mode === "live"
+                  ? `Live v${agent.liveVersion} · streamed session · pinned to this deployment`
+                  : `Draft v${agent.draftVersion} · test session · not visible to customers`}
+              </div>
             </div>
-            <Badge tone="accent"><CircleDashed size={11} /> Sandboxed</Badge>
+            {mode === "live" ? (
+              <Badge tone="danger">Live conversation</Badge>
+            ) : (
+              <Badge tone="accent"><CircleDashed size={11} /> Sandboxed</Badge>
+            )}
           </div>
           <div className="chat-log" aria-live="polite">
             {messages.length === 0 && !running ? (
@@ -1014,18 +1199,27 @@ function AgentPlayground({
             {messages.map((message) => (
               <div key={message.id} className={`chat-msg ${message.role}`}>
                 <div className="chat-bubble">{message.content}</div>
+                {message.content === "" && message.role === "assistant" && running ? (
+                  <div className="chat-meta">Streaming response…</div>
+                ) : null}
                 {message.trace ? (
                   <div className="tool-trace">
                     <Wrench size={13} />
                     <span>{message.trace}</span>
                   </div>
                 ) : null}
-                <div className="chat-meta">{message.role === "user" ? "You · test conversation" : `${agent.name} · Draft v${agent.draftVersion}`}</div>
+                <div className="chat-meta">
+                  {message.role === "user"
+                    ? `You · ${mode === "live" ? "Live conversation" : "test conversation"}`
+                    : `${agent.name} · ${mode === "live" ? `Live v${agent.liveVersion}` : `Draft v${agent.draftVersion}`}`}
+                </div>
               </div>
             ))}
-            {running ? (
+            {running && !(mode === "live" && messages.some((message) => message.id.startsWith("live-") && message.content === "")) ? (
               <div className="chat-msg">
-                <div className="chat-bubble muted">Running against Draft v{agent.draftVersion}…</div>
+                <div className="chat-bubble muted">
+                  {mode === "live" ? `Streaming Live v${agent.liveVersion}…` : `Running against Draft v${agent.draftVersion}…`}
+                </div>
               </div>
             ) : null}
             {chatError ? (
@@ -1044,6 +1238,26 @@ function AgentPlayground({
             <button type="button" className="chip-btn" onClick={() => setInput("What will require approval before it can run?")}>
               Check approvals
             </button>
+            {mode === "live" && lastLivePrompt && !running ? (
+              <button
+                type="button"
+                className="chip-btn"
+                onClick={() => {
+                  void (async () => {
+                    if (!canInvoke) return;
+                    setRunning(true);
+                    setChatError(null);
+                    setMessages((current) => [
+                      ...current,
+                      { id: `u${Date.now()}`, role: "user", content: lastLivePrompt },
+                    ]);
+                    await sendLive(lastLivePrompt);
+                  })();
+                }}
+              >
+                Retry last message
+              </button>
+            ) : null}
             {runtimeMode === "fixture" ? (
               <button type="button" className="chip-btn" onClick={() => pushToast("Saved a checkpoint of this test conversation.")}>
                 Save checkpoint
@@ -1054,14 +1268,18 @@ function AgentPlayground({
             <textarea
               aria-label="Test message"
               placeholder={
-                !canTest
-                  ? "Test access is required to run prompts"
-                  : mode === "live"
-                    ? "Switch to Draft to test prompts"
+                mode === "live"
+                  ? !canInvoke
+                    ? "Invoke access is required for Live conversations"
+                    : runtimeMode === "fixture"
+                      ? "Switch to Draft for fixture Playground tests"
+                      : `Message Live v${agent.liveVersion}…`
+                  : !canTest
+                    ? "Test access is required to run prompts"
                     : `Test a prompt against Draft v${agent.draftVersion}…`
               }
               value={input}
-              disabled={!canTest || mode !== "draft" || running}
+              disabled={(mode === "live" ? !canInvoke || runtimeMode === "fixture" : !canTest) || running}
               onChange={(event) => setInput(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === "Enter" && !event.shiftKey) {
@@ -1070,9 +1288,23 @@ function AgentPlayground({
                 }
               }}
             />
-            <Button variant="primary" onClick={() => void send()} disabled={!input.trim() || running || !canTest || mode !== "draft"}>
-              <Send size={15} /> {running ? "Running…" : "Send"}
-            </Button>
+            {running && mode === "live" ? (
+              <Button variant="secondary" onClick={stopLiveRun}>
+                Stop
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                onClick={() => void send()}
+                disabled={
+                  !input.trim() ||
+                  running ||
+                  (mode === "live" ? !canInvoke || runtimeMode === "fixture" : !canTest)
+                }
+              >
+                <Send size={15} /> Send
+              </Button>
+            )}
           </div>
         </section>
       </div>

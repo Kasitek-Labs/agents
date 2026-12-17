@@ -279,7 +279,7 @@ export function RunInspector({ runId }: { runId: string }) {
     const controller = new AbortController();
     let refreshTimer: number | null = null;
     const handle = openConsoleStream({
-      url: `/ui/api/v1/run-timelines/${encodeURIComponent(runId)}/stream`,
+      url: `/ui/run-timelines/${encodeURIComponent(runId)}/stream`,
       signal: controller.signal,
       maxRetries: 3,
       baseDelayMs: 800,
