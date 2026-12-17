@@ -161,6 +161,20 @@
       "disposition": "browser-adapter",
       "owner": "agents-console",
       "reason": "Console cookie-session same-origin proxy that forwards to /v1 operations; it confers no extra authority and uses CSRF protection."
+    },
+    {
+      "method": "GET",
+      "path": "/ui/",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "React console HTML shell alias for /ui under the cookie-session console switch; not a public /v1 management operation."
+    },
+    {
+      "method": "GET",
+      "path": "/ui/assets/{file}",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Hashed React console static asset transport (self-hosted immutable assets) under the cookie-session console switch."
     }
   ]
 }
