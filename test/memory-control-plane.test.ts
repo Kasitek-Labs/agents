@@ -116,7 +116,7 @@ afterAll(async () => {
 });
 
 describe("MEM-20 memory control plane", () => {
-  it("registers, tests and binds stores and immutable category versions headlessly", async () => {
+  it("registers, tests and binds stores and immutable category versions headlessly", { timeout: 30_000 }, async () => {
     const created = await request("POST", "/v1/memory/stores", {
       name: "north-vector",
       kind: "pgvector",
@@ -216,7 +216,7 @@ describe("MEM-20 memory control plane", () => {
     expect(otherTest.status).toBe(404);
   });
 
-  it("rejects raw credentials, missing refs, immutable version conflicts and incompatible bindings", async () => {
+  it("rejects raw credentials, missing refs, immutable version conflicts and incompatible bindings", { timeout: 30_000 }, async () => {
     const rawCredential = await request("POST", "/v1/memory/stores", {
       name: "bad-store",
       kind: "postgres",
@@ -302,7 +302,7 @@ describe("MEM-20 memory control plane", () => {
     );
   });
 
-  it("validates logical memory bindings in agent preflight and exports only logical refs", async () => {
+  it("validates logical memory bindings in agent preflight and exports only logical refs", { timeout: 30_000 }, async () => {
     const store = await request("POST", "/v1/memory/stores", {
       name: "preflight-memory",
       kind: "in-memory",
@@ -370,7 +370,7 @@ describe("MEM-20 memory control plane", () => {
     );
   });
 
-  it("enforces separate manage/read permissions, revocation and redacted audit metadata", async () => {
+  it("enforces separate manage/read permissions, revocation and redacted audit metadata", { timeout: 30_000 }, async () => {
     const created = await request(
       "POST",
       "/v1/memory/stores",

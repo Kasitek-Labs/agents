@@ -33,6 +33,69 @@ For per-tenant engine deployments, set `ENGINE_TENANTS_JSON` with a tenant → e
 connection map. Each tenant engine has its own queue, rate limit, key, and retention
 boundary. Tenants without an override use the default engine.
 
+## Account recovery and password changes
+
+Signed-in email/password accounts change their own password in **Settings →
+Account → Account & security**. The current session remains valid; other
+browser sessions and `ui-login` keys are revoked. Programmatic and OAuth API
+keys remain valid.
+
+If an operator is locked out, reset the password locally on the API host:
+
+```bash
+DATABASE_URL=postgresql://... pnpm account:reset-password --email admin@example.com
+# scripted, one password line on stdin:
+printf '%s\n' "$NEW_PASSWORD" | DATABASE_URL=postgresql://... pnpm account:reset-password --email admin@example.com --password-stdin
+```
+
+The tenant defaults to `SERVER_TENANT_ID`; add `--tenant <id>` when needed.
+The command uses hidden TTY input by default, validates the existing password
+policy, updates the scrypt hash, and revokes all browser sessions and
+`ui-login` keys for that account. It reports the account status (without
+changing it) and redacted counts as JSON. Exit codes: `0` success, `1`
+unexpected/database error, `2` invalid input/password, `3` account not found.
+Never pass passwords as command-line arguments. Email-based password reset is
+deferred until a mail transport exists.
+
+## Agent lifecycle upgrade and recovery
+
+Agent groups (projects) are optional; operators never need to name
+environments for normal console/SDK use. Before enabling the Draft/Live
+console on an existing database, run the read-only inventory and retain its
+JSON output with release evidence:
+
+```bash
+DATABASE_URL=... pnpm lifecycle:inventory
+```
+
+The inventory reports default scope records, null/partial scopes, multiple
+active drafts, scoped/multiple pointers, legacy deployments without pointers,
+paused Live agents and conflicting bindings without exposing secrets. Resolve
+ambiguous records explicitly; do not guess Live from the newest version or
+delete drafts. Legacy `POST /v1/agents`, scoped `GET /v1/agents` and implicit
+latest-version session creation remain available only for legacy rows during
+the documented compatibility window.
+
+Recovery:
+
+- **Agent not deployed:** ordinary invocation returns `409 AGENT_NOT_DEPLOYED`.
+  Open the agent in the console or call the deploy operation; do not create a
+  deployment by hand.
+- **Stale draft conflict:** reload the agent, reconcile the newer revision and
+  save again. Never overwrite by forcing a revision.
+- **Failed deploy/gate:** the previous Live pointer is unchanged because deploy
+  is transactional. Fix the reported blockers (provider/tool/MCP/evidence) and
+  retry with the same reviewed revision/config digest.
+- **Rollback:** rolls back only the selected agent and preserves drafts. Existing
+  sessions stay pinned to their starting deployment; start a new conversation
+  for the rolled-back version.
+- **Group removal:** nonempty groups require explicit reassignment or
+  ungrouping. Agents with deployment history are blocked from group moves;
+  create a new agent in the destination group instead.
+
+See `docs/execution/create-deploy.md` for the full state machine, wire
+examples and deprecation plan.
+
 ## Health
 
 - `GET /health`

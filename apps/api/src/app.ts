@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { z } from "zod";
+import type { PoolClient } from "pg";
 import type { AgentVersionConfig, RunRow, ToolConfig } from "../../../packages/contracts/src/types.js";
 import type { Database } from "../../../packages/db/src/db.js";
 import type { ServerConfig } from "../../../packages/core/src/config.js";
@@ -11,6 +12,7 @@ import {
   grantsSatisfy,
   intersectAccessGrants,
   resolveAccessControls,
+  workspacePermissions,
   wrapToolDefinitionsWithAccessGate,
   type AccessToolRef,
   type DelegationConstraints,
@@ -339,9 +341,11 @@ import {
   type ResolvedScope,
 } from "./scope-access.js";
 import { ensureDefaultScope } from "../../../packages/db/src/scopes.js";
+import { ensureProjectEnvironment } from "../../../packages/core/src/workspace-agents.js";
 import {
   AccountError,
   acceptInvitation,
+  changeAccountPassword,
   countAccounts,
   createAccount,
   createInvitation,
@@ -831,12 +835,22 @@ async function sessionHandle(
     [sessionId, auth.tenantId],
   );
   if (!row) return undefined;
-  const version = await deps.db.one<{ id: string; config: AgentVersionConfig }>(
-    `select av.id, av.config from agent_versions av join agents a on a.id = av.agent_id
-     where a.tenant_id = $1 and av.agent_id = $2 and av.published = true
-     order by av.version desc limit 1`,
-    [auth.tenantId, row.descriptor.agentId],
+  const pinned = await deps.db.one<{ id: string; config: AgentVersionConfig }>(
+    `select av.id, av.config
+     from sessions s
+     join deployments d on d.id = s.deployment_id and d.tenant_id = s.tenant_id
+     join agent_versions av on av.id = d.version_id
+     where s.session_id = $1 and s.tenant_id = $2`,
+    [sessionId, auth.tenantId],
   );
+  const version =
+    pinned ??
+    (await deps.db.one<{ id: string; config: AgentVersionConfig }>(
+      `select av.id, av.config from agent_versions av join agents a on a.id = av.agent_id
+       where a.tenant_id = $1 and av.agent_id = $2 and av.published = true
+       order by av.version desc limit 1`,
+      [auth.tenantId, row.descriptor.agentId],
+    ));
   if (!version) return undefined;
   const store = new PgAgentSessionStore(deps.db, auth.tenantId);
   if (deps.config.executionMode === "engine") {
@@ -1236,6 +1250,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     principalId: auth.principalId,
     role: auth.role,
     grants: auth.grants ?? [],
+    hasPasswordAccount: Boolean(account),
     ...(account ? { email: account.email, displayName: account.display_name } : {}),
     csrfToken: session.csrfToken,
     expiresAt: session.expiresAt.toISOString(),
@@ -1636,6 +1651,67 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (!session) return uiError(reply, 401, "UNAUTHORIZED", "No active UI session");
     const account = await findAccountByPrincipal(deps.db, session.tenantId, session.principalId);
     return sessionPayload(session, session, account);
+  });
+
+  app.post("/ui/account/password", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    const token = parseCookies(request.headers.cookie)[sessionCookieName()];
+    const session = token ? await uiSessions.verify(token) : undefined;
+    if (!session) return uiError(reply, 401, "UNAUTHORIZED", "No active UI session");
+    const csrfToken = request.headers["x-csrf-token"];
+    if (typeof csrfToken !== "string" || !safeTokenEqual(csrfToken, session.csrfToken)) {
+      return uiError(reply, 403, "CSRF_FAILED", "A valid CSRF token is required");
+    }
+    const limit = uiLoginLimiter.check(
+      `account-password:${session.tenantId}:${session.principalId}`,
+      10,
+      60_000,
+    );
+    if (!limit.allowed) {
+      reply.header("retry-after", String(limit.retryAfterSeconds));
+      return uiError(reply, 429, "RATE_LIMITED", "Too many password change attempts");
+    }
+    const body = (request.body ?? {}) as { currentPassword?: unknown; newPassword?: unknown };
+    const currentPassword = typeof body.currentPassword === "string" ? body.currentPassword : "";
+    const newPassword = typeof body.newPassword === "string" ? body.newPassword : "";
+    if (!currentPassword || !newPassword) {
+      return uiError(
+        reply,
+        400,
+        "INVALID_PASSWORD_CHANGE",
+        "Current password and new password are required",
+      );
+    }
+    try {
+      const result = await changeAccountPassword(deps.db, {
+        tenantId: session.tenantId,
+        principalId: session.principalId,
+        currentPassword,
+        newPassword,
+        currentSessionId: session.id,
+        currentApiKey: session.apiKey,
+      });
+      await audit(deps.db, session, "user.password.change", "user_account", result.accountId, {
+        revokedSessions: result.revokedSessions,
+        revokedLoginKeys: result.revokedLoginKeys,
+      });
+      return {
+        changed: true,
+        revokedSessions: result.revokedSessions,
+        revokedLoginKeys: result.revokedLoginKeys,
+      };
+    } catch (error) {
+      if (error instanceof AccountError) {
+        const status =
+          error.code === "ACCOUNT_INACTIVE"
+            ? 403
+            : error.code === "ACCOUNT_NOT_FOUND"
+              ? 404
+              : 400;
+        return uiError(reply, status, error.code, error.message);
+      }
+      throw error;
+    }
   });
 
   app.get("/ui/activity/stream", async (request, reply) => {
@@ -2291,6 +2367,514 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     };
   });
 
+  // ---------------------------------------------------------------------------
+  // Agent-centric workspace lifecycle: optional project groups, server-bound
+  // key restrictions, one current draft and one live pointer per agent.
+  // Legacy explicitly scoped routes remain available as a compatibility path.
+  // ---------------------------------------------------------------------------
+
+  interface WorkspaceAgentBaseRow {
+    id: string;
+    tenant_id: string;
+    name: string;
+    project_id: string | null;
+    environment_id: string | null;
+    lifecycle_mode: boolean;
+    created_via: string | null;
+    created_at: Date | string;
+    updated_at: Date | string;
+  }
+
+  interface WorkspaceAgentLoaded {
+    agent: WorkspaceAgentBaseRow;
+    scope: ResolvedScope;
+    permissions: ReturnType<typeof workspacePermissions>;
+  }
+
+  const safeWorkspaceAttribution = (value: string | null | undefined): string | null => {
+    if (!value) return null;
+    const trimmed = value.trim().slice(0, 120);
+    if (!trimmed) return null;
+    if (trimmed === "ui-login") return "console";
+    if (trimmed.startsWith("oauth:")) return trimmed;
+    return redactSecrets(trimmed).replace(/\bsk_[A-Za-z0-9_-]{6,}\b/g, "[redacted]");
+  };
+
+  const workspaceActionDenied = (action: string): never => {
+    throw new ApiHttpError(403, "FORBIDDEN", `Caller lacks the grant required to ${action} this agent`, {
+      retryable: false,
+    });
+  };
+
+  const assertWorkspaceAction = (
+    permissions: ReturnType<typeof workspacePermissions>,
+    action: "read" | "author" | "test" | "deploy" | "invoke",
+  ) => {
+    if (!permissions[action]) workspaceActionDenied(action);
+  };
+
+  const workspaceOperatorCoverage = async (auth: AuthContext, agent: WorkspaceAgentBaseRow) => {
+    const grants = await activeOperatorGrants(deps.db, auth);
+    const covering = grants.filter((grant) => {
+      if (grant.workspace_tenant_id !== agent.tenant_id) return false;
+      if (agent.project_id === null) {
+        return grant.project_id === null && grant.environment_id === null;
+      }
+      if (grant.project_id !== null && grant.project_id !== agent.project_id) return false;
+      if (grant.environment_id !== null) {
+        return agent.environment_id !== null && grant.environment_id === agent.environment_id;
+      }
+      return true;
+    });
+    return covering;
+  };
+
+  async function resolveWorkspaceAgentScope(
+    auth: AuthContext,
+    agent: WorkspaceAgentBaseRow,
+  ): Promise<{ scope: ResolvedScope; permissions: ReturnType<typeof workspacePermissions> }> {
+    if (agent.tenant_id !== auth.tenantId) {
+      const grants = await workspaceOperatorCoverage(auth, agent);
+      if (grants.length === 0) {
+        throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
+      }
+      const grantIds = grants.map((grant) => grant.id);
+      const grantPermissions = [...new Set(grants.flatMap((grant) => grant.grants ?? []))];
+      const project = agent.project_id
+        ? await deps.db.one<{ name: string; is_default: boolean }>(
+            `select name, is_default from projects where id = $1 and tenant_id = $2`,
+            [agent.project_id, agent.tenant_id],
+          )
+        : undefined;
+      const env = agent.environment_id
+        ? await deps.db.one<{ name: string; is_default: boolean; is_production: boolean }>(
+            `select name, is_default, is_production from environments where id = $1 and project_id = $2 and tenant_id = $3`,
+            [agent.environment_id, agent.project_id, agent.tenant_id],
+          )
+        : undefined;
+      const scope: ResolvedScope = {
+        tenantId: agent.tenant_id,
+        projectId: agent.project_id ?? "",
+        environmentId: agent.environment_id ?? "",
+        projectName: project?.name ?? "Ungrouped",
+        environmentName: env?.name ?? "Default",
+        isDefaultProject: Boolean(project?.is_default),
+        isDefaultEnvironment: Boolean(env?.is_default),
+        isProduction: Boolean(env?.is_production),
+        via: "operator-grant",
+        grantIds,
+        grantPermissions,
+        actorTenantId: auth.tenantId,
+        actorPrincipalId: auth.principalId,
+      };
+      return {
+        scope,
+        permissions: workspacePermissions(auth, { via: "operator-grant", grantPermissions }),
+      };
+    }
+    if (auth.restrictedProjectId && agent.project_id !== auth.restrictedProjectId) {
+      throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
+    }
+    if (agent.project_id) {
+      const project = await deps.db.one<{ id: string; name: string; is_default: boolean; archived_at: Date | null }>(
+        `select id, name, is_default, archived_at from projects where id = $1 and tenant_id = $2`,
+        [agent.project_id, agent.tenant_id],
+      );
+      if (!project || project.archived_at) {
+        throw new ApiHttpError(404, "NOT_FOUND", "agent group not found", { retryable: false });
+      }
+      let environmentId = agent.environment_id;
+      let environmentName: string;
+      let environmentDefault: boolean;
+      let environmentProduction: boolean;
+      if (environmentId) {
+        const environment = await deps.db.one<{
+          name: string;
+          is_default: boolean;
+          is_production: boolean;
+        }>(
+          `select name, is_default, is_production from environments
+           where id = $1 and project_id = $2 and tenant_id = $3`,
+          [environmentId, agent.project_id, agent.tenant_id],
+        );
+        if (!environment) {
+          throw new ApiHttpError(404, "NOT_FOUND", "agent environment binding is missing", { retryable: false });
+        }
+        environmentName = environment.name;
+        environmentDefault = environment.is_default;
+        environmentProduction = environment.is_production;
+      } else {
+        const ensured = await deps.db.tx((client) =>
+          ensureProjectEnvironment(client, agent.tenant_id, agent.project_id!),
+        );
+        environmentId = ensured.id;
+        environmentName = ensured.name;
+        environmentDefault = ensured.isDefault;
+        environmentProduction = ensured.isProduction;
+      }
+      const scope: ResolvedScope = {
+        tenantId: agent.tenant_id,
+        projectId: project.id,
+        environmentId,
+        projectName: project.name,
+        environmentName,
+        isDefaultProject: project.is_default,
+        isDefaultEnvironment: environmentDefault,
+        isProduction: environmentProduction,
+        via: "member",
+        grantIds: [],
+        grantPermissions: [],
+        actorTenantId: auth.tenantId,
+        actorPrincipalId: auth.principalId,
+      };
+      return { scope, permissions: workspacePermissions(auth) };
+    }
+    // Ungrouped agents use the tenant's internal default scope for execution,
+    // storage scopes and legacy compatibility; grouping remains null.
+    const defaults = await deps.db.tx(async (client) => {
+      const ids = await ensureDefaultScope(client, agent.tenant_id);
+      const row = await client.query<{
+        project_name: string;
+        project_default: boolean;
+        environment_name: string;
+        environment_default: boolean;
+        environment_production: boolean;
+      }>(
+        `select p.name as project_name, p.is_default as project_default,
+                e.name as environment_name, e.is_default as environment_default,
+                e.is_production as environment_production
+         from projects p join environments e on e.project_id = p.id and e.tenant_id = p.tenant_id
+         where p.id = $1 and e.id = $2 and p.tenant_id = $3`,
+        [ids.projectId, ids.environmentId, agent.tenant_id],
+      );
+      return { ids, info: row.rows[0] };
+    });
+    const scope: ResolvedScope = {
+      tenantId: agent.tenant_id,
+      projectId: defaults.ids.projectId,
+      environmentId: defaults.ids.environmentId,
+      projectName: defaults.info?.project_name ?? "Default project",
+      environmentName: defaults.info?.environment_name ?? "Default environment",
+      isDefaultProject: defaults.info?.project_default ?? true,
+      isDefaultEnvironment: defaults.info?.environment_default ?? true,
+      isProduction: defaults.info?.environment_production ?? false,
+      via: "member",
+      grantIds: [],
+      grantPermissions: [],
+      actorTenantId: auth.tenantId,
+      actorPrincipalId: auth.principalId,
+    };
+    return { scope, permissions: workspacePermissions(auth) };
+  }
+
+  async function loadWorkspaceAgent(
+    auth: AuthContext,
+    id: string,
+    action: "read" | "author" | "test" | "deploy" | "invoke" | null = "read",
+  ): Promise<WorkspaceAgentLoaded> {
+    const agent = await deps.db.one<WorkspaceAgentBaseRow>(
+      `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+              created_via, created_at, updated_at
+       from agents where id = $1`,
+      [id],
+    );
+    if (!agent) throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
+    const resolved = await resolveWorkspaceAgentScope(auth, agent);
+    if (action) assertWorkspaceAction(resolved.permissions, action);
+    return { agent, ...resolved };
+  }
+
+  const workspaceAgentSummarySelect = `
+    select a.id, a.tenant_id, a.name, a.created_at, a.updated_at, a.project_id, a.environment_id,
+           a.lifecycle_mode, a.created_via,
+           p.name as project_name, p.is_default as project_is_default,
+           p.archived_at as project_archived_at,
+           d.id as draft_id, d.revision as draft_revision, d.config as draft_config,
+           d.config_hash as draft_config_hash, d.base_version_id as draft_base_version_id,
+           d.base_version as draft_base_version, d.updated_at as draft_updated_at,
+           d.published_version_id as draft_published_version_id,
+           live.deployment_id as live_deployment_id, live.pointer_revision as live_pointer_revision,
+           live.deployment_paused as live_paused, live.updated_at as live_updated_at,
+           dv.id as live_version_id, dv.version as live_version, dv.config as live_version_config,
+           dv.config_hash as live_version_config_hash,
+           v.id as latest_version_id, v.version as latest_version,
+           v.config as latest_version_config, v.config_hash as latest_version_config_hash,
+           own.created_by_tenant_id as created_by_tenant_id,
+           own.created_by_principal_id as created_by_principal_id
+    from agents a
+    left join projects p on p.id = a.project_id and p.tenant_id = a.tenant_id
+    left join lateral (
+      select dr.* from agent_drafts dr
+      where dr.agent_id = a.id and dr.archived_at is null
+      order by dr.lifecycle_current desc, dr.updated_at desc, dr.created_at desc
+      limit 1
+    ) d on true
+    left join lateral (
+      select ep.deployment_id, ep.revision as pointer_revision, ep.updated_at,
+             dep.paused as deployment_paused
+      from environment_pointers ep
+      join deployments dep on dep.id = ep.deployment_id and dep.agent_id = ep.agent_id
+      where ep.agent_id = a.id and ep.tenant_id = a.tenant_id
+      order by ep.updated_at desc, ep.revision desc
+      limit 1
+    ) live on true
+    left join agent_versions dv on dv.id = (
+      select dep.version_id from deployments dep where dep.id = live.deployment_id
+    )
+    left join lateral (
+      select av.id, av.version, av.config, av.config_hash
+      from agent_versions av
+      where av.agent_id = a.id and av.version > 0
+      order by av.version desc limit 1
+    ) v on true
+    left join ownership_links own on own.resource_type = 'agent' and own.resource_id = a.id
+  `;
+
+  const serializeWorkspaceAgentSummary = (
+    row: Record<string, unknown>,
+    permissions: ReturnType<typeof workspacePermissions>,
+  ) => {
+    const isolatedGroupId =
+      row.project_id && row.project_is_default === false && !row.project_archived_at
+        ? String(row.project_id)
+        : null;
+    const project = isolatedGroupId
+      ? { id: isolatedGroupId, name: String(row.project_name ?? "") }
+      : null;
+    const live =
+      row.live_deployment_id && row.live_version_id
+        ? {
+            deploymentId: String(row.live_deployment_id),
+            versionId: String(row.live_version_id),
+            version: Number(row.live_version),
+            pointerRevision: Number(row.live_pointer_revision ?? 0),
+            paused: Boolean(row.live_paused),
+            updatedAt: isoOrNull(row.live_updated_at),
+          }
+        : null;
+    const liveConfigHash = row.live_version_config_hash ? String(row.live_version_config_hash) : null;
+    const draft =
+      row.draft_id
+        ? {
+            id: String(row.draft_id),
+            revision: Number(row.draft_revision),
+            configHash: String(row.draft_config_hash),
+            config: row.draft_config ?? null,
+            baseVersionId: row.draft_base_version_id ? String(row.draft_base_version_id) : null,
+            baseVersion: row.draft_base_version === null || row.draft_base_version === undefined
+              ? null
+              : Number(row.draft_base_version),
+            publishedVersionId: row.draft_published_version_id
+              ? String(row.draft_published_version_id)
+              : null,
+            updatedAt: isoOrNull(row.draft_updated_at),
+            staleBase: Boolean(
+              live &&
+                row.draft_base_version_id &&
+                String(row.draft_base_version_id) !== String(row.live_version_id) &&
+                String(row.draft_config_hash) !== liveConfigHash,
+            ),
+          }
+        : null;
+    const configHash = draft?.configHash ?? (row.latest_version_config_hash ? String(row.latest_version_config_hash) : null);
+    let changeStatus: "draft_only" | "no_changes" | "pending_changes" = "draft_only";
+    if (live) {
+      changeStatus = configHash && configHash === liveConfigHash ? "no_changes" : "pending_changes";
+    }
+    const state = live?.paused ? "paused" : changeStatus;
+    const createdBy = {
+      principalId: row.created_by_principal_id ? String(row.created_by_principal_id) : null,
+      integration: safeWorkspaceAttribution(row.created_via ? String(row.created_via) : null),
+      tenantId: row.created_by_tenant_id ? String(row.created_by_tenant_id) : null,
+    };
+    return {
+      id: String(row.id),
+      tenantId: String(row.tenant_id),
+      name: String(row.name),
+      lifecycleMode: Boolean(row.lifecycle_mode),
+      projectId: isolatedGroupId,
+      project,
+      draftRevision: draft?.revision ?? null,
+      draft,
+      live,
+      liveVersion: live?.version ?? null,
+      pointerRevision: live?.pointerRevision ?? 0,
+      paused: live?.paused ?? false,
+      changeStatus,
+      state,
+      configHash,
+      createdBy,
+      createdAt: isoOrNull(row.created_at),
+      updatedAt: isoOrNull(row.updated_at),
+      can: {
+        read: permissions.read,
+        author: permissions.author,
+        test: permissions.test,
+        deploy: permissions.deploy,
+        invoke: permissions.invoke,
+      },
+    };
+  };
+
+  const serializeWorkspaceAgentDetail = async (
+    loaded: WorkspaceAgentLoaded,
+  ) => {
+    const row = await deps.db.one<Record<string, unknown>>(
+      `${workspaceAgentSummarySelect} where a.id = $1`,
+      [loaded.agent.id],
+    );
+    if (!row) throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
+    const summary = serializeWorkspaceAgentSummary(row, loaded.permissions);
+    let detailDraft: Record<string, unknown> | null = summary.draft ? { ...summary.draft } : null;
+    if (detailDraft?.id) {
+      const lastTest = await deps.db.one<Record<string, unknown>>(
+        `select * from agent_draft_test_runs
+         where draft_id = $1 and tenant_id = $2
+         order by created_at desc limit 1`,
+        [String(detailDraft.id), loaded.agent.tenant_id],
+      );
+      if (lastTest) {
+        detailDraft = {
+          ...detailDraft,
+          lastTestRun: {
+            id: lastTest.id,
+            draftId: lastTest.draft_id,
+            agentId: lastTest.agent_id,
+            configHash: lastTest.config_hash,
+            mode: lastTest.mode,
+            status: lastTest.status,
+            runId: lastTest.run_id ?? null,
+            output: lastTest.output ?? null,
+            resultDigest: lastTest.result_digest ?? null,
+            sideEffects: lastTest.side_effects ?? [],
+            createdByPrincipalId: lastTest.created_by_principal_id ?? null,
+            createdAt: isoOrNull(lastTest.created_at),
+            completedAt: isoOrNull(lastTest.completed_at),
+          },
+          testStale: lastTest.config_hash !== detailDraft.configHash,
+        } as Record<string, unknown>;
+      } else {
+        detailDraft = { ...detailDraft, lastTestRun: null, testStale: false };
+      }
+    }
+    const versions = await deps.db.query<Record<string, unknown>>(
+      `select av.id, av.version, av.config_hash, av.published, av.created_at,
+              exists (
+                select 1 from deployments d
+                where d.agent_id = av.agent_id and d.version_id = av.id and d.tenant_id = $2
+              ) as has_deployment,
+              exists (
+                select 1 from deployment_history h
+                join deployments d on d.id = h.deployment_id
+                where h.agent_id = av.agent_id and h.tenant_id = $2 and d.version_id = av.id
+                  and h.action in ('activated', 'promoted', 'rolled_back')
+              ) as activated,
+              (
+                select max(h.created_at) from deployment_history h
+                join deployments d on d.id = h.deployment_id
+                where h.agent_id = av.agent_id and h.tenant_id = $2 and d.version_id = av.id
+                  and h.action in ('activated', 'promoted', 'rolled_back')
+              ) as last_activated_at,
+              (
+                select max(d.created_at) from deployments d
+                where d.agent_id = av.agent_id and d.version_id = av.id and d.tenant_id = $2
+              ) as first_deployment_at
+       from agent_versions av
+       where av.agent_id = $1 and av.version > 0
+       order by av.version desc`,
+      [loaded.agent.id, loaded.agent.tenant_id],
+    );
+    const history = await deps.db.query<Record<string, unknown>>(
+      `select h.*, d.version_id, av.version as version,
+              exists (
+                select 1 from environment_pointers ep
+                where ep.agent_id = h.agent_id and ep.tenant_id = h.tenant_id
+                  and ep.deployment_id = h.deployment_id
+              ) as still_live
+       from deployment_history h
+       left join deployments d on d.id = h.deployment_id
+       left join agent_versions av on av.id = d.version_id
+       where h.agent_id = $1 and h.tenant_id = $2
+       order by h.created_at desc, h.id desc limit 100`,
+      [loaded.agent.id, loaded.agent.tenant_id],
+    );
+    const agentRow = await deps.db.one<{ lifecycle_mode: boolean }>(
+      `select lifecycle_mode from agents where id = $1`,
+      [loaded.agent.id],
+    );
+    return {
+      agent: {
+        ...summary,
+        draft: detailDraft,
+        lifecycleMode: agentRow?.lifecycle_mode ?? summary.lifecycleMode,
+      },
+      draft: detailDraft,
+      live: summary.live,
+      versions: versions.map((version) => ({
+        id: String(version.id),
+        version: Number(version.version),
+        configHash: String(version.config_hash),
+        published: Boolean(version.published),
+        hasDeployment: Boolean(version.has_deployment),
+        activated: Boolean(version.activated),
+        currentlyLive: summary.live?.versionId === String(version.id),
+        createdAt: isoOrNull(version.created_at),
+        firstDeploymentAt: isoOrNull(version.first_deployment_at),
+        lastActivatedAt: isoOrNull(version.last_activated_at),
+      })),
+      history: history.map((entry) => ({
+        ...serializeHistory(entry),
+        versionId: entry.version_id ? String(entry.version_id) : null,
+        version: entry.version ? Number(entry.version) : null,
+        stillLive: Boolean(entry.still_live),
+      })),
+    };
+  };
+
+  async function issueWorkspaceAgentDraft(
+    client: PoolClient,
+    input: {
+      tenantId: string;
+      agentId: string;
+      projectId: string | null;
+      environmentId: string | null;
+      name: string;
+      config: AgentVersionConfig;
+      baseVersionId: string | null;
+      baseVersion: number | null;
+      principalId: string;
+    },
+  ): Promise<Record<string, unknown>> {
+    await client.query(
+      `update agent_drafts
+       set lifecycle_current = false
+       where tenant_id = $1 and agent_id = $2 and lifecycle_current = true and archived_at is null`,
+      [input.tenantId, input.agentId],
+    );
+    const id = randomUUID();
+    const inserted = await client.query<Record<string, unknown>>(
+      `insert into agent_drafts(
+         id, tenant_id, agent_id, project_id, environment_id, name, config, config_hash,
+         base_version_id, base_version, created_by_principal_id, lifecycle_current
+       ) values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, true)
+       returning *`,
+      [
+        id,
+        input.tenantId,
+        input.agentId,
+        input.projectId,
+        input.environmentId,
+        input.name,
+        JSON.stringify(input.config),
+        hashConfig(input.config),
+        input.baseVersionId,
+        input.baseVersion,
+        input.principalId,
+      ],
+    );
+    return inserted.rows[0]!;
+  }
+
   app.get("/v1/projects", async (request) => {
     const auth = request.auth!;
     const query = request.query as Record<string, unknown>;
@@ -2319,6 +2903,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
              and (g.project_id is null or g.project_id = p.id)
          )
        )
+       and p.archived_at is null
        and ($3::text is null or p.tenant_id = $3)
        and (
          $4::timestamptz is null
@@ -2413,6 +2998,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       `select p.*, case when p.tenant_id = $1 then 'owner' else 'delegated' end as access
        from projects p
        where p.id = $2
+         and p.archived_at is null
          and (
            p.tenant_id = $1
            or exists (
@@ -2465,7 +3051,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           `select * from projects where id = $1 and tenant_id = $2 for update`,
           [id, auth.tenantId],
         );
-        if (current.rows.length === 0) {
+        if (current.rows.length === 0 || (current.rows[0]! as { archived_at?: unknown }).archived_at) {
           throw new ApiHttpError(404, "NOT_FOUND", "project not found", { retryable: false });
         }
         const row = current.rows[0]!;
@@ -2506,6 +3092,184 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     });
     reply.code(result.status);
     reply.header("etag", etagForRevision(Number((result.body as { project: Record<string, unknown> }).project.revision)));
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.delete("/v1/projects/:id", async (request, reply) => {
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { id } = request.params as { id: string };
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const ungroup = query.ungroup === "true" || query.ungroup === "1" || body.ungroup === true;
+    const reassignRaw = body.reassignTo ?? query.reassignTo;
+    let reassignTo: string | null = null;
+    if (reassignRaw !== undefined && reassignRaw !== null && reassignRaw !== "") {
+      if (typeof reassignRaw !== "string") {
+        throw new ApiHttpError(400, "INVALID_PROJECT_REMOVAL", "reassignTo must be a project id", {
+          fieldPath: "reassignTo",
+          retryable: false,
+        });
+      }
+      reassignTo = reassignRaw.trim();
+    }
+    if (ungroup && reassignTo) {
+      throw new ApiHttpError(400, "INVALID_PROJECT_REMOVAL", "choose either ungroup or reassignTo, not both", {
+        retryable: false,
+      });
+    }
+    if (auth.restrictedProjectId && auth.restrictedProjectId !== id) {
+      throw new ApiHttpError(403, "KEY_PROJECT_RESTRICTED", "API key is restricted to another group", { retryable: false });
+    }
+    const result = await executeIdempotentMutation<Record<string, unknown>>(deps.db, request, auth, {
+      scope: `DELETE /v1/projects/${id}`,
+      payload: { ungroup, reassignTo },
+      run: async (client) => {
+        const projectResult = await client.query<{
+          id: string;
+          name: string;
+          tenant_id: string;
+          is_default: boolean;
+          archived_at: Date | null;
+        }>(
+          `select id, name, tenant_id, is_default, archived_at from projects
+           where id = $1 and tenant_id = $2 for update`,
+          [id, auth.tenantId],
+        );
+        const project = projectResult.rows[0];
+        if (!project || project.archived_at) {
+          throw new ApiHttpError(404, "NOT_FOUND", "project not found", { retryable: false });
+        }
+        if (project.is_default) {
+          throw new ApiHttpError(400, "DEFAULT_PROJECT_IMMUTABLE", "The internal default project cannot be removed", {
+            retryable: false,
+          });
+        }
+        if (reassignTo === id) {
+          throw new ApiHttpError(400, "INVALID_PROJECT_REMOVAL", "reassignTo must name a different project", {
+            fieldPath: "reassignTo",
+            retryable: false,
+          });
+        }
+        let destination: { id: string; is_default: boolean } | null = null;
+        if (reassignTo) {
+          const destinationResult = await client.query<{ id: string; is_default: boolean }>(
+            `select id, is_default from projects
+             where id = $1 and tenant_id = $2 and archived_at is null`,
+            [reassignTo, auth.tenantId],
+          );
+          destination = destinationResult.rows[0] ?? null;
+          if (!destination) {
+            throw new ApiHttpError(404, "NOT_FOUND", "destination project not found", {
+              fieldPath: "reassignTo",
+              retryable: false,
+            });
+          }
+          if (destination.is_default) {
+            throw new ApiHttpError(400, "INVALID_PROJECT_REMOVAL", "reassignTo cannot be the internal default project; use ungroup instead", {
+              fieldPath: "reassignTo",
+              retryable: false,
+            });
+          }
+          if (auth.restrictedProjectId && auth.restrictedProjectId !== destination.id) {
+            throw new ApiHttpError(403, "KEY_PROJECT_RESTRICTED", "API key is restricted to another group", { retryable: false });
+          }
+        }
+        const agents = await client.query<{
+          id: string;
+          project_id: string | null;
+          environment_id: string | null;
+          lifecycle_mode: boolean;
+        }>(
+          `select id, project_id, environment_id, lifecycle_mode from agents
+           where tenant_id = $1 and project_id = $2 order by id for update`,
+          [auth.tenantId, id],
+        );
+        if (agents.rows.length > 0 && !ungroup && !destination) {
+          throw new ApiHttpError(
+            409,
+            "PROJECT_NOT_EMPTY",
+            "This project still contains agents. Reassign them to another project or pass ungroup=true; no agents or history were removed.",
+            { retryable: false, details: { agentCount: agents.rows.length, agentIds: agents.rows.map((row) => row.id) } },
+          );
+        }
+        let destinationEnvironmentId: string | null = null;
+        if (destination) {
+          const environment = await ensureProjectEnvironment(client, auth.tenantId, destination.id);
+          destinationEnvironmentId = environment.id;
+        }
+        let movedAgents = 0;
+        for (const agent of agents.rows) {
+          const dependencyCount = await client.query<{ count: number }>(
+            `select (
+               (select count(*)::int from deployments where agent_id = $1 and tenant_id = $2)
+               + (select count(*)::int from deployment_history where agent_id = $1 and tenant_id = $2)
+               + (select count(*)::int from environment_pointers where agent_id = $1 and tenant_id = $2)
+             )::int as count`,
+            [agent.id, auth.tenantId],
+          );
+          if (Number(dependencyCount.rows[0]?.count ?? 0) > 0) {
+            throw new ApiHttpError(
+              409,
+              "AGENT_MOVE_BLOCKED",
+              "A project containing agents with deployment history cannot be reassigned or ungrouped safely; move draft-only agents first or keep the project.",
+              {
+                retryable: false,
+                details: { agentId: agent.id, fromProjectId: id, toProjectId: destination?.id ?? null },
+              },
+            );
+          }
+          await client.query(
+            `update agents set project_id = $2, environment_id = $3, updated_at = now()
+             where id = $1 and tenant_id = $4`,
+            [agent.id, destination?.id ?? null, destinationEnvironmentId, auth.tenantId],
+          );
+          await client.query(
+            `update agent_drafts set project_id = $2, environment_id = $3, updated_at = now()
+             where tenant_id = $1 and agent_id = $4 and archived_at is null`,
+            [auth.tenantId, destination?.id ?? null, destinationEnvironmentId, agent.id],
+          );
+          await client.query(
+            `update ownership_links set project_id = $2, environment_id = $3
+             where resource_type = 'agent' and resource_id = $1`,
+            [agent.id, destination?.id ?? null, destinationEnvironmentId],
+          );
+          movedAgents += 1;
+        }
+        // Remove the group from listings without cascading agents, draft
+        // history or other resources that still reference the project row.
+        await client.query(
+          `update projects
+           set archived_at = now(),
+               name = left($2 || ' [archived ' || id || ']', 240),
+               revision = revision + 1,
+               updated_at = now()
+           where id = $1 and tenant_id = $3`,
+          [id, project.name, auth.tenantId],
+        );
+        await audit(client, auth, "project.delete", "project", id, {
+          name: project.name,
+          reassignedAgents: movedAgents,
+          reassignTo: destination?.id ?? null,
+          ungroup,
+          archived: true,
+        });
+        return {
+          status: 200,
+          resourceId: id,
+          body: {
+            deleted: true,
+            archived: true,
+            projectId: id,
+            reassignedAgents: movedAgents,
+            reassignTo: destination?.id ?? null,
+            ungrouped: ungroup,
+          },
+        };
+      },
+    });
+    reply.code(result.status);
     if (result.replayed) reply.header("idempotency-replayed", "true");
     return result.body;
   });
@@ -3748,14 +4512,32 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/agents/:id", async (request, reply) => {
     const auth = request.auth!;
-    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    let scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
     const { id } = request.params as { id: string };
     const agent = await deps.db.one<Record<string, unknown>>(
-      `select id, name, created_at, updated_at, tenant_id, project_id, environment_id
+      `select id, name, created_at, updated_at, tenant_id, project_id, environment_id, lifecycle_mode
        from agents where id = $1 and tenant_id = $2`,
       [id, scope.tenantId],
     );
-    if (!agent || !resourceInScope(agent as { tenant_id: string; project_id?: string | null; environment_id?: string | null }, scope)) {
+    if (!agent) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "agent not found" } };
+    }
+    if (agent.lifecycle_mode === true && scope.via === "member") {
+      const resolved = await resolveWorkspaceAgentScope(auth, {
+        id: String(agent.id),
+        tenant_id: String(agent.tenant_id),
+        name: String(agent.name),
+        project_id: (agent.project_id as string | null) ?? null,
+        environment_id: (agent.environment_id as string | null) ?? null,
+        lifecycle_mode: true,
+        created_via: null,
+        created_at: agent.created_at as Date | string,
+        updated_at: agent.updated_at as Date | string,
+      });
+      assertWorkspaceAction(resolved.permissions, "read");
+      scope = resolved.scope;
+    } else if (!resourceInScope(agent as { tenant_id: string; project_id?: string | null; environment_id?: string | null }, scope)) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "agent not found" } };
     }
@@ -3791,12 +4573,23 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.patch("/v1/agents/:id", async (request, reply) => {
     const auth = request.auth!;
-    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    let scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
     const { id } = request.params as { id: string };
     const body = request.body as { name?: string; expectedUpdatedAt?: string };
     if (!body?.name?.trim()) {
       reply.code(400);
       return { error: { code: "INVALID_AGENT", message: "name is required" } };
+    }
+    const lifecycleAgent = await deps.db.one<WorkspaceAgentBaseRow>(
+      `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+              created_via, created_at, updated_at
+       from agents where id = $1 and tenant_id = $2`,
+      [id, scope.tenantId],
+    );
+    if (lifecycleAgent?.lifecycle_mode) {
+      const resolved = await resolveWorkspaceAgentScope(auth, lifecycleAgent);
+      assertWorkspaceAction(resolved.permissions, "author");
+      scope = resolved.scope;
     }
     let updated: Record<string, unknown> | undefined;
     try {
@@ -4325,7 +5118,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/agent-drafts/:id/test-runs", async (request, reply) => {
     const auth = request.auth!;
-    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    let scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
     const correlation = requestCorrelation(request);
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as { mode?: unknown; content?: unknown; live?: unknown };
@@ -4345,6 +5138,17 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         retryable: false,
       });
     }
+    const testPermissions = workspacePermissions(
+      auth,
+      scope.via === "operator-grant"
+        ? { via: "operator-grant", grantPermissions: scope.grantPermissions }
+        : {},
+    );
+    if (!testPermissions.test) {
+      throw new ApiHttpError(403, "FORBIDDEN", "agents:test (or legacy agents:write) grant is required to test drafts", {
+        retryable: false,
+      });
+    }
     await assertBudgetAvailable(scope);
     const draft = await deps.db.one<Record<string, unknown>>(
       `select * from agent_drafts where id = $1 and tenant_id = $2`,
@@ -4357,6 +5161,21 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       throw new ApiHttpError(409, "DRAFT_ARCHIVED", "archived drafts cannot be tested", { retryable: false });
     }
     const agentId = String(draft.agent_id);
+    const draftAgent = await deps.db.one<WorkspaceAgentBaseRow>(
+      `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+              created_via, created_at, updated_at
+       from agents where id = $1 and tenant_id = $2`,
+      [agentId, scope.tenantId],
+    );
+    if (draftAgent?.lifecycle_mode && scope.via === "member") {
+      const resolved = await resolveWorkspaceAgentScope(auth, draftAgent);
+      if (!resolved.permissions.test) {
+        throw new ApiHttpError(403, "FORBIDDEN", "agents:test (or legacy agents:write) grant is required to test drafts", {
+          retryable: false,
+        });
+      }
+      scope = resolved.scope;
+    }
     const draftConfig = draft.config as AgentVersionConfig;
     const testRunId = randomUUID();
 
@@ -4781,12 +5600,17 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   };
 
   const requireDeployAuthority = (
-    auth: { grants: readonly string[]; role: string },
+    auth: { grants: readonly string[]; role: string; scopedGrants?: boolean },
     scope: Awaited<ReturnType<typeof resolveScope>>,
   ) => {
     if (scope.via !== "member") return;
-    if (!grantsSatisfy(auth.grants, ["agents:write"])) {
-      throw new ApiHttpError(403, "FORBIDDEN", "agents:write grant is required to change deployments", {
+    const unscopedAdmin = auth.role === "admin" && !auth.scopedGrants;
+    if (
+      !unscopedAdmin &&
+      !grantsSatisfy(auth.grants, ["agents:write"]) &&
+      !grantsSatisfy(auth.grants, ["agents:deploy"])
+    ) {
+      throw new ApiHttpError(403, "FORBIDDEN", "agents:deploy (or agents:write) grant is required to change deployments", {
         retryable: false,
       });
     }
@@ -4820,12 +5644,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   });
 
   const requireEmbeddedExchangeAuthority = (
-    auth: { grants: readonly string[] },
+    auth: { grants: readonly string[]; role?: string; scopedGrants?: boolean },
     scope: Awaited<ReturnType<typeof resolveScope>>,
   ) => {
     if (scope.via !== "member") return;
-    if (!grantsSatisfy(auth.grants, ["agents:write"])) {
-      throw new ApiHttpError(403, "FORBIDDEN", "agents:write grant is required to mint browser sessions", {
+    if (!workspacePermissions(auth).deploy) {
+      throw new ApiHttpError(403, "FORBIDDEN", "agents:deploy (or legacy agents:write) grant is required to mint browser sessions", {
         retryable: false,
       });
     }
@@ -4880,17 +5704,28 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         throw new ApiHttpError(404, "NOT_FOUND", "deployment not found in this scope", { fieldPath: "deploymentId", retryable: false });
       }
     } else if (agentId) {
-      const agent = await deps.db.one<{ id: string; tenant_id: string; project_id: string | null; environment_id: string | null }>(
-        `select id, tenant_id, project_id, environment_id from agents where id = $1 and tenant_id = $2`,
+      const agentBase = await deps.db.one<WorkspaceAgentBaseRow>(
+        `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+                created_via, created_at, updated_at
+         from agents where id = $1 and tenant_id = $2`,
         [agentId, scope.tenantId],
       );
-      if (!agent || !resourceInScope(agent, scope)) {
+      if (!agentBase) {
+        throw new ApiHttpError(404, "NOT_FOUND", "agent not found in this scope", { fieldPath: "agentId", retryable: false });
+      }
+      let agentScope = scope;
+      if (agentBase.lifecycle_mode) {
+        const resolved = await resolveWorkspaceAgentScope(auth, agentBase);
+        agentScope = resolved.scope;
+      }
+      if (!agentBase.lifecycle_mode && !resourceInScope(agentBase, scope)) {
         throw new ApiHttpError(404, "NOT_FOUND", "agent not found in this scope", { fieldPath: "agentId", retryable: false });
       }
       const pointer = await deps.db.one<{ deployment_id: string }>(
         `select deployment_id from environment_pointers
-         where tenant_id = $1 and agent_id = $2 and coalesce(project_id, '') = $3 and coalesce(environment_id, '') = $4`,
-        [scope.tenantId, agentId, scope.projectId ?? "", scope.environmentId ?? ""],
+         where tenant_id = $1 and agent_id = $2
+           and coalesce(project_id, '') = $3 and coalesce(environment_id, '') = $4`,
+        [agentBase.tenant_id, agentId, agentScope.projectId ?? "", agentScope.environmentId ?? ""],
       );
       if (pointer) {
         deployment = await deps.db.one(
@@ -4898,13 +5733,25 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           [pointer.deployment_id, scope.tenantId],
         );
       }
-      deployment ??= await deps.db.one(
-        `select id, tenant_id, agent_id, project_id, environment_id from deployments d
-         where d.agent_id = $1 and ${scopeFilterSql(scope, "d", { tenant: 2, project: 3, environment: 4, legacyDefault: 5 })}
-         order by d.created_at desc limit 1`,
-        [agentId, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
-      );
+      if (!agentBase.lifecycle_mode) {
+        deployment ??= await deps.db.one(
+          `select id, tenant_id, agent_id, project_id, environment_id from deployments d
+           where d.agent_id = $1 and ${scopeFilterSql(scope, "d", { tenant: 2, project: 3, environment: 4, legacyDefault: 5 })}
+           order by d.created_at desc limit 1`,
+          [agentId, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
+        );
+      }
       if (!deployment) {
+        if (agentBase.lifecycle_mode) {
+          reply.code(409);
+          return {
+            error: {
+              code: "AGENT_NOT_DEPLOYED",
+              message: "This agent has no Live version. Deploy changes before creating an embedded session.",
+              requestId: request.id,
+            },
+          };
+        }
         throw new ApiHttpError(400, "INVALID_EMBEDDED_SESSION", "agent has no deployment to bind a browser session to", {
           fieldPath: "agentId",
           retryable: false,
@@ -9323,8 +10170,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/agents/:id/activate", async (request, reply) => {
     const auth = request.auth!;
-    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
-    requireDeployAuthority(auth, scope);
+    let scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as {
       versionId?: unknown;
@@ -9337,6 +10183,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (!versionId) {
       throw new ApiHttpError(400, "INVALID_ACTIVATION", "versionId is required", { fieldPath: "versionId", retryable: false });
     }
+    const agentBase = await deps.db.one<WorkspaceAgentBaseRow>(
+      `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+              created_via, created_at, updated_at
+       from agents where id = $1 and tenant_id = $2`,
+      [id, scope.tenantId],
+    );
+    if (agentBase?.lifecycle_mode && scope.via === "member") {
+      const resolved = await resolveWorkspaceAgentScope(auth, agentBase);
+      assertWorkspaceAction(resolved.permissions, "deploy");
+      scope = resolved.scope;
+    }
+    requireDeployAuthority(auth, scope);
     const agent = await deps.db.one<{ id: string; name: string; tenant_id: string; project_id: string | null; environment_id: string | null }>(
       `select id, name, tenant_id, project_id, environment_id from agents where id = $1 and tenant_id = $2`,
       [id, scope.tenantId],
@@ -9516,10 +10374,21 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/agents/:id/rollback", async (request, reply) => {
     const auth = request.auth!;
-    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
-    requireDeployAuthority(auth, scope);
+    let scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as { toVersionId?: unknown; toDeploymentId?: unknown; expectedPointerRevision?: unknown };
+    const agentBase = await deps.db.one<WorkspaceAgentBaseRow>(
+      `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+              created_via, created_at, updated_at
+       from agents where id = $1 and tenant_id = $2`,
+      [id, scope.tenantId],
+    );
+    if (agentBase?.lifecycle_mode && scope.via === "member") {
+      const resolved = await resolveWorkspaceAgentScope(auth, agentBase);
+      assertWorkspaceAction(resolved.permissions, "deploy");
+      scope = resolved.scope;
+    }
+    requireDeployAuthority(auth, scope);
     const agent = await deps.db.one<{ id: string; name: string; tenant_id: string; project_id: string | null; environment_id: string | null }>(
       `select id, name, tenant_id, project_id, environment_id from agents where id = $1 and tenant_id = $2`,
       [id, scope.tenantId],
@@ -9657,8 +10526,19 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/agents/:id/activation", async (request, reply) => {
     const auth = request.auth!;
-    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    let scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
     const { id } = request.params as { id: string };
+    const agentBase = await deps.db.one<WorkspaceAgentBaseRow>(
+      `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+              created_via, created_at, updated_at
+       from agents where id = $1 and tenant_id = $2`,
+      [id, scope.tenantId],
+    );
+    if (agentBase?.lifecycle_mode && scope.via === "member") {
+      const resolved = await resolveWorkspaceAgentScope(auth, agentBase);
+      assertWorkspaceAction(resolved.permissions, "read");
+      scope = resolved.scope;
+    }
     const agent = await deps.db.one<{ id: string; tenant_id: string; project_id: string | null; environment_id: string | null }>(
       `select id, tenant_id, project_id, environment_id from agents where id = $1 and tenant_id = $2`,
       [id, scope.tenantId],
@@ -9752,6 +10632,1567 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       await auditScoped(deps.db, auth, scope, "deployment.resume", "deployment", id, { agentId: deployment.agent_id });
     }
     return { deploymentId: id, paused: false };
+  });
+
+  // ---------------------------------------------------------------------------
+  // Agent workspace API: optional project groups, draft/live lifecycle and
+  // unified deploy. Legacy scoped routes remain a bounded compatibility path.
+  // ---------------------------------------------------------------------------
+
+  async function resolveWorkspaceCreateProject(
+    auth: AuthContext,
+    requestedProjectId: string | undefined,
+    requestedWorkspaceTenantId: string | undefined,
+  ): Promise<string | null> {
+    if (!workspacePermissions(auth).author) workspaceActionDenied("author");
+    if (requestedWorkspaceTenantId && requestedWorkspaceTenantId !== auth.tenantId) {
+      throw new ApiHttpError(403, "FORBIDDEN", "creating agents in another workspace is not supported", {
+        retryable: false,
+      });
+    }
+    if (auth.restrictedProjectId) {
+      if (requestedProjectId && requestedProjectId !== auth.restrictedProjectId) {
+        throw new ApiHttpError(403, "KEY_PROJECT_RESTRICTED", "API key is restricted to another group", {
+          fieldPath: "projectId",
+          retryable: false,
+        });
+      }
+      const project = await deps.db.one<{ id: string }>(
+        `select id from projects where id = $1 and tenant_id = $2 and archived_at is null`,
+        [auth.restrictedProjectId, auth.tenantId],
+      );
+      if (!project) {
+        throw new ApiHttpError(403, "KEY_PROJECT_RESTRICTED", "API key is restricted to a group that is not available", {
+          retryable: false,
+        });
+      }
+      return project.id;
+    }
+    if (!requestedProjectId) return null;
+    const project = await deps.db.one<{ id: string; is_default: boolean }>(
+      `select id, is_default from projects where id = $1 and tenant_id = $2 and archived_at is null`,
+      [requestedProjectId, auth.tenantId],
+    );
+    if (!project) {
+      throw new ApiHttpError(404, "NOT_FOUND", "project not found", { retryable: false });
+    }
+    return project.is_default ? null : project.id;
+  }
+
+  async function buildWorkspaceCreateScope(
+    client: PoolClient,
+    auth: AuthContext,
+    targetProjectId: string | null,
+  ): Promise<{
+    scope: ResolvedScope;
+    agentProjectId: string | null;
+    agentEnvironmentId: string | null;
+  }> {
+    if (targetProjectId) {
+      const projectRow = await client.query<{
+        id: string;
+        name: string;
+        is_default: boolean;
+        archived_at: Date | null;
+      }>(
+        `select id, name, is_default, archived_at from projects where id = $1 and tenant_id = $2`,
+        [targetProjectId, auth.tenantId],
+      );
+      const project = projectRow.rows[0];
+      if (!project || project.archived_at) {
+        throw new ApiHttpError(404, "NOT_FOUND", "project not found", { retryable: false });
+      }
+      const environment = await ensureProjectEnvironment(client, auth.tenantId, project.id);
+      return {
+        agentProjectId: project.id,
+        agentEnvironmentId: environment.id,
+        scope: {
+          tenantId: auth.tenantId,
+          projectId: project.id,
+          environmentId: environment.id,
+          projectName: project.name,
+          environmentName: environment.name,
+          isDefaultProject: project.is_default,
+          isDefaultEnvironment: environment.isDefault,
+          isProduction: environment.isProduction,
+          via: "member",
+          grantIds: [],
+          grantPermissions: [],
+          actorTenantId: auth.tenantId,
+          actorPrincipalId: auth.principalId,
+        },
+      };
+    }
+    const defaults = await ensureDefaultScope(client, auth.tenantId);
+    const info = await client.query<{
+      project_name: string;
+      project_default: boolean;
+      environment_name: string;
+      environment_default: boolean;
+      environment_production: boolean;
+    }>(
+      `select p.name as project_name, p.is_default as project_default,
+              e.name as environment_name, e.is_default as environment_default,
+              e.is_production as environment_production
+       from projects p join environments e on e.project_id = p.id and e.tenant_id = p.tenant_id
+       where p.id = $1 and e.id = $2 and p.tenant_id = $3`,
+      [defaults.projectId, defaults.environmentId, auth.tenantId],
+    );
+    const row = info.rows[0];
+    return {
+      agentProjectId: null,
+      agentEnvironmentId: null,
+      scope: {
+        tenantId: auth.tenantId,
+        projectId: defaults.projectId,
+        environmentId: defaults.environmentId,
+        projectName: row?.project_name ?? "Default project",
+        environmentName: row?.environment_name ?? "Default environment",
+        isDefaultProject: row?.project_default ?? true,
+        isDefaultEnvironment: row?.environment_default ?? true,
+        isProduction: row?.environment_production ?? false,
+        via: "member",
+        grantIds: [],
+        grantPermissions: [],
+        actorTenantId: auth.tenantId,
+        actorPrincipalId: auth.principalId,
+      },
+    };
+  }
+
+  app.post("/v1/workspace/agents", async (request, reply) => {
+    const auth = request.auth!;
+    const body = (request.body ?? {}) as {
+      name?: unknown;
+      config?: unknown;
+      projectId?: unknown;
+      workspaceTenantId?: unknown;
+    };
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name || name.length > 200) {
+      throw new ApiHttpError(400, "INVALID_AGENT", "name is required and must be at most 200 characters", {
+        fieldPath: "name",
+        retryable: false,
+      });
+    }
+    const parsed = agentConfigSchema.safeParse(body.config);
+    if (!parsed.success) {
+      throw new ApiHttpError(400, "INVALID_AGENT", parsed.error.issues.map((issue) => issue.message).join("; "), {
+        fieldPath: "config",
+        retryable: false,
+      });
+    }
+    const config = parsed.data as AgentVersionConfig;
+    const requested = requestedScope(request);
+    const requestedProjectId = requested.projectId;
+    const requestedWorkspaceTenantId =
+      requested.workspaceTenantId ??
+      (typeof body.workspaceTenantId === "string" && body.workspaceTenantId.trim()
+        ? body.workspaceTenantId.trim()
+        : undefined);
+    const targetProjectId = await resolveWorkspaceCreateProject(
+      auth,
+      requestedProjectId,
+      requestedWorkspaceTenantId,
+    );
+    try {
+      await checkQuota(deps.db, auth.tenantId, "agents");
+    } catch (error) {
+      if (error instanceof QuotaExceededError) return quotaRejected(reply, error);
+      throw error;
+    }
+    const agentId = randomUUID();
+    const versionId = randomUUID();
+    const draftId = randomUUID();
+    const createdVia = safeWorkspaceAttribution(auth.keyLabel);
+    let createdProjectId: string | null = null;
+    let createdScope: ResolvedScope | undefined;
+    try {
+      await deps.db.tx(async (client) => {
+        const target = await buildWorkspaceCreateScope(client, auth, targetProjectId);
+        createdProjectId = target.agentProjectId;
+        createdScope = target.scope;
+        await client.query(
+          `insert into agents(
+             id, tenant_id, name, project_id, environment_id, lifecycle_mode, created_via
+           ) values ($1, $2, $3, $4, $5, true, $6)`,
+          [agentId, auth.tenantId, name, target.agentProjectId, target.agentEnvironmentId, createdVia],
+        );
+        await client.query(
+          `insert into ownership_links(
+             resource_type, resource_id, owning_tenant_id, project_id, environment_id,
+             created_by_tenant_id, created_by_principal_id, created_via
+           ) values ('agent', $1, $2, $3, $4, $5, $6, $7)`,
+          [
+            agentId,
+            auth.tenantId,
+            target.agentProjectId,
+            target.agentEnvironmentId,
+            auth.tenantId,
+            auth.principalId,
+            createdVia,
+          ],
+        );
+        await client.query(
+          `insert into agent_versions(id, agent_id, version, config, config_hash, published)
+           values ($1, $2, 1, $3::jsonb, $4, true)`,
+          [versionId, agentId, JSON.stringify(config), hashConfig(config)],
+        );
+        const { bindInlineToolsWithClient, bindToolsWithClient } = await import("../../../packages/core/src/app-bind.js");
+        await bindToolsWithClient(client, auth.tenantId, versionId, config);
+        await bindInlineToolsWithClient(client, auth.tenantId, versionId, config);
+        await client.query(
+          `update agent_drafts set lifecycle_current = false
+           where tenant_id = $1 and agent_id = $2 and lifecycle_current = true and archived_at is null`,
+          [auth.tenantId, agentId],
+        );
+        await client.query(
+          `insert into agent_drafts(
+             id, tenant_id, agent_id, project_id, environment_id, name, config, config_hash,
+             base_version_id, base_version, created_by_principal_id, lifecycle_current
+           ) values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, 1, $10, true)
+           returning *`,
+          [
+            draftId,
+            auth.tenantId,
+            agentId,
+            target.agentProjectId,
+            target.agentEnvironmentId,
+            name,
+            JSON.stringify(config),
+            hashConfig(config),
+            versionId,
+            auth.principalId,
+          ],
+        );
+        await auditScoped(client, auth, target.scope, "agent.create", "agent", agentId, {
+          versionId,
+          draftId,
+          projectId: target.agentProjectId,
+          lifecycle: true,
+        });
+      });
+    } catch (error) {
+      if (error instanceof ApiHttpError) throw error;
+      throw new ApiHttpError(
+        400,
+        "INVALID_TOOL_REFERENCE",
+        error instanceof Error ? error.message : String(error),
+        { retryable: false },
+      );
+    }
+    const detail = await serializeWorkspaceAgentDetail({
+      agent: {
+        id: agentId,
+        tenant_id: auth.tenantId,
+        name,
+        project_id: createdProjectId,
+        environment_id: null,
+        lifecycle_mode: true,
+        created_via: createdVia,
+        created_at: new Date(),
+        updated_at: new Date(),
+      },
+      scope: createdScope!,
+      permissions: workspacePermissions(auth),
+    });
+    reply.code(201);
+    return {
+      ...detail.agent,
+      agentId,
+      id: agentId,
+      versionId,
+      version: 1,
+      draftId,
+      draftRevision: 1,
+      agent: detail.agent,
+    };
+  });
+
+  app.get("/v1/workspace/agents", async (request) => {
+    const auth = request.auth!;
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const { limit, cursor } = parsePagination(query, { defaultLimit: 50, maxLimit: 200 });
+    const workspaceFilter = typeof query.workspaceTenantId === "string" && query.workspaceTenantId
+      ? query.workspaceTenantId
+      : auth.tenantId;
+    const isMemberWorkspace = workspaceFilter === auth.tenantId;
+    if (isMemberWorkspace && !workspacePermissions(auth).read) {
+      throw new ApiHttpError(403, "FORBIDDEN", "agents:read grant is required to list agents", {
+        retryable: false,
+      });
+    }
+    const operatorGrants = isMemberWorkspace ? [] : await activeOperatorGrants(deps.db, auth, "agents:read");
+    if (!isMemberWorkspace && operatorGrants.filter((grant) => grant.workspace_tenant_id === workspaceFilter).length === 0) {
+      throw new ApiHttpError(404, "NOT_FOUND", "workspace not found", { retryable: false });
+    }
+    const grantIds = operatorGrants
+      .filter((grant) => grant.workspace_tenant_id === workspaceFilter)
+      .map((grant) => grant.id);
+    const rawProjectFilter = typeof query.projectId === "string" && query.projectId.trim()
+      ? query.projectId.trim()
+      : undefined;
+    const ungroupedFilter =
+      query.ungrouped === "true" || query.ungrouped === "1" || rawProjectFilter === "ungrouped" || rawProjectFilter === "none";
+    const projectFilter = ungroupedFilter ? undefined : rawProjectFilter;
+    if (projectFilter) {
+      if (isMemberWorkspace) {
+        if (auth.restrictedProjectId && projectFilter !== auth.restrictedProjectId) {
+          throw new ApiHttpError(403, "KEY_PROJECT_RESTRICTED", "API key is restricted to another group", {
+            fieldPath: "projectId",
+            retryable: false,
+          });
+        }
+        const project = await deps.db.one<{ id: string }>(
+          `select id from projects where id = $1 and tenant_id = $2 and archived_at is null`,
+          [projectFilter, auth.tenantId],
+        );
+        if (!project) throw new ApiHttpError(404, "NOT_FOUND", "project not found", { retryable: false });
+      } else {
+        const covered = operatorGrants.some(
+          (grant) =>
+            grant.workspace_tenant_id === workspaceFilter &&
+            (grant.project_id === null || grant.project_id === projectFilter),
+        );
+        if (!covered) throw new ApiHttpError(404, "NOT_FOUND", "project not found", { retryable: false });
+      }
+    }
+    const q = typeof query.q === "string" ? query.q.trim().slice(0, 200) : "";
+    const stateFilterRaw = typeof query.state === "string"
+      ? query.state
+      : typeof query.status === "string"
+        ? query.status
+        : "";
+    const stateFilter = ["draft_only", "live", "no_changes", "pending_changes", "paused"].includes(stateFilterRaw)
+      ? stateFilterRaw
+      : null;
+    const params: unknown[] = [];
+    const add = (value: unknown) => {
+      params.push(value);
+      return `$${params.length}`;
+    };
+    const visibility: string[] = [`a.tenant_id = ${add(workspaceFilter)}`];
+    if (isMemberWorkspace) {
+      if (auth.restrictedProjectId) {
+        visibility.push(`a.project_id = ${add(auth.restrictedProjectId)}`);
+      } else {
+        visibility.push(`(a.project_id is null or a.project_is_default = true or a.project_archived_at is null)`);
+      }
+    } else {
+      const gid = add(grantIds);
+      visibility.push(`(
+        (a.project_id is null and a.project_is_default = true and exists (
+          select 1 from operator_grants g
+          where g.id = any(${gid}::text[]) and g.workspace_tenant_id = a.tenant_id
+            and g.project_id is null and g.environment_id is null
+        ))
+        or (a.project_id is not null and exists (
+          select 1 from operator_grants g
+          where g.id = any(${gid}::text[]) and g.workspace_tenant_id = a.tenant_id
+            and (g.project_id is null or g.project_id = a.project_id)
+            and (g.environment_id is null or g.environment_id = a.environment_id)
+        ))
+      )`);
+    }
+    const searchConditions = [...visibility];
+    if (q) {
+      const escaped = q.replace(/[\\%_]/g, "\\$&");
+      const pattern = add(`%${escaped}%`);
+      searchConditions.push(
+        `(a.name ilike ${pattern} escape '\\' or coalesce(a.latest_version_config->'role'->>'description', '') ilike ${pattern} escape '\\')`,
+      );
+    }
+    const searchParamCount = params.length;
+    const stateCondition = (state: string): string => {
+      if (state === "draft_only") return `a.live_deployment_id is null`;
+      if (state === "live") return `a.live_deployment_id is not null and a.live_paused = false and coalesce(a.draft_config_hash, a.latest_version_config_hash) = a.live_version_config_hash`;
+      if (state === "no_changes") return `a.live_deployment_id is not null and coalesce(a.draft_config_hash, a.latest_version_config_hash) = a.live_version_config_hash`;
+      if (state === "pending_changes") return `a.live_deployment_id is not null and coalesce(a.draft_config_hash, a.latest_version_config_hash) is distinct from a.live_version_config_hash`;
+      return `a.live_deployment_id is not null and a.live_paused = true`;
+    };
+    const listConditions = [...searchConditions];
+    if (ungroupedFilter) listConditions.push(`(a.project_id is null or a.project_is_default = true)`);
+    else if (projectFilter) listConditions.push(`a.project_id = ${add(projectFilter)} and a.project_is_default = false`);
+    if (stateFilter) listConditions.push(stateCondition(stateFilter));
+    const listParamCount = params.length;
+    const filterSignature = {
+      workspaceFilter,
+      projectFilter: projectFilter ?? null,
+      ungrouped: ungroupedFilter,
+      q,
+      state: stateFilter,
+    };
+    const binding = scopedCursorBinding(auth, null, filterSignature, grantIds);
+    const position = cursor ? cursorCodec.decode(cursor, binding) : undefined;
+    const pageConditions = [...listConditions];
+    if (position) {
+      const sortParam = add(position.sort);
+      const idParam = add(position.id);
+      pageConditions.push(`(a.created_at < ${sortParam}::timestamptz or (a.created_at = ${sortParam}::timestamptz and a.id < ${idParam}))`);
+    }
+    const limitParam = add(limit + 1);
+    const rows = await deps.db.query<Record<string, unknown>>(
+      `with workspace_agents as (${workspaceAgentSummarySelect})
+       select a.* from workspace_agents a
+       where ${pageConditions.join(" and ")}
+       order by a.created_at desc, a.id desc
+       limit ${limitParam}`,
+      params,
+    );
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page.at(-1);
+    const countsRow = await deps.db.one<Record<string, number>>(
+      `with workspace_agents as (${workspaceAgentSummarySelect}),
+       readable as (select * from workspace_agents a where ${searchConditions.join(" and ")})
+       select
+         (select count(*)::int from readable) as all,
+         (select count(*)::int from readable where project_id is null or project_is_default = true) as ungrouped,
+         (select count(*)::int from readable where live_deployment_id is not null) as live,
+         (select count(*)::int from readable where live_deployment_id is null) as draft_only,
+         (select count(*)::int from readable where live_deployment_id is not null and coalesce(draft_config_hash, latest_version_config_hash) is distinct from live_version_config_hash) as pending_changes,
+         (select count(*)::int from readable where live_paused = true) as paused
+      `,
+      params.slice(0, searchParamCount),
+    );
+    const filteredTotal = await deps.db.one<{ count: number }>(
+      `with workspace_agents as (${workspaceAgentSummarySelect})
+       select count(*)::int as count from workspace_agents a where ${listConditions.join(" and ")}`,
+      params.slice(0, listParamCount),
+    );
+    const byProjectRows = await deps.db.query<{ project_id: string; count: number }>(
+      `with workspace_agents as (${workspaceAgentSummarySelect})
+       select project_id, count(*)::int as count
+       from workspace_agents a
+       where ${searchConditions.join(" and ")}
+         and project_id is not null and project_is_default = false and project_archived_at is null
+       group by project_id`,
+      params.slice(0, searchParamCount),
+    );
+    const memberPermissions = workspacePermissions(auth);
+    const permissionsForRow = (row: Record<string, unknown>) => {
+      if (isMemberWorkspace) return memberPermissions;
+      const covering = operatorGrants.filter((grant) => {
+        if (grant.workspace_tenant_id !== row.tenant_id) return false;
+        if (grant.project_id !== null && grant.project_id !== row.project_id) return false;
+        if (grant.environment_id !== null && grant.environment_id !== row.environment_id) return false;
+        return true;
+      });
+      return workspacePermissions(auth, {
+        via: "operator-grant",
+        grantPermissions: [...new Set(covering.flatMap((grant) => grant.grants ?? []))],
+      });
+    };
+    return {
+      agents: page.map((row) => serializeWorkspaceAgentSummary(row, permissionsForRow(row))),
+      counts: {
+        all: Number(countsRow?.all ?? 0),
+        ungrouped: Number(countsRow?.ungrouped ?? 0),
+        live: Number(countsRow?.live ?? 0),
+        draftOnly: Number(countsRow?.draft_only ?? 0),
+        pendingChanges: Number(countsRow?.pending_changes ?? 0),
+        paused: Number(countsRow?.paused ?? 0),
+        filtered: Number(filteredTotal?.count ?? 0),
+        byProject: Object.fromEntries(byProjectRows.map((row) => [row.project_id, Number(row.count)])),
+      },
+      ...(hasMore && last
+        ? {
+            nextCursor: cursorCodec.encode(binding, {
+              sort: new Date(last.created_at as string | Date).toISOString(),
+              id: String(last.id),
+            }),
+          }
+        : {}),
+    };
+  });
+
+  app.get("/v1/workspace/agents/:id", async (request) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const loaded = await loadWorkspaceAgent(auth, id, "read");
+    return serializeWorkspaceAgentDetail(loaded);
+  });
+
+  app.put("/v1/workspace/agents/:id/draft", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const loaded = await loadWorkspaceAgent(auth, id, "author");
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const parsed = agentConfigSchema.safeParse(body.config);
+    if (!parsed.success) {
+      throw new ApiHttpError(400, "INVALID_AGENT_DRAFT", parsed.error.issues.map((issue) => issue.message).join("; "), {
+        fieldPath: "config",
+        retryable: false,
+      });
+    }
+    const config = parsed.data as AgentVersionConfig;
+    const expected = parseExpectedRevision(request, body);
+    const expectedConfigHash =
+      typeof body.expectedConfigHash === "string" && body.expectedConfigHash
+        ? body.expectedConfigHash
+        : undefined;
+    let saved: Record<string, unknown> | undefined;
+    await deps.db.tx(async (client) => {
+      await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [`workspace-agent:${loaded.agent.id}`]);
+      const agentRow = await client.query<WorkspaceAgentBaseRow>(
+        `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+                created_via, created_at, updated_at
+         from agents where id = $1 and tenant_id = $2 for update`,
+        [loaded.agent.id, loaded.agent.tenant_id],
+      );
+      const agent = agentRow.rows[0]!;
+      const liveRow = await client.query<{
+        id: string;
+        version: number;
+        config: AgentVersionConfig;
+        config_hash: string;
+      }>(
+        `select av.id, av.version, av.config, av.config_hash
+         from environment_pointers ep
+         join deployments dep on dep.id = ep.deployment_id
+         join agent_versions av on av.id = dep.version_id
+         where ep.tenant_id = $1 and ep.agent_id = $2
+         order by ep.updated_at desc, ep.revision desc limit 1`,
+        [agent.tenant_id, agent.id],
+      );
+      const currentDraftRow = await client.query<Record<string, unknown>>(
+        `select * from agent_drafts
+         where tenant_id = $1 and agent_id = $2 and archived_at is null
+         order by lifecycle_current desc, updated_at desc, created_at desc
+         limit 1 for update`,
+        [agent.tenant_id, agent.id],
+      );
+      const currentDraft = currentDraftRow.rows[0];
+      if (currentDraft) {
+        if (expected === undefined) {
+          throw new ApiHttpError(400, "REVISION_REQUIRED", "revision or If-Match is required to update the draft", {
+            fieldPath: "revision",
+            retryable: false,
+          });
+        }
+        if (Number(currentDraft.revision) !== expected) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "draft was updated concurrently; reload before saving", {
+            retryable: true,
+            details: {
+              currentRevision: Number(currentDraft.revision),
+              currentConfigHash: String(currentDraft.config_hash),
+            },
+          });
+        }
+        if (expectedConfigHash && expectedConfigHash !== String(currentDraft.config_hash)) {
+          throw new ApiHttpError(409, "DRAFT_CONFLICT", "the draft changed since it was reviewed; reload before saving", {
+            retryable: true,
+            details: { currentRevision: Number(currentDraft.revision), currentConfigHash: String(currentDraft.config_hash) },
+          });
+        }
+        const updated = await client.query<Record<string, unknown>>(
+          `update agent_drafts
+           set config = $2::jsonb, config_hash = $3, revision = revision + 1,
+               updated_at = now(), lifecycle_current = true
+           where id = $1
+           returning *`,
+          [currentDraft.id, JSON.stringify(config), hashConfig(config)],
+        );
+        saved = updated.rows[0]!;
+        await auditScoped(client, auth, loaded.scope, "agent_draft.update", "agent_draft", String(currentDraft.id), {
+          agentId: agent.id,
+          revision: Number(saved.revision),
+          lifecycle: true,
+        });
+      } else {
+        if (expected !== undefined && expected !== 0) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "draft was updated concurrently; reload before saving", {
+            retryable: true,
+            details: { currentRevision: 0 },
+          });
+        }
+        const baseRow = liveRow.rows[0]
+          ? liveRow.rows[0]
+          : (await client.query<{ id: string; version: number; config_hash: string }>(
+              `select id, version, config_hash from agent_versions
+               where agent_id = $1 and version > 0 order by version desc limit 1`,
+              [agent.id],
+            )).rows[0];
+        saved = await issueWorkspaceAgentDraft(client, {
+          tenantId: agent.tenant_id,
+          agentId: agent.id,
+          projectId: agent.project_id,
+          environmentId: agent.environment_id,
+          name: agent.name,
+          config,
+          baseVersionId: baseRow?.id ?? null,
+          baseVersion: baseRow?.version ?? null,
+          principalId: auth.principalId,
+        });
+        await auditScoped(client, auth, loaded.scope, "agent_draft.create", "agent_draft", String(saved.id), {
+          agentId: agent.id,
+          revision: 1,
+          lifecycle: true,
+        });
+      }
+      const liveHash = liveRow.rows[0]?.config_hash;
+      if (liveHash) {
+        // Keep evidence/review happy without bumping revision for newer edits.
+        await client.query(`select 1`);
+      }
+    });
+    reply.header("etag", etagForRevision(Number(saved!.revision)));
+    return { draft: serializeAgentDraft(saved!), revision: Number(saved!.revision) };
+  });
+
+  app.post("/v1/workspace/agents/:id/draft/discard", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const loaded = await loadWorkspaceAgent(auth, id, "author");
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const expected = parseExpectedRevision(request, body);
+    let saved: Record<string, unknown> | undefined;
+    await deps.db.tx(async (client) => {
+      await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [`workspace-agent:${loaded.agent.id}`]);
+      const agentRow = await client.query<WorkspaceAgentBaseRow>(
+        `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+                created_via, created_at, updated_at
+         from agents where id = $1 and tenant_id = $2 for update`,
+        [loaded.agent.id, loaded.agent.tenant_id],
+      );
+      const agent = agentRow.rows[0]!;
+      const liveRow = await client.query<{
+        id: string;
+        version: number;
+        config: AgentVersionConfig;
+        config_hash: string;
+      }>(
+        `select av.id, av.version, av.config, av.config_hash
+         from environment_pointers ep
+         join deployments dep on dep.id = ep.deployment_id
+         join agent_versions av on av.id = dep.version_id
+         where ep.tenant_id = $1 and ep.agent_id = $2
+         order by ep.updated_at desc, ep.revision desc limit 1`,
+        [agent.tenant_id, agent.id],
+      );
+      const baseRow = liveRow.rows[0]
+        ? liveRow.rows[0]
+        : (await client.query<{ id: string; version: number; config: AgentVersionConfig; config_hash: string }>(
+            `select id, version, config, config_hash from agent_versions
+             where agent_id = $1 and version > 0 order by version desc limit 1`,
+            [agent.id],
+          )).rows[0];
+      if (!baseRow) {
+        throw new ApiHttpError(409, "NO_DRAFT_BASE", "agent has no version to restore", { retryable: false });
+      }
+      const currentDraftRow = await client.query<Record<string, unknown>>(
+        `select * from agent_drafts
+         where tenant_id = $1 and agent_id = $2 and archived_at is null
+         order by lifecycle_current desc, updated_at desc, created_at desc
+         limit 1 for update`,
+        [agent.tenant_id, agent.id],
+      );
+      const currentDraft = currentDraftRow.rows[0];
+      if (currentDraft) {
+        if (expected !== undefined && Number(currentDraft.revision) !== expected) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "draft was updated concurrently; reload before discarding", {
+            retryable: true,
+            details: { currentRevision: Number(currentDraft.revision) },
+          });
+        }
+        const updated = await client.query<Record<string, unknown>>(
+          `update agent_drafts
+           set config = $2::jsonb, config_hash = $3, base_version_id = $4, base_version = $5,
+               revision = revision + 1, updated_at = now(), lifecycle_current = true,
+               published_version_id = case when $6::boolean then null else published_version_id end
+           where id = $1 returning *`,
+          [
+            currentDraft.id,
+            JSON.stringify(baseRow.config),
+            baseRow.config_hash,
+            baseRow.id,
+            baseRow.version,
+            Boolean(liveRow.rows[0]),
+          ],
+        );
+        saved = updated.rows[0]!;
+        await auditScoped(client, auth, loaded.scope, "agent_draft.update", "agent_draft", String(saved.id), {
+          agentId: agent.id,
+          revision: Number(saved.revision),
+          discarded: true,
+          restoredVersionId: baseRow.id,
+        });
+        return;
+      }
+      const created = await issueWorkspaceAgentDraft(client, {
+        tenantId: agent.tenant_id,
+        agentId: agent.id,
+        projectId: agent.project_id,
+        environmentId: agent.environment_id,
+        name: agent.name,
+        config: baseRow.config,
+        baseVersionId: baseRow.id,
+        baseVersion: baseRow.version,
+        principalId: auth.principalId,
+      });
+      saved = created;
+      await auditScoped(client, auth, loaded.scope, "agent_draft.create", "agent_draft", String(created.id), {
+        agentId: agent.id,
+        revision: 1,
+        restoredVersionId: baseRow.id,
+      });
+    });
+    reply.header("etag", etagForRevision(Number(saved!.revision)));
+    return { draft: serializeAgentDraft(saved!), revision: Number(saved!.revision) };
+  });
+
+  app.patch("/v1/workspace/agents/:id", async (request) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const loaded = await loadWorkspaceAgent(auth, id, "author");
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const hasName = Object.prototype.hasOwnProperty.call(body, "name");
+    const hasProject = Object.prototype.hasOwnProperty.call(body, "projectId");
+    if (!hasName && !hasProject) {
+      throw new ApiHttpError(400, "INVALID_AGENT_UPDATE", "name or projectId is required", { retryable: false });
+    }
+    const name =
+      hasName && typeof body.name === "string" && body.name.trim()
+        ? body.name.trim().slice(0, 200)
+        : hasName
+          ? (() => {
+              throw new ApiHttpError(400, "INVALID_AGENT", "name must be a non-empty string", {
+                fieldPath: "name",
+                retryable: false,
+              });
+            })()
+          : undefined;
+    let destinationProjectId: string | null | undefined;
+    if (hasProject) {
+      if (body.projectId !== null && typeof body.projectId !== "string") {
+        throw new ApiHttpError(400, "INVALID_AGENT_UPDATE", "projectId must be a string or null", {
+          fieldPath: "projectId",
+          retryable: false,
+        });
+      }
+      const requestedDestination = typeof body.projectId === "string" && body.projectId.trim()
+        ? body.projectId.trim()
+        : null;
+      if (auth.restrictedProjectId) {
+        if (requestedDestination !== null && requestedDestination !== auth.restrictedProjectId) {
+          throw new ApiHttpError(403, "KEY_PROJECT_RESTRICTED", "API key is restricted to another group", {
+            fieldPath: "projectId",
+            retryable: false,
+          });
+        }
+        destinationProjectId = auth.restrictedProjectId;
+      } else if (requestedDestination === null) {
+        destinationProjectId = null;
+      } else {
+        const project = await deps.db.one<{ id: string; is_default: boolean; archived_at: Date | null }>(
+          `select id, is_default, archived_at from projects where id = $1 and tenant_id = $2`,
+          [requestedDestination, auth.tenantId],
+        );
+        if (!project || project.archived_at) {
+          throw new ApiHttpError(404, "NOT_FOUND", "destination project not found", { retryable: false });
+        }
+        destinationProjectId = project.is_default ? null : project.id;
+      }
+      if (loaded.scope.via === "operator-grant") {
+        const destinationCovered = destinationProjectId === null
+          ? loaded.scope.grantIds.length > 0 && loaded.scope.projectId === ""
+          : await (async () => {
+              const grants = await activeOperatorGrants(deps.db, auth, "agents:write");
+              return grants.some(
+                (grant) =>
+                  grant.workspace_tenant_id === loaded.agent.tenant_id &&
+                  (grant.project_id === null || grant.project_id === destinationProjectId),
+              );
+            })();
+        if (!destinationCovered) {
+          throw new ApiHttpError(403, "FORBIDDEN", "caller lacks rights over the destination group", {
+            retryable: false,
+          });
+        }
+      }
+    }
+    await deps.db.tx(async (client) => {
+      await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [`workspace-agent:${loaded.agent.id}`]);
+      const agentRow = await client.query<WorkspaceAgentBaseRow>(
+        `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+                created_via, created_at, updated_at
+         from agents where id = $1 and tenant_id = $2 for update`,
+        [loaded.agent.id, loaded.agent.tenant_id],
+      );
+      const agent = agentRow.rows[0]!;
+      if (name !== undefined) {
+        await client.query(`update agents set name = $2, updated_at = now() where id = $1`, [agent.id, name]);
+        await client.query(
+          `update agent_drafts set name = $2, updated_at = updated_at where tenant_id = $1 and agent_id = $3`,
+          [agent.tenant_id, name, agent.id],
+        );
+        await auditScoped(client, auth, loaded.scope, "agent.update", "agent", agent.id, { name });
+      }
+      if (destinationProjectId !== undefined) {
+        const currentGroupId = loaded.agent.project_id ?? null;
+        if (currentGroupId !== destinationProjectId) {
+          const dependency = await client.query<{ count: number }>(
+            `select (
+               (select count(*)::int from deployments where agent_id = $1 and tenant_id = $2)
+               + (select count(*)::int from deployment_history where agent_id = $1 and tenant_id = $2)
+               + (select count(*)::int from environment_pointers where agent_id = $1 and tenant_id = $2)
+             )::int as count`,
+            [agent.id, agent.tenant_id],
+          );
+          if (Number(dependency.rows[0]?.count ?? 0) > 0) {
+            throw new ApiHttpError(
+              409,
+              "AGENT_MOVE_BLOCKED",
+              "This agent has deployment history. Cannot move it safely between groups; create a new agent in the destination group and deploy it there.",
+              { retryable: false, details: { fromProjectId: currentGroupId, toProjectId: destinationProjectId } },
+            );
+          }
+          let nextEnvironmentId: string | null = null;
+          if (destinationProjectId) {
+            const environment = await ensureProjectEnvironment(client, agent.tenant_id, destinationProjectId);
+            nextEnvironmentId = environment.id;
+          }
+          await client.query(
+            `update agents set project_id = $2, environment_id = $3, updated_at = now() where id = $1`,
+            [agent.id, destinationProjectId, nextEnvironmentId],
+          );
+          await client.query(
+            `update agent_drafts set project_id = $2, environment_id = $3, updated_at = now()
+             where tenant_id = $1 and agent_id = $4 and archived_at is null`,
+            [agent.tenant_id, destinationProjectId, nextEnvironmentId, agent.id],
+          );
+          await client.query(
+            `update ownership_links set project_id = $2, environment_id = $3
+             where resource_type = 'agent' and resource_id = $1`,
+            [agent.id, destinationProjectId, nextEnvironmentId],
+          );
+          await auditScoped(client, auth, loaded.scope, "agent.group_move", "agent", agent.id, {
+            fromProjectId: currentGroupId,
+            toProjectId: destinationProjectId,
+            obsoleteGroupAccessRevoked: true,
+          });
+        }
+      }
+    });
+    const refreshed = await loadWorkspaceAgent(auth, id, "read");
+    return serializeWorkspaceAgentDetail(refreshed);
+  });
+
+  app.delete("/v1/workspace/agents/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const loaded = await loadWorkspaceAgent(auth, id, "author");
+    let deleted = false;
+    await deps.db.tx(async (client) => {
+      await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [`workspace-agent:${loaded.agent.id}`]);
+      const depsRow = await client.query<{ count: number }>(
+        `select (
+           (select count(*)::int from deployments where agent_id = $1 and tenant_id = $2)
+           + (select count(*)::int from deployment_history where agent_id = $1 and tenant_id = $2)
+           + (select count(*)::int from environment_pointers where agent_id = $1 and tenant_id = $2)
+         )::int as count`,
+        [loaded.agent.id, loaded.agent.tenant_id],
+      );
+      if (Number(depsRow.rows[0]?.count ?? 0) > 0) {
+        throw new ApiHttpError(
+          409,
+          "AGENT_HAS_DEPLOYMENT_HISTORY",
+          "Agents with deployment history cannot be deleted; pause or roll back the live deployment instead.",
+          { retryable: false },
+        );
+      }
+      const current = await client.query<{ id: string; name: string; tenant_id: string }>(
+        `select id, name, tenant_id from agents where id = $1 and tenant_id = $2 for update`,
+        [loaded.agent.id, loaded.agent.tenant_id],
+      );
+      if (current.rows.length === 0) {
+        throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
+      }
+      await client.query(`delete from agents where id = $1 and tenant_id = $2`, [
+        loaded.agent.id,
+        loaded.agent.tenant_id,
+      ]);
+      await auditScoped(client, auth, loaded.scope, "agent.delete", "agent", loaded.agent.id, {
+        name: current.rows[0]!.name,
+        lifecycle: true,
+      });
+      deleted = true;
+    });
+    if (!deleted) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "agent not found" } };
+    }
+    return { deleted: true, id: loaded.agent.id };
+  });
+
+  async function deployWorkspaceAgent(options: {
+    request: FastifyRequest;
+    auth: AuthContext;
+    loaded: WorkspaceAgentLoaded;
+    scopeKey?: string;
+    body: Record<string, unknown>;
+  }): Promise<{ status: number; body: Record<string, unknown>; replayed: boolean }> {
+    const { request, auth, loaded, body } = options;
+    assertWorkspaceAction(loaded.permissions, "deploy");
+    const expectedDraftRevision = parseExpectedRevision(request, body);
+    const rawExpectedLive =
+      body.expectedLiveRevision ?? body.expectedPointerRevision ?? body.liveRevision ?? undefined;
+    let expectedLiveRevision: number | undefined;
+    if (rawExpectedLive !== undefined && rawExpectedLive !== null) {
+      if (typeof rawExpectedLive !== "number" || !Number.isInteger(rawExpectedLive) || rawExpectedLive < 0) {
+        throw new ApiHttpError(400, "INVALID_REVISION", "expectedLiveRevision must be a non-negative integer", {
+          fieldPath: "expectedLiveRevision",
+          retryable: false,
+        });
+      }
+      expectedLiveRevision = rawExpectedLive;
+    }
+    const explicitVersionId =
+      typeof body.versionId === "string" && body.versionId.trim() ? body.versionId.trim() : undefined;
+    const expectedConfigHash =
+      typeof body.expectedConfigHash === "string" && body.expectedConfigHash
+        ? body.expectedConfigHash
+        : undefined;
+    const deploymentName =
+      typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 120) : "live";
+    const { agent: baseAgent, scope } = loaded;
+    const result = await executeIdempotentMutation<Record<string, unknown>>(deps.db, request, auth, {
+      scope: options.scopeKey ?? `POST /v1/workspace/agents/${baseAgent.id}/deploy`,
+      payload: {
+        versionId: explicitVersionId ?? null,
+        revision: expectedDraftRevision ?? null,
+        expectedConfigHash: expectedConfigHash ?? null,
+        expectedLiveRevision: expectedLiveRevision ?? null,
+        name: deploymentName,
+      },
+      run: async (client) => {
+        const agentRow = await client.query<WorkspaceAgentBaseRow>(
+          `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+                  created_via, created_at, updated_at
+           from agents where id = $1 and tenant_id = $2 for update`,
+          [baseAgent.id, baseAgent.tenant_id],
+        );
+        const agent = agentRow.rows[0]!;
+        const pointerRow = await client.query<Record<string, unknown>>(
+          `select * from environment_pointers
+           where tenant_id = $1 and agent_id = $2
+             and coalesce(project_id, '') = $3 and coalesce(environment_id, '') = $4
+           for update`,
+          [agent.tenant_id, agent.id, scope.projectId ?? "", scope.environmentId ?? ""],
+        );
+        const pointer = pointerRow.rows[0];
+        const currentLiveRevision = pointer ? Number(pointer.revision) : 0;
+        if (expectedLiveRevision !== undefined && expectedLiveRevision !== currentLiveRevision) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "live revision changed concurrently; reload before deploying", {
+            retryable: true,
+            details: { currentLiveRevision, liveDeploymentId: pointer?.deployment_id ?? null },
+          });
+        }
+        let draftRow = (
+          await client.query<Record<string, unknown>>(
+            `select * from agent_drafts
+             where tenant_id = $1 and agent_id = $2 and archived_at is null
+             order by lifecycle_current desc, updated_at desc, created_at desc
+             limit 1 for update`,
+            [agent.tenant_id, agent.id],
+          )
+        ).rows[0];
+        let candidateConfig: AgentVersionConfig;
+        let versionRow: { id: string; version: number; config: AgentVersionConfig; config_hash: string };
+        if (explicitVersionId) {
+          const versionSelect = await client.query<{
+            id: string;
+            version: number;
+            config: AgentVersionConfig;
+            config_hash: string;
+          }>(
+            `select id, version, config, config_hash from agent_versions
+             where id = $1 and agent_id = $2`,
+            [explicitVersionId, agent.id],
+          );
+          const selected = versionSelect.rows[0];
+          if (!selected) {
+            throw new ApiHttpError(404, "NOT_FOUND", "agent version not found for this agent", {
+              fieldPath: "versionId",
+              retryable: false,
+            });
+          }
+          versionRow = selected;
+          candidateConfig = selected.config;
+        } else {
+          if (!draftRow) {
+            const baseRow = (
+              await client.query<{ id: string; version: number; config: AgentVersionConfig; config_hash: string }>(
+                `select av.id, av.version, av.config, av.config_hash
+                 from agent_versions av
+                 left join environment_pointers ep on ep.agent_id = av.agent_id and ep.tenant_id = $2
+                 left join deployments dep on dep.id = ep.deployment_id
+                 where av.agent_id = $1 and av.version > 0
+                 order by (av.id = dep.version_id) desc, av.version desc
+                 limit 1`,
+                [agent.id, agent.tenant_id],
+              )
+            ).rows[0];
+            if (!baseRow) {
+              throw new ApiHttpError(409, "NO_AGENT_VERSION", "agent has no version to deploy", { retryable: false });
+            }
+            draftRow = await issueWorkspaceAgentDraft(client, {
+              tenantId: agent.tenant_id,
+              agentId: agent.id,
+              projectId: agent.project_id,
+              environmentId: agent.environment_id,
+              name: agent.name,
+              config: baseRow.config,
+              baseVersionId: baseRow.id,
+              baseVersion: baseRow.version,
+              principalId: auth.principalId,
+            });
+          }
+          if (expectedDraftRevision !== undefined && Number(draftRow.revision) !== expectedDraftRevision) {
+            throw new ApiHttpError(409, "REVISION_CONFLICT", "draft was updated concurrently; review and deploy again", {
+              retryable: true,
+              details: {
+                currentRevision: Number(draftRow.revision),
+                currentConfigHash: String(draftRow.config_hash),
+              },
+            });
+          }
+          if (expectedConfigHash && expectedConfigHash !== String(draftRow.config_hash)) {
+            throw new ApiHttpError(409, "PUBLISH_CONFLICT", "draft changed since review; the reviewed digest no longer matches", {
+              retryable: true,
+              details: { currentConfigHash: String(draftRow.config_hash) },
+            });
+          }
+          candidateConfig = draftRow.config as AgentVersionConfig;
+          const candidateHash = String(draftRow.config_hash);
+          const existingVersion = await client.query<{
+            id: string;
+            version: number;
+            config: AgentVersionConfig;
+            config_hash: string;
+          }>(
+            `select id, version, config, config_hash from agent_versions
+             where agent_id = $1 and config_hash = $2 and published = true and version > 0
+             order by version desc limit 1`,
+            [agent.id, candidateHash],
+          );
+          if (existingVersion.rows[0]) {
+            versionRow = existingVersion.rows[0];
+          } else {
+            await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [`agent-publish:${agent.id}`]);
+            const latest = await client.query<{ version: number }>(
+              `select coalesce(max(version), 0) as version from agent_versions
+               where agent_id = $1 and version > 0`,
+              [agent.id],
+            );
+            const nextVersion = Number(latest.rows[0]?.version ?? 0) + 1;
+            const versionId = randomUUID();
+            await client.query(
+              `insert into agent_versions(id, agent_id, version, config, config_hash, published)
+               values ($1, $2, $3, $4::jsonb, $5, true)`,
+              [versionId, agent.id, nextVersion, JSON.stringify(candidateConfig), candidateHash],
+            );
+            const { bindInlineToolsWithClient, bindToolsWithClient } = await import(
+              "../../../packages/core/src/app-bind.js"
+            );
+            try {
+              await bindToolsWithClient(client, agent.tenant_id, versionId, candidateConfig);
+              await bindInlineToolsWithClient(client, agent.tenant_id, versionId, candidateConfig);
+            } catch (error) {
+              throw new ApiHttpError(
+                400,
+                "INVALID_TOOL_REFERENCE",
+                error instanceof Error ? error.message : String(error),
+                { retryable: false },
+              );
+            }
+            versionRow = {
+              id: versionId,
+              version: nextVersion,
+              config: candidateConfig,
+              config_hash: candidateHash,
+            };
+          }
+          if (draftRow && String(draftRow.config_hash) === candidateHash) {
+            await client.query(
+              `update agent_drafts
+               set published_version_id = $2, published_at = now(),
+                   base_version_id = $2, base_version = $3, lifecycle_current = true
+               where id = $1`,
+              [String(draftRow.id), versionRow.id, versionRow.version],
+            );
+          }
+        }
+        const preflight = await activationPreflight(
+          scope,
+          auth,
+          { id: agent.id, name: agent.name },
+          versionRow.id,
+          candidateConfig,
+        );
+        if (preflight.blockers.length > 0) {
+          throw new ApiHttpError(409, "ACTIVATION_BLOCKED", "deployment prerequisites are not ready; live is unchanged", {
+            retryable: false,
+            details: { blockers: preflight.blockers },
+          });
+        }
+        const versionedGate = await evaluateDeploymentGate(client as never, {
+          scope: catalogScopeOf(scope),
+          agent: { id: agent.id, name: agent.name },
+          versionId: versionRow.id,
+          definitionDigest: preflight.definitionDigest,
+          action: "activate",
+          bindingSnapshot: activationBindingSnapshot(scope, agent.id, versionRow.id, preflight.definitionDigest),
+          persistDecision: true,
+          actor: { tenantId: auth.tenantId, principalId: auth.principalId },
+          pointerRevision: currentLiveRevision,
+        });
+        if (versionedGate.gated && !versionedGate.allowed) {
+          throw new ApiHttpError(409, "EVIDENCE_REQUIRED", "deployment gate policy is not satisfied; live is unchanged", {
+            retryable: false,
+            details: { gate: versionedGate },
+          });
+        }
+        if (!versionedGate.gated) {
+          const gateError = await evidenceGate(client, scope, agent.id, preflight.definitionDigest);
+          if (gateError) throw gateError;
+        }
+        const existingDeployment = await client.query<{ id: string }>(
+          `select id from deployments
+           where agent_id = $1 and version_id = $2 and tenant_id = $3
+             and coalesce(project_id, '') = $4 and coalesce(environment_id, '') = $5
+           order by created_at desc limit 1`,
+          [agent.id, versionRow.id, agent.tenant_id, scope.projectId ?? "", scope.environmentId ?? ""],
+        );
+        let deploymentId = existingDeployment.rows[0]?.id;
+        if (!deploymentId) {
+          deploymentId = randomUUID();
+          await client.query(
+            `insert into deployments(
+               id, tenant_id, agent_id, version_id, name, project_id, environment_id, plan_digest
+             ) values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+            [
+              deploymentId,
+              agent.tenant_id,
+              agent.id,
+              versionRow.id,
+              deploymentName,
+              scope.projectId || null,
+              scope.environmentId || null,
+              preflight.planDigest,
+            ],
+          );
+          await client.query(
+            `insert into ownership_links(
+               resource_type, resource_id, owning_tenant_id, project_id, environment_id,
+               created_by_tenant_id, created_by_principal_id
+             ) values ('deployment', $1, $2, $3, $4, $5, $6)
+             on conflict (resource_type, resource_id) do nothing`,
+            [
+              deploymentId,
+              agent.tenant_id,
+              scope.projectId || null,
+              scope.environmentId || null,
+              auth.tenantId,
+              auth.principalId,
+            ],
+          );
+        }
+        if (pointer && String(pointer.deployment_id) === deploymentId) {
+          return {
+            status: 200,
+            resourceId: deploymentId,
+            body: {
+              id: deploymentId,
+              deploymentId,
+              agentId: agent.id,
+              versionId: versionRow.id,
+              version: versionRow.version,
+              draftId: draftRow ? String(draftRow.id) : null,
+              draftRevision: draftRow ? Number(draftRow.revision) : null,
+              pointer: serializePointer(pointer),
+              previousDeploymentId: null,
+              planDigest: preflight.planDigest,
+              deduplicated: true,
+            },
+          };
+        }
+        const previousDeploymentId = pointer ? String(pointer.deployment_id) : null;
+        const nextRevision = currentLiveRevision + 1;
+        let nextPointer: Record<string, unknown>;
+        if (pointer) {
+          const updated = await client.query<Record<string, unknown>>(
+            `update environment_pointers
+             set deployment_id = $2, revision = $3, updated_by_principal_id = $4, updated_at = now()
+             where id = $1 and revision = $5 returning *`,
+            [String(pointer.id), deploymentId, nextRevision, auth.principalId, currentLiveRevision],
+          );
+          if (updated.rows.length === 0) {
+            throw new ApiHttpError(409, "REVISION_CONFLICT", "live pointer changed concurrently; reload and retry", {
+              retryable: true,
+            });
+          }
+          nextPointer = updated.rows[0]!;
+        } else {
+          const inserted = await client.query<Record<string, unknown>>(
+            `insert into environment_pointers(
+               id, tenant_id, project_id, environment_id, agent_id, deployment_id, revision, updated_by_principal_id
+             ) values ($1, $2, $3, $4, $5, $6, $7, $8) returning *`,
+            [
+              randomUUID(),
+              agent.tenant_id,
+              scope.projectId || null,
+              scope.environmentId || null,
+              agent.id,
+              deploymentId,
+              nextRevision,
+              auth.principalId,
+            ],
+          );
+          nextPointer = inserted.rows[0]!;
+        }
+        await client.query(
+          `insert into deployment_history(
+             id, tenant_id, agent_id, deployment_id, previous_deployment_id, action,
+             pointer_revision, source_package_ref, plan_digest, created_by_principal_id
+           ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            randomUUID(),
+            agent.tenant_id,
+            agent.id,
+            deploymentId,
+            previousDeploymentId,
+            previousDeploymentId ? "promoted" : "activated",
+            nextRevision,
+            typeof body.sourcePackageRef === "string" ? body.sourcePackageRef : null,
+            preflight.planDigest,
+            auth.principalId,
+          ],
+        );
+        await auditScoped(client, auth, scope, "agent.deploy", "deployment", deploymentId, {
+          agentId: agent.id,
+          versionId: versionRow.id,
+          version: versionRow.version,
+          pointerRevision: nextRevision,
+          previousDeploymentId,
+          lifecycle: true,
+        });
+        await auditScoped(client, auth, scope, "agent.activate", "agent", agent.id, {
+          deploymentId,
+          versionId: versionRow.id,
+          pointerRevision: nextRevision,
+          previousDeploymentId,
+          lifecycle: true,
+        });
+        return {
+          status: 201,
+          resourceId: deploymentId,
+          body: {
+            id: deploymentId,
+            deploymentId,
+            agentId: agent.id,
+            versionId: versionRow.id,
+            version: versionRow.version,
+            draftId: draftRow ? String(draftRow.id) : null,
+            draftRevision: draftRow ? Number(draftRow.revision) : null,
+            pointer: serializePointer(nextPointer),
+            previousDeploymentId,
+            planDigest: preflight.planDigest,
+            deduplicated: false,
+          },
+        };
+      },
+    });
+    return result;
+  }
+
+  app.post("/v1/workspace/agents/:id/deploy", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const loaded = await loadWorkspaceAgent(auth, id, "deploy");
+    const result = await deployWorkspaceAgent({
+      request,
+      auth,
+      loaded,
+      body: (request.body ?? {}) as Record<string, unknown>,
+    });
+    reply.code(result.status);
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.post("/v1/workspace/agents/:id/rollback", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const loaded = await loadWorkspaceAgent(auth, id, "deploy");
+    const { agent, scope } = loaded;
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const toVersionId = typeof body.toVersionId === "string" && body.toVersionId ? body.toVersionId : null;
+    const toDeploymentId = typeof body.toDeploymentId === "string" && body.toDeploymentId ? body.toDeploymentId : null;
+    const rawExpected = body.expectedLiveRevision ?? body.expectedPointerRevision;
+    const expectedLive =
+      typeof rawExpected === "number" && Number.isInteger(rawExpected) && rawExpected >= 0 ? rawExpected : undefined;
+    const result = await executeIdempotentMutation<Record<string, unknown>>(deps.db, request, auth, {
+      scope: `POST /v1/workspace/agents/${id}/rollback`,
+      payload: { toVersionId, toDeploymentId, expectedLiveRevision: expectedLive ?? null },
+      run: async (client) => {
+        await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [
+          `workspace-agent:${agent.id}`,
+        ]);
+        const pointerRow = await client.query<Record<string, unknown>>(
+          `select * from environment_pointers
+           where tenant_id = $1 and agent_id = $2
+             and coalesce(project_id, '') = $3 and coalesce(environment_id, '') = $4
+           for update`,
+          [agent.tenant_id, agent.id, scope.projectId ?? "", scope.environmentId ?? ""],
+        );
+        const pointer = pointerRow.rows[0];
+        if (!pointer) {
+          throw new ApiHttpError(409, "NO_ACTIVE_DEPLOYMENT", "agent has no active live deployment to roll back from", {
+            retryable: false,
+          });
+        }
+        const currentRevision = Number(pointer.revision);
+        if (expectedLive !== undefined && expectedLive !== currentRevision) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "live revision changed concurrently; reload before rollback", {
+            retryable: true,
+            details: { currentLiveRevision: currentRevision },
+          });
+        }
+        let target:
+          | { id: string; version_id: string; version?: number; config?: AgentVersionConfig }
+          | undefined;
+        if (toDeploymentId) {
+          target = (
+            await client.query<{ id: string; version_id: string }>(
+              `select d.id, d.version_id from deployments d
+               join agents a on a.id = d.agent_id
+               where d.id = $1 and d.agent_id = $2 and d.tenant_id = $3 and a.tenant_id = $3
+                 and (a.lifecycle_mode = false or a.environment_id is null or d.environment_id = a.environment_id)`,
+              [toDeploymentId, agent.id, agent.tenant_id],
+            )
+          ).rows[0];
+        } else if (toVersionId) {
+          target = (
+            await client.query<{ id: string; version_id: string }>(
+              `select id, version_id from deployments
+               where version_id = $1 and agent_id = $2 and tenant_id = $3
+               order by created_at desc limit 1`,
+              [toVersionId, agent.id, agent.tenant_id],
+            )
+          ).rows[0];
+        } else {
+          const previous = await client.query<{ deployment_id: string }>(
+            `select deployment_id from deployment_history
+             where agent_id = $1 and tenant_id = $2 and deployment_id <> $3
+               and action in ('activated', 'promoted', 'rolled_back')
+             order by created_at desc, id desc limit 1`,
+            [agent.id, agent.tenant_id, String(pointer.deployment_id)],
+          );
+          if (previous.rows[0]) {
+            target = (
+              await client.query<{ id: string; version_id: string }>(
+                `select id, version_id from deployments
+                 where id = $1 and agent_id = $2 and tenant_id = $3`,
+                [previous.rows[0].deployment_id, agent.id, agent.tenant_id],
+              )
+            ).rows[0];
+          }
+        }
+        if (!target) {
+          throw new ApiHttpError(400, "INVALID_ROLLBACK_TARGET", "no valid previously activated rollback target for this agent", {
+            fieldPath: toVersionId ? "toVersionId" : toDeploymentId ? "toDeploymentId" : undefined,
+            retryable: false,
+          });
+        }
+        const version = await client.query<{ id: string; version: number; config: AgentVersionConfig }>(
+          `select id, version, config from agent_versions where id = $1 and agent_id = $2`,
+          [target.version_id, agent.id],
+        );
+        const versionRow = version.rows[0];
+        if (!versionRow) {
+          throw new ApiHttpError(409, "ACTIVATION_BLOCKED", "rollback target version no longer exists; live is unchanged", {
+            retryable: false,
+          });
+        }
+        const preflight = await activationPreflight(
+          scope,
+          auth,
+          { id: agent.id, name: agent.name },
+          versionRow.id,
+          versionRow.config,
+        );
+        if (preflight.blockers.length > 0) {
+          throw new ApiHttpError(409, "ACTIVATION_BLOCKED", "rollback target prerequisites are not ready; live is unchanged", {
+            retryable: false,
+            details: { blockers: preflight.blockers },
+          });
+        }
+        const gate = await evaluateDeploymentGate(client as never, {
+          scope: catalogScopeOf(scope),
+          agent: { id: agent.id, name: agent.name },
+          versionId: versionRow.id,
+          definitionDigest: preflight.definitionDigest,
+          action: "rollback",
+          bindingSnapshot: activationBindingSnapshot(scope, agent.id, versionRow.id, preflight.definitionDigest),
+          persistDecision: true,
+          actor: { tenantId: auth.tenantId, principalId: auth.principalId },
+          pointerRevision: currentRevision,
+          deploymentId: target.id,
+        });
+        if (gate.gated && !gate.allowed) {
+          throw new ApiHttpError(409, "EVIDENCE_REQUIRED", "rollback gate policy is not satisfied; live is unchanged", {
+            retryable: false,
+            details: { gate },
+          });
+        }
+        if (!gate.gated) {
+          const gateError = await evidenceGate(client, scope, agent.id, preflight.definitionDigest);
+          if (gateError) throw gateError;
+        }
+        const previousDeploymentId = String(pointer.deployment_id);
+        const nextRevision = currentRevision + 1;
+        const updated = await client.query<Record<string, unknown>>(
+          `update environment_pointers
+           set deployment_id = $2, revision = $3, updated_by_principal_id = $4, updated_at = now()
+           where id = $1 and revision = $5 returning *`,
+          [String(pointer.id), target.id, nextRevision, auth.principalId, currentRevision],
+        );
+        if (updated.rows.length === 0) {
+          throw new ApiHttpError(409, "REVISION_CONFLICT", "live pointer changed concurrently; reload and retry", {
+            retryable: true,
+          });
+        }
+        await client.query(
+          `insert into deployment_history(
+             id, tenant_id, agent_id, deployment_id, previous_deployment_id, action,
+             pointer_revision, source_package_ref, plan_digest, created_by_principal_id
+           ) values ($1, $2, $3, $4, $5, 'rolled_back', $6, null, $7, $8)`,
+          [
+            randomUUID(),
+            agent.tenant_id,
+            agent.id,
+            target.id,
+            previousDeploymentId,
+            nextRevision,
+            preflight.planDigest,
+            auth.principalId,
+          ],
+        );
+        // Rollback never discards unsaved draft work. If the draft followed the
+        // previous live version, its base is now stale and the detail flags it.
+        await auditScoped(client, auth, scope, "agent.rollback", "agent", agent.id, {
+          deploymentId: target.id,
+          versionId: versionRow.id,
+          previousDeploymentId,
+          pointerRevision: nextRevision,
+          draftPreserved: true,
+        });
+        return {
+          status: 200,
+          resourceId: target.id,
+          body: {
+            id: target.id,
+            deploymentId: target.id,
+            agentId: agent.id,
+            versionId: versionRow.id,
+            version: versionRow.version,
+            pointer: serializePointer(updated.rows[0]!),
+            previousDeploymentId,
+            planDigest: preflight.planDigest,
+            draftPreserved: true,
+          },
+        };
+      },
+    });
+    reply.code(result.status);
+    if (result.replayed) reply.header("idempotency-replayed", "true");
+    return result.body;
+  });
+
+  app.post("/v1/workspace/agents/:id/pause", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const loaded = await loadWorkspaceAgent(auth, id, "deploy");
+    const body = (request.body ?? {}) as { reason?: unknown };
+    const pointer = await deps.db.one<{ deployment_id: string; agent_id: string }>(
+      `select deployment_id, agent_id from environment_pointers
+       where tenant_id = $1 and agent_id = $2
+       order by updated_at desc, revision desc limit 1`,
+      [loaded.agent.tenant_id, id],
+    );
+    if (!pointer) {
+      reply.code(409);
+      return { error: { code: "NO_ACTIVE_DEPLOYMENT", message: "agent has no live deployment to pause" } };
+    }
+    await deps.db.tx(async (client) => {
+      const updated = await client.query<{ id: string }>(
+        `update deployments set paused = true, paused_at = now(), pause_reason = $3
+         where id = $1 and tenant_id = $2 and paused = false returning id`,
+        [pointer.deployment_id, loaded.agent.tenant_id, typeof body.reason === "string" ? body.reason.slice(0, 500) : null],
+      );
+      if (updated.rows.length > 0) {
+        await client.query(
+          `insert into deployment_history(
+             id, tenant_id, agent_id, deployment_id, previous_deployment_id, action,
+             pointer_revision, created_by_principal_id
+           ) values ($1, $2, $3, $4, null, 'paused', $5, $6)`,
+          [randomUUID(), loaded.agent.tenant_id, id, pointer.deployment_id, null, auth.principalId],
+        );
+        await auditScoped(client, auth, loaded.scope, "deployment.pause", "deployment", pointer.deployment_id, {
+          agentId: id,
+          lifecycle: true,
+        });
+      }
+    });
+    return { agentId: id, deploymentId: pointer.deployment_id, paused: true };
+  });
+
+  app.post("/v1/workspace/agents/:id/resume", async (request) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const loaded = await loadWorkspaceAgent(auth, id, "deploy");
+    const pointer = await deps.db.one<{ deployment_id: string }>(
+      `select deployment_id from environment_pointers
+       where tenant_id = $1 and agent_id = $2
+       order by updated_at desc, revision desc limit 1`,
+      [loaded.agent.tenant_id, id],
+    );
+    if (!pointer) {
+      throw new ApiHttpError(409, "NO_ACTIVE_DEPLOYMENT", "agent has no live deployment to resume", { retryable: false });
+    }
+    await deps.db.tx(async (client) => {
+      const updated = await client.query<{ id: string }>(
+        `update deployments set paused = false, paused_at = null, pause_reason = null
+         where id = $1 and tenant_id = $2 and paused = true returning id`,
+        [pointer.deployment_id, loaded.agent.tenant_id],
+      );
+      if (updated.rows.length > 0) {
+        const pointerRevision = await client.query<{ revision: number | null }>(
+          `select revision from environment_pointers where deployment_id = $1 and tenant_id = $2 limit 1`,
+          [pointer.deployment_id, loaded.agent.tenant_id],
+        );
+        await client.query(
+          `insert into deployment_history(
+             id, tenant_id, agent_id, deployment_id, previous_deployment_id, action,
+             pointer_revision, created_by_principal_id
+           ) values ($1, $2, $3, $4, null, 'resumed', $5, $6)`,
+          [
+            randomUUID(),
+            loaded.agent.tenant_id,
+            id,
+            pointer.deployment_id,
+            pointerRevision.rows[0]?.revision ?? null,
+            auth.principalId,
+          ],
+        );
+        await auditScoped(client, auth, loaded.scope, "deployment.resume", "deployment", pointer.deployment_id, {
+          agentId: id,
+          lifecycle: true,
+        });
+      }
+    });
+    return { agentId: id, deploymentId: pointer.deployment_id, paused: false };
   });
 
   // ---------------------------------------------------------------------------
@@ -10103,7 +12544,27 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
     const { id } = request.params as { id: string };
-    const body = (request.body ?? {}) as { versionId?: string; name?: string };
+    const body = (request.body ?? {}) as { versionId?: string; name?: string } & Record<string, unknown>;
+    const agentBase = await deps.db.one<WorkspaceAgentBaseRow>(
+      `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+              created_via, created_at, updated_at
+       from agents where id = $1 and tenant_id = $2`,
+      [id, scope.tenantId],
+    );
+    if (agentBase?.lifecycle_mode && scope.via === "member") {
+      const resolved = await resolveWorkspaceAgentScope(auth, agentBase);
+      assertWorkspaceAction(resolved.permissions, "deploy");
+      const deployed = await deployWorkspaceAgent({
+        request,
+        auth,
+        loaded: { agent: agentBase, scope: resolved.scope, permissions: resolved.permissions },
+        scopeKey: `POST /v1/agents/${id}/deploy`,
+        body: body as Record<string, unknown>,
+      });
+      reply.code(deployed.status);
+      if (deployed.replayed) reply.header("idempotency-replayed", "true");
+      return deployed.body;
+    }
     const agent = await deps.db.one<{ id: string; tenant_id: string; project_id: string | null; environment_id: string | null }>(
       `select id, tenant_id, project_id, environment_id from agents where id = $1 and tenant_id = $2`,
       [id, scope.tenantId],
@@ -11321,11 +13782,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       grants: string[] | null;
       expires_at: Date | null;
       revoked_at: Date | null;
+      project_id: string | null;
       principal_grants: string[];
       role: string;
     }>(
       `select k.key_hash, k.label, k.principal_id, k.grants, k.expires_at, k.revoked_at,
-              p.grants as principal_grants, p.role
+              k.project_id, p.grants as principal_grants, p.role
        from api_keys k join principals p on p.id = k.principal_id
        where k.key_hash = $1 and k.tenant_id = $2`,
       [hash, auth.tenantId],
@@ -11336,20 +13798,25 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     const effectiveGrants = row.grants ?? row.principal_grants ?? [];
     const has = (permission: string) => grantsSatisfy(effectiveGrants, [permission]);
+    const reach = workspacePermissions({ grants: effectiveGrants, role: row.role });
     return {
       preview: {
         hashPrefix: `${row.key_hash.slice(0, 8)}…`,
         label: row.label,
         principalId: row.principal_id,
         role: row.role,
+        projectId: row.project_id ?? null,
         grants: effectiveGrants,
         grantsInherited: row.grants === null,
         expiresAt: row.expires_at instanceof Date ? row.expires_at.toISOString() : null,
         revoked: row.revoked_at !== null,
         reach: {
-          canReadAgents: has("agents:read"),
+          canReadAgents: reach.read,
+          canAuthorAgents: reach.author,
+          canTestAgents: reach.test,
           canWriteAgents: has("agents:write"),
-          canActivateDeployments: has("agents:write"),
+          canActivateDeployments: reach.deploy,
+          canInvokeAgents: reach.invoke,
           canMintEmbeddedSessions: has("agents:write"),
           canManageApiKeys: row.role === "admin",
           canReadAudit: row.role === "admin",
@@ -11386,6 +13853,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       expiresAt?: string;
       principalId?: string;
       grants?: string[];
+      projectId?: string | null;
     };
     let expiresAt: Date | undefined;
     try {
@@ -11415,17 +13883,42 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         return { error: { code: "FORBIDDEN", message: "cannot grant permissions the caller does not hold" } };
       }
     }
+    let restrictedProjectId: string | null = null;
+    if (body.projectId !== undefined && body.projectId !== null) {
+      if (typeof body.projectId !== "string" || !body.projectId.trim()) {
+        reply.code(400);
+        return { error: { code: "INVALID_PROJECT", message: "projectId must be a project id or null" } };
+      }
+      const project = await deps.db.one<{ id: string }>(
+        `select id from projects where id = $1 and tenant_id = $2 and archived_at is null`,
+        [body.projectId.trim(), auth.tenantId],
+      );
+      if (!project) {
+        reply.code(404);
+        return { error: { code: "NOT_FOUND", message: "project not found" } };
+      }
+      restrictedProjectId = project.id;
+    }
     const raw = `sk_${crypto.randomUUID().replace(/-/g, "")}`;
     const hash = hashApiKey(raw);
     await deps.db.query(
-      `insert into api_keys(key_hash, tenant_id, principal_id, label, expires_at, grants)
-       values ($1, $2, $3, $4, $5, $6::jsonb)`,
-      [hash, auth.tenantId, principalId, body.label ?? "api-key", expiresAt ?? null, keyGrants ? JSON.stringify(keyGrants) : null],
+      `insert into api_keys(key_hash, tenant_id, principal_id, label, expires_at, grants, project_id)
+       values ($1, $2, $3, $4, $5, $6::jsonb, $7)`,
+      [
+        hash,
+        auth.tenantId,
+        principalId,
+        body.label ?? "api-key",
+        expiresAt ?? null,
+        keyGrants ? JSON.stringify(keyGrants) : null,
+        restrictedProjectId,
+      ],
     );
     await audit(deps.db, auth, "api_key.create", "api_key", hash, {
       label: body.label ?? "api-key",
       principalId,
       grants: keyGrants,
+      projectId: restrictedProjectId,
       expiresAt: expiresAt?.toISOString() ?? null,
     });
     return {
@@ -11433,6 +13926,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       hash,
       label: body.label ?? "api-key",
       principalId,
+      projectId: restrictedProjectId,
       grants: keyGrants,
       expiresAt: expiresAt?.toISOString() ?? null,
     };
@@ -11446,7 +13940,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     return {
       keys: await deps.db.query(
-        `select key_hash, label, principal_id, grants, created_at, revoked_at, expires_at, last_used_at
+        `select key_hash, label, principal_id, grants, project_id, created_at, revoked_at, expires_at, last_used_at
          from api_keys where tenant_id = $1 and label <> 'ui-login'
          order by created_at desc`,
         [auth.tenantId],
@@ -11461,8 +13955,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { error: { code: "FORBIDDEN", message: "admin role required" } };
     }
     const { hash } = request.params as { hash: string };
-    const existing = await deps.db.one<{ principal_id: string; label: string | null; expires_at: Date | null; grants: string[] | null }>(
-      `select principal_id, label, expires_at, grants from api_keys
+    const existing = await deps.db.one<{
+      principal_id: string;
+      label: string | null;
+      expires_at: Date | null;
+      grants: string[] | null;
+      project_id: string | null;
+    }>(
+      `select principal_id, label, expires_at, grants, project_id from api_keys
        where key_hash = $1 and tenant_id = $2 and revoked_at is null`,
       [hash, auth.tenantId],
     );
@@ -11475,15 +13975,24 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     await deps.db.tx(async (client) => {
       await client.query(`update api_keys set revoked_at = now() where key_hash = $1`, [hash]);
       await client.query(
-        `insert into api_keys(key_hash, tenant_id, principal_id, label, expires_at, grants)
-         values ($1, $2, $3, $4, $5, $6::jsonb)`,
-        [newHash, auth.tenantId, existing.principal_id, existing.label ?? "rotated", existing.expires_at, existing.grants ? JSON.stringify(existing.grants) : null],
+        `insert into api_keys(key_hash, tenant_id, principal_id, label, expires_at, grants, project_id)
+         values ($1, $2, $3, $4, $5, $6::jsonb, $7)`,
+        [
+          newHash,
+          auth.tenantId,
+          existing.principal_id,
+          existing.label ?? "rotated",
+          existing.expires_at,
+          existing.grants ? JSON.stringify(existing.grants) : null,
+          existing.project_id,
+        ],
       );
     });
     return {
       key: raw,
       hash: newHash,
       rotatedFrom: hash,
+      projectId: existing.project_id,
       expiresAt: existing.expires_at?.toISOString() ?? null,
     };
   });
@@ -11758,7 +14267,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/sessions", async (request, reply) => {
     const auth = request.auth!;
-    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    let scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
     const body = request.body as {
       deploymentId?: string;
       agentId?: string;
@@ -11779,6 +14288,40 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(400);
       return { error: { code: "INVALID_TITLE", message: "title must be a string" } };
     }
+    const agentBase = body.deploymentId
+      ? undefined
+      : await deps.db.one<WorkspaceAgentBaseRow>(
+          `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+                  created_via, created_at, updated_at
+           from agents where id = $1`,
+          [body.agentId],
+        );
+    let lifecycleAgent: WorkspaceAgentBaseRow | undefined;
+    if (body.deploymentId) {
+      const deploymentAgent = await deps.db.one<{ deployment_id: string; agent_id: string } & WorkspaceAgentBaseRow>(
+        `select d.id as deployment_id, a.id, a.tenant_id, a.name, a.project_id, a.environment_id,
+                a.lifecycle_mode, a.created_via, a.created_at, a.updated_at
+         from deployments d
+         join agents a on a.id = d.agent_id and a.tenant_id = d.tenant_id
+         where d.id = $1 and d.tenant_id = $2`,
+        [body.deploymentId, scope.tenantId],
+      );
+      if (deploymentAgent?.lifecycle_mode) {
+        lifecycleAgent = deploymentAgent;
+        if (scope.via === "member") {
+          const resolved = await resolveWorkspaceAgentScope(auth, deploymentAgent);
+          const embeddedOwn = Boolean(auth.embedded && auth.embedded.agentId === deploymentAgent.id);
+          if (!embeddedOwn) assertWorkspaceAction(resolved.permissions, "invoke");
+          scope = resolved.scope;
+        }
+      }
+    } else if (agentBase?.lifecycle_mode) {
+      lifecycleAgent = agentBase;
+      const resolved = await resolveWorkspaceAgentScope(auth, agentBase);
+      const embeddedOwn = Boolean(auth.embedded && auth.embedded.agentId === agentBase.id);
+      if (!embeddedOwn) assertWorkspaceAction(resolved.permissions, "invoke");
+      scope = resolved.scope;
+    }
     try {
       await checkQuota(deps.db, scope.tenantId, "sessions");
     } catch (error) {
@@ -11793,20 +14336,61 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         legacyDefault: base + 3,
       });
     const deploymentScopeParams = [scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)];
-    let deployment = body.deploymentId
-      ? await deps.db.one<{ id: string; agent_id: string }>(
-          `select d.id, d.agent_id from deployments d
-           where d.id = $1 and ${scopeSql("d", 2)}`,
-          [body.deploymentId, ...deploymentScopeParams],
-        )
-      : await deps.db.one<{ id: string; agent_id: string }>(
-          `select d.id, d.agent_id from deployments d
-           where d.agent_id = $1 and ${scopeSql("d", 2)}
-           order by d.created_at desc limit 1`,
-          [body.agentId, ...deploymentScopeParams],
-        );
-    // AGT-23: the environment pointer wins for newly created sessions.
-    if (!body.deploymentId && body.agentId) {
+    let deployment: { id: string; agent_id: string } | undefined;
+    if (body.deploymentId) {
+      deployment = lifecycleAgent
+        ? { id: body.deploymentId, agent_id: lifecycleAgent.id }
+        : await deps.db.one<{ id: string; agent_id: string }>(
+            `select d.id, d.agent_id from deployments d
+             where d.id = $1 and ${scopeSql("d", 2)}`,
+            [body.deploymentId, ...deploymentScopeParams],
+          );
+    } else if (lifecycleAgent) {
+      // New contract: ordinary invocation resolves only the agent's Live
+      // pointer. Never create a deployment, session or job from a draft.
+      const pointer = await deps.db.one<{
+        deployment_id: string;
+        deployment_agent_id: string;
+      }>(
+        `select ep.deployment_id, d.agent_id as deployment_agent_id
+         from environment_pointers ep
+         join deployments d on d.id = ep.deployment_id and d.tenant_id = ep.tenant_id
+         where ep.tenant_id = $1 and ep.agent_id = $2
+         order by ep.updated_at desc, ep.revision desc limit 1`,
+        [lifecycleAgent.tenant_id, lifecycleAgent.id],
+      );
+      if (!pointer) {
+        reply.code(409);
+        return {
+          error: {
+            code: "AGENT_NOT_DEPLOYED",
+            message: "This agent has no Live version. Deploy changes before starting a conversation.",
+            requestId: request.id,
+          },
+        };
+      }
+      if (pointer.deployment_agent_id !== lifecycleAgent.id) {
+        reply.code(409);
+        return {
+          error: {
+            code: "AGENT_NOT_DEPLOYED",
+            message: "This agent has no valid Live deployment.",
+            requestId: request.id,
+          },
+        };
+      }
+      deployment = { id: pointer.deployment_id, agent_id: lifecycleAgent.id };
+    } else {
+      deployment = await deps.db.one<{ id: string; agent_id: string }>(
+        `select d.id, d.agent_id from deployments d
+         where d.agent_id = $1 and ${scopeSql("d", 2)}
+         order by d.created_at desc limit 1`,
+        [body.agentId, ...deploymentScopeParams],
+      );
+    }
+    // Legacy bounded compatibility path: environment pointer wins, then a
+    // recent explicit deployment or implicit latest-version deployment.
+    if (!body.deploymentId && body.agentId && !lifecycleAgent) {
       const pointer = await deps.db.one<{ deployment_id: string }>(
         `select deployment_id from environment_pointers
          where tenant_id = $1 and agent_id = $2 and coalesce(project_id, '') = $3 and coalesce(environment_id, '') = $4`,
@@ -11814,7 +14398,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       );
       if (pointer) deployment = { id: pointer.deployment_id, agent_id: body.agentId };
     }
-    if (!deployment && body.agentId) {
+    if (!deployment && body.agentId && !lifecycleAgent) {
       const version = await deps.db.one<{ id: string; agent_id: string }>(
         `select av.id, av.agent_id from agent_versions av
          join agents a on a.id = av.agent_id
@@ -11882,14 +14466,55 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     };
   });
 
+  async function sessionScopeForAuth(
+    auth: AuthContext,
+    sessionId: string | null,
+    mode: "read" | "write",
+    permission: string,
+    requested: ReturnType<typeof requestedScope>,
+  ): Promise<ResolvedScope> {
+    if (sessionId) {
+      const row = await deps.db.one<WorkspaceAgentBaseRow & { session_tenant_id: string }>(
+        `select a.id, a.tenant_id, a.name, a.project_id, a.environment_id, a.lifecycle_mode,
+                a.created_via, a.created_at, a.updated_at, s.tenant_id as session_tenant_id
+         from sessions s
+         join agents a on a.id = s.active_agent_id and a.tenant_id = s.tenant_id
+         where s.session_id = $1`,
+        [sessionId],
+      );
+      if (row?.lifecycle_mode) {
+        const resolved = await resolveWorkspaceAgentScope(auth, row);
+        const embeddedOwn = Boolean(auth.embedded && auth.embedded.agentId === row.id);
+        const allowed = embeddedOwn || resolved.permissions.invoke || (mode === "read" && resolved.permissions.read);
+        if (!allowed) workspaceActionDenied(mode === "read" ? "read" : "invoke");
+        return resolved.scope;
+      }
+    }
+    return resolveScope(deps.db, auth, permission, requested);
+  }
+
   app.get("/v1/sessions", async (request) => {
     const auth = request.auth!;
-    const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
     const query = request.query as {
       limit?: string;
       agentId?: string;
       includeChildren?: string;
     };
+    let scope: ResolvedScope | undefined;
+    if (query.agentId) {
+      const agentBase = await deps.db.one<WorkspaceAgentBaseRow>(
+        `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+                created_via, created_at, updated_at
+         from agents where id = $1`,
+        [query.agentId],
+      );
+      if (agentBase?.lifecycle_mode) {
+        const resolved = await resolveWorkspaceAgentScope(auth, agentBase);
+        if (!resolved.permissions.read && !resolved.permissions.invoke) workspaceActionDenied("read");
+        scope = resolved.scope;
+      }
+    }
+    scope ??= await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
     const limit = Math.min(Math.max(Number(query.limit ?? 50), 1), 200);
     const includeChildren = query.includeChildren === "true";
     const sessions = await deps.db.query(
@@ -11941,8 +14566,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/sessions/:id", async (request, reply) => {
     const auth = request.auth!;
-    const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
     const { id } = request.params as { id: string };
+    const scope = await sessionScopeForAuth(auth, id, "read", "runs:read", requestedScope(request));
     annotateRequest(request, "sessionId", id);
     const row = await deps.db.one<
       Record<string, unknown> & {
@@ -11983,8 +14608,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.patch("/v1/sessions/:id", async (request, reply) => {
     const auth = request.auth!;
-    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
     const { id } = request.params as { id: string };
+    const scope = await sessionScopeForAuth(auth, id, "write", "sessions:write", requestedScope(request));
     const body = request.body as { model?: string | null; title?: string | null };
     if (body.model === undefined && body.title === undefined) {
       reply.code(400);
@@ -12037,8 +14662,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/sessions/:id/activity", async (request, reply) => {
     const auth = request.auth!;
-    const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
     const { id } = request.params as { id: string };
+    const scope = await sessionScopeForAuth(auth, id, "read", "runs:read", requestedScope(request));
     const row = await deps.db.one(
       `select s.session_id from sessions s
        where s.session_id = $1 and ${scopeFilterSql(scope, "s", {
@@ -12066,9 +14691,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/sessions/:id/messages", async (request, reply) => {
     const auth = request.auth!;
-    const scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
-    const effectiveAuth = scope.tenantId === auth.tenantId ? auth : { ...auth, tenantId: scope.tenantId };
     const { id } = request.params as { id: string };
+    const scope = await sessionScopeForAuth(auth, id, "write", "sessions:write", requestedScope(request));
+    const effectiveAuth = scope.tenantId === auth.tenantId ? auth : { ...auth, tenantId: scope.tenantId };
     annotateRequest(request, "sessionId", id);
     const body = request.body as { content?: string; idempotencyKey?: string; model?: string };
     if (!body?.content?.trim()) {

@@ -742,6 +742,11 @@ export const openapiOperations = [
     "description": null
   },
   {
+    "method": "DELETE",
+    "path": "/v1/projects/{id}",
+    "description": null
+  },
+  {
     "method": "GET",
     "path": "/v1/environments",
     "description": null
@@ -2034,6 +2039,61 @@ export const openapiOperations = [
   {
     "method": "GET",
     "path": "/v1/memory/bindings/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workspace/agents",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workspace/agents",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/workspace/agents/{id}",
+    "description": null
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/workspace/agents/{id}",
+    "description": null
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/workspace/agents/{id}",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/workspace/agents/{id}/draft",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workspace/agents/{id}/draft/discard",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workspace/agents/{id}/deploy",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workspace/agents/{id}/rollback",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workspace/agents/{id}/pause",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/workspace/agents/{id}/resume",
     "description": null
   },
   {

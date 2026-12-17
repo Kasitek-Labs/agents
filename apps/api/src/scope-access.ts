@@ -2,6 +2,7 @@ import type { FastifyRequest } from "fastify";
 import type { AuthContext } from "../../../packages/core/src/auth.js";
 import type { Database } from "../../../packages/db/src/db.js";
 import { ensureDefaultScope } from "../../../packages/db/src/scopes.js";
+import { ensureProjectEnvironment } from "../../../packages/core/src/workspace-agents.js";
 import { ApiHttpError } from "./contracts.js";
 
 export interface RequestedScope {
@@ -251,6 +252,90 @@ export async function resolveScope(
   permission: string,
   requested: RequestedScope = {},
 ): Promise<ResolvedScope> {
+  // A server-bound group restriction on an API key is authoritative: body,
+  // query and header scope selectors can never override or escape it.
+  if (auth.restrictedProjectId) {
+    if (requested.workspaceTenantId && requested.workspaceTenantId !== auth.tenantId) {
+      throw new ApiHttpError(403, "KEY_PROJECT_RESTRICTED", "API key is restricted to one group", { retryable: false });
+    }
+    if (requested.projectId && requested.projectId !== auth.restrictedProjectId) {
+      throw new ApiHttpError(403, "KEY_PROJECT_RESTRICTED", "API key is restricted to another group", {
+        fieldPath: "projectId",
+        retryable: false,
+      });
+    }
+    const project = await db.one<{
+      id: string;
+      tenant_id: string;
+      name: string;
+      is_default: boolean;
+    }>(
+      `select id, tenant_id, name, is_default from projects
+       where id = $1 and tenant_id = $2 and archived_at is null`,
+      [auth.restrictedProjectId, auth.tenantId],
+    );
+    if (!project) {
+      throw new ApiHttpError(403, "KEY_PROJECT_RESTRICTED", "API key is restricted to a group that is not available", {
+        retryable: false,
+      });
+    }
+    if (requested.environmentId) {
+      const row = await db.one<{
+        id: string;
+        tenant_id: string;
+        project_id: string;
+        environment_name: string;
+        environment_default: boolean;
+        environment_production: boolean;
+        project_name: string;
+        project_default: boolean;
+      }>(
+        `select e.id, e.tenant_id, e.project_id, e.name as environment_name,
+                e.is_default as environment_default, e.is_production as environment_production,
+                p.name as project_name, p.is_default as project_default
+         from environments e
+         join projects p on p.id = e.project_id and p.tenant_id = e.tenant_id
+         where e.id = $1`,
+        [requested.environmentId],
+      );
+      if (!row || row.tenant_id !== auth.tenantId || row.project_id !== project.id) {
+        throw new ApiHttpError(404, "NOT_FOUND", "environment not found", { retryable: false });
+      }
+      return authorizeTarget(
+        db,
+        auth,
+        {
+          tenantId: row.tenant_id,
+          projectId: row.project_id,
+          environmentId: row.id,
+          projectName: row.project_name,
+          environmentName: row.environment_name,
+          isDefaultProject: row.project_default,
+          isDefaultEnvironment: row.environment_default,
+          isProduction: row.environment_production,
+        },
+        permission,
+        "environment not found",
+      );
+    }
+    const environment = await db.tx((client) => ensureProjectEnvironment(client, auth.tenantId, project.id));
+    return authorizeTarget(
+      db,
+      auth,
+      {
+        tenantId: auth.tenantId,
+        projectId: project.id,
+        environmentId: environment.id,
+        projectName: project.name,
+        environmentName: environment.name,
+        isDefaultProject: project.is_default,
+        isDefaultEnvironment: environment.isDefault,
+        isProduction: environment.isProduction,
+      },
+      permission,
+      "project not found",
+    );
+  }
   if (requested.environmentId) {
     const row = await db.one<{
       id: string;

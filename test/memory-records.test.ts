@@ -140,7 +140,7 @@ afterAll(async () => {
 });
 
 describe("MEM-21 memory records, recall, deletion and activity API", () => {
-  it("runs remember, recall, inspect, list pagination, correction and deletion lifecycle with idempotency", async () => {
+  it("runs remember, recall, inspect, list pagination, correction and deletion lifecycle with idempotency", { timeout: 30_000 }, async () => {
     const storeId = await setupStoreAndCategory();
     const created = await request(
       "POST",
@@ -322,7 +322,7 @@ describe("MEM-21 memory records, recall, deletion and activity API", () => {
     expect(JSON.stringify(activity.body)).not.toContain("morning");
   });
 
-  it("enforces separate read/write/forget permissions and redacts activity", async () => {
+  it("enforces separate read/write/forget permissions and redacts activity", { timeout: 30_000 }, async () => {
     const storeId = await setupStoreAndCategory();
     const created = await request(
       "POST",

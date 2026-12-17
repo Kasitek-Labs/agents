@@ -1,0 +1,13 @@
+{
+  "name": "@kasitek/growth-workspace-example",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "KasiTek Growth reference integration for restricted project keys and the per-agent Draft/Live lifecycle.",
+  "scripts": {
+    "run": "node run.mjs"
+  },
+  "dependencies": {
+    "@kasitek/agents-client": "file:../../sdk/typescript"
+  }
+}
