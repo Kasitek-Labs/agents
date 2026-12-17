@@ -1985,6 +1985,56 @@ export const openapiOperations = [
     "method": "GET",
     "path": "/v1/integration-packages/installs",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/memory/stores",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/memory/stores",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/memory/stores/{id}/test",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/memory/categories",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/memory/categories",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/memory/categories/{id}/versions",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/memory/bindings/preview",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/memory/bindings",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/memory/bindings",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/memory/bindings/{id}",
+    "description": null
   }
 ] as const;
 
