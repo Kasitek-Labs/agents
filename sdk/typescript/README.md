@@ -33,3 +33,25 @@ for await (const event of client.streamRunEvents(runId, { lastEventId })) {
   console.log(event.type, event.data);
 }
 ```
+
+## Browser and protocol clients
+
+- `@kasitek/agents-client/browser` — deployment-scoped browser client with
+  session SSE reconnect, frontend tools, versioned state and persisted
+  interactions.
+- `@kasitek/agents-client/ag-ui` — protocol adapter reference client (AGT-56)
+  mapping canonical lifecycle/stream/tool/frontend/wait/result events to a
+  documented AG-UI subset, an allowlisted declarative A2UI-style component
+  subset with explicit fallback, and out-of-order replay helpers. See
+  [`docs/protocol-adapters.md`](../../docs/protocol-adapters.md).
+- `@kasitek/agents-client/react` — optional React bindings over the headless
+  browser client.
+
+## Portable integration packages
+
+`AgentServerClient` exposes `validateIntegrationPackage`,
+`exportIntegrationPackage`, `previewIntegrationPackage`,
+`installIntegrationPackage` and `listIntegrationPackageInstalls`. Packages are
+declarative bundles installed with the destination tenant's own connection
+bindings, explicit tool/permission acceptance and a reviewed update digest.
+See [`docs/integration/integration-packages.md`](../../docs/integration/integration-packages.md).

@@ -429,6 +429,51 @@ export interface Application {
   updatedAt: string;
 }
 
+export interface IntegrationPackageIssue {
+  path: string;
+  code: string;
+  message: string;
+  severity?: "error" | "warning";
+}
+
+export interface IntegrationPackagePreview {
+  package: { name: string; version: string; digest: string };
+  current: { installId: string; version: string; digest: string; revision: number } | null;
+  upToDate: boolean;
+  diff: {
+    entries: Array<Record<string, unknown>>;
+    breaking: boolean;
+    newTools: string[];
+    removedTools: string[];
+    schemaIssues: Array<Record<string, unknown>>;
+    blockers: IntegrationPackageIssue[];
+    addedPermissions: string[];
+    requiredPermissions: string[];
+  };
+  requiresAcceptance: { tools: string[]; permissions: string[]; connections: string[] };
+  blockers: IntegrationPackageIssue[];
+  previewDigest: string;
+}
+
+export interface ExportedIntegrationPackage {
+  package: Record<string, unknown>;
+  digest: string;
+  source: { applicationId: string; workflowId?: string; agentIds: string[] };
+}
+
+export interface IntegrationPackageInstall {
+  install: Record<string, unknown>;
+  application: Application;
+  workflow: Record<string, unknown> | null;
+  tools: Array<{ name: string; id: string; versionId: string; version: number; created: boolean }>;
+  agents: Array<{ name: string; id: string; versionId: string; version: number; created: boolean }>;
+  acceptedTools: string[];
+  acceptedPermissions: string[];
+  connections: Record<string, string>;
+  diff: Array<Record<string, unknown>>;
+  deduplicated?: boolean;
+}
+
 export interface CapabilityDiscovery {
   tenantId: string;
   principalId: string;
@@ -1015,6 +1060,62 @@ export class AgentServerClient {
       `/v1/applications/${encodeURIComponent(id)}/disable`,
       revision !== undefined ? { revision } : {},
       requestOptions,
+    );
+  }
+
+  validateIntegrationPackage(pkg: Record<string, unknown>) {
+    return this.request<{
+      valid: boolean;
+      digest?: string;
+      package?: Record<string, unknown>;
+      errors: IntegrationPackageIssue[];
+    }>("POST", "/v1/integration-packages/validate", { package: pkg });
+  }
+
+  exportIntegrationPackage(
+    input: {
+      applicationId: string;
+      workflowId?: string;
+      workflowRevision?: number;
+      agentIds?: string[];
+      setupInstructions?: string;
+    },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<ExportedIntegrationPackage>("POST", "/v1/integration-packages/export", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  previewIntegrationPackage(pkg: Record<string, unknown>, scope: ScopeOptions = {}) {
+    return this.request<IntegrationPackagePreview>("POST", "/v1/integration-packages/preview", { package: pkg }, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  installIntegrationPackage(
+    input: {
+      package: Record<string, unknown>;
+      connections?: Record<string, string | { connectionId: string }>;
+      acceptedTools?: string[];
+      acceptedPermissions?: string[];
+      previewDigest?: string;
+    },
+    scope: ScopeOptions = {},
+  ) {
+    return this.request<IntegrationPackageInstall>("POST", "/v1/integration-packages/install", input, {
+      headers: this.scopeHeaders(scope),
+    });
+  }
+
+  listIntegrationPackageInstalls(options: ScopeOptions & { limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.limit) query.set("limit", String(options.limit));
+    return this.request<{ installs: Array<Record<string, unknown>> }>(
+      "GET",
+      `/v1/integration-packages/installs${query.size ? `?${query}` : ""}`,
+      undefined,
+      { headers: this.scopeHeaders(options) },
     );
   }
 

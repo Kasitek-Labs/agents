@@ -23,6 +23,8 @@ Start with system context and component architecture, then the execution flow an
 ## Integration
 
 - [Application integration](integration/application-integration.md)
+- [Portable integration packages](integration/integration-packages.md)
+- [Protocol adapters](protocol-adapters.md)
 - [Example integration: KasiTek Platform](integration/kasitek.md)
 
 ## Verification
@@ -32,6 +34,8 @@ Start with system context and component architecture, then the execution flow an
 - [Headless management parity matrix](verification/headless-parity.md)
 - [UI and SDK parity matrix](verification/ui-parity.md)
 - [Clean-install reference scenario](verification/clean-install.md)
+- [Plan 8 expansion handoff](verification/plan-8-handoff.md)
+- [Plan 7 qualification handoff](verification/plan-7-handoff.md)
 
 ## Decisions
 

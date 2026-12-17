@@ -224,6 +224,13 @@ export interface EmbeddedBrowserClient {
     handlers: Record<string, (args: any) => unknown | Promise<unknown>>,
     options?: { signal?: AbortSignal },
   ): Promise<FrontendInvocationHandle>;
+  /** Acknowledge a frontend tool invocation by id (AGT-28). */
+  ackFrontendInvocation(invocationId: string): Promise<Record<string, unknown>>;
+  /** Complete a frontend invocation with a non-authoritative result receipt (AGT-28). */
+  completeFrontendInvocation(
+    invocationId: string,
+    result: { status: "completed" | "unsupported" | "error"; output?: unknown; error?: string },
+  ): Promise<Record<string, unknown>>;
 }
 
 export function createBrowserClient(options: BrowserClientOptions): EmbeddedBrowserClient {
@@ -340,6 +347,22 @@ export function createBrowserClient(options: BrowserClientOptions): EmbeddedBrow
         done: stream.done,
         processedInvocations: () => [...processed],
       };
+    },
+    async ackFrontendInvocation(invocationId) {
+      const payload = await request(
+        "POST",
+        `/v1/frontend-tools/invocations/${encodeURIComponent(invocationId)}/ack`,
+        {},
+      );
+      return payload.receipt;
+    },
+    async completeFrontendInvocation(invocationId, result) {
+      const payload = await request(
+        "POST",
+        `/v1/frontend-tools/invocations/${encodeURIComponent(invocationId)}/result`,
+        result,
+      );
+      return payload.receipt;
     },
     streamSessionEvents(sessionId, handlers = {}) {
       let lastEventId = String(handlers.lastEventId ?? "0");

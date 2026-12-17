@@ -222,6 +222,16 @@ test("exposes scoped workspace operations with headers and pagination", async ()
   await client.revokeTemplateReference("r1", { revision: 5 });
   await client.listAgents({ environmentId: "e1", projectId: "p1", limit: 2 });
   await client.createAgent("A", { instructions: "x" }, { environmentId: "e1" });
+  await client.validateIntegrationPackage({ kind: "IntegrationPackage" });
+  await client.exportIntegrationPackage({ applicationId: "app1", agentIds: ["a1"] });
+  await client.previewIntegrationPackage({ kind: "IntegrationPackage" });
+  await client.installIntegrationPackage({
+    package: { kind: "IntegrationPackage" },
+    connections: { backend: "conn-1" },
+    acceptedTools: ["lookup"],
+    acceptedPermissions: ["tools:lookup"],
+  });
+  await client.listIntegrationPackageInstalls({ limit: 5 });
 
   assert.equal(calls[0].path, "/v1/capabilities");
   assert.equal(calls[1].path, "/v1/projects?limit=10&cursor=next&workspaceTenantId=ws-1");
@@ -245,6 +255,12 @@ test("exposes scoped workspace operations with headers and pagination", async ()
   assert.equal(calls[16].headers["x-environment-id"], "e1");
   assert.equal(calls[16].headers["x-project-id"], "p1");
   assert.equal(calls[17].headers["x-environment-id"], "e1");
+  assert.equal(calls[18].path, "/v1/integration-packages/validate");
+  assert.equal(calls[19].path, "/v1/integration-packages/export");
+  assert.equal(calls[20].path, "/v1/integration-packages/preview");
+  assert.equal(calls[21].path, "/v1/integration-packages/install");
+  assert.deepEqual(calls[21].body.connections, { backend: "conn-1" });
+  assert.equal(calls[22].path, "/v1/integration-packages/installs?limit=5");
 });
 
 test("previews effective access with scope headers", async () => {

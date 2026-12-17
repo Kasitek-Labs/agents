@@ -16,8 +16,8 @@ This matrix records every route registered by `apps/api/src/app.ts` against the 
 
 | Measure | Count |
 |---|---:|
-| Unique registered method/path pairs (GET/POST/PUT/PATCH/DELETE) | 413 |
-| Documented OpenAPI operations | 392 |
+| Unique registered method/path pairs (GET/POST/PUT/PATCH/DELETE) | 418 |
+| Documented OpenAPI operations | 397 |
 | Reviewed non-public exceptions | 21 |
 | Registered public operations missing from OpenAPI | 0 |
 | Documented operations missing from the live router | 0 |
@@ -87,6 +87,14 @@ Documented in `docs/openapi.source.json` and the generated SDK operation list:
 * Secret resolvers: `/v1/secret-resolvers*` resolver/revision/rotate/test/status/rollback routes; `/v1/secret-refs` accepts optional resolver/scope fields
 
 The reviewed baseline stays at 21 non-public routes (`GET /metrics` remains an internal Prometheus scrape adapter, now scoped and tenant-labelled). The federated code exchange route is the only unauthenticated `/v1` enterprise path; it is documented in OpenAPI and guarded by the enterprise identity feature flag plus provider/revision/mapping checks.
+
+## Plan 8 ecosystem and package surfaces
+
+Documented in `docs/openapi.source.json` and the generated SDK operation list:
+
+* Portable integration packages: `POST /v1/integration-packages/validate`, `POST /v1/integration-packages/export`, `POST /v1/integration-packages/preview`, `POST /v1/integration-packages/install`, `GET /v1/integration-packages/installs`.
+* AG-UI reference client and declarative components are browser-safe SDK surfaces (`@kasitek/agents-client/ag-ui`) and do not add server routes or bypass existing browser-token permissions.
+* Procurement (AGT-55) uses existing public application, tool, embedded-session and interaction operations; no privileged route was added for the second application.
 
 ## Changing the baseline
 

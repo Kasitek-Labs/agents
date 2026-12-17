@@ -1,0 +1,17 @@
+{
+  "schemaVersion": "1.0",
+  "description": "Out-of-order canonical AG-UI adapter replay fixture (AGT-56)",
+  "events": [
+    {"id": 9, "type": "tool.completed", "data": {"runId": "run-fixture", "callId": "c1", "toolName": "inventory_lookup", "result": {"items": 2}, "isError": false}},
+    {"id": 3, "type": "text.delta", "data": {"runId": "run-fixture", "messageId": "m1", "delta": "Hello "}},
+    {"id": 10, "type": "run.completed", "data": {"runId": "run-fixture", "output": "done", "finishReason": "stop", "counters": {"totalTokens": 4}}},
+    {"id": 1, "type": "run.started", "data": {"runId": "run-fixture", "agentId": "agent-fixture"}},
+    {"id": 8, "type": "interaction.responded", "data": {"receipt": {"interactionId": "i-1", "status": "responded", "revision": 2, "response": {"choice": "a"}}}},
+    {"id": 4, "type": "text.delta", "data": {"runId": "run-fixture", "messageId": "m1", "delta": "world"}},
+    {"id": 5, "type": "interaction.requested", "data": {"interactionId": "i-1", "kind": "selection", "prompt": "Pick one"}},
+    {"id": 2, "type": "message.started", "data": {"runId": "run-fixture", "messageId": "m1", "role": "assistant"}},
+    {"id": 7, "type": "frontend.tool.result", "data": {"invocationId": "inv-1", "status": "completed", "output": {"opened": "a"}, "authoritative": false}},
+    {"id": 6, "type": "frontend.tool.invocation", "data": {"invocationId": "inv-1", "toolName": "open_item", "arguments": {"itemId": "a"}}},
+    {"id": 4, "type": "text.delta", "data": {"runId": "run-fixture", "messageId": "m1", "delta": "world"}}
+  ]
+}

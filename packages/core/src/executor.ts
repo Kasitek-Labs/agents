@@ -1529,6 +1529,12 @@ export class LocalRunExecutor implements RunExecutor {
               ) as unknown as typeof outcome.citations,
             }
           : outcome;
+      // Flush asynchronous event/status projections before writing the
+      // terminal or waiting status. Otherwise a slow `run.started` projection
+      // can race and overwrite `waiting` with `running` after the transaction.
+      flushStreamText();
+      await eventWriteChain.catch(() => undefined);
+      await Promise.allSettled(pendingEvents);
       await this.commitOutcome(run, sanitizedOutcome, claim, this.usageRecordsFor({
         run,
         outcome: sanitizedOutcome,
@@ -1560,6 +1566,9 @@ export class LocalRunExecutor implements RunExecutor {
       }
       const message = error instanceof Error ? error.message : String(error);
       const mcpAuth = error instanceof McpAuthRequired;
+      flushStreamText();
+      await eventWriteChain.catch(() => undefined);
+      await Promise.allSettled(pendingEvents);
       span?.setAttribute("run.status", "failed");
       await db.query(
         `update runs set status = 'failed', error = $2::jsonb, updated_at = now() where id = $1`,
