@@ -1075,36 +1075,187 @@ const fixtureSuites = [
   },
 ];
 
+const starterSuitePayloadText = `{
+  "schemaVersion": "1.0",
+  "id": "starter-smoke",
+  "title": "Starter smoke",
+  "suiteKind": "regression",
+  "tasks": [
+    {
+      "id": "greeting",
+      "title": "Greeting",
+      "turns": [{ "content": "Hello" }],
+      "graders": [{ "type": "text", "op": "contains", "value": "deterministic:" }]
+    }
+  ]
+}`;
+
 export function EvaluationsScreen() {
-  const { fixtureMode, navigate, role, runtimeMode } = useConsole();
-  const [counts, setCounts] = useState<{ suites: number; datasets: number; graders: number; runs: number } | null>(null);
+  const { fixtureMode, navigate, role, runtimeMode, agents, loadAgentDetail, pushToast, permissions } = useConsole();
+  const [resources, setResources] = useState<{
+    suites: Array<Record<string, unknown>>;
+    datasets: Array<Record<string, unknown>>;
+    graders: Array<Record<string, unknown>>;
+    runs: Array<Record<string, unknown>>;
+  }>({ suites: [], datasets: [], graders: [], runs: [] });
   const [liveError, setLiveError] = useState<string | null>(null);
+  const [loadingLive, setLoadingLive] = useState(runtimeMode === "live");
+  const [newOpen, setNewOpen] = useState(false);
+  const [newKind, setNewKind] = useState<"suites" | "datasets" | "graders">("suites");
+  const [newName, setNewName] = useState("");
+  const [newPayload, setNewPayload] = useState(starterSuitePayloadText);
+  const [formError, setFormError] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [runStatus, setRunStatus] = useState("");
+  const canManage = runtimeMode === "fixture" ? role !== "member" : permissions.author;
+
+  const loadEvaluations = async () => {
+    const [suiteResult, datasetResult, graderResult, runResult] = await Promise.allSettled([
+      apiV1<{ resources?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/suites"),
+      apiV1<{ resources?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/datasets"),
+      apiV1<{ resources?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/graders"),
+      apiV1<{ runs?: Array<Record<string, unknown>> }>("GET", "/v1/evaluations/runs?limit=20"),
+    ]);
+    setResources({
+      suites: suiteResult.status === "fulfilled" ? suiteResult.value.resources ?? [] : [],
+      datasets: datasetResult.status === "fulfilled" ? datasetResult.value.resources ?? [] : [],
+      graders: graderResult.status === "fulfilled" ? graderResult.value.resources ?? [] : [],
+      runs: runResult.status === "fulfilled" ? runResult.value.runs ?? [] : [],
+    });
+    const failed = [suiteResult, datasetResult, graderResult, runResult].find((entry) => entry.status === "rejected");
+    setLiveError(failed && failed.status === "rejected" ? errorMessage(failed.reason) : null);
+  };
 
   useEffect(() => {
     if (runtimeMode !== "live") return;
     let cancelled = false;
-    void Promise.allSettled([
-      apiV1<{ resources?: unknown[] }>("GET", "/v1/evaluations/suites"),
-      apiV1<{ resources?: unknown[] }>("GET", "/v1/evaluations/datasets"),
-      apiV1<{ resources?: unknown[] }>("GET", "/v1/evaluations/graders"),
-      apiV1<{ runs?: unknown[] }>("GET", "/v1/evaluations/runs?limit=20"),
-    ]).then(([suites, datasets, graders, runs]) => {
-      if (cancelled) return;
-      setCounts({
-        suites: suites.status === "fulfilled" ? suites.value.resources?.length ?? 0 : 0,
-        datasets: datasets.status === "fulfilled" ? datasets.value.resources?.length ?? 0 : 0,
-        graders: graders.status === "fulfilled" ? graders.value.resources?.length ?? 0 : 0,
-        runs: runs.status === "fulfilled" ? runs.value.runs?.length ?? 0 : 0,
-      });
-      const failed = [suites, datasets, graders, runs].find((entry) => entry.status === "rejected");
-      if (failed && failed.status === "rejected") setLiveError(errorMessage(failed.reason));
+    void loadEvaluations().finally(() => {
+      if (!cancelled) setLoadingLive(false);
     });
     return () => {
       cancelled = true;
     };
   }, [runtimeMode]);
 
+  const payloadTemplateFor = (kind: "suites" | "datasets" | "graders") => {
+    if (kind === "suites") return starterSuitePayloadText;
+    if (kind === "datasets") {
+      return `{
+  "schemaVersion": "1.0",
+  "id": "new-dataset",
+  "title": "New dataset",
+  "cases": []
+}`;
+    }
+    return `{
+  "schemaVersion": "1.0",
+  "id": "new-grader",
+  "title": "New grader",
+  "type": "text"
+}`;
+  };
+
+  const createResource = async () => {
+    if (creating) return;
+    const name = newName.trim();
+    if (!name) {
+      setFormError("Enter a name.");
+      return;
+    }
+    let payload: unknown;
+    try {
+      payload = JSON.parse(newPayload);
+    } catch {
+      setFormError("Payload must be valid JSON.");
+      return;
+    }
+    setCreating(true);
+    setFormError("");
+    try {
+      await apiV1("POST", `/v1/evaluations/${newKind}`, { name, payload });
+      await loadEvaluations();
+      setNewOpen(false);
+      setNewName("");
+      pushToast(`${newKind.slice(0, -1)} “${name}” created as a draft.`);
+    } catch (error) {
+      setFormError(errorMessage(error));
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const publishResource = async (kind: "suites" | "datasets" | "graders", resource: Record<string, unknown>) => {
+    const id = String(resource.id ?? "");
+    if (!id || busyId) return;
+    setBusyId(`${kind}:${id}`);
+    try {
+      await apiV1("POST", `/v1/evaluations/${kind}/${encodeURIComponent(id)}/publish`, {
+        expectedRevision: Number(resource.latestRevision ?? 0),
+      });
+      await loadEvaluations();
+      pushToast(`${String(resource.name ?? "Resource")} published.`);
+    } catch (error) {
+      pushToast(errorMessage(error), "danger");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const startMockRun = async (suite: Record<string, unknown>) => {
+    if (busyId) return;
+    const agent = agents[0];
+    if (!agent) {
+      setRunStatus("Create an agent first, then start the mock evaluation run.");
+      return;
+    }
+    setBusyId(`run:${String(suite.id)}`);
+    setRunStatus("Preparing evaluation preview…");
+    try {
+      const detail = await loadAgentDetail(agent.id);
+      const versionNumbers = Object.keys(detail.versionIds ?? {})
+        .map(Number)
+        .sort((a, b) => b - a);
+      const versionId = versionNumbers.length > 0 ? detail.versionIds?.[versionNumbers[0]!] : undefined;
+      if (!versionId) throw new Error("The selected agent has no version to evaluate. Deploy it first.");
+      const preview = await apiV1<{
+        preview?: { suite?: { revision?: number }; previewDigest?: string; expiresAt?: string };
+      }>("POST", "/v1/evaluations/preview", {
+        suiteId: suite.id,
+        mode: "mock",
+        target: { agentId: agent.id, versionId },
+        repeat: 1,
+        maxConcurrent: 1,
+      });
+      const previewBody = preview.preview ?? {};
+      const run = await apiV1<{ run?: { id?: string } }>("POST", "/v1/evaluations/runs", {
+        suiteId: suite.id,
+        revision: previewBody.suite?.revision,
+        mode: "mock",
+        target: { agentId: agent.id, versionId },
+        repeat: 1,
+        maxConcurrent: 1,
+        previewDigest: previewBody.previewDigest,
+        previewExpiresAt: previewBody.expiresAt,
+        idempotencyKey: `console-${String(suite.id)}-${agent.id}-${Date.now()}`,
+      });
+      setRunStatus(`Mock evaluation run ${String(run.run?.id ?? "").slice(0, 8)} started against ${agent.name}.`);
+      await loadEvaluations();
+    } catch (error) {
+      setRunStatus("");
+      pushToast(errorMessage(error), "danger");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   if (runtimeMode === "live") {
+    const catalogSections: Array<{ kind: "suites" | "datasets" | "graders"; title: string; rows: Array<Record<string, unknown>> }> = [
+      { kind: "suites", title: "Suites", rows: resources.suites },
+      { kind: "datasets", title: "Datasets", rows: resources.datasets },
+      { kind: "graders", title: "Graders", rows: resources.graders },
+    ];
+    const totalResources = resources.suites.length + resources.datasets.length + resources.graders.length;
     return (
       <>
         <div className="page-head">
@@ -1115,6 +1266,22 @@ export function EvaluationsScreen() {
               version it tested.
             </p>
           </div>
+          <div className="page-actions">
+            <Button
+              variant="primary"
+              disabled={!canManage}
+              title={!canManage ? "Author access is required to create evaluation resources" : undefined}
+              onClick={() => {
+                setNewKind("suites");
+                setNewName("");
+                setNewPayload(starterSuitePayloadText);
+                setFormError("");
+                setNewOpen(true);
+              }}
+            >
+              New evaluation resource
+            </Button>
+          </div>
         </div>
         {liveError ? (
           <div className="callout callout-warning" style={{ marginBottom: 14 }}>
@@ -1122,26 +1289,173 @@ export function EvaluationsScreen() {
             <div>Evaluation data could not be fully loaded: {liveError}</div>
           </div>
         ) : null}
-        {!counts ? (
+        {runStatus ? <div className="callout callout-info" role="status" style={{ marginBottom: 14 }}>{runStatus}</div> : null}
+        {loadingLive ? (
           <div className="empty-state" role="status"><h3>Loading evaluations…</h3></div>
-        ) : counts.suites + counts.datasets + counts.graders + counts.runs === 0 ? (
+        ) : totalResources === 0 ? (
           <EmptyState
             icon={<FlaskConical size={20} />}
             title="No evaluation suites yet"
-            description="Create suites, datasets and graders through the API or SDK. Results appear as release evidence before deployment."
+            description="Create a suite, dataset or grader as JSON, publish an immutable revision, then start a mock run against a deployed agent."
             action={
-              <Button variant="secondary" onClick={() => navigate("/developers/documentation")}>
-                Read API documentation
+              <Button variant="primary" onClick={() => setNewOpen(true)} disabled={!canManage}>
+                New evaluation resource
               </Button>
             }
           />
         ) : (
-          <div className="stat-row">
-            <div className="stat-card"><div className="stat-label">Suites</div><div className="stat-value">{counts.suites}</div></div>
-            <div className="stat-card"><div className="stat-label">Datasets</div><div className="stat-value">{counts.datasets}</div></div>
-            <div className="stat-card"><div className="stat-label">Graders</div><div className="stat-value">{counts.graders}</div></div>
+          <div className="stack">
+            <div className="stat-row">
+              <div className="stat-card"><div className="stat-label">Suites</div><div className="stat-value">{resources.suites.length}</div></div>
+              <div className="stat-card"><div className="stat-label">Datasets</div><div className="stat-value">{resources.datasets.length}</div></div>
+              <div className="stat-card"><div className="stat-label">Graders</div><div className="stat-value">{resources.graders.length}</div></div>
+            </div>
+            {catalogSections.map((section) => (
+              <section key={section.kind} className="card card-pad">
+                <div className="card-head">
+                  <div>
+                    <h2 className="card-title">{section.title}</h2>
+                    <p className="card-subtitle">Immutable published revisions with scope-filtered catalog entries.</p>
+                  </div>
+                  <Badge tone="neutral">{section.rows.length}</Badge>
+                </div>
+                {section.rows.length === 0 ? (
+                  <p className="muted" style={{ fontSize: 12.5 }}>No {section.title.toLowerCase()} yet.</p>
+                ) : (
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr><th>Name</th><th>Latest revision</th><th>Status</th><th aria-label="Actions" /></tr>
+                      </thead>
+                      <tbody>
+                        {section.rows.map((resource) => {
+                          const id = String(resource.id ?? "");
+                          const status = String(resource.latestStatus ?? "draft");
+                          return (
+                            <tr key={id}>
+                              <td>
+                                <div className="cell-title">{String(resource.name ?? "Resource")}</div>
+                                <div className="cell-sub mono">{id}</div>
+                              </td>
+                              <td>{String(resource.latestRevision ?? "—")}</td>
+                              <td><Badge tone={status === "published" ? "success" : "warning"}>{status}</Badge></td>
+                              <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                                {status !== "published" ? (
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    disabled={!canManage || busyId === `${section.kind}:${id}`}
+                                    onClick={() => void publishResource(section.kind, resource)}
+                                  >
+                                    {busyId === `${section.kind}:${id}` ? "Publishing…" : "Publish"}
+                                  </Button>
+                                ) : null}
+                                {section.kind === "suites" && status === "published" ? (
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    disabled={!canManage || busyId === `run:${id}`}
+                                    onClick={() => void startMockRun(resource)}
+                                  >
+                                    {busyId === `run:${id}` ? "Starting…" : "Run mock"}
+                                  </Button>
+                                ) : null}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            ))}
+            <section className="card card-pad">
+              <div className="card-head">
+                <div>
+                  <h2 className="card-title">Evaluation runs</h2>
+                  <p className="card-subtitle">Recent mock and live evaluation runs.</p>
+                </div>
+                <Badge tone="neutral">{resources.runs.length}</Badge>
+              </div>
+              {resources.runs.length === 0 ? (
+                <p className="muted" style={{ fontSize: 12.5 }}>No evaluation runs yet.</p>
+              ) : (
+                <div className="table-wrap">
+                  <table>
+                    <thead><tr><th>Run</th><th>Status</th><th>Trials</th></tr></thead>
+                    <tbody>
+                      {resources.runs.map((run) => (
+                        <tr key={String(run.id)}>
+                          <td className="mono">{String(run.id ?? "").slice(0, 18)}</td>
+                          <td><Badge tone={run.status === "completed" ? "success" : run.status === "failed" ? "danger" : "warning"}>{String(run.status ?? "queued")}</Badge></td>
+                          <td>{String(run.completedTrials ?? 0)} / {String(run.totalTrials ?? 0)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
           </div>
         )}
+        <Modal
+          open={newOpen}
+          title="New evaluation resource"
+          description="Author the catalog payload as JSON. Validate, create a draft, then publish it explicitly."
+          onClose={() => setNewOpen(false)}
+          size="lg"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setNewOpen(false)} disabled={creating}>Cancel</Button>
+              <Button variant="primary" onClick={() => void createResource()} disabled={creating}>
+                {creating ? "Creating…" : "Create draft"}
+              </Button>
+            </>
+          }
+        >
+          {formError ? (
+            <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>{formError}</div>
+            </div>
+          ) : null}
+          <div className="segmented" role="group" aria-label="Resource kind" style={{ marginBottom: 12 }}>
+            {(["suites", "datasets", "graders"] as const).map((kind) => (
+              <button
+                key={kind}
+                type="button"
+                className={newKind === kind ? "active" : ""}
+                onClick={() => {
+                  setNewKind(kind);
+                  setNewPayload(payloadTemplateFor(kind));
+                  setFormError("");
+                }}
+                disabled={creating}
+              >
+                {kind.slice(0, -1)}
+              </button>
+            ))}
+          </div>
+          <Field label="Name">
+            <input
+              className="text-input"
+              value={newName}
+              onChange={(event) => setNewName(event.target.value)}
+              placeholder="e.g. Starter smoke"
+              autoFocus
+            />
+          </Field>
+          <Field label="Payload (JSON)" hint="Server validates schema, graders, task shape and scope before accepting the draft.">
+            <textarea
+              className="textarea-input"
+              style={{ minHeight: 250, fontFamily: "var(--font-mono)", fontSize: 12 }}
+              value={newPayload}
+              onChange={(event) => setNewPayload(event.target.value)}
+              spellCheck={false}
+            />
+          </Field>
+        </Modal>
       </>
     );
   }

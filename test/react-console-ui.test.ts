@@ -736,4 +736,35 @@ describe("React console live acceptance journeys", () => {
       await context.close();
     }
   }, 90_000);
+
+  it("authors, publishes and starts a mock evaluation run against a deployed agent", async () => {
+    const agent = await createSdkAgent("test-key", "Eval Target", "Answer deterministic greetings.");
+    const deploy = await api("POST", `/v1/workspace/agents/${agent.id}/deploy`, { revision: 1 });
+    expect(deploy.status, JSON.stringify(deploy.body)).toBe(201);
+    const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+    try {
+      await newAccountContext(context, "evaluations@example.com");
+      const page = await pageWithSession(context, "/ui/evaluations");
+      await page.getByRole("heading", { level: 1, name: "Evaluations" }).waitFor({ timeout: 10_000 });
+      await page.getByRole("button", { name: "New evaluation resource" }).first().click();
+      const dialog = await openDialog(page);
+      await dialog.locator('input[placeholder="e.g. Starter smoke"]').fill("Console smoke suite");
+      await dialog.getByRole("button", { name: "Create draft" }).click();
+      await page.locator(".toast", { hasText: "created as a draft" }).waitFor({ timeout: 10_000 });
+      const suiteRow = page.locator("tbody tr", { hasText: "Console smoke suite" });
+      await suiteRow.waitFor();
+      await suiteRow.getByRole("button", { name: "Publish" }).click();
+      await page.locator(".toast", { hasText: "published." }).waitFor({ timeout: 10_000 });
+      await suiteRow.getByRole("button", { name: "Run mock" }).click();
+      await page.getByText(/Mock evaluation run .* started against Eval Target/).waitFor({ timeout: 15_000 });
+      const runs = await waitFor(async () => {
+        const response = await context.request.get(`${baseUrl}/ui/api/v1/evaluations/runs?limit=5`);
+        const payload = (await response.json()) as { runs?: Array<Record<string, unknown>> };
+        return payload.runs && payload.runs.length > 0 ? payload.runs : null;
+      }, 15_000, "evaluation run record");
+      expect(runs[0]?.mode).toBe("mock");
+    } finally {
+      await context.close();
+    }
+  }, 60_000);
 });
