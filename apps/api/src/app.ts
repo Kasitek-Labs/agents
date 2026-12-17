@@ -17,6 +17,15 @@ import {
   type DelegationMode,
 } from "../../../packages/core/src/access.js";
 import { canonicalManifestJson, validateApplicationManifest } from "../../../packages/core/src/applications.js";
+import {
+  IntegrationPackageError,
+  exportIntegrationPackage,
+  installIntegrationPackage,
+  listIntegrationPackageInstalls,
+  previewIntegrationPackage,
+  validateIntegrationPackage,
+  type IntegrationPackageScope,
+} from "../../../packages/core/src/integration-packages.js";
 import { outboundEffectsDisabled } from "../../../packages/core/src/quarantine.js";
 import {
   BudgetExhaustedError,
@@ -1948,12 +1957,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         "run",
         "operator_grant",
         "template_reference",
+        "integration_package",
       ],
       operations: {
         projects: { read: true, write: auth.role === "admin" },
         environments: { read: true, write: auth.role === "admin" },
         operatorGrants: { read: true, write: auth.role === "admin" },
         templateReferences: { read: true, write: auth.role === "admin" },
+        integrationPackages: {
+          read: true,
+          preview: true,
+          install: auth.role === "admin",
+        },
       },
       defaultScope: {
         projectId: defaultScope.projectId,
@@ -2058,6 +2073,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           "run",
           "operator_grant",
           "template_reference",
+          "integration_package",
         ],
       },
     };
@@ -3430,6 +3446,123 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     reply.code(result.status);
     if (result.replayed) reply.header("idempotency-replayed", "true");
     return result.body;
+  });
+
+  // ---------------------------------------------------------------------------
+  // Portable integration packages (AGT-57): declarative bundles, reviewable
+  // diffs before updates, explicit tool/permission acceptance and tenant-owned
+  // connection bindings. No executable code, tenant data, credentials or
+  // inherited grants are accepted or installed.
+  // ---------------------------------------------------------------------------
+
+  const integrationPackageError = (error: unknown): never => {
+    if (error instanceof IntegrationPackageError) {
+      throw new ApiHttpError(error.status, error.code, error.message, {
+        retryable: false,
+        ...(error.fieldPath ? { fieldPath: error.fieldPath } : {}),
+        ...(error.details !== undefined ? { details: error.details } : {}),
+      });
+    }
+    throw error;
+  };
+
+  const integrationPackageScopeOf = (scope: ResolvedScope): IntegrationPackageScope => ({
+    tenantId: scope.tenantId,
+    projectId: scope.projectId,
+    environmentId: scope.environmentId,
+    legacyDefault: legacyDefaultAllowed(scope),
+  });
+
+  app.post("/v1/integration-packages/validate", async (request) => {
+    const auth = request.auth!;
+    await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const result = validateIntegrationPackage(body.package ?? body);
+    return {
+      valid: result.valid,
+      ...(result.digest ? { digest: result.digest } : {}),
+      ...(result.package ? { package: result.package } : {}),
+      errors: result.errors,
+    };
+  });
+
+  app.post("/v1/integration-packages/export", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const applicationId = typeof body.applicationId === "string" ? body.applicationId.trim() : "";
+    if (!applicationId) {
+      throw new ApiHttpError(400, "INVALID_INTEGRATION_PACKAGE_EXPORT", "applicationId is required", {
+        fieldPath: "applicationId",
+        retryable: false,
+      });
+    }
+    const exported = await exportIntegrationPackage(deps.db, integrationPackageScopeOf(scope), {
+      applicationId,
+      ...(typeof body.workflowId === "string" && body.workflowId ? { workflowId: body.workflowId } : {}),
+      ...(typeof body.workflowRevision === "number" ? { workflowRevision: body.workflowRevision } : {}),
+      ...(Array.isArray(body.agentIds)
+        ? { agentIds: body.agentIds.filter((entry): entry is string => typeof entry === "string") }
+        : {}),
+      ...(typeof body.setupInstructions === "string" ? { setupInstructions: body.setupInstructions } : {}),
+    }).catch(integrationPackageError);
+    await audit(deps.db, auth, "integration_package.export", "application", applicationId, {
+      packageName: exported.package.name,
+      packageVersion: exported.package.version,
+      digest: exported.digest,
+    });
+    return exported;
+  });
+
+  app.post("/v1/integration-packages/preview", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    return previewIntegrationPackage(
+      deps.db,
+      integrationPackageScopeOf(scope),
+      body.package ?? body,
+    ).catch(integrationPackageError);
+  });
+
+  app.post("/v1/integration-packages/install", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    requireWorkspaceAdmin(auth, scope.tenantId);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const result = await installIntegrationPackage(deps.db, {
+      scope: integrationPackageScopeOf(scope),
+      principalId: auth.principalId,
+      package: body.package ?? body,
+      ...(body.connections !== undefined ? { connections: body.connections as Record<string, unknown> } : {}),
+      ...(body.acceptedTools !== undefined ? { acceptedTools: body.acceptedTools } : {}),
+      ...(body.acceptedPermissions !== undefined ? { acceptedPermissions: body.acceptedPermissions } : {}),
+      ...(body.previewDigest !== undefined ? { previewDigest: body.previewDigest } : {}),
+    }).catch(integrationPackageError);
+    await audit(deps.db, auth, "integration_package.install", "integration_package_install", String(result.install.id), {
+      packageName: result.install.package && (result.install.package as Record<string, unknown>).name,
+      packageVersion: result.install.package && (result.install.package as Record<string, unknown>).version,
+      digest: result.install.package && (result.install.package as Record<string, unknown>).digest,
+      applicationId: result.application.id,
+      workflowId: result.workflow?.id ?? null,
+      agents: result.agents.map((agent) => agent.name),
+      acceptedTools: result.acceptedTools,
+      acceptedPermissions: result.acceptedPermissions,
+    });
+    reply.code(result.deduplicated ? 200 : 201);
+    return result;
+  });
+
+  app.get("/v1/integration-packages/installs", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const installs = await listIntegrationPackageInstalls(
+      deps.db,
+      integrationPackageScopeOf(scope),
+      typeof query.limit === "string" ? Number(query.limit) : undefined,
+    );
+    return { installs };
   });
 
   app.post("/v1/agents", async (request, reply) => {

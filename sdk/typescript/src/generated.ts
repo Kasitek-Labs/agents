@@ -1960,6 +1960,31 @@ export const openapiOperations = [
     "method": "POST",
     "path": "/v1/secret-resolvers/{id}/rollback",
     "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/integration-packages/validate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/integration-packages/export",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/integration-packages/preview",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/integration-packages/install",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/integration-packages/installs",
+    "description": null
   }
 ] as const;
 

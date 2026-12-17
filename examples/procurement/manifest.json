@@ -1,0 +1,131 @@
+{
+  "kind": "Application",
+  "name": "procurement",
+  "version": "1.0.0",
+  "title": "Procurement",
+  "description": "Independent second-application fixture: inventory lookup, read-only quote preview and a protected purchase request.",
+  "identityModes": ["delegated-user", "service"],
+  "connection": "procurement-backend",
+  "tools": [
+    {
+      "name": "inventory_lookup",
+      "transport": "http",
+      "input": "inventory-query-v1",
+      "output": "inventory-v1",
+      "effect": "read"
+    },
+    {
+      "name": "preview_order",
+      "transport": "http",
+      "input": "order-draft-v1",
+      "output": "quote-v1",
+      "effect": "read"
+    },
+    {
+      "name": "request_purchase",
+      "transport": "http",
+      "input": "purchase-order-v1",
+      "output": "purchase-receipt-v1",
+      "effect": "write",
+      "retry": "deduplicated"
+    }
+  ],
+  "clientTools": [
+    {
+      "name": "open_requisition",
+      "input": "requisition-id-v1"
+    }
+  ],
+  "components": [
+    {
+      "name": "PurchasePicker",
+      "props": "inventory-v1",
+      "response": "purchase-choice-v1"
+    }
+  ],
+  "events": ["purchase.requested", "quote.expired"],
+  "schemas": {
+    "inventory-query-v1": {
+      "type": "object",
+      "required": ["customerId", "query"],
+      "properties": {
+        "customerId": {"type": "string"},
+        "query": {"type": "string", "minLength": 1}
+      }
+    },
+    "inventory-v1": {
+      "type": "object",
+      "required": ["items"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "name", "unitPrice", "available"],
+            "properties": {
+              "id": {"type": "string"},
+              "name": {"type": "string"},
+              "unitPrice": {"type": "number"},
+              "available": {"type": "integer"}
+            }
+          }
+        }
+      }
+    },
+    "order-draft-v1": {
+      "type": "object",
+      "required": ["customerId", "itemId", "quantity"],
+      "properties": {
+        "customerId": {"type": "string"},
+        "itemId": {"type": "string"},
+        "quantity": {"type": "integer", "minimum": 1}
+      }
+    },
+    "quote-v1": {
+      "type": "object",
+      "required": ["previewId", "itemId", "quantity", "unitPrice", "total", "currency", "expiresAt"],
+      "properties": {
+        "previewId": {"type": "string"},
+        "itemId": {"type": "string"},
+        "quantity": {"type": "integer", "minimum": 1},
+        "unitPrice": {"type": "number"},
+        "total": {"type": "number"},
+        "currency": {"type": "string"},
+        "expiresAt": {"type": "string", "format": "date-time"}
+      }
+    },
+    "purchase-order-v1": {
+      "type": "object",
+      "required": ["customerId", "previewId", "itemId", "quantity"],
+      "properties": {
+        "customerId": {"type": "string"},
+        "previewId": {"type": "string"},
+        "itemId": {"type": "string"},
+        "quantity": {"type": "integer", "minimum": 1}
+      }
+    },
+    "purchase-receipt-v1": {
+      "type": "object",
+      "required": ["orderId", "status", "previewId"],
+      "properties": {
+        "orderId": {"type": "string"},
+        "status": {"type": "string"},
+        "previewId": {"type": "string"}
+      }
+    },
+    "purchase-choice-v1": {
+      "type": "object",
+      "required": ["choice"],
+      "properties": {
+        "choice": {"type": "string"}
+      }
+    },
+    "requisition-id-v1": {
+      "type": "object",
+      "required": ["orderId"],
+      "properties": {
+        "orderId": {"type": "string"}
+      }
+    }
+  }
+}

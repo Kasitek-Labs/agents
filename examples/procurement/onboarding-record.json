@@ -1,0 +1,45 @@
+{
+  "application": "procurement",
+  "recordedAt": "2026-12-17",
+  "steps": [
+    "Read public application-integration and application-manifest documentation; no Agents core imports",
+    "Author examples/procurement/manifest.json with three domain tools, one component and one event",
+    "Publish a synthetic backend with independent customer tokens and capability checks (Node built-ins only)",
+    "Register the application manifest through the public SDK validate + register methods",
+    "Create an env secret reference, managed HTTP connection and three managed HTTP tools",
+    "Create and activate the buyer agent with the inventory/preview/purchase tools and the shared ask_user interaction",
+    "Mint a deployment-scoped browser session for audience=procurement",
+    "Run selection, approval, rejection and idempotent retry scenarios and compare against Field Manager"
+  ],
+  "time": {
+    "estimatedDeveloperMinutes": 25,
+    "automatedSetupSteps": 8,
+    "automatedSetupMs": 111,
+    "note": "automatedSetupMs recorded by the Plan 8 verification run (local PostgreSQL 18, 2026-12-17); developer minutes are the authoring estimate from public docs only"
+  },
+  "customCode": {
+    "files": ["examples/procurement/backend.mjs", "examples/procurement/run.mjs"],
+    "handwrittenLines": 336,
+    "customCodeLinesExcludingExamples": 336,
+    "manifestJsonFiles": 1,
+    "bytes": 12110
+  },
+  "coreImports": 0,
+  "manualAdminInterventions": 0,
+  "missingContracts": [],
+  "requiredPlatformForks": [],
+  "blockers": [],
+  "comparison": {
+    "fieldManager": {
+      "files": ["examples/field-manager/backend.mjs", "examples/field-manager/run.mjs"],
+      "handwrittenLines": 246,
+      "reusedContracts": [
+        "AgentServerClient.createTool/createAgent/activateAgent",
+        "createEmbeddedSession + createBrowserClient",
+        "persisted selection/approval interactions with revision control",
+        "managed HTTP connection + env secret reference"
+      ]
+    },
+    "difference": "Procurement adds a read-only preview step, an approval interaction and a deduplicated purchase request; it required no core fork, no privileged API and no custom runtime component. Its catalog uses independent names/schemas/audience/data from Field Manager; the extra ~90 lines are fixture domain logic, not platform glue."
+  }
+}
