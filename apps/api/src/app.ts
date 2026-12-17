@@ -458,6 +458,17 @@ import {
   memoryActivityMetadata,
   type MemoryPermission,
 } from "../../../packages/core/src/memory/auth.js";
+import {
+  correctMemoryRecord,
+  forgetMemoryRecord,
+  inspectMemoryRecord,
+  listMemoryActivity,
+  listMemoryRecords,
+  memoryDeletionStatus,
+  recallMemoryRecords,
+  rememberMemoryRecord,
+  type MemorySubjectInput,
+} from "../../../packages/core/src/memory/records.js";
 
 export interface AppDependencies {
   db: Database;
@@ -16324,6 +16335,152 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         return { error: { code: "MEMORY_BINDING_NOT_FOUND", message: "memory binding not found" } };
       }
       return { binding };
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
+  });
+
+
+  // ---------------------------------------------------------------------------
+  // Memory records, recall, deletion status and activity (MEM-21)
+  // ---------------------------------------------------------------------------
+  const headerValue = (request: FastifyRequest, name: string): string | undefined => {
+    const raw = request.headers[name.toLowerCase()];
+    return Array.isArray(raw) ? raw[0] : raw;
+  };
+  const querySubject = (query: Record<string, unknown>): MemorySubjectInput | undefined => {
+    const type = typeof query.subjectType === "string" ? query.subjectType : undefined;
+    const id = typeof query.subjectId === "string" ? query.subjectId : undefined;
+    if ((type && !id) || (!type && id)) {
+      throw new MemoryControlPlaneError(422, "INVALID_MEMORY_VALUE", "subjectType and subjectId must be provided together");
+    }
+    return type && id ? { type, id } : undefined;
+  };
+  const memoryCursorSecret = deps.config.secretsKey ?? "memory-record-cursor";
+
+  app.post("/v1/memory/records", async (request, reply) => {
+    try {
+      const { auth, scope } = await memoryScopeFor(request, "memory:write");
+      const receipt = await rememberMemoryRecord(
+        deps.db,
+        scope,
+        auth.principalId,
+        headerValue(request, "idempotency-key"),
+        request.body,
+      );
+      reply.code(201);
+      return { receipt };
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
+  });
+
+  app.get("/v1/memory/records", async (request, reply) => {
+    try {
+      const { auth, scope } = await memoryScopeFor(request, "memory:read");
+      const query = (request.query ?? {}) as Record<string, unknown>;
+      const limit =
+        typeof query.limit === "string" && query.limit.trim()
+          ? Number(query.limit)
+          : undefined;
+      const page = await listMemoryRecords(deps.db, scope, {
+        storeId: query.storeId as string,
+        ...(querySubject(query) ? { subject: querySubject(query)! } : {}),
+        ...(typeof query.categoryId === "string" ? { categoryId: query.categoryId } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        ...(typeof query.cursor === "string" ? { cursor: query.cursor } : {}),
+        cursorSecret: memoryCursorSecret,
+        principalId: auth.principalId,
+      });
+      return page;
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
+  });
+
+  app.get("/v1/memory/records/:id", async (request, reply) => {
+    try {
+      const { scope } = await memoryScopeFor(request, "memory:read");
+      const { id } = request.params as { id: string };
+      return { record: await inspectMemoryRecord(deps.db, scope, id) };
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
+  });
+
+  app.patch("/v1/memory/records/:id", async (request, reply) => {
+    try {
+      const { auth, scope } = await memoryScopeFor(request, "memory:write");
+      const { id } = request.params as { id: string };
+      const receipt = await correctMemoryRecord(
+        deps.db,
+        scope,
+        auth.principalId,
+        id,
+        headerValue(request, "if-match"),
+        headerValue(request, "idempotency-key"),
+        request.body,
+      );
+      return { receipt };
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
+  });
+
+  app.delete("/v1/memory/records/:id", async (request, reply) => {
+    try {
+      const { auth, scope } = await memoryScopeFor(request, "memory:forget");
+      const { id } = request.params as { id: string };
+      const receipt = await forgetMemoryRecord(
+        deps.db,
+        scope,
+        auth.principalId,
+        id,
+        headerValue(request, "if-match"),
+        headerValue(request, "idempotency-key"),
+      );
+      reply.code(202);
+      return { receipt };
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
+  });
+
+  app.get("/v1/memory/deletions/:id", async (request, reply) => {
+    try {
+      const { scope } = await memoryScopeFor(request, "memory:read");
+      const { id } = request.params as { id: string };
+      return { deletion: await memoryDeletionStatus(deps.db, scope, id) };
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
+  });
+
+  app.post("/v1/memory/recall", async (request, reply) => {
+    try {
+      const { auth, scope } = await memoryScopeFor(request, "memory:read");
+      return await recallMemoryRecords(deps.db, scope, auth.principalId, request.body);
+    } catch (error) {
+      return memoryControlError(reply, error);
+    }
+  });
+
+  app.get("/v1/memory/activity", async (request, reply) => {
+    try {
+      const { scope } = await memoryScopeFor(request, "memory:read");
+      const query = (request.query ?? {}) as Record<string, unknown>;
+      const limit =
+        typeof query.limit === "string" && query.limit.trim()
+          ? Number(query.limit)
+          : undefined;
+      return {
+        activity: await listMemoryActivity(deps.db, scope, {
+          ...(typeof query.storeId === "string" ? { storeId: query.storeId } : {}),
+          ...(querySubject(query) ? { subject: querySubject(query)! } : {}),
+          ...(typeof query.recordId === "string" ? { recordId: query.recordId } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        }),
+      };
     } catch (error) {
       return memoryControlError(reply, error);
     }
