@@ -27,3 +27,9 @@ Store modes `semantic` and `hybrid` are accepted only for `pgvector`, require re
 ## Verification
 
 `test/memory-control-plane.test.ts` covers registration/health/binding via raw HTTP, tenant isolation, raw credential and missing-secret rejection, immutable/sequential category versions, unsupported modes and missing versions, preflight readiness/blockers, safe exports and migration `0061_memory_control_plane`.
+
+## Authorization, revocation and redaction
+
+Memory control-plane routes require separate memory permissions: `memory:manage` for store/category/binding configuration and redacted health tests, `memory:read` for record recall/list/activity access, `memory:write` for remember/correct operations and `memory:forget` for logical deletion and deletion status. Admins hold all memory permissions; other principals need the matching grant (or `memory:*`). A principal that can test store health cannot read memory facts, and a record reader cannot change configuration.
+
+API key or principal grant revocation takes effect on the next request. Memory audit metadata uses an allow-list (`memoryActivityMetadata`) of non-sensitive identifiers such as store/binding/category ids, versions, modes, counts and status codes; values, lookup text, vectors, credentials and raw provider errors are excluded. `memoryActivityMetadata` and permission helpers live in `packages/core/src/memory/auth.ts` for reuse by record/recall/activity routes.
