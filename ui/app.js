@@ -7414,6 +7414,81 @@ async function loadSystem() {
   ].join("\n");
 }
 
+function renderAccountSecurity(resetStatus = false) {
+  const hasPasswordAccount = Boolean(state.session?.hasPasswordAccount);
+  $("accountPasswordForm").hidden = !hasPasswordAccount;
+  $("accountPasswordUnavailable").hidden = hasPasswordAccount;
+  const identity = state.session?.email || state.session?.principalId || "";
+  $("accountSecurityIdentity").textContent = state.session
+    ? `${identity} · ${state.session.role}`
+    : "";
+  if (resetStatus) {
+    $("accountPasswordStatus").textContent = "";
+    for (const id of ["accountCurrentPassword", "accountNewPassword", "accountConfirmPassword"]) {
+      const input = $(id);
+      if (!input) continue;
+      input.value = "";
+      const toggle = document.querySelector(`.password-toggle[data-password-target="${id}"]`);
+      if (toggle?.getAttribute("aria-pressed") === "true") toggle.click();
+    }
+  }
+}
+
+async function changeAccountPassword(event) {
+  event?.preventDefault();
+  const status = $("accountPasswordStatus");
+  const currentPassword = $("accountCurrentPassword").value;
+  const newPassword = $("accountNewPassword").value;
+  const confirmPassword = $("accountConfirmPassword").value;
+  if (!currentPassword || !newPassword || !confirmPassword) {
+    status.textContent = "Enter your current password and the new password twice.";
+    return;
+  }
+  if (newPassword.length < 10) {
+    status.textContent = "New password must be at least 10 characters.";
+    return;
+  }
+  if (newPassword === currentPassword) {
+    status.textContent = "Choose a new password that differs from the current password.";
+    return;
+  }
+  if (newPassword !== confirmPassword) {
+    status.textContent = "New passwords do not match.";
+    return;
+  }
+  const button = $("changePasswordButton");
+  button.disabled = true;
+  status.textContent = "Changing password…";
+  try {
+    const response = await fetch("/ui/account/password", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-csrf-token": state.csrfToken,
+      },
+      credentials: "same-origin",
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
+    const payload = await response.json().catch(() => null);
+    if (!response.ok) {
+      if (response.status === 401) signOutLocally();
+      throw new Error(payload?.error?.message || `HTTP ${response.status}`);
+    }
+    for (const id of ["accountCurrentPassword", "accountNewPassword", "accountConfirmPassword"]) {
+      const input = $(id);
+      if (!input) continue;
+      input.value = "";
+      const toggle = document.querySelector(`.password-toggle[data-password-target="${id}"]`);
+      if (toggle?.getAttribute("aria-pressed") === "true") toggle.click();
+    }
+    status.textContent = `Password changed. ${payload.revokedSessions} other session(s) and ${payload.revokedLoginKeys} login key(s) were signed out.`;
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function loadTeam() {
   if (state.session?.role !== "admin") return;
   const [usersPayload, invitesPayload] = await Promise.all([
@@ -8283,6 +8358,7 @@ function openSystem(tab) {
   for (const id of ["tabProvider", "tabApiKeys", "tabGovernance", "tabTools", "tabWebSearch", "tabTeam", "tabSystem"]) {
     $(id).hidden = !admin;
   }
+  renderAccountSecurity(true);
   showSettingsTab(tab ?? (admin ? "provider" : "advanced"));
   if (tab === "connections") {
     void loadConnections().catch((error) => { $("connectionsStatusMsg").textContent = error.message; });
@@ -15993,8 +16069,30 @@ function bindEvaluationEvents() {
   $("evalStartRepeat")?.addEventListener("input", () => invalidatePreviewIfChanged());
 }
 
+function bindPasswordToggles() {
+  for (const button of document.querySelectorAll(".password-toggle")) {
+    const target = $(button.dataset.passwordTarget || "");
+    if (!target) continue;
+    button.addEventListener("click", () => {
+      const reveal = target.type === "password";
+      target.type = reveal ? "text" : "password";
+      button.setAttribute("aria-pressed", reveal ? "true" : "false");
+      const label = reveal ? "Hide" : "Show";
+      const subject =
+        button.dataset.passwordLabel ||
+        button.getAttribute("aria-label")?.replace(/^(Show|Hide)\s+/i, "") ||
+        (target.id === "apiKey" ? "API key" : "password");
+      button.dataset.passwordLabel = subject;
+      button.setAttribute("aria-label", `${label} ${subject}`);
+      button.title = `${label} ${subject}`;
+      target.focus({ preventScroll: true });
+    });
+  }
+}
+
 function bindEvents() {
   bindModelMenus();
+  bindPasswordToggles();
   $("loginForm").addEventListener("submit", emailLogin);
   $("registerForm").addEventListener("submit", registerAccount);
   $("apiKeyForm").addEventListener("submit", apiKeyLogin);
@@ -16006,6 +16104,7 @@ function bindEvents() {
   $("apiKeyCreateForm").addEventListener("submit", createApiKey);
   $("credentialForm").addEventListener("submit", createCredential);
   $("inviteForm").addEventListener("submit", createInvite);
+  $("accountPasswordForm").addEventListener("submit", changeAccountPassword);
   $("openIdForm").addEventListener("submit", loadIds);
   $("configureProvider").addEventListener("click", openProviderDialog);
   $("webSearchProvider").addEventListener("change", updateWebSearchProviderStatus);

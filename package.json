@@ -26,6 +26,8 @@
     "start:engine-event-projector": "node dist/apps/worker/src/engine-event-projector-main.js",
     "migrate": "tsx apps/api/src/migrate-main.ts",
     "seed": "tsx apps/api/src/seed-main.ts",
+    "account:reset-password": "tsx apps/api/src/account-reset-main.ts",
+    "lifecycle:inventory": "tsx apps/api/src/lifecycle-inventory-main.ts",
     "cleanup": "tsx apps/api/src/cleanup-main.ts",
     "replay:outbox": "tsx apps/api/src/replay-outbox-main.ts",
     "retention:tenant": "tsx apps/api/src/retention-main.ts",

@@ -550,6 +550,28 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .field textarea { resize: vertical; min-height: 110px; line-height: 1.5; }
 .field select { height: 42px; cursor: pointer; }
 .field input:focus, .field textarea:focus, .field select:focus { border-color: #6b6b66; }
+.password-field { position: relative; }
+.password-field input { padding-right: 46px; }
+.password-toggle {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.password-toggle:hover { color: var(--ink); background: var(--soft); }
+.password-toggle svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.password-toggle .eye-off { display: none; }
+.password-toggle[aria-pressed="true"] .eye-on { display: none; }
+.password-toggle[aria-pressed="true"] .eye-off { display: block; }
 .field-hint { font-size: 13px; color: var(--muted); }
 .meta { color: var(--muted); font-size: 13px; }
 
@@ -3259,3 +3281,4 @@ body { font-size: 14px; }
   .eval-governance-grid { grid-template-columns: 1fr; }
   .eval-capture-dialog { width: calc(100vw - 20px); }
 }
+.password-field input { padding-right: 46px; }

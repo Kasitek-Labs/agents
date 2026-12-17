@@ -34,6 +34,40 @@ for await (const event of client.streamRunEvents(runId, { lastEventId })) {
 }
 ```
 
+## Agent-centric workspace lifecycle
+
+Unscoped `createAgent` calls use the Draft/Live workspace contract. Each agent
+has one editable Draft and zero or one Live pointer; ordinary invocation by
+`agentId` resolves only Live and returns `AGENT_NOT_DEPLOYED` until deployed.
+
+```ts
+const inventory = await client.listWorkspaceAgents({ projectId, q, state: "draft_only" });
+const created = await client.createAgent("Campaign Strategist", config); // draft only
+await client.updateWorkspaceAgentDraft(created.id, {
+  config: nextConfig,
+  revision: created.draftRevision,
+  expectedConfigHash: created.configHash,
+});
+await client.testAgentDraft(created.draftId!, { mode: "fixture", content: "Plan a launch" });
+const deployed = await client.deployWorkspaceAgent(created.id, {
+  revision: 2,
+  expectedConfigHash: nextHash,
+  expectedLiveRevision: 0,
+});
+const session = await client.createAgentSession(created.id, { title: "Live chat" });
+await client.rollbackWorkspaceAgent(created.id, {
+  expectedLiveRevision: deployed.pointer.revision,
+});
+```
+
+Projects are optional groups. `createProject`, `deleteProject` (with explicit
+`ungroup` or `reassignTo`) and `updateWorkspaceAgent(id, { projectId })` manage
+grouping without environment setup. `createApiKey({ projectId, grants })` binds
+a restricted backend key to one group; rotation preserves the restriction and
+attribution. See [`docs/execution/create-deploy.md`](../../docs/execution/create-deploy.md)
+for the state machine, permission matrix, compatibility path and concurrency
+guarantees.
+
 ## Browser and protocol clients
 
 - `@kasitek/agents-client/browser` — deployment-scoped browser client with

@@ -19,3 +19,27 @@ Commands:
 DATABASE_URL=... pnpm migrate
 DATABASE_URL=... pnpm seed
 ```
+
+## Agent workspace lifecycle (`0062_agent_workspace_lifecycle`)
+
+Migration `0062` is additive and supports the pre-production Draft/Live agent
+contract (`docs/execution/create-deploy.md`). Existing agents, projects,
+drafts, deployments and pointers are preserved; existing `agents` rows default
+to `lifecycle_mode = false` and keep the legacy bounded compatibility path.
+
+Before cutover (and during upgrade rehearsal), run the read-only, secret-free
+inventory:
+
+```bash
+DATABASE_URL=... pnpm lifecycle:inventory
+```
+
+It prints counts and affected IDs for default projects/environments, null or
+partial scopes, agents with multiple active drafts, scoped or multiple
+pointers, legacy deployments without pointers, paused Live agents and
+conflicting bindings. Never guess Live from the newest version, merge agents by
+name, discard drafts or broaden access while resolving mismatches; ambiguous
+rows stay on the legacy path until an operator explicitly maps them. Release
+rollback is code-only and restore-based; do not drop additive columns without
+reconciling `environment_pointers`, `deployment_history` and `audit_log` for
+releases made after cutover.

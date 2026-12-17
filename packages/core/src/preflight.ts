@@ -118,7 +118,7 @@ export async function preflightAgentDefinition(
 
   // Provider: presence only — never decrypt or read the credential value.
   const modelName = String(cfg.model?.model ?? "");
-  if (modelName === "deterministic") {
+  if (modelName === "deterministic" || modelName === "scripted") {
     bindings.providerConfigured = true;
   } else {
     capabilities.add("provider");

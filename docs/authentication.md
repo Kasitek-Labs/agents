@@ -58,6 +58,54 @@ Passwords are hashed with scrypt and a per-account salt. The browser never
 stores the password or API key. Login creates an HttpOnly, SameSite=Strict
 session and a short-lived per-login API key used by the BFF to call the server.
 
+## Change your password
+
+Any signed-in account linked to an email/password login can change its
+password from **Settings → Account → Account & security**. Enter the current
+password and the new password twice (at least 10 characters). The current
+browser session stays signed in; every other browser session and `ui-login`
+key for the account is revoked. Programmatic API keys and OAuth keys are not
+revoked. API-key-only sessions do not have a password account and therefore
+see an explanatory note instead of the form.
+
+The API route is `POST /ui/account/password` with a cookie session and the
+`x-csrf-token` header. It verifies the current password, rejects weak or
+unchanged passwords, locks the account row in a transaction and records a
+redacted `user.password.change` audit event. Attempts are rate limited.
+
+## Locked-out account recovery
+
+For a local or self-hosted deployment, an operator with database access can
+reset an account without editing hashes by hand:
+
+```bash
+pnpm account:reset-password --email admin@your-company.com
+# or scripted (one password line on stdin):
+pnpm account:reset-password --email admin@your-company.com --password-stdin < /secure/password.txt
+```
+
+The command connects using `DATABASE_URL` and resets the account in
+`SERVER_TENANT_ID`; pass `--tenant <id>` to target another tenant. On a TTY it
+prompts twice with hidden input. Passwords are never accepted as command-line
+arguments, echoed, logged, returned by the API or stored in audit metadata.
+
+Recovery applies the existing scrypt password policy, leaves the account
+status unchanged, and revokes every browser session and `ui-login` key for that
+account in the same locked transaction. Programmatic and OAuth API keys remain
+valid unless an operator separately revokes them. The command prints one
+redacted JSON result containing the tenant, email, principal ID, status and
+revoked counts.
+
+Exit codes: `0` success; `1` unexpected or database error; `2` invalid
+arguments, input or weak password; `3` account not found/ambiguous.
+
+## Deferred: email password reset
+
+A public “Forgot password?” flow, SMTP delivery and reset-token emails are
+intentionally deferred until a real mail transport exists. Do not deploy a
+dead reset link. Any future email flow must use single-use hashed tokens,
+short expiry, rate limits and responses that do not enumerate accounts.
+
 ## API key fallback
 
 The sign-in page has **Use an API key** for bootstrap and automation access.
