@@ -90,3 +90,11 @@ An agent version with `config.memoryBindingId` resolves its binding at run start
 - after revoking the session principal's `memory:read` grant during a crash, recovery fails the run with zero new model calls.
 
 Only opaque revision references cross the engine step journal; resolved text is re-created from the live Memory store at the uncommitted model-call boundary. Run this proof with `DATABASE_URL=... pnpm --dir agents exec vitest run test/engine-api-e2e.test.ts -t "managed memory through the engine"` and the Execution engine binary available at `execution/target/debug/kasitek-execution-server` (`ENGINE_BINARY_REQUIRED=true` in CI).
+
+## Explorer and standalone host (MEM-25)
+
+The Memory section's **Explorer** tab lists records for an explicitly entered subject and store, runs a recall probe, shows provenance and expiry, and offers revision-checked correction and conditional forgetting. It uses only the public records/deletion routes. A stale tab receives `412 MEMORY_VERSION_CONFLICT`, displays a conflict message and must reload/review the latest revision; it never retries blindly. A successful forget removes the row immediately and shows cleanup status from `GET /v1/memory/deletions/{id}` until the adapter reports completion. The UI explains that transcripts, tool logs and previous model outputs follow separate retention.
+
+Roles with only `memory:read` can use the Explorer (entering the store id supplied by their administrator) but no configuration or write controls. Roles with `memory:manage` but not record grants see configuration only.
+
+For a product host, [`examples/memory-host`](../examples/memory-host/README.md) demonstrates optional controls with only `@kasitek/agents-client`: the host backend resolves its own workspace session and subject, checks its own permission, and forwards list/recall/correct/forget/session requests to Agents. It has no Memory import, database driver, store credential or recall loop. The sample's workspace switch clears displayed results before loading the new subject; a denied workspace receives 403 with no data; session creation forwards `memoryTemporary: true`.
