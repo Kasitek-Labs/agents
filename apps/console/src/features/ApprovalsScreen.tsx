@@ -441,11 +441,17 @@ export function ApprovalsScreen() {
 
 
 function ApprovalPolicyCard() {
-  const { session, isAdmin, pushToast } = useConsole();
+  const { session, isAdmin, pushToast, allAgents } = useConsole();
   const [policies, setPolicies] = useState<Array<Record<string, unknown>>>([]);
   const [mode, setMode] = useState("ask");
   const [rulesText, setRulesText] = useState("[]");
   const [locked, setLocked] = useState(false);
+  const [agentScopeId, setAgentScopeId] = useState("");
+  const [agentMode, setAgentMode] = useState("ask");
+  const [agentRulesText, setAgentRulesText] = useState("[]");
+  const [agentLocked, setAgentLocked] = useState(false);
+  const [agentSaving, setAgentSaving] = useState(false);
+  const [agentError, setAgentError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -508,6 +514,55 @@ function ApprovalPolicyCard() {
       setError(errorMessage(cause));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const selectAgentScope = (agentId: string) => {
+    setAgentScopeId(agentId);
+    setAgentError(null);
+    const row = policies.find(
+      (policy) => (policy.scope_type ?? policy.scopeType) === "agent" && String(policy.scope_id ?? policy.scopeId ?? "") === agentId,
+    );
+    setAgentMode(typeof row?.mode === "string" ? row.mode : "ask");
+    setAgentRulesText(JSON.stringify(Array.isArray(row?.rules) ? row.rules : [], null, 2));
+    setAgentLocked(Boolean(row?.locked));
+  };
+
+  const saveAgentPolicy = async () => {
+    if (agentSaving || !session) return;
+    if (!agentScopeId) {
+      setAgentError("Choose an agent first.");
+      return;
+    }
+    let parsedRules: unknown;
+    try {
+      parsedRules = JSON.parse(agentRulesText || "[]");
+    } catch {
+      setAgentError("Rules must be valid JSON.");
+      return;
+    }
+    if (!Array.isArray(parsedRules)) {
+      setAgentError("Rules must be a JSON array.");
+      return;
+    }
+    setAgentSaving(true);
+    setAgentError(null);
+    try {
+      await apiV1("PUT", "/v1/approval-policies", {
+        scopeType: "agent",
+        scopeId: agentScopeId,
+        mode: agentMode,
+        rules: parsedRules,
+        locked: agentLocked,
+        autoReview: null,
+        escalation: null,
+      });
+      await load();
+      pushToast(`Agent approval policy saved (${agentMode}) for the selected agent.`);
+    } catch (cause) {
+      setAgentError(errorMessage(cause));
+    } finally {
+      setAgentSaving(false);
     }
   };
 
@@ -609,6 +664,68 @@ function ApprovalPolicyCard() {
             >
               Reset to saved
             </Button>
+          </div>
+          <div className="muted-box" style={{ marginTop: 14 }}>
+            <div className="cell-title" style={{ marginBottom: 8 }}>Agent-scoped policy override</div>
+            <p className="field-hint" style={{ marginBottom: 10 }}>
+              Precedence: session → agent → organization → server default. A locked organization policy still wins over
+              agent overrides.
+            </p>
+            {agentError ? (
+              <div className="callout callout-danger" role="alert" style={{ marginBottom: 10 }}>
+                <AlertTriangle size={16} />
+                <div>{agentError}</div>
+              </div>
+            ) : null}
+            <div className="section-grid">
+              <Field label="Agent">
+                <select
+                  className="select-input"
+                  style={{ width: "100%" }}
+                  value={agentScopeId}
+                  disabled={!isAdmin || agentSaving}
+                  onChange={(event) => selectAgentScope(event.target.value)}
+                >
+                  <option value="">Choose agent…</option>
+                  {allAgents.map((agent) => (
+                    <option key={agent.id} value={agent.id}>{agent.name}</option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="Mode">
+                <select
+                  className="select-input"
+                  style={{ width: "100%" }}
+                  value={agentMode}
+                  disabled={!isAdmin || agentSaving}
+                  onChange={(event) => setAgentMode(event.target.value)}
+                >
+                  <option value="ask">ask</option>
+                  <option value="auto">auto</option>
+                  <option value="full">full</option>
+                  <option value="custom">custom</option>
+                </select>
+              </Field>
+            </div>
+            <label className="checkbox-row">
+              <input type="checkbox" checked={agentLocked} disabled={!isAdmin || agentSaving} onChange={(event) => setAgentLocked(event.target.checked)} />
+              <span>Lock this agent policy against session overrides</span>
+            </label>
+            <Field label="Agent rules (JSON array)">
+              <textarea
+                className="textarea-input"
+                style={{ minHeight: 100, fontFamily: "var(--font-mono)", fontSize: 12 }}
+                value={agentRulesText}
+                disabled={!isAdmin || agentSaving}
+                onChange={(event) => setAgentRulesText(event.target.value)}
+                spellCheck={false}
+              />
+            </Field>
+            <div className="row wrap">
+              <Button variant="secondary" onClick={() => void saveAgentPolicy()} disabled={!isAdmin || agentSaving || !agentScopeId}>
+                {agentSaving ? "Saving…" : "Save agent policy"}
+              </Button>
+            </div>
           </div>
         </>
       ) : (

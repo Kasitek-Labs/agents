@@ -55,7 +55,7 @@ export async function migrate(db: Database): Promise<void> {
 }
 
 export async function resetDatabase(db: Database): Promise<void> {
-  await db.query(`
+  const statement = `
     truncate table
       knowledge_webhook_deliveries, knowledge_webhooks,
       mcp_oauth_states, mcp_connection_tools, mcp_connections,
@@ -71,5 +71,20 @@ export async function resetDatabase(db: Database): Promise<void> {
       scope_backfill_mismatches, scope_backfill_checkpoints, template_references,
       operator_grants, ownership_links, environments, projects, tenants
     restart identity cascade
-  `);
+  `;
+  // Background workers/streams from a previous test app can hold brief
+  // transactions while the app shuts down; PostgreSQL deadlocks (40P01) are
+  // transient here, so retry a few times before failing the test.
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await db.query(statement);
+      return;
+    } catch (error) {
+      if (attempt < 4 && (error as { code?: string }).code === "40P01") {
+        await new Promise((resolve) => setTimeout(resolve, 50 * (attempt + 1)));
+        continue;
+      }
+      throw error;
+    }
+  }
 }

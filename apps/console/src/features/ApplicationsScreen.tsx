@@ -89,6 +89,12 @@ export function ApplicationsScreen() {
   });
   const [mcpFormError, setMcpFormError] = useState<string | null>(null);
   const [mcpCreating, setMcpCreating] = useState(false);
+  const [mcpOauthTarget, setMcpOauthTarget] = useState<{ id: string; name: string } | null>(null);
+  const [mcpOauthClientId, setMcpOauthClientId] = useState("");
+  const [mcpOauthClientSecret, setMcpOauthClientSecret] = useState("");
+  const [mcpOauthScope, setMcpOauthScope] = useState("");
+  const [mcpOauthError, setMcpOauthError] = useState<string | null>(null);
+  const [mcpOauthBusy, setMcpOauthBusy] = useState(false);
   const [httpOpen, setHttpOpen] = useState(false);
   const [httpName, setHttpName] = useState("");
   const [httpBaseUrl, setHttpBaseUrl] = useState("");
@@ -236,6 +242,33 @@ export function ApplicationsScreen() {
       setHttpError(errorMessage(error));
     } finally {
       setHttpBusy(false);
+    }
+  };
+
+  const saveMcpOauthClient = async () => {
+    if (!mcpOauthTarget || mcpOauthBusy) return;
+    if (!mcpOauthClientId.trim() && !mcpOauthClientSecret.trim()) {
+      setMcpOauthError("Enter a client ID or a replacement client secret.");
+      return;
+    }
+    setMcpOauthBusy(true);
+    setMcpOauthError(null);
+    try {
+      await apiV1("PATCH", `/v1/mcp/connections/${encodeURIComponent(mcpOauthTarget.id)}/oauth/client`, {
+        ...(mcpOauthClientId.trim() ? { clientId: mcpOauthClientId.trim() } : {}),
+        ...(mcpOauthClientSecret ? { clientSecret: mcpOauthClientSecret } : {}),
+        scope: mcpOauthScope.trim(),
+      });
+      await loadMcpConnections();
+      setMcpOauthTarget(null);
+      setMcpOauthClientId("");
+      setMcpOauthClientSecret("");
+      setMcpOauthScope("");
+      pushToast(`OAuth client updated for “${mcpOauthTarget.name}”. Stored tokens remain until reauthorization.`);
+    } catch (error) {
+      setMcpOauthError(errorMessage(error));
+    } finally {
+      setMcpOauthBusy(false);
     }
   };
 
@@ -560,6 +593,20 @@ export function ApplicationsScreen() {
                         <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
                           {connection.authType === "oauth" ? (
                             <>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={!canManage}
+                                onClick={() => {
+                                  setMcpOauthTarget({ id: String(connection.id ?? ""), name: String(connection.name ?? "MCP connection") });
+                                  setMcpOauthClientId("");
+                                  setMcpOauthClientSecret("");
+                                  setMcpOauthScope("");
+                                  setMcpOauthError(null);
+                                }}
+                              >
+                                OAuth client
+                              </Button>
                               <Button
                                 size="sm"
                                 variant="ghost"
@@ -920,6 +967,59 @@ export function ApplicationsScreen() {
       </Modal>
 
       <Modal
+        open={mcpOauthTarget !== null}
+        title={mcpOauthTarget ? `OAuth client · ${mcpOauthTarget.name}` : "MCP OAuth client"}
+        description="Set a pre-registered OAuth client ID/secret and scope for this MCP connection. The client secret is encrypted server-side and never returned; changing the client clears discovery metadata and requires reauthorization."
+        onClose={() => {
+          if (mcpOauthBusy) return;
+          setMcpOauthTarget(null);
+          setMcpOauthError(null);
+        }}
+        size="lg"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setMcpOauthTarget(null)} disabled={mcpOauthBusy}>Cancel</Button>
+            <Button variant="primary" onClick={() => void saveMcpOauthClient()} disabled={mcpOauthBusy}>
+              {mcpOauthBusy ? "Saving…" : "Save OAuth client"}
+            </Button>
+          </>
+        }
+      >
+        {mcpOauthError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{mcpOauthError}</div>
+          </div>
+        ) : null}
+        <Field label="Client ID" optional hint="Required when setting a new client; leave blank to keep the existing ID while replacing its secret.">
+          <input
+            className="text-input"
+            value={mcpOauthClientId}
+            onChange={(event) => setMcpOauthClientId(event.target.value)}
+            placeholder="client_id"
+            autoFocus
+          />
+        </Field>
+        <PasswordField
+          id="mcp-oauth-client-secret"
+          label="Client secret"
+          value={mcpOauthClientSecret}
+          onChange={setMcpOauthClientSecret}
+          autoComplete="new-password"
+          placeholder="Only enter to set or replace the secret"
+          hint="Encrypted server-side; never shown again."
+        />
+        <Field label="Scope" optional hint="Leave blank to clear the configured scope override.">
+          <input
+            className="text-input"
+            value={mcpOauthScope}
+            onChange={(event) => setMcpOauthScope(event.target.value)}
+            placeholder="e.g. tools:read"
+          />
+        </Field>
+      </Modal>
+
+      <Modal
         open={mcpDiscovery !== null}
         title={mcpDiscovery ? `MCP discovery · ${mcpDiscovery.name}` : "MCP discovery"}
         description="Review added, changed and removed tools. Accepting updates the catalog snapshot; existing agent versions are unaffected until redeployed."
@@ -1062,6 +1162,17 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
   const [revokeReason, setRevokeReason] = useState("");
   const [revokeBusy, setRevokeBusy] = useState(false);
   const [revokeError, setRevokeError] = useState<string | null>(null);
+  const [httpDetail, setHttpDetail] = useState<Record<string, unknown> | null>(null);
+  const [httpEditOpen, setHttpEditOpen] = useState(false);
+  const [httpEditName, setHttpEditName] = useState("");
+  const [httpEditBaseUrl, setHttpEditBaseUrl] = useState("");
+  const [httpEditHealthPath, setHttpEditHealthPath] = useState("/health");
+  const [httpEditSecretRefId, setHttpEditSecretRefId] = useState("");
+  const [httpEditError, setHttpEditError] = useState<string | null>(null);
+  const [httpEditBusy, setHttpEditBusy] = useState(false);
+  const [httpDeleteOpen, setHttpDeleteOpen] = useState(false);
+  const [httpDeleteBusy, setHttpDeleteBusy] = useState(false);
+  const [httpDeleteError, setHttpDeleteError] = useState<string | null>(null);
 
   const loadConnection = async () => {
     if (runtimeMode !== "live" || !applicationId) return;
@@ -1072,6 +1183,20 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
       );
       setLiveDetail(payload.connection ?? null);
       setDetailError(null);
+      if (applicationId.startsWith("http:")) {
+        const nativeId = applicationId.slice("http:".length);
+        try {
+          const httpPayload = await apiV1<{ connection?: Record<string, unknown> }>(
+            "GET",
+            `/v1/http-connections/${encodeURIComponent(nativeId)}`,
+          );
+          setHttpDetail(httpPayload.connection ?? null);
+        } catch {
+          setHttpDetail(null);
+        }
+      } else {
+        setHttpDetail(null);
+      }
       if (isAdmin) {
         try {
           const history = await apiV1<{ rotations?: Array<Record<string, unknown>> }>(
@@ -1159,6 +1284,73 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
       setRevokeError(errorMessage(error));
     } finally {
       setRevokeBusy(false);
+    }
+  };
+
+  const openHttpEdit = () => {
+    if (!httpDetail) return;
+    setHttpEditName(String(httpDetail.name ?? ""));
+    setHttpEditBaseUrl(String(httpDetail.baseUrl ?? ""));
+    setHttpEditHealthPath(String(httpDetail.healthPath ?? "/health"));
+    setHttpEditSecretRefId("");
+    setHttpEditError(null);
+    setHttpEditOpen(true);
+  };
+
+  const saveHttpConnection = async () => {
+    if (httpEditBusy || liveKind !== "http") return;
+    const name = httpEditName.trim();
+    const baseUrl = httpEditBaseUrl.trim();
+    const healthPath = httpEditHealthPath.trim() || "/health";
+    if (!name || !baseUrl) {
+      setHttpEditError("Name and base URL are required.");
+      return;
+    }
+    setHttpEditBusy(true);
+    setHttpEditError(null);
+    try {
+      await apiV1("PATCH", `/v1/http-connections/${encodeURIComponent(application.id.slice("http:".length))}`, {
+        revision: Number(httpDetail?.revision ?? 1),
+        name,
+        baseUrl,
+        healthPath,
+        ...(httpEditSecretRefId.trim() ? { secretRefId: httpEditSecretRefId.trim() } : {}),
+      });
+      await loadConnection();
+      await refresh();
+      setHttpEditOpen(false);
+      pushToast(`HTTP connection “${name}” updated.`);
+    } catch (error) {
+      setHttpEditError(errorMessage(error));
+    } finally {
+      setHttpEditBusy(false);
+    }
+  };
+
+  const deleteHttpConnection = async () => {
+    if (httpDeleteBusy || liveKind !== "http") return;
+    setHttpDeleteBusy(true);
+    setHttpDeleteError(null);
+    try {
+      const result = await apiV1<{ deleted?: boolean; disabled?: boolean; references?: number }>(
+        "DELETE",
+        `/v1/http-connections/${encodeURIComponent(application.id.slice("http:".length))}`,
+      );
+      setHttpDeleteOpen(false);
+      await loadConnection();
+      await refresh();
+      if (result.deleted) {
+        pushToast(`HTTP connection “${application.name}” deleted.`);
+        navigate("/applications");
+      } else {
+        pushToast(
+          `HTTP connection disabled because ${result.references ?? 0} tool${result.references === 1 ? "" : "s"} still reference it.`,
+        );
+      }
+    } catch (error) {
+      setHttpDeleteError(errorMessage(error));
+    } finally {
+      setHttpDeleteBusy(false);
     }
   };
 
@@ -1343,6 +1535,40 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
         </section>
       </div>
 
+      {runtimeMode === "live" && liveKind === "http" && isAdmin && httpDetail ? (
+        <section className="card card-pad" style={{ marginBottom: 16 }}>
+          <div className="card-head">
+            <div>
+              <h2 className="card-title">Managed HTTP connection settings</h2>
+              <p className="card-subtitle">
+                Optimistic-revision updates and deletion. Deleting a connection still referenced by tools disables it
+                instead; the response reports the reference count.
+              </p>
+            </div>
+            <div className="row wrap">
+              <Button size="sm" variant="secondary" onClick={openHttpEdit}>Edit</Button>
+              <Button
+                size="sm"
+                variant="danger"
+                onClick={() => {
+                  setHttpDeleteError(null);
+                  setHttpDeleteOpen(true);
+                }}
+              >
+                Delete
+              </Button>
+            </div>
+          </div>
+          <div className="kv-list">
+            <div className="kv-row"><span className="kv-key">Name</span><span className="kv-val">{String(httpDetail.name ?? "—")}</span></div>
+            <div className="kv-row"><span className="kv-key">Base URL</span><span className="kv-val mono">{String(httpDetail.baseUrl ?? "—")}</span></div>
+            <div className="kv-row"><span className="kv-key">Health path</span><span className="kv-val mono">{String(httpDetail.healthPath ?? "—")}</span></div>
+            <div className="kv-row"><span className="kv-key">Revision</span><span className="kv-val">r{String(httpDetail.revision ?? "—")}</span></div>
+            <div className="kv-row"><span className="kv-key">Auth</span><span className="kv-val">{httpDetail.hasAuth === true ? "Secret reference bound" : "No auth configured"}</span></div>
+          </div>
+        </section>
+      ) : null}
+
       <div className="section-grid" style={{ marginBottom: 16 }}>
         <section className="card card-pad">
           <h2 className="card-title" style={{ marginBottom: 10 }}>Permission scopes</h2>
@@ -1479,6 +1705,77 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
           });
         }}
       />
+
+      <Modal
+        open={httpEditOpen}
+        title={`Edit HTTP connection · ${application.name}`}
+        description="Updates require the current revision. Renaming or changing the base URL marks health unavailable until retested."
+        onClose={() => {
+          if (!httpEditBusy) setHttpEditOpen(false);
+        }}
+        size="lg"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setHttpEditOpen(false)} disabled={httpEditBusy}>Cancel</Button>
+            <Button variant="primary" onClick={() => void saveHttpConnection()} disabled={httpEditBusy}>
+              {httpEditBusy ? "Saving…" : "Save changes"}
+            </Button>
+          </>
+        }
+      >
+        {httpEditError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{httpEditError}</div>
+          </div>
+        ) : null}
+        <div className="section-grid">
+          <Field label="Name">
+            <input className="text-input" value={httpEditName} onChange={(event) => setHttpEditName(event.target.value)} disabled={httpEditBusy} />
+          </Field>
+          <Field label="Base URL">
+            <input className="text-input" value={httpEditBaseUrl} onChange={(event) => setHttpEditBaseUrl(event.target.value)} disabled={httpEditBusy} />
+          </Field>
+          <Field label="Health path" hint="Must start with /.">
+            <input className="text-input" value={httpEditHealthPath} onChange={(event) => setHttpEditHealthPath(event.target.value)} disabled={httpEditBusy} />
+          </Field>
+          <Field label="Replace secret reference ID" optional hint="Leave blank to keep the existing binding. Bind a different secret_refs ID to rotate.">
+            <input className="text-input" value={httpEditSecretRefId} onChange={(event) => setHttpEditSecretRefId(event.target.value)} placeholder="secret ref ID" disabled={httpEditBusy} />
+          </Field>
+        </div>
+      </Modal>
+
+      <Modal
+        open={httpDeleteOpen}
+        title={`Delete HTTP connection · ${application.name}?`}
+        description="If any tool still references this connection, it is disabled instead of deleted and dependencies remain auditable."
+        onClose={() => {
+          if (!httpDeleteBusy) setHttpDeleteOpen(false);
+        }}
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setHttpDeleteOpen(false)} disabled={httpDeleteBusy}>Cancel</Button>
+            <Button variant="danger" onClick={() => void deleteHttpConnection()} disabled={httpDeleteBusy}>
+              {httpDeleteBusy ? "Deleting…" : "Delete connection"}
+            </Button>
+          </>
+        }
+      >
+        {httpDeleteError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{httpDeleteError}</div>
+          </div>
+        ) : null}
+        <div className="callout callout-warning">
+          <AlertTriangle size={16} />
+          <div>
+            This action is audited as <span className="mono">http_connection.delete</span> or{" "}
+            <span className="mono">http_connection.disable</span> when references exist.
+          </div>
+        </div>
+      </Modal>
 
       <Modal
         open={revokeOpen}

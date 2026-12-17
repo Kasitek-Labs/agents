@@ -831,8 +831,8 @@ describe("React console live acceptance journeys", () => {
       await page.goto(`${baseUrl}/ui/approvals`, { waitUntil: "domcontentloaded" });
       await page.getByRole("heading", { level: 1, name: "Approvals" }).waitFor({ timeout: 10_000 });
       await page.getByRole("button", { name: "Edit org policy" }).click();
-      await page.locator("select.select-input").selectOption("custom");
-      await page.locator("textarea.textarea-input").fill(
+      await page.locator("select.select-input").first().selectOption("custom");
+      await page.locator("textarea.textarea-input").first().fill(
         JSON.stringify([{ id: "deny-destructive", match: { risk: "destructive" }, action: "deny" }], null, 2),
       );
       await page.getByLabel("Prevent agent/session policies from weakening this organization policy").check();
@@ -847,4 +847,117 @@ describe("React console live acceptance journeys", () => {
       await new Promise<void>((resolve) => mockServer.close(() => resolve()));
     }
   }, 90_000);
+
+  it("edits and deletes a managed HTTP connection with optimistic revisions", async () => {
+    const created = await api("POST", "/v1/http-connections", {
+      name: "Billing API",
+      baseUrl: "http://127.0.0.1:9",
+      healthPath: "/health",
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const connectionId = created.body.connection.id as string;
+    expect(connectionId).toBeTruthy();
+    const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+    try {
+      await newAccountContext(context, "http-connections@example.com");
+      const page = await pageWithSession(context, `/ui/applications/${encodeURIComponent(`http:${connectionId}`)}`);
+      await page.getByRole("heading", { level: 1, name: "Billing API" }).waitFor({ timeout: 10_000 });
+      await page.getByRole("heading", { name: "Managed HTTP connection settings" }).waitFor();
+      await page.getByRole("button", { name: "Edit", exact: true }).click();
+      let dialog = await openDialog(page);
+      const nameInput = dialog.getByLabel("Name");
+      await nameInput.fill("Billing API v2");
+      await dialog.getByRole("button", { name: "Save changes" }).click();
+      await page.locator(".toast", { hasText: "updated." }).waitFor({ timeout: 10_000 });
+      const updated = await api("GET", `/v1/http-connections/${connectionId}`);
+      expect(updated.status).toBe(200);
+      expect(updated.body.connection).toMatchObject({ name: "Billing API v2", revision: 2 });
+
+      await page.getByRole("button", { name: "Delete", exact: true }).click();
+      dialog = await openDialog(page);
+      await dialog.getByRole("button", { name: "Delete connection" }).click();
+      await page.locator(".toast", { hasText: "deleted." }).waitFor({ timeout: 10_000 });
+      const after = await api("GET", `/v1/http-connections/${connectionId}`);
+      expect(after.status).toBe(404);
+    } finally {
+      await context.close();
+    }
+  }, 60_000);
+
+  it("edits, validates and simulates a workflow with temporary fixtures", async () => {
+    const definition = {
+      schemaVersion: "1.0",
+      id: "ui-wf",
+      title: "UI Workflow",
+      entry: "done",
+      steps: [{ id: "done", kind: "complete", result: { ok: true } }],
+      edges: [],
+      fixtures: [{ name: "happy", input: {}, expect: { terminalStep: "done" } }],
+    };
+    const created = await api("POST", "/v1/workflows", { name: "UI Workflow", definition });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const workflowId = created.body.workflow.id as string;
+    const published = await api("POST", `/v1/workflows/${workflowId}/publish`, { expectedRevision: 1 });
+    expect(published.status, JSON.stringify(published.body)).toBe(200);
+    const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+    try {
+      await newAccountContext(context, "workflows@example.com");
+      const page = await pageWithSession(context, "/ui/workflows");
+      await page.getByRole("heading", { level: 1, name: "Workflows" }).waitFor({ timeout: 10_000 });
+      const row = page.locator("tbody tr", { hasText: "UI Workflow" });
+      await row.waitFor();
+      await row.getByRole("button", { name: "Edit" }).click();
+      let dialog = await openDialog(page);
+      await page.waitForFunction(
+        () => (document.querySelector("dialog[open] textarea") as HTMLTextAreaElement | null)?.value.includes('"ui-wf"'),
+      );
+      await dialog.getByRole("button", { name: "Validate" }).click();
+      await dialog.getByText("Validation result").waitFor({ timeout: 10_000 });
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await dialog.waitFor({ state: "detached" });
+
+      await row.getByRole("button", { name: "Simulate" }).click();
+      dialog = await openDialog(page);
+      await dialog.locator("textarea.textarea-input").fill(JSON.stringify([
+        { name: "temp", input: {}, expect: { terminalStep: "done" } },
+      ]));
+      await dialog.getByRole("button", { name: "Run simulation" }).click();
+      await page.getByRole("heading", { name: "Simulation · UI Workflow" }).waitFor({ timeout: 10_000 });
+      const resultDialog = page.locator("dialog[open]");
+      expect(await resultDialog.locator("pre").innerText()).toContain('"simulated": true');
+      await resultDialog.getByRole("button", { name: "Close" }).click();
+    } finally {
+      await context.close();
+    }
+  }, 60_000);
+
+  it("creates and inspects an evaluation target mapping and loads worker limits and judges", async () => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+    try {
+      await newAccountContext(context, "eval-governance@example.com");
+      const page = await pageWithSession(context, "/ui/evaluations");
+      await page.getByRole("heading", { level: 1, name: "Evaluations" }).waitFor({ timeout: 10_000 });
+      await page.getByRole("tab", { name: "Gates & mappings" }).click();
+      await page.getByRole("heading", { name: "Target mappings", exact: true }).waitFor({ timeout: 10_000 });
+      await page.getByRole("button", { name: "New target mapping" }).first().click();
+      let dialog = await openDialog(page);
+      await dialog.getByLabel("Name").fill("sandbox-to-prod");
+      await dialog.getByRole("button", { name: "Create mapping" }).click();
+      await page.locator(".toast", { hasText: "Target mapping" }).waitFor({ timeout: 10_000 });
+      const row = page.locator("tbody tr", { hasText: "sandbox-to-prod" });
+      await row.waitFor();
+      await row.getByRole("button", { name: "Inspect" }).click();
+      dialog = await openDialog(page);
+      await dialog.getByText("New revision payload").waitFor();
+      expect(await dialog.locator("pre").innerText()).toContain("sandbox-to-prod");
+      await dialog.getByRole("button", { name: "Close", exact: true }).click();
+
+      await page.getByRole("tab", { name: "Worker health" }).click();
+      await page.getByRole("heading", { name: "Evaluation worker health & limits" }).waitFor({ timeout: 10_000 });
+      await page.getByText("Tenant admission limits").waitFor();
+      await page.getByRole("heading", { name: "Calibrated judge connections" }).waitFor();
+    } finally {
+      await context.close();
+    }
+  }, 60_000);
 });

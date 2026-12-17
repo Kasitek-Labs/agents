@@ -1379,6 +1379,9 @@ function AgentConfigure({
   const [advancedText, setAdvancedText] = useState(() => JSON.stringify(agent.rawConfig ?? {}, null, 2));
   const [advancedError, setAdvancedError] = useState<string | null>(null);
   const [advancedBusy, setAdvancedBusy] = useState(false);
+  const [delegationText, setDelegationText] = useState(() => JSON.stringify({ delegates: agent.rawConfig?.delegates ?? [], handoffs: agent.rawConfig?.handoffs ?? [] }, null, 2));
+  const [delegationError, setDelegationError] = useState<string | null>(null);
+  const [delegationBusy, setDelegationBusy] = useState(false);
   const [projectChoice, setProjectChoice] = useState(agent.projectId ?? "");
   const [moveError, setMoveError] = useState<string | null>(null);
   const [moving, setMoving] = useState(false);
@@ -1387,6 +1390,7 @@ function AgentConfigure({
   }, [agent.projectId]);
   useEffect(() => {
     setAdvancedText(JSON.stringify(agent.rawConfig ?? {}, null, 2));
+    setDelegationText(JSON.stringify({ delegates: agent.rawConfig?.delegates ?? [], handoffs: agent.rawConfig?.handoffs ?? [] }, null, 2));
   }, [agent.rawConfig, agent.draftVersion]);
   const fixtureTools = [
     "crm.search_campaigns",
@@ -1612,6 +1616,76 @@ function AgentConfigure({
             }}
           >
             {advancedBusy ? "Saving…" : "Save advanced definition"}
+          </Button>
+        </div>
+      </details>
+      <details className="muted-box">
+        <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 13 }}>
+          Delegation (delegates &amp; handoffs)
+        </summary>
+        <p className="field-hint" style={{ margin: "8px 0" }}>
+          Delegates are subagent targets this agent may call; handoffs declare transfer targets. Saving updates the Draft
+          only (revision-checked) and preserves all other configuration fields.
+        </p>
+        <textarea
+          className="textarea-input"
+          aria-label="Delegation JSON"
+          style={{ fontFamily: "var(--font-mono)", fontSize: 12, minHeight: 150 }}
+          value={delegationText}
+          onChange={(event) => {
+            setDelegationText(event.target.value);
+            if (delegationError) setDelegationError(null);
+          }}
+          disabled={!canEdit || delegationBusy}
+          spellCheck={false}
+        />
+        {delegationError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginTop: 8 }}>
+            <AlertTriangle size={16} />
+            <div>{delegationError}</div>
+          </div>
+        ) : null}
+        <div className="row wrap" style={{ marginTop: 10 }}>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={!canEdit || delegationBusy}
+            onClick={() => {
+              let parsed: unknown;
+              try {
+                parsed = JSON.parse(delegationText);
+              } catch {
+                setDelegationError("Delegation JSON must be valid JSON.");
+                return;
+              }
+              if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                setDelegationError("Delegation JSON must be an object with delegates and/or handoffs arrays.");
+                return;
+              }
+              const object = parsed as Record<string, unknown>;
+              if (object.delegates !== undefined && !Array.isArray(object.delegates)) {
+                setDelegationError("delegates must be an array.");
+                return;
+              }
+              if (object.handoffs !== undefined && !Array.isArray(object.handoffs)) {
+                setDelegationError("handoffs must be an array.");
+                return;
+              }
+              const nextConfig: Record<string, unknown> = { ...(agent.rawConfig ?? {}) };
+              if (Array.isArray(object.delegates)) nextConfig.delegates = object.delegates;
+              else delete nextConfig.delegates;
+              if (Array.isArray(object.handoffs)) nextConfig.handoffs = object.handoffs;
+              else delete nextConfig.handoffs;
+              setDelegationBusy(true);
+              setDelegationError(null);
+              void onSaveAdvanced(JSON.stringify(nextConfig, null, 2))
+                .then((error) => {
+                  if (error) setDelegationError(error);
+                })
+                .finally(() => setDelegationBusy(false));
+            }}
+          >
+            {delegationBusy ? "Saving…" : "Save delegation"}
           </Button>
         </div>
       </details>
