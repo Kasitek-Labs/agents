@@ -69,6 +69,11 @@ export function ApplicationsScreen() {
   const [manifestValidation, setManifestValidation] = useState<string | null>(null);
   const [manifestErrors, setManifestErrors] = useState<Array<{ path?: string; message?: string; code?: string }>>([]);
   const [manifestBusy, setManifestBusy] = useState(false);
+  const [mcpConnections, setMcpConnections] = useState<Array<Record<string, unknown>>>([]);
+  const [mcpError, setMcpError] = useState<string | null>(null);
+  const [mcpBusyId, setMcpBusyId] = useState<string | null>(null);
+  const [mcpDiscovery, setMcpDiscovery] = useState<{ id: string; name: string; payload: unknown } | null>(null);
+  const [mcpDiscoveryError, setMcpDiscoveryError] = useState<string | null>(null);
 
   const loadManifests = async () => {
     if (runtimeMode !== "live") return;
@@ -81,10 +86,64 @@ export function ApplicationsScreen() {
     }
   };
 
+  const loadMcpConnections = async () => {
+    if (runtimeMode !== "live") return;
+    try {
+      const payload = await apiV1<{ connections?: Array<Record<string, unknown>> }>("GET", "/v1/mcp/connections");
+      setMcpConnections(payload.connections ?? []);
+      setMcpError(null);
+    } catch (error) {
+      setMcpError(errorMessage(error));
+    }
+  };
+
   useEffect(() => {
     if (runtimeMode !== "live") return;
     void loadManifests();
+    void loadMcpConnections();
   }, [runtimeMode]);
+
+  const discoverMcp = async (connection: Record<string, unknown>) => {
+    const id = String(connection.id ?? "");
+    if (!id || mcpBusyId) return;
+    setMcpBusyId(id);
+    setMcpDiscoveryError(null);
+    try {
+      await apiV1("POST", `/v1/mcp/connections/${encodeURIComponent(id)}/discover`, {});
+      const state = await apiV1<unknown>("GET", `/v1/mcp/connections/${encodeURIComponent(id)}/discovery`);
+      setMcpDiscovery({ id, name: String(connection.name ?? id), payload: state });
+      await loadMcpConnections();
+    } catch (error) {
+      setMcpDiscoveryError(errorMessage(error));
+      pushToast(errorMessage(error), "danger");
+    } finally {
+      setMcpBusyId(null);
+    }
+  };
+
+  const decideMcpDiscovery = async (decision: "accept" | "reject") => {
+    if (!mcpDiscovery || mcpBusyId) return;
+    setMcpBusyId(mcpDiscovery.id);
+    setMcpDiscoveryError(null);
+    try {
+      if (decision === "accept") {
+        await apiV1("POST", `/v1/mcp/connections/${encodeURIComponent(mcpDiscovery.id)}/discovery/accept`, {});
+      } else {
+        await apiV1("POST", `/v1/mcp/connections/${encodeURIComponent(mcpDiscovery.id)}/discovery/reject`, {});
+      }
+      const state = await apiV1<unknown>(
+        "GET",
+        `/v1/mcp/connections/${encodeURIComponent(mcpDiscovery.id)}/discovery`,
+      );
+      setMcpDiscovery({ ...mcpDiscovery, payload: state });
+      await loadMcpConnections();
+      pushToast(decision === "accept" ? "MCP discovery accepted. New tools are staged for agent versions." : "Pending MCP discovery rejected.");
+    } catch (error) {
+      setMcpDiscoveryError(errorMessage(error));
+    } finally {
+      setMcpBusyId(null);
+    }
+  };
 
   const runValidateManifest = async (): Promise<boolean> => {
     let manifest: unknown;
@@ -281,6 +340,63 @@ export function ApplicationsScreen() {
                           ) : (
                             <span className="faint" style={{ fontSize: 12 }}>Disabled</span>
                           )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      ) : null}
+
+      {runtimeMode === "live" ? (
+        <section className="card card-pad" style={{ marginBottom: 16 }}>
+          <div className="row-between wrap" style={{ alignItems: "flex-start", marginBottom: 12 }}>
+            <div>
+              <h2 className="card-title">MCP connections</h2>
+              <p className="card-subtitle">
+                Discover MCP tools and review changes before accepting them into the catalog.
+              </p>
+            </div>
+            <Button size="sm" variant="ghost" onClick={() => void loadMcpConnections()}>Refresh</Button>
+          </div>
+          {mcpError ? (
+            <div className="callout callout-warning" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={16} />
+              <div>MCP connections could not be loaded: {mcpError}</div>
+            </div>
+          ) : mcpConnections.length === 0 ? (
+            <p className="muted" style={{ fontSize: 12.5 }}>No MCP connections configured. Create one through the API to discover its tools.</p>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>Connection</th><th>Status</th><th>Tools</th><th aria-label="Actions" /></tr></thead>
+                <tbody>
+                  {mcpConnections.map((connection) => {
+                    const id = String(connection.id ?? "");
+                    return (
+                      <tr key={id}>
+                        <td>
+                          <div className="cell-title">{String(connection.name ?? "MCP connection")}</div>
+                          <div className="cell-sub mono">{id}</div>
+                        </td>
+                        <td>
+                          <Badge tone={connection.status === "connected" ? "success" : connection.status === "needs_auth" ? "warning" : "danger"}>
+                            {String(connection.status ?? "unknown")}
+                          </Badge>
+                        </td>
+                        <td>{String(connection.tool_count ?? connection.toolCount ?? "—")}</td>
+                        <td style={{ textAlign: "right" }}>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={!canManage || Boolean(mcpBusyId)}
+                            onClick={() => void discoverMcp(connection)}
+                          >
+                            {mcpBusyId === id ? "Discovering…" : "Discover tools"}
+                          </Button>
                         </td>
                       </tr>
                     );
@@ -490,6 +606,39 @@ export function ApplicationsScreen() {
             The connection is shared across the workspace. No agent version changes when an application is connected.
           </div>
         </div>
+      </Modal>
+
+      <Modal
+        open={mcpDiscovery !== null}
+        title={mcpDiscovery ? `MCP discovery · ${mcpDiscovery.name}` : "MCP discovery"}
+        description="Review added, changed and removed tools. Accepting updates the catalog snapshot; existing agent versions are unaffected until redeployed."
+        onClose={() => setMcpDiscovery(null)}
+        size="lg"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setMcpDiscovery(null)} disabled={Boolean(mcpBusyId)}>
+              Close
+            </Button>
+            <Button variant="secondary" onClick={() => void decideMcpDiscovery("reject")} disabled={!canManage || Boolean(mcpBusyId)}>
+              Reject pending
+            </Button>
+            <Button variant="primary" onClick={() => void decideMcpDiscovery("accept")} disabled={!canManage || Boolean(mcpBusyId)}>
+              {mcpBusyId ? "Working…" : "Accept all"}
+            </Button>
+          </>
+        }
+      >
+        {mcpDiscoveryError ? (
+          <div className="callout callout-danger" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} />
+            <div>{mcpDiscoveryError}</div>
+          </div>
+        ) : null}
+        <div className="callout callout-info" style={{ marginBottom: 12 }}>
+          <ShieldCheck size={16} />
+          <div>Review the tool snapshot diff before accepting. Removing a tool blocks deployment of versions that bind it.</div>
+        </div>
+        <pre className="code-block" style={{ marginTop: 0 }}>{JSON.stringify(mcpDiscovery?.payload ?? {}, null, 2)}</pre>
       </Modal>
 
       <Modal
