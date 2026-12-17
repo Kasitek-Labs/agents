@@ -126,3 +126,6 @@ After root integration and route-level lazy loading (`React.lazy` for non-core s
 - Live authenticated directory cold load (local Fastify + Chromium, fresh contexts, open-registration operator with empty workspace, 5 runs): first usable directory = 165, 147, 141, 149, 139 ms → **median 147 ms**; `loadEventEnd` 43–53 ms; 17 requests (document, hashed JS/CSS, `/ui/auth/config`, `/ui/session`, `/v1/auth/me`, and 11 workspace data calls). This is within the ≤ 300 ms budget, though the authenticated app naturally performs more requests than the fixture prototype. Further reducing bootstrap calls (load per-screen lists on demand instead of on sign-in) is a follow-up optimization if budgets tighten.
 - Run inspector establishes the shared stream with up to 3 reconnects, Last-Event-ID resume, cross-reconnect ID dedupe and 401 revocation stop; stream unit test covers chunk splitting, replay dedupe and cancellation.
 - Re-run the Phase 0 procedure against the fixture build (`VITE_CONSOLE_FIXTURES=1 pnpm run build:console`) to compare 250-agent directory timings; live 250-agent behavior is bounded by server pagination/keyset inventory (limit=200 in this console slice).
+
+
+Legacy `ui/` assets referenced in the Phase 0 baseline table were purged in Phase 6; the final build contains only `apps/console/dist`.

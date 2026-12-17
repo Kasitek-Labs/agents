@@ -58,7 +58,8 @@ Live browser test: `test/react-console-ui.test.ts` (Playwright against real Fast
   - **7 real-browser live journeys**: registration/provider/create/test/deploy/live Playground/password; Growth agents + conflict + blocked deploy + pause/resume + rollback + pinned sessions; restricted key discovery + stale data clear + revoked session; interactions + duplicate approval + failed run inspector/filter persistence; API keys + webhooks + replay + controlled-clock dispatch; evaluation authoring/publish/mock run; connection test/rotate/revoke + org approval policy;
   - stream chunk/dedupe/reconnect/401/cancel tests;
   - React API/OpenAPI parity + no server-only SDK in browser code.
-- `test/headless-parity.test.ts` passes with reviewed baseline entries for `/ui/` and `/ui/assets/{file}` and scans React console sources against OpenAPI; `test/server.test.ts` (131-test targeted run with auth/account/MCP/parity suites) passes after legacy UI browser test removal.
+- Full local suite after legacy purge: `DATABASE_URL=.../kasitek_agent_server_test pnpm test` — **111 test files / 621 tests passed** (includes the React console suites, headless parity, account/password recovery, MCP OAuth API and server API suites).
+- `test/headless-parity.test.ts` passes with reviewed baseline entries for `/ui/` and `/ui/assets/{file}` and scans React console sources against OpenAPI; targeted auth/account/MCP/parity suites passed 131 tests after legacy UI browser test removal.
 - `docs/verification/headless-parity-baseline.json` documents the new browser-adapter routes.
 - Phase 0/1 prototype verification and screenshots remain in `docs/verification/console-prototype/`; performance/budget comparisons are in `console-baseline.md`.
 
