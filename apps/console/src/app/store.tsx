@@ -1,8 +1,6 @@
 /// <reference types="vite/client" />
 import {
-  createContext,
   useCallback,
-  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -20,16 +18,6 @@ import {
   projects as initialProjects,
   runs as initialRuns,
   webhookEndpoints as initialWebhooks,
-  type AgentFixture,
-  type AgentStatus,
-  type ApiKeyFixture,
-  type ApplicationFixture,
-  type ApprovalFixture,
-  type DeliveryFixture,
-  type MemberFixture,
-  type ProjectFixture,
-  type RunFixture,
-  type WebhookEndpointFixture,
 } from "../data/fixtures";
 import {
   ApiError,
@@ -38,185 +26,41 @@ import {
   setCsrfToken,
   setUnauthorizedHandler,
   uiEndpoint,
-} from "./api";
-
-export type FixtureMode = "populated" | "empty" | "large";
-export type ViewRole = "owner" | "member";
-export type ThemeMode = "light" | "dark";
-export type RuntimeMode = "fixture" | "live";
-export type ConnectionState = "loading" | "authenticated" | "unauthenticated" | "offline";
+} from "@kasitek/agents-ui/api";
+import {
+  AgentsUiProvider,
+  type ActionResult,
+  type AgentsUiPermissions,
+  type AgentsUiStore,
+  type AuthConfig,
+  type ConnectionState,
+  type DeployResult,
+  type FixtureMode,
+  type KnowledgeBaseView,
+  type PlaygroundRunResult,
+  type RollbackResult,
+  type RuntimeMode,
+  type SaveDraftInput,
+  type SaveDraftResult,
+  type SessionInfo,
+  type ThemeMode,
+  type ToastState,
+  type ViewRole,
+} from "@kasitek/agents-ui/context";
+import type {
+  AgentFixture,
+  AgentStatus,
+  ApiKeyFixture,
+  ApplicationFixture,
+  ApprovalFixture,
+  DeliveryFixture,
+  MemberFixture,
+  ProjectFixture,
+  RunFixture,
+  WebhookEndpointFixture,
+} from "@kasitek/agents-ui/types";
 
 const FIXTURE_BUILD = import.meta.env.VITE_CONSOLE_FIXTURES === "1";
-
-export interface SessionInfo {
-  authenticated: true;
-  tenantId: string;
-  principalId: string;
-  role: "admin" | "user";
-  grants: string[];
-  hasPasswordAccount: boolean;
-  email?: string;
-  displayName?: string;
-  csrfToken: string;
-  expiresAt: string;
-}
-
-export interface AuthConfig {
-  registrationMode: string;
-  registrationOpen: boolean;
-  setupRequired: boolean;
-  bootstrapAvailable?: boolean;
-}
-
-export interface ConsolePermissions {
-  author: boolean;
-  test: boolean;
-  deploy: boolean;
-  invoke: boolean;
-  manageWorkspace: boolean;
-  approve: boolean;
-}
-
-export interface SaveDraftInput {
-  instructions: string;
-  model: string;
-  tools: string[];
-  knowledge: string[];
-  memoryBindingId?: string | null;
-}
-
-export type SaveDraftResult =
-  | { ok: true; revision: number; configHash: string | null }
-  | {
-      ok: false;
-      code: string;
-      message: string;
-      requestId?: string;
-      conflict?: { currentRevision?: number; currentConfigHash?: string };
-    };
-
-export type DeployResult =
-  | { ok: true; version: number }
-  | {
-      ok: false;
-      code: string;
-      message: string;
-      requestId?: string;
-      details?: Record<string, unknown>;
-    };
-
-export type RollbackResult =
-  | { ok: true; version: number }
-  | { ok: false; code: string; message: string; requestId?: string };
-
-export type ActionResult =
-  | { ok: true }
-  | { ok: false; code?: string; message: string; requestId?: string };
-
-export interface PlaygroundRunResult {
-  output: string;
-  status: string;
-  runId?: string;
-  testRunId?: string;
-}
-
-export interface KnowledgeBaseView {
-  id: string;
-  name: string;
-  documents: number;
-  status: "Ready" | "Indexing";
-  updatedAt: string;
-}
-
-interface ToastState {
-  id: number;
-  message: string;
-  tone?: "success" | "info" | "danger";
-}
-
-interface ConsoleStore {
-  runtimeMode: RuntimeMode;
-  connectionState: ConnectionState;
-  authConfig: AuthConfig | null;
-  session: SessionInfo | null;
-  authNotice: string;
-  dataLoading: boolean;
-  loadError: string | null;
-  permissions: ConsolePermissions;
-  isAdmin: boolean;
-  bootstrap: () => Promise<void>;
-  refresh: () => Promise<void>;
-  login: (input: { email: string; password: string }) => Promise<void>;
-  loginWithApiKey: (apiKey: string) => Promise<void>;
-  register: (input: { email: string; password: string; name?: string; inviteToken?: string }) => Promise<void>;
-  logout: () => Promise<void>;
-  changePassword: (input: { currentPassword: string; newPassword: string }) => Promise<{
-    revokedSessions: number;
-    revokedLoginKeys: number;
-  }>;
-  inviteTokenFromUrl: string;
-  inviteEmailFromUrl: string;
-  fixtureMode: FixtureMode;
-  setFixtureMode: (mode: FixtureMode) => void;
-  role: ViewRole;
-  setRole: (role: ViewRole) => void;
-  theme: ThemeMode;
-  setTheme: (theme: ThemeMode) => void;
-  toast: ToastState | null;
-  pushToast: (message: string, tone?: ToastState["tone"]) => void;
-  dismissToast: () => void;
-  route: string;
-  navigate: (path: string) => void;
-  agents: AgentFixture[];
-  allAgents: AgentFixture[];
-  applications: ApplicationFixture[];
-  allApplications: ApplicationFixture[];
-  approvals: ApprovalFixture[];
-  allApprovals: ApprovalFixture[];
-  runs: RunFixture[];
-  apiKeys: ApiKeyFixture[];
-  webhooks: WebhookEndpointFixture[];
-  webhookEventTypes: string[];
-  deliveries: DeliveryFixture[];
-  projects: ProjectFixture[];
-  members: MemberFixture[];
-  knowledgeBases: KnowledgeBaseView[];
-  updateAgent: (id: string, patch: Partial<AgentFixture>) => void;
-  loadAgentDetail: (id: string) => Promise<AgentFixture>;
-  saveAgentDraft: (
-    agentId: string,
-    draft: SaveDraftInput,
-    options?: { revision?: number; expectedConfigHash?: string | null; config?: Record<string, unknown> },
-  ) => Promise<SaveDraftResult>;
-  deployAgent: (id: string) => Promise<DeployResult>;
-  rollbackAgent: (id: string, version: number) => Promise<RollbackResult>;
-  pauseAgent: (id: string) => Promise<ActionResult>;
-  resumeAgent: (id: string) => Promise<ActionResult>;
-  discardDraft: (id: string) => Promise<ActionResult>;
-  deleteAgent: (id: string) => Promise<ActionResult>;
-  moveAgent: (id: string, projectId: string | null) => Promise<ActionResult>;
-  createAgent: (input: { name: string; project: string | null; instructions: string; model: string }) => Promise<AgentFixture>;
-  runDraftTest: (agentId: string, draftId: string | null, content: string) => Promise<PlaygroundRunResult>;
-  decideApproval: (id: string, decision: "approved" | "rejected", response?: Record<string, unknown>) => Promise<ActionResult>;
-  reconnectApplication: (id: string) => Promise<ActionResult>;
-  connectApplication: (input: {
-    name: string;
-    description: string;
-    auth: string;
-    kind: ApplicationFixture["kind"];
-    permissions: string[];
-  }) => Promise<ApplicationFixture>;
-  addApiKey: (input: { label: string; grants: string[]; projectId?: string | null }) => Promise<{ key: ApiKeyFixture; secret: string }>;
-  revokeApiKey: (id: string) => Promise<ActionResult>;
-  addWebhook: (input: { name: string; url: string; events: string[] }) => Promise<{
-    endpoint: WebhookEndpointFixture;
-    signingSecret: string;
-  }>;
-  toggleWebhookStatus: (id: string) => Promise<ActionResult>;
-  replayDelivery: (id: string, options?: { now?: string }) => Promise<ActionResult>;
-}
-
-const ConsoleContext = createContext<ConsoleStore | null>(null);
 
 const CONSOLE_BASE = "/ui";
 
@@ -1914,7 +1758,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   }, [allAgents, fixtureMode, runtimeMode]);
 
   const isAdmin = runtimeMode === "live" ? session?.role === "admin" : viewRole === "owner";
-  const permissions = useMemo<ConsolePermissions>(() => {
+  const permissions = useMemo<AgentsUiPermissions>(() => {
     if (runtimeMode === "fixture") {
       const owner = viewRole === "owner";
       return {
@@ -1938,7 +1782,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     };
   }, [runtimeMode, session, viewRole]);
 
-  const value = useMemo<ConsoleStore>(
+  const value = useMemo<AgentsUiStore>(
     () => ({
       runtimeMode,
       connectionState,
@@ -2066,7 +1910,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     ],
   );
 
-  return <ConsoleContext.Provider value={value}>{children}</ConsoleContext.Provider>;
+  return <AgentsUiProvider value={value}>{children}</AgentsUiProvider>;
 }
 
 function liveStatus(agent: AgentFixture): AgentStatus {
@@ -2074,8 +1918,3 @@ function liveStatus(agent: AgentFixture): AgentStatus {
   return "live";
 }
 
-export function useConsole(): ConsoleStore {
-  const value = useContext(ConsoleContext);
-  if (!value) throw new Error("useConsole must be used inside ConsoleProvider");
-  return value;
-}

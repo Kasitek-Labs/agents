@@ -1,8 +1,8 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { AlertTriangle, KeyRound, LogIn, ShieldCheck, UserPlus } from "lucide-react";
-import { useConsole } from "../app/store";
-import { errorMessage } from "../app/api";
-import { Button, Field, PasswordField } from "../components/ui";
+import { useAgentsUi } from "@kasitek/agents-ui/context";
+import { errorMessage } from "@kasitek/agents-ui/api";
+import { Button, Field, PasswordField } from "@kasitek/agents-ui";
 
 type AuthMode = "sign-in" | "api-key" | "register";
 
@@ -15,7 +15,7 @@ export function AuthScreen() {
     login,
     loginWithApiKey,
     register,
-  } = useConsole();
+  } = useAgentsUi();
   const canRegister =
     Boolean(inviteTokenFromUrl) ||
     Boolean(authConfig?.registrationOpen) ||

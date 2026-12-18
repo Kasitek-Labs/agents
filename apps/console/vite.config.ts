@@ -8,6 +8,18 @@ const devApi = process.env.CONSOLE_DEV_API ?? "http://127.0.0.1:3100";
 export default defineConfig({
   root,
   plugins: [react()],
+  resolve: {
+    alias: [
+      {
+        find: /^@kasitek\/agents-ui$/,
+        replacement: fileURLToPath(new URL("../../packages/ui/src/index.ts", import.meta.url)),
+      },
+      {
+        find: /^@kasitek\/agents-ui\/(.*)$/,
+        replacement: `${fileURLToPath(new URL("../../packages/ui/src", import.meta.url))}/$1`,
+      },
+    ],
+  },
   base: "/ui/",
   build: {
     outDir: "dist",

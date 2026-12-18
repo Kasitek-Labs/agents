@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, BookOpen, BarChart3, CheckCircle2, Clock3, FlaskConical, Info, Server, ShieldCheck, Workflow } from "lucide-react";
-import { useConsole } from "../app/store";
-import { apiV1, apiV1Binary, errorMessage } from "../app/api";
-import { Badge, Button, EmptyState, Field, Modal, PasswordField } from "../components/ui";
+import { useAgentsUi } from "../context.js";
+import { apiUrl, apiV1, apiV1Binary, errorMessage } from "../api.js";
+import { Badge, Button, EmptyState, Field, Modal, PasswordField } from "../primitives.js";
 
 const fixtureCollections = [
   {
@@ -44,7 +44,7 @@ const fixtureCollections = [
 ];
 
 export function KnowledgeScreen() {
-  const { fixtureMode, navigate, runtimeMode, knowledgeBases, permissions, refresh, pushToast } = useConsole();
+  const { fixtureMode, navigate, runtimeMode, knowledgeBases, permissions, refresh, pushToast } = useAgentsUi();
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState("");
   const [createError, setCreateError] = useState("");
@@ -331,7 +331,7 @@ export function KnowledgeScreen() {
         );
         return;
       }
-      const url = `/ui/api/v1/knowledge-bases/${encodeURIComponent(selectedKb)}/documents/${encodeURIComponent(documentId)}/download?grant=${encodeURIComponent(access.grant ?? "")}`;
+      const url = `${apiUrl(`/v1/knowledge-bases/${encodeURIComponent(selectedKb)}/documents/${encodeURIComponent(documentId)}/download`)}?grant=${encodeURIComponent(access.grant ?? "")}`;
       setDownloadStatus("Opening download…");
       const anchor = window.document.createElement("a");
       anchor.href = url;
@@ -1147,7 +1147,7 @@ const workflowTemplate = `{
 }`;
 
 export function WorkflowsScreen() {
-  const { fixtureMode, navigate, runtimeMode, permissions, pushToast } = useConsole();
+  const { fixtureMode, navigate, runtimeMode, permissions, pushToast } = useAgentsUi();
   const [workflows, setWorkflows] = useState<LiveWorkflowRow[]>([]);
   const [liveError, setLiveError] = useState<string | null>(null);
   const [loading, setLoading] = useState(runtimeMode === "live");
@@ -2493,7 +2493,7 @@ const starterSuitePayloadText = `{
 }`;
 
 export function EvaluationsScreen() {
-  const { fixtureMode, navigate, role, runtimeMode, agents, loadAgentDetail, pushToast, permissions } = useConsole();
+  const { fixtureMode, navigate, role, runtimeMode, agents, loadAgentDetail, pushToast, permissions } = useAgentsUi();
   const [resources, setResources] = useState<{
     suites: Array<Record<string, unknown>>;
     datasets: Array<Record<string, unknown>>;
@@ -5196,7 +5196,7 @@ export function EvaluationsScreen() {
 }
 
 export function UsageScreen() {
-  const { fixtureMode, navigate, runtimeMode, isAdmin, session, pushToast } = useConsole();
+  const { fixtureMode, navigate, runtimeMode, isAdmin, session, pushToast } = useAgentsUi();
   const [cost, setCost] = useState<{ count: number; total: number | null } | null>(null);
   const [liveError, setLiveError] = useState<string | null>(null);
   const [quota, setQuota] = useState<Record<string, unknown> | null>(null);

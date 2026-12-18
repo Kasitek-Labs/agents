@@ -18,10 +18,10 @@ import {
   Trash2,
   Webhook,
 } from "lucide-react";
-import { useConsole } from "../app/store";
-import { apiV1, errorMessage } from "../app/api";
-import type { ApiKeyFixture, DeliveryFixture } from "../data/fixtures";
-import { Badge, Button, Drawer, EmptyState, Field, Modal, cx } from "../components/ui";
+import { useAgentsUi } from "../context.js";
+import { apiV1, errorMessage } from "../api.js";
+import type { ApiKeyFixture, DeliveryFixture } from "../types.js";
+import { Badge, Button, Drawer, EmptyState, Field, Modal, cx } from "../primitives.js";
 
 export type DeveloperTab = "quickstart" | "api-keys" | "webhooks" | "documentation";
 
@@ -64,7 +64,7 @@ export function verifyWebhook(rawBody: Buffer, signature: string, secret: string
 }`;
 
 function DeveloperTabs({ active }: { active: DeveloperTab }) {
-  const { navigate } = useConsole();
+  const { navigate } = useAgentsUi();
   return (
     <div className="tabs" role="tablist" aria-label="Developer sections">
       {developerTabs.map((tab) => (
@@ -113,7 +113,7 @@ function CopyButton({
   label?: string;
   toastMessage?: string;
 }) {
-  const { pushToast } = useConsole();
+  const { pushToast } = useAgentsUi();
   return (
     <Button
       size="sm"
@@ -153,7 +153,7 @@ function SectionHeader({
 }
 
 function QuickstartView() {
-  const { navigate } = useConsole();
+  const { navigate } = useAgentsUi();
   return (
     <div className="quickstart-layout">
       <div className="stack">
@@ -305,7 +305,7 @@ function defaultKeyPermissions(): Record<string, boolean> {
 }
 
 function ApiKeysView() {
-  const { apiKeys, projects, role, addApiKey, revokeApiKey, pushToast, runtimeMode, isAdmin, refresh } = useConsole();
+  const { apiKeys, projects, role, addApiKey, revokeApiKey, pushToast, runtimeMode, isAdmin, refresh } = useAgentsUi();
   const [createOpen, setCreateOpen] = useState(false);
   const [label, setLabel] = useState("");
   const [projectChoice, setProjectChoice] = useState("all");
@@ -668,7 +668,7 @@ function WebhooksView() {
     replayDelivery,
     pushToast,
     refresh,
-  } = useConsole();
+  } = useAgentsUi();
   const eventLabels: Record<string, string> = {
     "run.completed": "Run completed",
     "run.failed": "Run failed",
@@ -1369,7 +1369,7 @@ ${JSON.stringify(
 }
 
 function DocumentationView() {
-  const { navigate } = useConsole();
+  const { navigate } = useAgentsUi();
   return (
     <div className="stack">
       <div className="callout callout-info">

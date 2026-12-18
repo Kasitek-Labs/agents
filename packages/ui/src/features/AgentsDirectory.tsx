@@ -7,10 +7,10 @@ import {
   Search,
   Sparkles,
 } from "lucide-react";
-import { useConsole } from "../app/store";
-import { errorMessage } from "../app/api";
-import type { AgentFixture, AgentStatus } from "../data/fixtures";
-import { Badge, Button, EmptyState, Field, Modal } from "../components/ui";
+import { useAgentsUi } from "../context.js";
+import { errorMessage } from "../api.js";
+import type { AgentFixture, AgentStatus } from "../types.js";
+import { Badge, Button, EmptyState, Field, Modal } from "../primitives.js";
 
 export function agentStatusMeta(agent: AgentFixture, role: string) {
   switch (agent.status) {
@@ -61,7 +61,7 @@ export function AgentsDirectory() {
     runtimeMode,
     permissions,
     dataLoading,
-  } = useConsole();
+  } = useAgentsUi();
   const [query, setQuery] = useState("");
   const [projectFilter, setProjectFilter] = useState<string>("all");
   const [dialogOpen, setDialogOpen] = useState(false);

@@ -20,6 +20,7 @@ export default tseslint.config(
       "sdk/typescript/test/**/*.mjs",
       "reference/**/*.mjs",
       "examples/**/*.mjs",
+      "packages/ui/scripts/**/*.mjs",
       "apps/console/scripts/**/*.cjs",
     ],
     languageOptions: {
@@ -55,6 +56,7 @@ export default tseslint.config(
       "apps/console/vite.config.ts",
       "apps/landing/src/**/*.{ts,tsx}",
       "apps/landing/vite.config.ts",
+      "packages/ui/src/**/*.{ts,tsx}",
     ],
     languageOptions: {
       parserOptions: {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createSseParser, openConsoleStream, type ConsoleStreamEvent } from "../apps/console/src/app/stream.js";
+import { createSseParser, openConsoleStream, type ConsoleStreamEvent } from "../packages/ui/src/stream.js";
 
 function readableFromChunks(chunks: string[]): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();

@@ -30,29 +30,29 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { useConsole, type FixtureMode, type ViewRole } from "./store";
-import { Avatar, cx } from "../components/ui";
-import { AgentsDirectory } from "../features/AgentsDirectory";
-import { AgentDetail } from "../features/AgentDetail";
+import { useAgentsUi, type FixtureMode, type ViewRole } from "@kasitek/agents-ui/context";
+import { Avatar, cx } from "@kasitek/agents-ui";
+import { AgentsDirectory } from "@kasitek/agents-ui/features/AgentsDirectory";
+import { AgentDetail } from "@kasitek/agents-ui/features/AgentDetail";
 import { AuthScreen, LoadingScreen, OfflineScreen } from "../features/AuthScreen";
-import type { DeveloperTab } from "../features/DevelopersScreen";
-import type { SettingsTab } from "../features/SettingsScreen";
-import type { MemoryTab } from "../features/MemoryScreen";
+import type { DeveloperTab } from "@kasitek/agents-ui/features/DevelopersScreen";
+import type { SettingsTab } from "@kasitek/agents-ui/features/SettingsScreen";
+import type { MemoryTab } from "@kasitek/agents-ui/features/MemoryScreen";
 
 // Core agent journey stays eager; rarely visited operational slices are lazy-loaded.
-const ApprovalsScreen = lazy(() => import("../features/ApprovalsScreen").then((module) => ({ default: module.ApprovalsScreen })));
-const ApplicationsScreen = lazy(() => import("../features/ApplicationsScreen").then((module) => ({ default: module.ApplicationsScreen })));
-const ApplicationDetail = lazy(() => import("../features/ApplicationsScreen").then((module) => ({ default: module.ApplicationDetail })));
-const ActivityScreen = lazy(() => import("../features/ActivityScreen").then((module) => ({ default: module.ActivityScreen })));
-const OperationsScreen = lazy(() => import("../features/ActivityScreen").then((module) => ({ default: module.OperationsScreen })));
-const RunInspector = lazy(() => import("../features/ActivityScreen").then((module) => ({ default: module.RunInspector })));
-const DevelopersScreen = lazy(() => import("../features/DevelopersScreen").then((module) => ({ default: module.DevelopersScreen })));
-const SettingsScreen = lazy(() => import("../features/SettingsScreen").then((module) => ({ default: module.SettingsScreen })));
-const KnowledgeScreen = lazy(() => import("../features/ResourceScreens").then((module) => ({ default: module.KnowledgeScreen })));
-const WorkflowsScreen = lazy(() => import("../features/ResourceScreens").then((module) => ({ default: module.WorkflowsScreen })));
-const EvaluationsScreen = lazy(() => import("../features/ResourceScreens").then((module) => ({ default: module.EvaluationsScreen })));
-const UsageScreen = lazy(() => import("../features/ResourceScreens").then((module) => ({ default: module.UsageScreen })));
-const MemoryScreen = lazy(() => import("../features/MemoryScreen").then((module) => ({ default: module.MemoryScreen })));
+const ApprovalsScreen = lazy(() => import("@kasitek/agents-ui/features/ApprovalsScreen").then((module) => ({ default: module.ApprovalsScreen })));
+const ApplicationsScreen = lazy(() => import("@kasitek/agents-ui/features/ApplicationsScreen").then((module) => ({ default: module.ApplicationsScreen })));
+const ApplicationDetail = lazy(() => import("@kasitek/agents-ui/features/ApplicationsScreen").then((module) => ({ default: module.ApplicationDetail })));
+const ActivityScreen = lazy(() => import("@kasitek/agents-ui/features/ActivityScreen").then((module) => ({ default: module.ActivityScreen })));
+const OperationsScreen = lazy(() => import("@kasitek/agents-ui/features/ActivityScreen").then((module) => ({ default: module.OperationsScreen })));
+const RunInspector = lazy(() => import("@kasitek/agents-ui/features/ActivityScreen").then((module) => ({ default: module.RunInspector })));
+const DevelopersScreen = lazy(() => import("@kasitek/agents-ui/features/DevelopersScreen").then((module) => ({ default: module.DevelopersScreen })));
+const SettingsScreen = lazy(() => import("@kasitek/agents-ui/features/SettingsScreen").then((module) => ({ default: module.SettingsScreen })));
+const KnowledgeScreen = lazy(() => import("@kasitek/agents-ui/features/ResourceScreens").then((module) => ({ default: module.KnowledgeScreen })));
+const WorkflowsScreen = lazy(() => import("@kasitek/agents-ui/features/ResourceScreens").then((module) => ({ default: module.WorkflowsScreen })));
+const EvaluationsScreen = lazy(() => import("@kasitek/agents-ui/features/ResourceScreens").then((module) => ({ default: module.EvaluationsScreen })));
+const UsageScreen = lazy(() => import("@kasitek/agents-ui/features/ResourceScreens").then((module) => ({ default: module.UsageScreen })));
+const MemoryScreen = lazy(() => import("@kasitek/agents-ui/features/MemoryScreen").then((module) => ({ default: module.MemoryScreen })));
 
 interface NavItemDef {
   id: string;
@@ -114,7 +114,7 @@ export function ConsoleApp() {
     logout,
     isAdmin,
     permissions,
-  } = useConsole();
+  } = useAgentsUi();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);

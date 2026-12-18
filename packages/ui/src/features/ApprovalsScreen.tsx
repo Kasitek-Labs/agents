@@ -7,10 +7,10 @@ import {
   ShieldCheck,
   XCircle,
 } from "lucide-react";
-import { useConsole } from "../app/store";
-import { apiV1, errorMessage } from "../app/api";
-import type { ApprovalFixture } from "../data/fixtures";
-import { Badge, Button, EmptyState, Field, Modal, cx } from "../components/ui";
+import { useAgentsUi } from "../context.js";
+import { apiV1, errorMessage } from "../api.js";
+import type { ApprovalFixture } from "../types.js";
+import { Badge, Button, EmptyState, Field, Modal, cx } from "../primitives.js";
 
 type ApprovalFilter = "pending" | "all" | "resolved";
 
@@ -75,7 +75,7 @@ export function ApprovalsScreen() {
     runtimeMode,
     permissions,
     refresh,
-  } = useConsole();
+  } = useAgentsUi();
   const [filter, setFilter] = useState<ApprovalFilter>("pending");
   const [decisionTarget, setDecisionTarget] = useState<{
     approval: ApprovalFixture;
@@ -441,7 +441,7 @@ export function ApprovalsScreen() {
 
 
 function ApprovalPolicyCard() {
-  const { session, isAdmin, pushToast, allAgents } = useConsole();
+  const { session, isAdmin, pushToast, allAgents } = useAgentsUi();
   const [policies, setPolicies] = useState<Array<Record<string, unknown>>>([]);
   const [mode, setMode] = useState("ask");
   const [rulesText, setRulesText] = useState("[]");

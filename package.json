@@ -9,8 +9,10 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.json && node scripts/copy-migrations.mjs && pnpm run build:console && pnpm run build:landing",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p apps/console/tsconfig.json --noEmit && tsc -p apps/landing/tsconfig.json --noEmit",
+    "build": "rm -rf dist && tsc -p tsconfig.json && node scripts/copy-migrations.mjs && pnpm run build:ui && pnpm run build:console && pnpm run build:landing",
+    "typecheck": "tsc -p tsconfig.json --noEmit && pnpm run typecheck:ui && tsc -p apps/console/tsconfig.json --noEmit && tsc -p apps/landing/tsconfig.json --noEmit",
+    "build:ui": "tsc -p packages/ui/tsconfig.json && node packages/ui/scripts/copy-assets.mjs",
+    "typecheck:ui": "tsc -p packages/ui/tsconfig.json --noEmit",
     "test": "vitest run",
     "dev:api": "tsx apps/api/src/api-main.ts",
     "dev:worker": "tsx apps/worker/src/worker-main.ts",

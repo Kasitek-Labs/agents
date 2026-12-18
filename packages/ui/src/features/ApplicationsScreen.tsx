@@ -9,10 +9,10 @@ import {
   Plus,
   ShieldCheck,
 } from "lucide-react";
-import { useConsole } from "../app/store";
-import { apiV1, errorMessage } from "../app/api";
-import type { ApplicationFixture } from "../data/fixtures";
-import { Badge, Button, EmptyState, Field, Modal, PasswordField, cx } from "../components/ui";
+import { useAgentsUi } from "../context.js";
+import { apiV1, errorMessage } from "../api.js";
+import type { ApplicationFixture } from "../types.js";
+import { Badge, Button, EmptyState, Field, Modal, PasswordField, cx } from "../primitives.js";
 
 interface CatalogApplication {
   id: string;
@@ -55,7 +55,7 @@ function credentialTone(status: ApplicationFixture["credentialStatus"]) {
 }
 
 export function ApplicationsScreen() {
-  const { applications, navigate, role, pushToast, connectApplication, fixtureMode, runtimeMode, isAdmin, refresh } = useConsole();
+  const { applications, navigate, role, pushToast, connectApplication, fixtureMode, runtimeMode, isAdmin, refresh } = useAgentsUi();
   const [filter, setFilter] = useState<"all" | "attention" | "connected">("all");
   const [connectOpen, setConnectOpen] = useState(false);
   const [connectBusy, setConnectBusy] = useState(false);
@@ -1148,7 +1148,7 @@ export function ApplicationsScreen() {
 }
 
 export function ApplicationDetail({ applicationId }: { applicationId: string }) {
-  const { applications, allAgents, navigate, role, pushToast, reconnectApplication, runtimeMode, isAdmin, refresh } = useConsole();
+  const { applications, allAgents, navigate, role, pushToast, reconnectApplication, runtimeMode, isAdmin, refresh } = useAgentsUi();
   const application = applications.find((item) => item.id === applicationId);
   const [credentialDialog, setCredentialDialog] = useState<"reconnect" | "rotate" | null>(null);
   const [credentialBusy, setCredentialBusy] = useState(false);

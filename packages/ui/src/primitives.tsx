@@ -36,7 +36,7 @@ export function Button({
   );
 }
 
-type Tone = "neutral" | "success" | "warning" | "danger" | "info" | "accent";
+export type Tone = "neutral" | "success" | "warning" | "danger" | "info" | "accent";
 
 export function Badge({
   tone = "neutral",

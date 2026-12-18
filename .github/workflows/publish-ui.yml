@@ -1,0 +1,42 @@
+name: Publish UI package
+
+on:
+  push:
+    tags:
+      - "agents-ui-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          registry-url: "https://registry.npmjs.org"
+      - name: Verify shared UI, console and package tests
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm run lint
+          pnpm run build:ui
+          pnpm run build:console
+          pnpm exec vitest run test/react-console-parity.test.ts test/react-console-stream.test.ts
+      - name: Publish @kasitek/agents-ui
+        working-directory: packages/ui
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if npm view "@kasitek/agents-ui@${VERSION}" version >/dev/null 2>&1; then
+            echo "@kasitek/agents-ui@${VERSION} is already published on npm; skipping."
+          else
+            npm publish --provenance --access public
+          fi
