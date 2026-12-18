@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -32,27 +32,8 @@ import {
 } from "lucide-react";
 import { useAgentsUi, type FixtureMode, type ViewRole } from "@kasitek/agents-ui/context";
 import { Avatar, cx } from "@kasitek/agents-ui";
-import { AgentsDirectory } from "@kasitek/agents-ui/features/AgentsDirectory";
-import { AgentDetail } from "@kasitek/agents-ui/features/AgentDetail";
+import { AgentsRouteView } from "@kasitek/agents-ui/routes";
 import { AuthScreen, LoadingScreen, OfflineScreen } from "../features/AuthScreen";
-import type { DeveloperTab } from "@kasitek/agents-ui/features/DevelopersScreen";
-import type { SettingsTab } from "@kasitek/agents-ui/features/SettingsScreen";
-import type { MemoryTab } from "@kasitek/agents-ui/features/MemoryScreen";
-
-// Core agent journey stays eager; rarely visited operational slices are lazy-loaded.
-const ApprovalsScreen = lazy(() => import("@kasitek/agents-ui/features/ApprovalsScreen").then((module) => ({ default: module.ApprovalsScreen })));
-const ApplicationsScreen = lazy(() => import("@kasitek/agents-ui/features/ApplicationsScreen").then((module) => ({ default: module.ApplicationsScreen })));
-const ApplicationDetail = lazy(() => import("@kasitek/agents-ui/features/ApplicationsScreen").then((module) => ({ default: module.ApplicationDetail })));
-const ActivityScreen = lazy(() => import("@kasitek/agents-ui/features/ActivityScreen").then((module) => ({ default: module.ActivityScreen })));
-const OperationsScreen = lazy(() => import("@kasitek/agents-ui/features/ActivityScreen").then((module) => ({ default: module.OperationsScreen })));
-const RunInspector = lazy(() => import("@kasitek/agents-ui/features/ActivityScreen").then((module) => ({ default: module.RunInspector })));
-const DevelopersScreen = lazy(() => import("@kasitek/agents-ui/features/DevelopersScreen").then((module) => ({ default: module.DevelopersScreen })));
-const SettingsScreen = lazy(() => import("@kasitek/agents-ui/features/SettingsScreen").then((module) => ({ default: module.SettingsScreen })));
-const KnowledgeScreen = lazy(() => import("@kasitek/agents-ui/features/ResourceScreens").then((module) => ({ default: module.KnowledgeScreen })));
-const WorkflowsScreen = lazy(() => import("@kasitek/agents-ui/features/ResourceScreens").then((module) => ({ default: module.WorkflowsScreen })));
-const EvaluationsScreen = lazy(() => import("@kasitek/agents-ui/features/ResourceScreens").then((module) => ({ default: module.EvaluationsScreen })));
-const UsageScreen = lazy(() => import("@kasitek/agents-ui/features/ResourceScreens").then((module) => ({ default: module.UsageScreen })));
-const MemoryScreen = lazy(() => import("@kasitek/agents-ui/features/MemoryScreen").then((module) => ({ default: module.MemoryScreen })));
 
 interface NavItemDef {
   id: string;
@@ -77,11 +58,7 @@ interface CommandEntry {
   path: string;
 }
 
-type AgentTab = "overview" | "playground" | "configure" | "activity" | "versions";
-const agentTabs: AgentTab[] = ["overview", "playground", "configure", "activity", "versions"];
 
-const developerTabs: DeveloperTab[] = ["quickstart", "api-keys", "webhooks", "documentation"];
-const settingsTabs: SettingsTab[] = ["account", "team", "providers", "governance", "system"];
 
 function normalizePath(route: string): string {
   const [path] = route.split("?");
@@ -335,72 +312,6 @@ export function ConsoleApp() {
     return [...pages, ...agentEntries, ...applicationEntries, ...runEntries];
   }, [allAgents, allApplications, navGroups, runs]);
 
-  const renderScreen = () => {
-    switch (head) {
-      case "agents": {
-        const agentId = segments[1];
-        if (!agentId) return <AgentsDirectory />;
-        const rawTab = segments[2] as AgentTab | undefined;
-        const tab: AgentTab = rawTab && agentTabs.includes(rawTab) ? rawTab : "overview";
-        return <AgentDetail agentId={decodeURIComponent(agentId)} tab={tab} />;
-      }
-      case "approvals":
-        return <ApprovalsScreen />;
-      case "applications": {
-        const applicationId = segments[1];
-        if (!applicationId) return <ApplicationsScreen />;
-        return <ApplicationDetail applicationId={decodeURIComponent(applicationId)} />;
-      }
-      case "knowledge":
-        return <KnowledgeScreen />;
-      case "workflows":
-        return <WorkflowsScreen />;
-      case "memory": {
-        const rawTab = segments[1];
-        const tab: MemoryTab =
-          rawTab === "categories" || rawTab === "bindings" || rawTab === "stores" || rawTab === "records"
-            ? rawTab
-            : "records";
-        return <MemoryScreen tab={tab} />;
-      }
-      case "activity": {
-        const runId = segments[1];
-        if (!runId) return <ActivityScreen />;
-        return <RunInspector runId={decodeURIComponent(runId)} />;
-      }
-      case "operations":
-        return <OperationsScreen />;
-      case "evaluations":
-        return <EvaluationsScreen />;
-      case "usage":
-        return <UsageScreen />;
-      case "developers": {
-        const rawTab = segments[1];
-        const tab: DeveloperTab =
-          rawTab && developerTabs.includes(rawTab as DeveloperTab) ? (rawTab as DeveloperTab) : "quickstart";
-        return <DevelopersScreen tab={tab} />;
-      }
-      case "settings": {
-        const rawTab = segments[1];
-        const tab: SettingsTab =
-          rawTab && settingsTabs.includes(rawTab as SettingsTab) ? (rawTab as SettingsTab) : "account";
-        return <SettingsScreen tab={tab} />;
-      }
-      default:
-        return (
-          <div className="empty-state">
-            <h3>Page not found</h3>
-            <p>This console route does not exist in the prototype.</p>
-            <div className="empty-actions">
-              <button type="button" className="btn btn-primary" onClick={() => navigate("/agents")}>
-                Back to Agents
-              </button>
-            </div>
-          </div>
-        );
-    }
-  };
-
   const toggleTheme = () => setTheme(theme === "dark" ? "light" : "dark");
 
   const renderNavItem = (item: NavItemDef, activeOverride?: boolean) => {
@@ -588,15 +499,7 @@ export function ConsoleApp() {
           </div>
         </header>
         <main className="page">
-          <Suspense
-            fallback={
-              <div className="empty-state" role="status">
-                <h3>Loading console view…</h3>
-              </div>
-            }
-          >
-            {renderScreen()}
-          </Suspense>
+          <AgentsRouteView route={route} />
         </main>
       </div>
 

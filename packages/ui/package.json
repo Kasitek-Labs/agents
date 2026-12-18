@@ -1,6 +1,6 @@
 {
   "name": "@kasitek/agents-ui",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Shared React UI primitives and design tokens for KasiTek Agents and KasiTek Cloud.",
   "license": "Apache-2.0",
   "type": "module",
@@ -35,6 +35,14 @@
     "./stream": {
       "types": "./dist/stream.d.ts",
       "import": "./dist/stream.js"
+    },
+    "./store": {
+      "types": "./dist/store.d.ts",
+      "import": "./dist/store.js"
+    },
+    "./routes": {
+      "types": "./dist/routes.d.ts",
+      "import": "./dist/routes.js"
     },
     "./features/*": {
       "types": "./dist/features/*.d.ts",

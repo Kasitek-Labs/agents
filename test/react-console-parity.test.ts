@@ -63,7 +63,7 @@ describe("React console API/SDK parity", () => {
   });
 
   it("documents session/account/stream transport exceptions outside /v1", async () => {
-    const source = await readFile(join(repoRoot, "apps/console/src/app/store.tsx"), "utf8");
+    const source = await readFile(join(repoRoot, "packages/ui/src/store.tsx"), "utf8");
     const apiSource = await readFile(join(repoRoot, "packages/ui/src/api.ts"), "utf8");
     // Session/account endpoints use the cookie adapter directly (no public SDK method).
     for (const endpoint of [
