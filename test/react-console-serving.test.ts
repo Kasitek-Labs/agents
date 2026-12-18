@@ -105,64 +105,6 @@ describe("React console serving and cutover switch", () => {
     }
   });
 
-  it("serves the bundled public landing at / with hashed assets and keeps console at /ui", async () => {
-    const app = makeApp({ ui: reactUi });
-    try {
-      const html = await app.inject({ method: "GET", url: "/", headers: { accept: "text/html" } });
-      expect(html.statusCode).toBe(200);
-      expect(html.headers["content-type"]).toContain("text/html");
-      expect(html.headers["cache-control"]).toBe("no-store");
-      expect(html.headers["content-security-policy"]).toContain("default-src 'self'");
-      expect(html.headers["x-content-type-options"]).toBe("nosniff");
-      expect(html.body).toContain("/assets/");
-      expect(html.body).not.toContain("/ui/assets/");
-
-      const jsMatch = html.body.match(/\/assets\/([A-Za-z0-9._-]+\.js)/);
-      expect(jsMatch?.[1]).toBeTruthy();
-      const js = await app.inject({ method: "GET", url: `/assets/${jsMatch![1]}` });
-      expect(js.statusCode).toBe(200);
-      expect(js.headers["content-type"]).toContain("application/javascript");
-      expect(js.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
-      expect(js.headers["content-security-policy"]).toContain("default-src 'self'");
-      expect(js.body.length).toBeGreaterThan(1_000);
-
-      const cssMatch = html.body.match(/\/assets\/([A-Za-z0-9._-]+\.css)/);
-      expect(cssMatch?.[1]).toBeTruthy();
-      const css = await app.inject({ method: "GET", url: `/assets/${cssMatch![1]}` });
-      expect(css.statusCode).toBe(200);
-      expect(css.headers["content-type"]).toContain("text/css");
-      expect(css.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
-
-      const missing = await app.inject({
-        method: "GET",
-        url: "/assets/missing-file.js",
-        headers: { accept: "text/html" },
-      });
-      expect(missing.statusCode).toBe(404);
-      expect(missing.headers["content-type"]).toContain("application/json");
-      expect(missing.body).not.toContain("<div id=\"root\">");
-
-      const console = await app.inject({ method: "GET", url: "/ui", headers: { accept: "text/html" } });
-      expect(console.statusCode).toBe(200);
-      expect(console.body).toContain("/ui/assets/");
-    } finally {
-      await app.close();
-    }
-
-    const disabled = makeApp({ ui: { ...reactUi, enabled: false } });
-    try {
-      const landing = await disabled.inject({
-        method: "GET",
-        url: "/",
-        headers: { accept: "text/html" },
-      });
-      expect(landing.statusCode).toBe(200);
-      expect((await disabled.inject({ method: "GET", url: "/ui" })).statusCode).toBe(404);
-    } finally {
-      await disabled.close();
-    }
-  });
-
   it("restricts SPA history fallback to HTML navigations and never shadows API/auth/stream routes", async () => {
     const app = makeApp({ ui: reactUi });
     try {

@@ -19,8 +19,7 @@ KasiTek Agents provides the control plane and operational layer around agent exe
 - **Human in the loop:** Configure approval policies, inspect pending requests, and record approve or deny decisions.
 - **Flexible execution modes:** Run agents `inline` in the API process, through a PostgreSQL `queue` worker, or via `engine` mode for step-level crash recovery.
 - **Multi-tenant operations:** Tenant isolation, scoped API keys, quotas, rate limits, Prometheus metrics, and audit logs.
-- **Operator UI:** Built-in React + Vite web console at `/ui` for managing agents, sessions, runs, approvals, and activity.
-- **Public landing:** React + Vite landing page at `/` for the standalone deployment, linking directly to the console with no separate marketing hostname or redirect.
+- **Operator UI:** Built-in React + Vite web console at `/ui` for managing agents, sessions, runs, approvals, and activity. 
 
 ## Self-hosting (Community — Docker Compose)
 
@@ -34,8 +33,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-Open the operator UI at `http://localhost:3100/ui`. The public landing page is served at
-`http://localhost:3100/`.
+Open the operator UI at `http://localhost:3100/ui`.
 
 To run with durable execution via KasiTek Execution Engine, enable the `engine` profile:
 

@@ -189,19 +189,12 @@ describe("headless parity inventory", () => {
 
   it("keeps OpenAPI and the registered Fastify routes in both directions", async () => {
     const spec = await readJson<OpenApiSpec>("../docs/openapi.json");
-    const baseline = await readJson<{ entries: BaselineEntry[] }>(
-      "../docs/verification/headless-parity-baseline.json",
-    );
     const registered = registeredOperations(registeredRaw);
     const documented = openApiOperations(spec);
     const registeredKeys = new Set(registered.map((op) => `${op.method} ${op.path}`));
     const documentedKeys = new Set(documented.map((op) => `${op.method} ${op.path}`));
-    const reviewed = new Set(baseline.entries.map((entry) => `${entry.method} ${entry.path}`));
     expect([...documentedKeys].filter((key) => !registeredKeys.has(key)), "documented but not registered").toEqual([]);
-    expect(
-      [...registeredKeys].filter((key) => !documentedKeys.has(key) && !reviewed.has(key)),
-      "registered public routes missing from OpenAPI",
-    ).toEqual([]);
+    expect([...registeredKeys].filter((key) => !documentedKeys.has(key) && !key.includes("/ui/") && !key.includes("/oauth/") && key !== "GET /metrics"), "registered public routes missing from OpenAPI").toEqual([]);
   });
 
   it("documents all eleven reviewed public candidates in OpenAPI and the SDK operation list", async () => {

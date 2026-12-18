@@ -28,7 +28,6 @@
     "dist",
     "test",
     "apps/console",
-    "apps/landing",
     "packages/ui"
   ]
 }

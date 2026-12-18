@@ -573,7 +573,7 @@ function applyReactUiSecurityHeaders(reply: FastifyReply): void {
   );
 }
 
-const staticAssetMime: Record<string, string> = {
+const consoleAssetMime: Record<string, string> = {
   ".js": "application/javascript; charset=utf-8",
   ".mjs": "application/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
@@ -587,14 +587,13 @@ const staticAssetMime: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
-async function readBundledAsset(appName: "console" | "landing", name: string): Promise<Buffer> {
+async function readConsoleAsset(name: string): Promise<Buffer> {
   if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name) || name.includes("..")) {
-    throw new Error(`Invalid ${appName} asset: ${name}`);
+    throw new Error(`Invalid console asset: ${name}`);
   }
-  const relative = `apps/${appName}/dist/${name}`;
   const candidates = [
-    new URL(`../../../${relative}`, import.meta.url),
-    new URL(`../../../../${relative}`, import.meta.url),
+    new URL(`../../../apps/console/dist/${name}`, import.meta.url),
+    new URL(`../../../../apps/console/dist/${name}`, import.meta.url),
   ];
   for (const candidate of candidates) {
     try {
@@ -603,15 +602,7 @@ async function readBundledAsset(appName: "console" | "landing", name: string): P
       // try the next candidate path
     }
   }
-  throw new Error(`${appName === "console" ? "Console" : "Landing"} asset not found: ${name}`);
-}
-
-function readConsoleAsset(name: string): Promise<Buffer> {
-  return readBundledAsset("console", name);
-}
-
-function readLandingAsset(name: string): Promise<Buffer> {
-  return readBundledAsset("landing", name);
+  throw new Error(`Console asset not found: ${name}`);
 }
 
 function uiError(reply: FastifyReply, status: number, code: string, message: string): { error: { code: string; message: string; requestId: string } } {
@@ -1551,28 +1542,6 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { revoked: true };
   });
 
-  const serveLandingIndex = async (reply: FastifyReply): Promise<string | Buffer> => {
-    applyReactUiSecurityHeaders(reply);
-    reply.type("text/html; charset=utf-8");
-    return readLandingAsset("index.html");
-  };
-  app.get("/", async (_request, reply) => serveLandingIndex(reply));
-  app.get("/assets/:file", async (request, reply) => {
-    const { file } = request.params as { file: string };
-    const extension = file.includes(".") ? file.slice(file.lastIndexOf(".")).toLowerCase() : "";
-    const contentType = staticAssetMime[extension];
-    if (!contentType) return uiError(reply, 404, "NOT_FOUND", "Landing asset not found");
-    try {
-      const asset = await readLandingAsset(`assets/${file}`);
-      applyReactUiSecurityHeaders(reply);
-      reply.header("cache-control", "public, max-age=31536000, immutable");
-      reply.type(contentType);
-      return asset;
-    } catch {
-      return uiError(reply, 404, "NOT_FOUND", "Landing asset not found");
-    }
-  });
-
   const serveConsoleIndex = async (reply: FastifyReply): Promise<string | Buffer> => {
     applyReactUiSecurityHeaders(reply);
     reply.type("text/html; charset=utf-8");
@@ -1583,7 +1552,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.get("/ui/assets/:file", async (request, reply) => {
     const { file } = request.params as { file: string };
     const extension = file.includes(".") ? file.slice(file.lastIndexOf(".")).toLowerCase() : "";
-    const contentType = staticAssetMime[extension];
+    const contentType = consoleAssetMime[extension];
     if (!contentType) return uiError(reply, 404, "NOT_FOUND", "Console asset not found");
     try {
       const asset = await readConsoleAsset(`assets/${file}`);

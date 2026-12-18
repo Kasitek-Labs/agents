@@ -154,20 +154,6 @@
       "disposition": "browser-adapter",
       "owner": "agents-console",
       "reason": "Hashed React console static asset transport (self-hosted immutable assets) under the cookie-session console switch."
-    },
-    {
-      "method": "GET",
-      "path": "/",
-      "disposition": "browser-adapter",
-      "owner": "agents-landing",
-      "reason": "Public Agents landing page served at the deployment root; not part of the versioned tenant API."
-    },
-    {
-      "method": "GET",
-      "path": "/assets/{file}",
-      "disposition": "browser-adapter",
-      "owner": "agents-landing",
-      "reason": "Hashed static asset transport for the public Agents landing page; not part of the versioned tenant API."
     }
   ]
 }
