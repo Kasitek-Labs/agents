@@ -204,5 +204,8 @@ describe("headless Nexus server retirement", () => {
     expect(workflow).not.toContain("agents-ui");
     expect(workflow).not.toContain("build:ui");
     expect(workflow).not.toContain("build:console");
+    expect(workflow).not.toContain("playwright");
+    expect(workflow).not.toContain("apps/console");
+    expect(workflow).not.toContain("packages/ui");
   });
 });
