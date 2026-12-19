@@ -59,7 +59,9 @@ export function isApiError(error: unknown): error is ApiError {
 export function errorMessage(error: unknown): string {
   if (error instanceof ApiError) {
     if (error.status === 0) return error.message;
-    const suffix = error.requestId ? ` (request ${error.requestId})` : "";
+    // Request IDs help support diagnose server failures; client errors (auth,
+    // validation, rate limits) should stay readable and action-oriented.
+    const suffix = error.requestId && error.status >= 500 ? ` (request ${error.requestId})` : "";
     return `${error.message}${suffix}`;
   }
   return error instanceof Error ? error.message : String(error);

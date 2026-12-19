@@ -66,6 +66,7 @@ export interface AuthConfig {
   registrationOpen: boolean;
   setupRequired: boolean;
   bootstrapAvailable?: boolean;
+  passwordResetEnabled: boolean;
 }
 
 export interface ConsolePermissions {
@@ -154,6 +155,8 @@ interface ConsoleStore {
     revokedSessions: number;
     revokedLoginKeys: number;
   }>;
+  requestPasswordReset: (input: { email: string }) => Promise<{ sent: boolean; debugResetUrl?: string }>;
+  resetPassword: (input: { token: string; newPassword: string }) => Promise<void>;
   inviteTokenFromUrl: string;
   inviteEmailFromUrl: string;
   fixtureMode: FixtureMode;
@@ -1114,6 +1117,35 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const requestPasswordReset = useCallback(async (input: { email: string }) => {
+    const result = await uiEndpoint<{ sent: boolean; debugResetUrl?: string }>(
+      "POST",
+      "/ui/account/forgot-password",
+      { email: input.email },
+      { skipUnauthorizedHandler: true },
+    );
+    return {
+      sent: Boolean(result.sent),
+      ...(typeof result.debugResetUrl === "string" && result.debugResetUrl
+        ? { debugResetUrl: result.debugResetUrl }
+        : {}),
+    };
+  }, []);
+
+  const resetPassword = useCallback(
+    async (input: { token: string; newPassword: string }) => {
+      await uiEndpoint<{ reset: boolean }>(
+        "POST",
+        "/ui/account/reset-password",
+        { token: input.token, newPassword: input.newPassword },
+        { skipUnauthorizedHandler: true },
+      );
+      logoutLocal("Password updated. Sign in with your new password.");
+      navigate("/");
+    },
+    [logoutLocal, navigate],
+  );
+
   // ---- Fixture actions (also used as fallback implementations) ----
 
   const updateAgent = useCallback((id: string, patch: Partial<AgentFixture>) => {
@@ -1956,6 +1988,8 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       register,
       logout,
       changePassword,
+      requestPasswordReset,
+      resetPassword,
       inviteTokenFromUrl,
       inviteEmailFromUrl,
       fixtureMode,
@@ -2023,6 +2057,8 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       register,
       logout,
       changePassword,
+      requestPasswordReset,
+      resetPassword,
       inviteTokenFromUrl,
       inviteEmailFromUrl,
       fixtureMode,

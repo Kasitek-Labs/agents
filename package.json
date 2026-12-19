@@ -2,7 +2,7 @@
   "name": "@kasitek/agents",
   "private": true,
   "version": "0.1.0",
-  "description": "KasiTek Agents \u2014 self-hostable platform for deploying, managing, and operating AI agents.",
+  "description": "KasiTek Agents — self-hostable platform for deploying, managing, and operating AI agents.",
   "license": "SUL-1.0",
   "type": "module",
   "engines": {
@@ -74,6 +74,7 @@
     "kysely": "^0.29.9",
     "linkedom": "^0.18.15",
     "mammoth": "^1.13.0",
+    "nodemailer": "^10.6.7",
     "pg": "^8.13.1",
     "turndown": "^7.2.5",
     "unpdf": "^2.2.3",
@@ -83,6 +84,7 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/node": "^24.0.0",
+    "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.11.10",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
