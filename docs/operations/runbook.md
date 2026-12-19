@@ -87,8 +87,10 @@ policy, updates the scrypt hash, and revokes all browser sessions and
 `ui-login` keys for that account. It reports the account status (without
 changing it) and redacted counts as JSON. Exit codes: `0` success, `1`
 unexpected/database error, `2` invalid input/password, `3` account not found.
-Never pass passwords as command-line arguments. Email-based password reset is
-deferred until a mail transport exists.
+Never pass passwords as command-line arguments. Configure `SMTP_URL` or
+`RESEND_API_KEY`, `MAIL_FROM` and `PUBLIC_BASE_URL` to enable account emails
+(password reset and team invitations); the operator command remains the
+break-glass recovery path.
 
 ## Agent lifecycle upgrade and recovery
 

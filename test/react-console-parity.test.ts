@@ -72,6 +72,8 @@ describe("React console API/SDK parity", () => {
       "/ui/login",
       "/ui/register",
       "/ui/account/password",
+      "/ui/account/forgot-password",
+      "/ui/account/reset-password",
     ]) {
       expect(source).toContain(endpoint);
     }

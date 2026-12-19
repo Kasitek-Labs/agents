@@ -35,6 +35,7 @@ export interface AuthConfig {
   registrationOpen: boolean;
   setupRequired: boolean;
   bootstrapAvailable?: boolean;
+  passwordResetEnabled: boolean;
 }
 
 export interface AgentsUiPermissions {
@@ -123,6 +124,8 @@ export interface AgentsUiStore {
     revokedSessions: number;
     revokedLoginKeys: number;
   }>;
+  requestPasswordReset: (input: { email: string }) => Promise<{ sent: boolean; debugResetUrl?: string }>;
+  resetPassword: (input: { token: string; newPassword: string }) => Promise<void>;
   inviteTokenFromUrl: string;
   inviteEmailFromUrl: string;
   fixtureMode: FixtureMode;

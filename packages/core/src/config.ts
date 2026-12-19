@@ -115,6 +115,11 @@ export interface ServerConfig {
   knowledge?: KnowledgeConfig;
   mcp?: McpConfig;
   publicBaseUrl?: string;
+  smtpUrl?: string;
+  resendApiKey?: string;
+  mailFrom?: string;
+  passwordResetTtlSeconds?: number;
+  passwordResetDebugReturnLink?: boolean;
   bootstrapAdminEmail?: string;
   bootstrapAdminPassword?: string;
   bootstrapAdminName?: string;
@@ -279,6 +284,20 @@ const envSchema = z.object({
   MCP_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
   MCP_MAX_CONNECTIONS_PER_TENANT: z.coerce.number().int().positive().default(50),
   MCP_DISCOVERY_CACHE_TTL_MS: z.coerce.number().int().positive().default(300_000),
+  SMTP_URL: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.string().min(1).optional(),
+  ),
+  RESEND_API_KEY: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.string().min(1).optional(),
+  ),
+  MAIL_FROM: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.string().min(3).optional(),
+  ),
+  PASSWORD_RESET_TTL_SECONDS: z.coerce.number().int().positive().max(86_400).default(1_800),
+  PASSWORD_RESET_DEBUG_RETURN_LINK: z.enum(["true", "false"]).default("false"),
   BOOTSTRAP_ADMIN_EMAIL: z.preprocess(
     (value) => (value === "" ? undefined : value),
     z.string().email().optional(),
@@ -304,6 +323,9 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
     }
     if (!parsed.UI_SESSION_SECRET) {
       throw new Error("UI_SESSION_SECRET (32+ characters) is required in production");
+    }
+    if (parsed.PASSWORD_RESET_DEBUG_RETURN_LINK === "true") {
+      throw new Error("PASSWORD_RESET_DEBUG_RETURN_LINK is not allowed in production");
     }
   }
   const baseUrl =
@@ -515,6 +537,11 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
       discoveryCacheTtlMs: parsed.MCP_DISCOVERY_CACHE_TTL_MS,
     },
     publicBaseUrl: parsed.PUBLIC_BASE_URL ?? `http://localhost:${parsed.PORT}`,
+    ...(parsed.SMTP_URL ? { smtpUrl: parsed.SMTP_URL } : {}),
+    ...(parsed.RESEND_API_KEY ? { resendApiKey: parsed.RESEND_API_KEY } : {}),
+    ...(parsed.MAIL_FROM ? { mailFrom: parsed.MAIL_FROM } : {}),
+    passwordResetTtlSeconds: parsed.PASSWORD_RESET_TTL_SECONDS,
+    ...(parsed.PASSWORD_RESET_DEBUG_RETURN_LINK === "true" ? { passwordResetDebugReturnLink: true } : {}),
     ...(parsed.BOOTSTRAP_ADMIN_EMAIL
       ? { bootstrapAdminEmail: parsed.BOOTSTRAP_ADMIN_EMAIL }
       : {}),

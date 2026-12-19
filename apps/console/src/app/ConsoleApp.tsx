@@ -13,7 +13,7 @@ import {
   type ShellIcon,
 } from "@kasitek/agents-ui";
 import { AgentsRouteView } from "@kasitek/agents-ui/routes";
-import { AuthScreen, LoadingScreen, OfflineScreen } from "../features/AuthScreen";
+import { AuthScreen, LoadingScreen, OfflineScreen, ResetPasswordScreen } from "../features/AuthScreen";
 
 function normalizePath(route: string): string {
   const [path] = route.split("?");
@@ -107,6 +107,9 @@ export function ConsoleApp() {
   }
   if (runtimeMode === "live" && connectionState === "offline") {
     return <OfflineScreen message={loadError} onRetry={() => void bootstrap()} />;
+  }
+  if (runtimeMode === "live" && path === "/reset-password") {
+    return <ResetPasswordScreen />;
   }
   if (runtimeMode === "live" && connectionState === "unauthenticated") {
     return <AuthScreen />;
