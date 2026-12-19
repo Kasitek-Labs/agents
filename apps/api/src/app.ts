@@ -362,12 +362,39 @@ import { createResendMailer, createSmtpMailer, type Mailer } from "./mailer.js";
 import {
   getMaskedProvider,
   getProviderCredential,
-  listProviderModels,
   listProviderPresets,
   saveProviderCredential,
   secretsKeyFor,
-  testProviderConnection,
 } from "../../../packages/core/src/providers.js";
+import {
+  PROVIDER_CONNECTION_API_VERSION,
+  ProviderError,
+  cataloguePreset,
+  normalizeBaseUrl,
+  providerCatalogue,
+  resolveProviderEndpointPolicy,
+  resolveRuntimePreset,
+} from "../../../packages/core/src/provider-catalog.js";
+import {
+  connectionDependencies,
+  createProviderConnectionInTransaction,
+  deleteProviderConnection,
+  executorFor,
+  executorForClient,
+  fetchProviderModelsForPreset,
+  getDefaultBindingRow,
+  getProviderConnectionRow,
+  getProviderConnectionView,
+  listConnectionModels,
+  listProviderConnections,
+  recordProviderConnectionAudit,
+  rotateProviderConnectionKeyInTransaction,
+  setDefaultProviderBinding,
+  setProviderConnectionStatus,
+  testProviderConnectionConfig,
+  updateProviderConnectionInTransaction,
+  type Executor,
+} from "../../../packages/core/src/provider-connections.js";
 import { buildAgentDefinition, createSessionPort, type ModelFactory , createDeterministicModelFactory } from "../../../packages/core/src/runtime.js";
 import { PgAgentSessionStore } from "../../../packages/core/src/session-store.js";
 import { PgSessionTranscriptStore } from "../../../packages/core/src/session-transcript.js";
@@ -552,6 +579,106 @@ const agentConfigSchema = z.object({
   handoffs: z.array(z.object({ agentId: z.string().min(1), description: z.string().min(1) }).passthrough()).optional(),
   delegates: z.array(z.object({ agentId: z.string().min(1) }).passthrough()).optional(),
 }).passthrough();
+
+/**
+ * Validate an explicit provider connection binding on an agent revision.
+ * Optionally preselect the workspace default connection/model pair for new
+ * drafts. Never infers a provider from the model name: unbound configs stay on
+ * the legacy compatibility path.
+ */
+async function validateAgentModelBinding(
+  exec: Executor,
+  tenantId: string,
+  config: AgentVersionConfig,
+  options: { requireActive: boolean; autoBind?: boolean },
+): Promise<AgentVersionConfig> {
+  const rawConnectionId =
+    typeof config.model?.connectionId === "string" ? config.model.connectionId : "";
+  let connectionId = rawConnectionId.trim();
+  let model = config.model;
+  let changed = false;
+
+  if (!connectionId && options.autoBind) {
+    const modelName = typeof model.model === "string" ? model.model : "";
+    const isDeterministic = modelName === "deterministic" || modelName === "scripted";
+    if (!isDeterministic) {
+      const binding = await getDefaultBindingRow(exec, tenantId);
+      if (binding) {
+        const connection = await getProviderConnectionRow(exec, tenantId, binding.connection_id);
+        if (connection && connection.status === "active") {
+          connectionId = connection.id;
+          model = { ...model, connectionId: connection.id, model: binding.model };
+          changed = true;
+        }
+      }
+    }
+  }
+
+  if (!connectionId) return changed ? { ...config, model } : config;
+
+  const connection = await getProviderConnectionRow(exec, tenantId, connectionId);
+  if (!connection) {
+    throw new ApiHttpError(
+      400,
+      "UNKNOWN_PROVIDER_CONNECTION",
+      `provider connection "${connectionId}" was not found in this workspace. Select an available connection in the agent configuration.`,
+      {
+        fieldPath: "config.model.connectionId",
+        retryable: false,
+        details: { connectionId },
+      },
+    );
+  }
+  if (options.requireActive && connection.status !== "active") {
+    throw new ApiHttpError(
+      409,
+      "CONNECTION_DISABLED",
+      `provider connection "${connection.name}" is disabled. Re-enable it or select another connection before publishing or deploying.`,
+      {
+        fieldPath: "config.model.connectionId",
+        retryable: false,
+        details: { connectionId, connectionName: connection.name },
+      },
+    );
+  }
+  const catalogue = cataloguePreset(connection.preset_id);
+  if (catalogue?.capabilities.known) {
+    const needsTools =
+      (config.tools?.length ?? 0) > 0 ||
+      (config.toolIds?.length ?? 0) > 0 ||
+      (config.builtinTools?.length ?? 0) > 0 ||
+      (config.delegates?.length ?? 0) > 0 ||
+      (config.handoffs?.length ?? 0) > 0;
+    if (
+      model.structuredOutput === true &&
+      catalogue.capabilities.supportsStructuredOutput === false
+    ) {
+      throw new ApiHttpError(
+        400,
+        "INCOMPATIBLE_MODEL",
+        `provider connection "${connection.name}" (${catalogue.displayName}) does not support structured outputs.`,
+        {
+          fieldPath: "config.model.structuredOutput",
+          retryable: false,
+          details: { connectionId, presetId: catalogue.id, capability: "supportsStructuredOutput" },
+        },
+      );
+    }
+    if (needsTools && catalogue.capabilities.supportsTools === false) {
+      throw new ApiHttpError(
+        400,
+        "INCOMPATIBLE_MODEL",
+        `provider connection "${connection.name}" (${catalogue.displayName}) does not support tool calling required by this agent.`,
+        {
+          fieldPath: "config.tools",
+          retryable: false,
+          details: { connectionId, presetId: catalogue.id, capability: "supportsTools" },
+        },
+      );
+    }
+  }
+  return changed ? { ...config, model } : config;
+}
 
 function applyUiSecurityHeaders(reply: FastifyReply): void {
   reply.header("cache-control", "no-store");
@@ -1000,6 +1127,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof ApiHttpError) {
       reply.code(error.statusCode).send(apiErrorResponse(reply, error));
+      return;
+    }
+    if (error instanceof ProviderError) {
+      reply.code(error.httpStatus).send({
+        error: {
+          code: error.code,
+          message: redactSecrets(error.message),
+          details: error.details,
+          retryable: error.retryable,
+          requestId: request.id,
+        },
+      });
       return;
     }
     request.log.error({ error: redactSecrets(error instanceof Error ? error.message : String(error)) }, "request failed");
@@ -2154,6 +2293,15 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       enterprise: {
         identityFederation: deps.config.enterprise?.identityEnabled === true,
         secretResolvers: deps.config.enterprise?.secretResolversEnabled === true,
+      },
+      providerCatalogue: providerCatalogue(),
+      providerConnections: {
+        version: PROVIDER_CONNECTION_API_VERSION,
+        supported: true,
+        canManage: auth.role === "admin",
+        localEndpointsApproved: resolveProviderEndpointPolicy(deps.config).allowLocalEndpoints,
+        defaultBinding: true,
+        authorModelSelection: true,
       },
       execution: {
         mode: deps.config.executionMode,
@@ -4488,7 +4636,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (!parsed.success) {
       return { error: { code: "INVALID_AGENT", message: parsed.error.issues.map((issue) => issue.message).join("; ") } };
     }
-    const config = parsed.data as AgentVersionConfig;
+    const config = await validateAgentModelBinding(
+      executorFor(deps.db),
+      scope.tenantId,
+      parsed.data as AgentVersionConfig,
+      { requireActive: true, autoBind: deps.config.model.mode !== "deterministic" },
+    );
     const agentId = randomUUID();
     const versionId = randomUUID();
     try {
@@ -4741,7 +4894,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "agent not found" } };
     }
-    const config = parsed.data as AgentVersionConfig;
+    const config = await validateAgentModelBinding(
+      executorFor(deps.db),
+      scope.tenantId,
+      parsed.data as AgentVersionConfig,
+      { requireActive: true },
+    );
     const expectedVersion = (request.body as { expectedVersion?: number })?.expectedVersion;
     let version = 0;
     const versionId = randomUUID();
@@ -4949,7 +5107,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         retryable: false,
       });
     }
-    const config = parsed.data as AgentVersionConfig;
+    const config = await validateAgentModelBinding(
+      executorFor(deps.db),
+      scope.tenantId,
+      parsed.data as AgentVersionConfig,
+      {
+        requireActive: false,
+        autoBind:
+          deps.config.model.mode !== "deterministic" &&
+          body.cloneVersionId === undefined &&
+          (body.template !== undefined || body.config !== undefined),
+      },
+    );
     const name =
       typeof body.name === "string" && body.name.trim() ? body.name.trim() : `${agent.name} draft`;
     const result = await executeIdempotentMutation(deps.db, request, auth, {
@@ -5102,7 +5271,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         retryable: false,
       });
     }
-    const config = parsed.data as AgentVersionConfig;
+    const config = await validateAgentModelBinding(
+      executorFor(deps.db),
+      scope.tenantId,
+      parsed.data as AgentVersionConfig,
+      { requireActive: false },
+    );
     const result = await executeIdempotentMutation(deps.db, request, auth, {
       scope: `PUT /v1/agent-drafts/${id}`,
       payload: { config, expected },
@@ -5544,7 +5718,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         );
         const version = Number(latest.rows[0]?.version ?? 0) + 1;
         const versionId = randomUUID();
-        const config = draft.config as AgentVersionConfig;
+        const config = await validateAgentModelBinding(
+          executorForClient(client),
+          scope.tenantId,
+          draft.config as AgentVersionConfig,
+          { requireActive: true },
+        );
         await client.query(
           `insert into agent_versions(id, agent_id, version, config, config_hash, published)
            values ($1, $2, $3, $4::jsonb, $5, true)`,
@@ -10877,7 +11056,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         retryable: false,
       });
     }
-    const config = parsed.data as AgentVersionConfig;
+    const config = await validateAgentModelBinding(
+      executorFor(deps.db),
+      auth.tenantId,
+      parsed.data as AgentVersionConfig,
+      { requireActive: true, autoBind: deps.config.model.mode !== "deterministic" },
+    );
     const requested = requestedScope(request);
     const requestedProjectId = requested.projectId;
     const requestedWorkspaceTenantId =
@@ -11220,7 +11404,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         retryable: false,
       });
     }
-    const config = parsed.data as AgentVersionConfig;
+    const config = await validateAgentModelBinding(
+      executorFor(deps.db),
+      loaded.agent.tenant_id,
+      parsed.data as AgentVersionConfig,
+      { requireActive: false },
+    );
     const expected = parseExpectedRevision(request, body);
     const expectedConfigHash =
       typeof body.expectedConfigHash === "string" && body.expectedConfigHash
@@ -15089,22 +15278,463 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { sessionId: id, status: "cancelled" };
   });
 
-  app.get("/v1/models", async (request, reply) => {
+  // ---------------------------------------------------------------------------
+  // Model provider connections: multiple encrypted credentials per tenant and
+  // per-agent model bindings. The legacy /v1/providers routes below remain as
+  // a documented default-only compatibility surface.
+  // ---------------------------------------------------------------------------
+
+  const providerPolicy = () => resolveProviderEndpointPolicy(deps.config);
+  const providerExec = () => executorFor(deps.db);
+  const requireProviderAdmin = (auth: { role: string }) => {
+    if (auth.role !== "admin") {
+      throw new ApiHttpError(403, "FORBIDDEN", "admin role required to manage model provider connections", {
+        retryable: false,
+      });
+    }
+  };
+  const auditProviderAction = async (
+    auth: { tenantId: string; principalId: string },
+    action: string,
+    connectionId: string | null | undefined,
+    outcome: "success" | "failure",
+    metadata: Record<string, unknown> = {},
+  ) => {
+    try {
+      await recordProviderConnectionAudit(executorFor(deps.db), {
+        tenantId: auth.tenantId,
+        principalId: auth.principalId,
+        action,
+        connectionId: connectionId ?? null,
+        outcome,
+        metadata,
+      });
+    } catch {
+      // Audit persistence failures must not mask the provider action result.
+    }
+  };
+  const providerFailureMetadata = (error: unknown): Record<string, unknown> => ({
+    errorCode:
+      error instanceof ProviderError
+        ? error.code
+        : error instanceof ApiHttpError
+          ? error.code
+          : "ERROR",
+  });
+
+  app.get("/v1/provider-connections", async (request) => {
+    const auth = request.auth!;
+    const listed = await listProviderConnections(providerExec(), auth.tenantId, {
+      includeDisabled: auth.role === "admin",
+    });
+    return {
+      ...listed,
+      canManage: auth.role === "admin",
+      version: PROVIDER_CONNECTION_API_VERSION,
+    };
+  });
+
+  app.post("/v1/provider-connections", async (request, reply) => {
+    const auth = request.auth!;
+    requireProviderAdmin(auth);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const presetId =
+      typeof body.presetId === "string"
+        ? body.presetId
+        : typeof body.provider === "string"
+          ? body.provider
+          : "";
+    const input = {
+      name: (body.name ?? "") as string,
+      presetId,
+      ...(typeof body.baseUrl === "string" ? { baseUrl: body.baseUrl } : {}),
+      ...(typeof body.apiKey === "string" ? { apiKey: body.apiKey } : {}),
+      ...(typeof body.secretRefId === "string" ? { secretRefId: body.secretRefId } : {}),
+      ...(body.settings !== undefined ? { settings: body.settings } : {}),
+      ...(typeof body.model === "string" ? { model: body.model } : {}),
+      ...(body.setDefault === true || body.makeDefault === true ? { setDefault: true } : {}),
+    };
+    let createdId: string | undefined;
+    try {
+      const result = await executeIdempotentMutation<Record<string, unknown>>(deps.db, request, auth, {
+        scope: "POST /v1/provider-connections",
+        payload: {
+          presetId,
+          name: typeof body.name === "string" ? body.name : null,
+          baseUrl: typeof body.baseUrl === "string" ? body.baseUrl : null,
+          model: typeof body.model === "string" ? body.model : null,
+          setDefault: body.setDefault === true || body.makeDefault === true,
+          settings: body.settings ?? null,
+        },
+        run: async (client) => {
+          const exec = executorForClient(client);
+          const created = await createProviderConnectionInTransaction(exec, {
+            tenantId: auth.tenantId,
+            principalId: auth.principalId,
+            secret: secretsKeyFor(deps.config),
+            policy: providerPolicy(),
+            input,
+          });
+          createdId = created.connection.id;
+          await recordProviderConnectionAudit(exec, {
+            tenantId: auth.tenantId,
+            principalId: auth.principalId,
+            action: "provider_connection.create",
+            connectionId: created.connection.id,
+            outcome: "success",
+            metadata: {
+              presetId: created.connection.presetId,
+              default: created.connection.isDefault,
+              model: created.connection.defaultModel,
+            },
+          });
+          return {
+            status: 201,
+            resourceId: created.connection.id,
+            body: { connection: created.connection, default: created.defaultBinding },
+          };
+        },
+      });
+      reply.code(result.status);
+      if (result.replayed) reply.header("idempotency-replayed", "true");
+      return result.body;
+    } catch (error) {
+      await auditProviderAction(auth, "provider_connection.create", createdId ?? null, "failure", {
+        presetId,
+        ...providerFailureMetadata(error),
+      });
+      throw error;
+    }
+  });
+
+  app.get("/v1/provider-connections/default", async (request) => {
+    const auth = request.auth!;
+    const listed = await listProviderConnections(providerExec(), auth.tenantId, { includeDisabled: true });
+    return { default: listed.default };
+  });
+
+  app.put("/v1/provider-connections/default", async (request) => {
+    const auth = request.auth!;
+    requireProviderAdmin(auth);
+    const body = (request.body ?? {}) as { connectionId?: unknown; model?: unknown };
+    if (typeof body.connectionId !== "string" || !body.connectionId.trim()) {
+      throw new ApiHttpError(400, "INVALID_REQUEST", "connectionId is required", {
+        fieldPath: "connectionId",
+        retryable: false,
+      });
+    }
+    if (typeof body.model !== "string") {
+      throw new ApiHttpError(400, "MODEL_REQUIRED", "model is required", {
+        fieldPath: "model",
+        retryable: false,
+      });
+    }
+    const connectionId = body.connectionId.trim();
+    try {
+      const binding = await setDefaultProviderBinding(deps.db, {
+        tenantId: auth.tenantId,
+        principalId: auth.principalId,
+        connectionId,
+        model: body.model,
+      });
+      await auditProviderAction(auth, "provider_connection.default.set", connectionId, "success", {
+        model: binding.model,
+      });
+      return { default: binding };
+    } catch (error) {
+      await auditProviderAction(auth, "provider_connection.default.set", connectionId, "failure", providerFailureMetadata(error));
+      throw error;
+    }
+  });
+
+  app.post("/v1/provider-connections/test", async (request) => {
+    const auth = request.auth!;
+    requireProviderAdmin(auth);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const presetId =
+      typeof body.presetId === "string"
+        ? body.presetId
+        : typeof body.provider === "string"
+          ? body.provider
+          : undefined;
+    const connectionId = typeof body.connectionId === "string" ? body.connectionId : undefined;
+    try {
+      const result = await testProviderConnectionConfig({
+        exec: providerExec(),
+        tenantId: auth.tenantId,
+        secret: secretsKeyFor(deps.config),
+        policy: providerPolicy(),
+        input: {
+          ...(connectionId ? { connectionId } : {}),
+          ...(presetId ? { presetId } : {}),
+          ...(typeof body.baseUrl === "string" ? { baseUrl: body.baseUrl } : {}),
+          ...(typeof body.apiKey === "string" ? { apiKey: body.apiKey } : {}),
+          ...(typeof body.secretRefId === "string" ? { secretRefId: body.secretRefId } : {}),
+          ...(body.settings !== undefined ? { settings: body.settings } : {}),
+        },
+      });
+      await auditProviderAction(auth, "provider_connection.test", connectionId ?? null, "success", {
+        presetId: presetId ?? null,
+        models: result.models,
+        latencyMs: result.latencyMs,
+      });
+      return result;
+    } catch (error) {
+      await auditProviderAction(auth, "provider_connection.test", connectionId ?? null, "failure", {
+        presetId: presetId ?? null,
+        ...providerFailureMetadata(error),
+      });
+      throw error;
+    }
+  });
+
+  app.get("/v1/provider-connections/:id", async (request) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const exec = providerExec();
+    const row = await getProviderConnectionRow(exec, auth.tenantId, id);
+    if (!row || (auth.role !== "admin" && row.status !== "active")) {
+      throw new ApiHttpError(404, "NOT_FOUND", "provider connection not found", { retryable: false });
+    }
+    const result = await getProviderConnectionView(exec, auth.tenantId, id);
+    return {
+      ...result,
+      canManage: auth.role === "admin",
+      ...(auth.role === "admin"
+        ? { dependencies: await connectionDependencies(exec, auth.tenantId, id) }
+        : {}),
+    };
+  });
+
+  app.patch("/v1/provider-connections/:id", async (request) => {
+    const auth = request.auth!;
+    requireProviderAdmin(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    let version: number | undefined;
+    if (typeof body.version === "number" && Number.isInteger(body.version)) {
+      version = body.version;
+    } else if (typeof request.headers["if-match"] === "string") {
+      const parsed = Number(request.headers["if-match"].replace(/^W\//, "").replace(/"/g, "").trim());
+      if (Number.isInteger(parsed) && parsed >= 0) version = parsed;
+    }
+    try {
+      const connection = await deps.db.tx(async (client) =>
+        updateProviderConnectionInTransaction(executorForClient(client), {
+          tenantId: auth.tenantId,
+          connectionId: id,
+          principalId: auth.principalId,
+          secret: secretsKeyFor(deps.config),
+          policy: providerPolicy(),
+          input: {
+            ...(body.name !== undefined ? { name: body.name as string } : {}),
+            ...(typeof body.presetId === "string" ? { presetId: body.presetId } : {}),
+            ...(typeof body.provider === "string" ? { presetId: body.provider } : {}),
+            ...(typeof body.baseUrl === "string" ? { baseUrl: body.baseUrl } : {}),
+            ...(typeof body.apiKey === "string" ? { apiKey: body.apiKey } : {}),
+            ...(typeof body.secretRefId === "string" ? { secretRefId: body.secretRefId } : {}),
+            ...(body.settings !== undefined ? { settings: body.settings } : {}),
+            ...(version !== undefined ? { version } : {}),
+          },
+        }),
+      );
+      await auditProviderAction(auth, "provider_connection.update", id, "success", {
+        version: connection.version,
+        credentialVersion: connection.credentialVersion,
+      });
+      return { connection };
+    } catch (error) {
+      await auditProviderAction(auth, "provider_connection.update", id, "failure", providerFailureMetadata(error));
+      throw error;
+    }
+  });
+
+  app.post("/v1/provider-connections/:id/rotate-key", async (request) => {
+    const auth = request.auth!;
+    requireProviderAdmin(auth);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const version =
+      typeof body.version === "number" && Number.isInteger(body.version) ? body.version : undefined;
+    try {
+      const rotated = await deps.db.tx(async (client) =>
+        rotateProviderConnectionKeyInTransaction(executorForClient(client), {
+          tenantId: auth.tenantId,
+          connectionId: id,
+          principalId: auth.principalId,
+          secret: secretsKeyFor(deps.config),
+          input: {
+            ...(typeof body.apiKey === "string" ? { apiKey: body.apiKey } : {}),
+            ...(typeof body.secretRefId === "string" ? { secretRefId: body.secretRefId } : {}),
+            ...(version !== undefined ? { version } : {}),
+          },
+        }),
+      );
+      await auditProviderAction(auth, "provider_connection.rotate_key", id, "success", {
+        previousCredentialVersion: rotated.previousCredentialVersion,
+        credentialVersion: rotated.connection.credentialVersion,
+      });
+      return rotated;
+    } catch (error) {
+      await auditProviderAction(auth, "provider_connection.rotate_key", id, "failure", providerFailureMetadata(error));
+      throw error;
+    }
+  });
+
+  for (const action of ["disable", "enable"] as const) {
+    app.post(`/v1/provider-connections/:id/${action}`, async (request) => {
+      const auth = request.auth!;
+      requireProviderAdmin(auth);
+      const { id } = request.params as { id: string };
+      const body = (request.body ?? {}) as { version?: unknown };
+      const version =
+        typeof body.version === "number" && Number.isInteger(body.version) ? body.version : undefined;
+      try {
+        const connection = await setProviderConnectionStatus(deps.db, {
+          tenantId: auth.tenantId,
+          connectionId: id,
+          status: action === "disable" ? "disabled" : "active",
+          principalId: auth.principalId,
+          ...(version !== undefined ? { version } : {}),
+        });
+        await auditProviderAction(auth, `provider_connection.${action}`, id, "success", {
+          version: connection.version,
+        });
+        if (action === "disable") {
+          return {
+            connection,
+            dependencies: await connectionDependencies(providerExec(), auth.tenantId, id),
+          };
+        }
+        return { connection };
+      } catch (error) {
+        await auditProviderAction(auth, `provider_connection.${action}`, id, "failure", providerFailureMetadata(error));
+        throw error;
+      }
+    });
+  }
+
+  app.delete("/v1/provider-connections/:id", async (request) => {
+    const auth = request.auth!;
+    requireProviderAdmin(auth);
+    const { id } = request.params as { id: string };
+    try {
+      const deleted = await deleteProviderConnection(deps.db, {
+        tenantId: auth.tenantId,
+        connectionId: id,
+        principalId: auth.principalId,
+      });
+      await auditProviderAction(auth, "provider_connection.delete", id, "success", {});
+      return deleted;
+    } catch (error) {
+      await auditProviderAction(auth, "provider_connection.delete", id, "failure", providerFailureMetadata(error));
+      throw error;
+    }
+  });
+
+  app.get("/v1/provider-connections/:id/dependencies", async (request) => {
+    const auth = request.auth!;
+    requireProviderAdmin(auth);
+    const { id } = request.params as { id: string };
+    const row = await getProviderConnectionRow(providerExec(), auth.tenantId, id);
+    if (!row) {
+      throw new ApiHttpError(404, "NOT_FOUND", "provider connection not found", { retryable: false });
+    }
+    return connectionDependencies(providerExec(), auth.tenantId, id);
+  });
+
+  app.post("/v1/provider-connections/:id/test", async (request) => {
+    const auth = request.auth!;
+    requireProviderAdmin(auth);
+    const { id } = request.params as { id: string };
+    try {
+      const result = await testProviderConnectionConfig({
+        exec: providerExec(),
+        tenantId: auth.tenantId,
+        secret: secretsKeyFor(deps.config),
+        policy: providerPolicy(),
+        input: { connectionId: id },
+      });
+      await auditProviderAction(auth, "provider_connection.test", id, "success", {
+        models: result.models,
+        latencyMs: result.latencyMs,
+      });
+      return result;
+    } catch (error) {
+      await auditProviderAction(auth, "provider_connection.test", id, "failure", providerFailureMetadata(error));
+      throw error;
+    }
+  });
+
+  app.get("/v1/provider-connections/:id/models", async (request) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const refresh = query.refresh === "true" || query.refresh === "1";
+    const limit = query.limit !== undefined ? Number(query.limit) : undefined;
+    const cursor = typeof query.cursor === "string" && query.cursor ? query.cursor : undefined;
+    const row = await getProviderConnectionRow(providerExec(), auth.tenantId, id);
+    if (!row || (auth.role !== "admin" && row.status !== "active")) {
+      throw new ApiHttpError(404, "NOT_FOUND", "provider connection not found", { retryable: false });
+    }
+    const result = await listConnectionModels({
+      exec: providerExec(),
+      tenantId: auth.tenantId,
+      connectionId: id,
+      secret: secretsKeyFor(deps.config),
+      policy: providerPolicy(),
+      refresh,
+      ...(limit !== undefined && Number.isFinite(limit) ? { limit } : {}),
+      ...(cursor ? { cursor } : {}),
+      allowDisabled: auth.role === "admin",
+      ...(deps.config.providers?.modelDiscoveryCacheTtlMs !== undefined
+        ? { cacheTtlMs: deps.config.providers.modelDiscoveryCacheTtlMs }
+        : {}),
+      ...(deps.config.providers?.modelDiscoveryMaxModels !== undefined
+        ? { maxModels: deps.config.providers.modelDiscoveryMaxModels }
+        : {}),
+    });
+    if (refresh) {
+      await auditProviderAction(auth, "provider_connection.models.refresh", id, "success", {
+        models: result.models.length,
+        cached: result.cached,
+      });
+    }
+    return { ...result, manualModelEntry: true };
+  });
+
+  app.get("/v1/models", async (request) => {
     const auth = request.auth!;
     const credential = await getProviderCredential(deps.db, auth.tenantId, secretsKeyFor(deps.config));
     if (!credential) return { provider: null, current: null, models: [] };
-    try {
-      const models = await listProviderModels(credential);
-      return { provider: credential.provider, current: credential.model, models };
-    } catch (error) {
-      reply.code(502);
-      return {
-        error: {
-          code: "MODEL_LIST_FAILED",
-          message: error instanceof Error ? error.message : String(error),
-        },
-      };
+    const catalogue = cataloguePreset(credential.provider);
+    const preset = resolveRuntimePreset(credential.provider);
+    if (!catalogue || !preset) {
+      throw new ApiHttpError(400, "UNSUPPORTED_PROVIDER", `unsupported provider ${credential.provider}`, {
+        retryable: false,
+      });
     }
+    let settings: Record<string, string> = {};
+    if (credential.connectionId) {
+      const row = await getProviderConnectionRow(providerExec(), auth.tenantId, credential.connectionId);
+      if (row?.settings && typeof row.settings === "object" && !Array.isArray(row.settings)) {
+        settings = Object.fromEntries(
+          Object.entries(row.settings as Record<string, unknown>).filter(
+            (entry): entry is [string, string] => typeof entry[1] === "string",
+          ),
+        );
+      }
+    }
+    const fetched = await fetchProviderModelsForPreset({
+      preset,
+      catalogue,
+      baseUrl: credential.baseUrl,
+      ...(credential.apiKey ? { apiKey: credential.apiKey } : {}),
+      settings,
+      policy: providerPolicy(),
+      maxModels: deps.config.providers?.modelDiscoveryMaxModels,
+    });
+    return { provider: credential.provider, current: credential.model, models: fetched.models };
   });
 
   app.get("/v1/providers", async (request, reply) => {
@@ -15146,12 +15776,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           ...(body.apiKey ? { apiKey: body.apiKey } : {}),
         },
         secretsKeyFor(deps.config),
+        { policy: providerPolicy(), principalId: auth.principalId },
       );
       await audit(deps.db, auth, "provider.update", "provider", auth.tenantId, {
         provider: provider.provider,
       });
       return { provider };
     } catch (error) {
+      if (error instanceof ProviderError) throw error;
       reply.code(400);
       return { error: { code: "INVALID_PROVIDER", message: error instanceof Error ? error.message : String(error) } };
     }
@@ -15171,23 +15803,60 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     };
     const saved = await getProviderCredential(deps.db, auth.tenantId, secretsKeyFor(deps.config));
     const provider = body.provider || saved?.provider;
-    const baseUrl = body.baseUrl || saved?.baseUrl;
-    const apiKey = body.apiKey || saved?.apiKey;
-    if (!provider || !baseUrl || !apiKey) {
+    const rawBaseUrl = body.baseUrl || saved?.baseUrl;
+    if (!provider || !rawBaseUrl) {
       reply.code(400);
       return { error: { code: "PROVIDER_NOT_CONFIGURED", message: "baseUrl and apiKey are required" } };
     }
-    try {
-      return await testProviderConnection({ provider, baseUrl, apiKey });
-    } catch (error) {
-      reply.code(502);
-      return {
-        error: {
-          code: "PROVIDER_TEST_FAILED",
-          message: error instanceof Error ? error.message : String(error),
-        },
-      };
+    const catalogue = cataloguePreset(provider);
+    const runtimePreset = resolveRuntimePreset(provider);
+    if (!catalogue || !runtimePreset) {
+      reply.code(400);
+      return { error: { code: "INVALID_PROVIDER", message: `unsupported provider ${provider}` } };
     }
+    const baseUrl = normalizeBaseUrl(rawBaseUrl, catalogue);
+    const apiKeyInput = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+    let effectiveApiKey = apiKeyInput;
+    if (!apiKeyInput) {
+      // Omitted keys may only reuse a saved credential for the same destination.
+      const savedCatalogue = saved ? cataloguePreset(saved.provider) : undefined;
+      let savedBase = "";
+      if (saved && savedCatalogue) {
+        try {
+          savedBase = normalizeBaseUrl(saved.baseUrl, savedCatalogue);
+        } catch {
+          savedBase = saved.baseUrl;
+        }
+      }
+      if (!saved || saved.provider !== provider || savedBase !== baseUrl) {
+        reply.code(400);
+        return {
+          error: {
+            code: "CREDENTIAL_REQUIRED",
+            message: saved
+              ? "apiKey is required when testing a different provider or endpoint"
+              : "apiKey is required",
+          },
+        };
+      }
+      effectiveApiKey = saved.apiKey;
+    }
+    const result = await testProviderConnectionConfig({
+      exec: providerExec(),
+      tenantId: auth.tenantId,
+      secret: secretsKeyFor(deps.config),
+      policy: providerPolicy(),
+      input: {
+        presetId: provider,
+        baseUrl,
+        ...(effectiveApiKey ? { apiKey: effectiveApiKey } : {}),
+      },
+    });
+    await audit(deps.db, auth, "provider.test", "provider", auth.tenantId, {
+      provider,
+      models: result.models,
+    });
+    return result;
   });
 
   app.get("/v1/web-search", async (request, reply) => {

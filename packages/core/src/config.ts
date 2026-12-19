@@ -138,6 +138,13 @@ export interface ServerConfig {
   enterprise?: { identityEnabled?: boolean; secretResolversEnabled?: boolean };
   /** Plan 7: whether the API runs evaluation work inline (default true). */
   evaluationWorkerInline?: boolean;
+  /** Model provider connection policy and discovery cache tuning. */
+  providers?: {
+    /** Operator approval for local/private inference endpoints on the server network. */
+    allowLocalEndpoints: boolean;
+    modelDiscoveryCacheTtlMs?: number;
+    modelDiscoveryMaxModels?: number;
+  };
 }
 
 const envSchema = z.object({
@@ -285,6 +292,9 @@ const envSchema = z.object({
   MCP_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
   MCP_MAX_CONNECTIONS_PER_TENANT: z.coerce.number().int().positive().default(50),
   MCP_DISCOVERY_CACHE_TTL_MS: z.coerce.number().int().positive().default(300_000),
+  PROVIDER_ALLOW_LOCAL_ENDPOINTS: z.enum(["true", "false"]).default("false"),
+  PROVIDER_MODEL_DISCOVERY_CACHE_TTL_MS: z.coerce.number().int().nonnegative().default(300_000),
+  PROVIDER_MODEL_DISCOVERY_MAX_MODELS: z.coerce.number().int().positive().max(10_000).default(2_000),
   SMTP_URL: z.preprocess(
     (value) => (value === "" ? undefined : value),
     z.string().min(1).optional(),
@@ -531,6 +541,11 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
             },
           }
         : {}),
+    },
+    providers: {
+      allowLocalEndpoints: parsed.PROVIDER_ALLOW_LOCAL_ENDPOINTS === "true",
+      modelDiscoveryCacheTtlMs: parsed.PROVIDER_MODEL_DISCOVERY_CACHE_TTL_MS,
+      modelDiscoveryMaxModels: parsed.PROVIDER_MODEL_DISCOVERY_MAX_MODELS,
     },
     mcp: {
       enabled: parsed.MCP_CONNECTIONS_ENABLED === "true",

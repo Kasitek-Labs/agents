@@ -13,3 +13,13 @@ Supported providers:
 
 Resolution happens in the execution scope (worker/session execution), not in CRUD
 handlers. API responses and events redact secret-shaped values.
+
+## Model provider connections
+
+Provider connection credentials are stored encrypted with `SECRETS_KEY` in
+`provider_connections.encrypted_api_key`, or as a tenant-owned `secret_refs`
+reference in `provider_connections.secret_ref_id` (resolved at test/discovery/
+execution time). They are never returned to clients, written to browser
+persistence, put in URLs, logs, traces, errors, job payloads, agent definitions
+or evidence. Rotating a connection key increments `credential_version` and
+invalidates discovery caches. See [providers.md](providers.md).

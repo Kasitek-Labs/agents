@@ -20,6 +20,20 @@ DATABASE_URL=... pnpm migrate
 DATABASE_URL=... pnpm seed
 ```
 
+## Model provider connections (`0067_provider_connections`)
+
+Migration `0067` is additive. It creates `provider_connections` and
+`provider_default_bindings`, then backfills each existing `provider_credentials`
+row once with a deterministic ID (`pc_legacy_<hash>`), preserving provider,
+endpoint, encrypted credential and model. A default binding is created only when
+the legacy model is non-empty; no model is invented. Legacy `openai` rows using a
+non-OpenAI endpoint are flagged `review_reason = 'ambiguous_custom_mapping'`.
+The SQL is idempotent and verified for reruns, fresh installs and upgrades.
+Rollback is code-only or restore-based: deploy previous code (legacy
+`provider_credentials` mirror stays in sync for legacy-managed connections),
+retain all connection rows and never collapse multiple connections into one
+legacy row. See [providers.md](providers.md).
+
 ## Agent workspace lifecycle (`0062_agent_workspace_lifecycle`)
 
 Migration `0062` is additive and supports the pre-production Draft/Live agent

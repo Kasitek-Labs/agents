@@ -56,6 +56,7 @@ import { redactSecrets } from "./security.js";
 import { PgToolEffectStore } from "./tool-effects.js";
 import { resolveStoredSecret } from "./secrets.js";
 import { ResilientModelProvider } from "./resilience.js";
+import { ProviderError } from "./provider-catalog.js";
 import { parseTraceparent } from "./telemetry.js";
 import type { CitationMode } from "./knowledge/contracts.js";
 import type { KnowledgeService, KnowledgeTarget } from "./knowledge/service.js";
@@ -964,6 +965,13 @@ export class LocalRunExecutor implements RunExecutor {
       (input.model as { lastServedModel?: string } | undefined)?.lastServedModel ??
       (input.model as { id?: string } | undefined)?.id ??
       "model";
+    const providerBinding = (
+      input.model as
+        | { providerBinding?: { connectionId?: string | null; presetId?: string } }
+        | undefined
+    )?.providerBinding;
+    const providerRef =
+      providerBinding?.connectionId ?? providerBinding?.presetId ?? null;
     const durationMs = Math.max(0, Date.now() - new Date(input.run.created_at).getTime());
     return [
       {
@@ -974,6 +982,7 @@ export class LocalRunExecutor implements RunExecutor {
         sourcePackageRef: input.sourcePackageRef,
         kind: "model",
         model: servedModel,
+        provider: providerRef,
         inputTokens: counters.inputTokens ?? null,
         outputTokens: counters.outputTokens ?? null,
         costUsd: counters.costUsd ?? 0,
@@ -1237,6 +1246,18 @@ export class LocalRunExecutor implements RunExecutor {
       }
 
       const model = this.meterModel(await this.options.modelFactory(version.config, run.tenant_id), run.tenant_id);
+      const resolvedBinding = (
+        model as { providerBinding?: Record<string, unknown> }
+      ).providerBinding;
+      enqueueEvent("provider.resolved", {
+        type: "provider.resolved",
+        runId: run.id,
+        connectionId: resolvedBinding?.connectionId ?? version.config.model.connectionId ?? null,
+        presetId: resolvedBinding?.presetId ?? null,
+        protocol: resolvedBinding?.protocol ?? null,
+        model: resolvedBinding?.model ?? version.config.model.model,
+        credentialVersion: resolvedBinding?.credentialVersion ?? null,
+      });
       if (model instanceof ResilientModelProvider) {
         model.setBudgetGuard(async () => {
           const row = await db.one<{ state: { counters?: Record<string, number> } | null }>(
@@ -1601,6 +1622,12 @@ export class LocalRunExecutor implements RunExecutor {
       }
       const message = error instanceof Error ? error.message : String(error);
       const mcpAuth = error instanceof McpAuthRequired;
+      const providerError = error instanceof ProviderError ? error : undefined;
+      const providerFailureCategory = providerError
+        ? (typeof providerError.details.category === "string"
+            ? providerError.details.category
+            : providerError.code.toLowerCase())
+        : undefined;
       flushStreamText();
       await eventWriteChain.catch(() => undefined);
       await Promise.allSettled(pendingEvents);
@@ -1610,13 +1637,32 @@ export class LocalRunExecutor implements RunExecutor {
         [
           runId,
           JSON.stringify({
-            code: mcpAuth ? "MCP_AUTH_REQUIRED" : "EXECUTION_FAILED",
+            code: providerError?.code ?? (mcpAuth ? "MCP_AUTH_REQUIRED" : "EXECUTION_FAILED"),
             message,
             ...(mcpAuth && error.connectionId ? { connectionId: error.connectionId } : {}),
+            ...(providerError
+              ? {
+                  failureCategory: providerFailureCategory ?? providerError.code.toLowerCase(),
+                  ...(typeof providerError.details.connectionId === "string"
+                    ? { connectionId: providerError.details.connectionId }
+                    : {}),
+                }
+              : {}),
           }),
         ],
       );
-      await this.appendEvent(run, "run.failed", { message }, claim);
+      await this.appendEvent(run, "run.failed", {
+        message,
+        ...(providerError
+          ? {
+              code: providerError.code,
+              failureCategory: providerFailureCategory ?? providerError.code.toLowerCase(),
+              ...(typeof providerError.details.connectionId === "string"
+                ? { connectionId: providerError.details.connectionId }
+                : {}),
+            }
+          : {}),
+      }, claim);
     } finally {
       flushStreamText();
       await Promise.allSettled(toolClosers.map((close) => close()));
@@ -1730,6 +1776,16 @@ export class LocalRunExecutor implements RunExecutor {
           ))?.source_package_ref ?? null
         : null;
       const model = this.meterModel(await this.options.modelFactory(version.config, run.tenant_id), run.tenant_id);
+      const resumeBinding = (model as { providerBinding?: Record<string, unknown> }).providerBinding;
+      await this.appendEvent(run, "provider.resolved", {
+        type: "provider.resolved",
+        runId: run.id,
+        connectionId: resumeBinding?.connectionId ?? version.config.model.connectionId ?? null,
+        presetId: resumeBinding?.presetId ?? null,
+        protocol: resumeBinding?.protocol ?? null,
+        model: resumeBinding?.model ?? version.config.model.model,
+        credentialVersion: resumeBinding?.credentialVersion ?? null,
+      });
       const resumeKnowledge: AgentKnowledgeResolution = resumeIsolated
         ? {}
         : await this.knowledgeFor(

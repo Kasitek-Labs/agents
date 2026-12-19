@@ -37,6 +37,7 @@ const config = (overrides: Partial<ServerConfig> = {}): ServerConfig => ({
   registrationMode: "setup",
   publicBaseUrl: "http://localhost:3100",
   secretsKey: "provider-test-secrets-key-32chars",
+  providers: { allowLocalEndpoints: true },
   ...overrides,
 });
 

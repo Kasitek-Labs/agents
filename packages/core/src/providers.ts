@@ -1,7 +1,5 @@
 import {
   createProviderModelAdapter,
-  getModelProviderPreset,
-  listModelProviderPresets,
   type ModelCapabilities,
   type ModelProviderPreset,
 } from "@kasitek/runtime";
@@ -9,13 +7,39 @@ import type { Database } from "../../db/src/db.js";
 import type { ServerConfig } from "./config.js";
 import { createResilientModelProvider } from "./resilience.js";
 import { createDefaultModelFactory, createDeterministicModelFactory, type ModelFactory } from "./runtime.js";
-import { decryptUiSecret, encryptUiSecret } from "./ui-auth.js";
+import {
+  ProviderError,
+  assertProviderEndpoint,
+  cataloguePreset,
+  legacyPresetView,
+  providerCatalogue,
+  providerFetch,
+  resolveProviderEndpointPolicy,
+  resolveRuntimePreset,
+  type ProviderEndpointPolicy,
+  type ProviderModel,
+} from "./provider-catalog.js";
+import {
+  executorFor,
+  fetchProviderModelsForPreset,
+  getProviderConnectionRow,
+  legacyMaskedProviderView,
+  resolveConnectionCredentialMaterial,
+  resolveDefaultCredential,
+  resolveProviderConnectionForRuntime,
+  saveLegacyProviderCredential,
+  testProviderConnectionConfig,
+} from "./provider-connections.js";
+
+export type { ProviderModel } from "./provider-catalog.js";
 
 export interface ProviderCredential {
   provider: string;
   baseUrl: string;
   model: string;
   apiKey: string;
+  connectionId?: string;
+  credentialVersion?: number;
 }
 
 export interface MaskedProvider {
@@ -36,61 +60,35 @@ export interface ProviderPresetView {
   apiKeyOptional: boolean;
 }
 
-const HIDDEN_PROVIDER_VARIANTS = new Set([
-  "openai-responses",
-  "google-openai",
-  "opencode-responses",
-  "opencode-anthropic",
-  "opencode-google",
-  "opencode-go-responses",
-  "opencode-go-anthropic",
-  "opencode-go-google",
-]);
-
-const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
-  openai: "OpenAI",
-  opencode: "OpenCode Console",
-  "opencode-go": "OpenCode Go",
-  google: "Google Gemini",
-  anthropic: "Anthropic",
-};
-
 export function providerDisplayName(preset: { id: string; name: string }): string {
-  return PROVIDER_DISPLAY_NAMES[preset.id] ?? preset.name.replace(/\s*\([^)]*\)\s*$/, "");
+  const known: Record<string, string> = {
+    openai: "OpenAI",
+    opencode: "OpenCode Console",
+    "opencode-go": "OpenCode Go",
+    google: "Google Gemini",
+    anthropic: "Anthropic",
+  };
+  return known[preset.id] ?? preset.name.replace(/\s*\([^)]*\)\s*$/, "");
 }
 
+/**
+ * Legacy preset view used by GET /v1/providers. It keeps hidden protocol
+ * variants hidden for old clients; the full grouped catalogue is exposed via
+ * versioned capabilities and /v1/provider-connections.
+ */
 export function listProviderPresets(): ProviderPresetView[] {
-  return [
-    ...listModelProviderPresets()
-      .filter((preset) => !HIDDEN_PROVIDER_VARIANTS.has(preset.id))
-      .map((preset) => ({
-        id: preset.id,
-        name: providerDisplayName(preset),
-        protocol: preset.protocol,
-        defaultBaseUrl: preset.defaultBaseUrl,
-        apiKeyOptional: Boolean(preset.apiKeyOptional),
-      })),
-    {
-      id: "custom",
-      name: "Custom OpenAI-compatible",
-      protocol: "openai-chat",
-      defaultBaseUrl: "",
-      apiKeyOptional: false,
-    },
-  ];
+  return providerCatalogue()
+    .presets.filter((preset) => !preset.hiddenVariant)
+    .map((preset) => legacyPresetView(preset));
 }
 
 export function secretsKeyFor(config: ServerConfig): string {
   return config.secretsKey ?? config.ui?.sessionSecret ?? "dev-secrets-key-change-me";
 }
 
-function resolvePreset(provider: string): ModelProviderPreset | undefined {
-  return getModelProviderPreset(provider) ?? (provider === "custom" ? getModelProviderPreset("openai") : undefined);
-}
-
 export function providerDefaults(provider: string): { baseUrl: string; model: string } {
-  const preset = resolvePreset(provider);
-  return { baseUrl: preset?.defaultBaseUrl ?? "", model: "" };
+  const catalogue = cataloguePreset(provider);
+  return { baseUrl: catalogue?.defaultBaseUrl ?? "", model: "" };
 }
 
 export async function saveProviderCredential(
@@ -103,47 +101,26 @@ export async function saveProviderCredential(
     apiKey?: string;
   },
   secret: string,
+  options: {
+    policy?: ProviderEndpointPolicy;
+    principalId?: string;
+  } = {},
 ): Promise<MaskedProvider> {
-  const preset = resolvePreset(input.provider);
-  if (!preset) throw new Error(`unsupported provider ${input.provider}`);
-  const providerId = preset.id;
-  const baseUrl = (input.baseUrl || preset.defaultBaseUrl).trim();
-  if (!baseUrl) throw new Error("baseUrl is required");
-  const existing = await db.one<{ encrypted_api_key: string; model: string | null }>(
-    `select encrypted_api_key, model from provider_credentials where tenant_id = $1`,
-    [tenantId],
-  );
-  const apiKey = input.apiKey?.trim();
-  const encrypted = apiKey ? encryptUiSecret(secret, apiKey) : existing?.encrypted_api_key;
-  if (!encrypted) throw new Error("apiKey is required");
-  const model = (input.model || existing?.model || "").trim();
-  const row = await db.one<{
-    provider: string;
-    base_url: string;
-    model: string | null;
-    encrypted_api_key: string;
-    updated_at: Date;
-  }>(
-    `insert into provider_credentials(tenant_id, provider, base_url, model, encrypted_api_key)
-     values ($1, $2, $3, $4, $5)
-     on conflict (tenant_id) do update
-       set provider = excluded.provider,
-           base_url = excluded.base_url,
-           model = excluded.model,
-           encrypted_api_key = excluded.encrypted_api_key,
-           updated_at = now()
-     returning provider, base_url, model, encrypted_api_key, updated_at`,
-    [tenantId, providerId, baseUrl, model || null, encrypted],
-  );
-  if (!row) throw new Error("could not save provider");
+  const saved = await saveLegacyProviderCredential(db, {
+    tenantId,
+    secret,
+    policy: options.policy ?? { allowLocalEndpoints: true },
+    ...(options.principalId ? { principalId: options.principalId } : {}),
+    input,
+  });
   return {
-    provider: row.provider,
-    name: providerDisplayName(preset),
-    protocol: preset.protocol,
-    baseUrl: row.base_url,
-    model: row.model || "",
-    hasApiKey: true,
-    updatedAt: row.updated_at,
+    provider: saved.provider,
+    name: saved.name,
+    protocol: saved.protocol,
+    baseUrl: saved.baseUrl,
+    model: saved.model,
+    hasApiKey: saved.hasApiKey,
+    updatedAt: saved.updatedAt,
   };
 }
 
@@ -152,38 +129,18 @@ export async function getProviderCredential(
   tenantId: string,
   secret: string,
 ): Promise<ProviderCredential | undefined> {
-  const row = await db.one<{
-    provider: string;
-    base_url: string | null;
-    model: string | null;
-    encrypted_api_key: string;
-  }>(
-    `select provider, base_url, model, encrypted_api_key
-     from provider_credentials where tenant_id = $1`,
-    [tenantId],
-  );
-  if (!row) return undefined;
-  let apiKey: string;
-  try {
-    apiKey = decryptUiSecret(secret, row.encrypted_api_key);
-  } catch {
-    return undefined;
-  }
-  const preset = resolvePreset(row.provider);
+  const credential = await resolveDefaultCredential(executorFor(db), tenantId, secret);
+  if (!credential) return undefined;
   return {
-    provider: preset?.id ?? row.provider,
-    baseUrl: row.base_url || preset?.defaultBaseUrl || "",
-    model: row.model || "",
-    apiKey,
+    provider: credential.provider,
+    baseUrl: credential.baseUrl,
+    model: credential.model,
+    apiKey: credential.apiKey,
+    ...(credential.connectionId ? { connectionId: credential.connectionId } : {}),
+    ...(credential.credentialVersion !== undefined
+      ? { credentialVersion: credential.credentialVersion }
+      : {}),
   };
-}
-
-export interface ProviderModel {
-  id: string;
-  name?: string;
-  contextLength?: number;
-  maxOutputTokens?: number;
-  free?: boolean;
 }
 
 interface CapabilityCacheEntry {
@@ -198,14 +155,26 @@ const CAPABILITY_TTL_MS = 10 * 60_000;
 /**
  * Resolve the selected model's real context window. Prefer the per-agent
  * persisted value; fall back to the provider's model catalog; finally use the
- * preset's static capabilities. The caller must never silently substitute 32k
- * when a real value is available.
+ * preset's static capabilities. Unknown capabilities stay unknown rather than
+ * being replaced with a fabricated default.
  */
 export async function resolveModelCapabilities(
   db: Database,
   tenantId: string,
-  agentConfig: { model: { model?: string; contextWindow?: number; maxOutputTokens?: number; capabilities?: ModelCapabilities } },
+  agentConfig: {
+    model: {
+      model?: string;
+      connectionId?: string;
+      contextWindow?: number;
+      maxOutputTokens?: number;
+      capabilities?: ModelCapabilities;
+    };
+  },
   secret: string,
+  options: {
+    policy?: ProviderEndpointPolicy;
+    fetchImpl?: typeof fetch;
+  } = {},
 ): Promise<{ capabilities?: ModelCapabilities; source: "agent" | "catalog" | "preset" | "none" }> {
   const explicitWindow = agentConfig.model.contextWindow ?? agentConfig.model.capabilities?.contextWindow;
   if (explicitWindow !== undefined) {
@@ -220,31 +189,81 @@ export async function resolveModelCapabilities(
       source: "agent",
     };
   }
-  const credential = await getProviderCredential(db, tenantId, secret);
-  if (!credential) return { source: "none" };
-  const preset = resolvePreset(credential.provider);
-  const model = agentConfig.model.model || credential.model;
+  const exec = executorFor(db);
+  const policy = options.policy ?? { allowLocalEndpoints: true };
+  const bindingId =
+    typeof agentConfig.model.connectionId === "string"
+      ? agentConfig.model.connectionId.trim()
+      : "";
+  let preset: ModelProviderPreset | undefined;
+  let catalogue = undefined as ReturnType<typeof cataloguePreset>;
+  let baseUrl = "";
+  let apiKey: string | undefined;
+  let settings: Record<string, string> = {};
+  let fallbackModel = "";
+  let cacheScope = "";
+
+  if (bindingId) {
+    const row = await getProviderConnectionRow(exec, tenantId, bindingId).catch(() => undefined);
+    if (!row || row.status !== "active") return { source: "none" };
+    catalogue = cataloguePreset(row.preset_id);
+    preset = resolveRuntimePreset(row.preset_id);
+    if (!catalogue || !preset) return { source: "none" };
+    baseUrl = row.base_url || catalogue.defaultBaseUrl;
+    try {
+      const material = await resolveConnectionCredentialMaterial(exec, row, secret);
+      apiKey = material.apiKey;
+    } catch {
+      return { source: "none" };
+    }
+    settings =
+      row.settings && typeof row.settings === "object" && !Array.isArray(row.settings)
+        ? (Object.fromEntries(
+            Object.entries(row.settings as Record<string, unknown>).filter(
+              (entry): entry is [string, string] => typeof entry[1] === "string",
+            ),
+          ) as Record<string, string>)
+        : {};
+    fallbackModel = settings.deployment ?? "";
+    cacheScope = `${row.id}:${row.credential_version}`;
+  } else {
+    const credential = await resolveDefaultCredential(exec, tenantId, secret).catch(() => undefined);
+    if (!credential) return { source: "none" };
+    catalogue = cataloguePreset(credential.provider);
+    preset = resolveRuntimePreset(credential.provider);
+    if (!catalogue || !preset) return { source: "none" };
+    baseUrl = credential.baseUrl;
+    apiKey = credential.apiKey;
+    fallbackModel = credential.model;
+    cacheScope = `${credential.connectionId ?? credential.provider}:${credential.credentialVersion ?? 0}`;
+  }
+  const model = agentConfig.model.model || fallbackModel;
   if (!model) {
-    return preset?.capabilities
+    return preset.capabilities
       ? { capabilities: preset.capabilities, source: "preset" }
       : { source: "none" };
   }
-  const key = `${tenantId}:${credential.provider}:${credential.baseUrl}:${model}`;
+  const key = `${tenantId}:${cacheScope}:${catalogue.id}:${baseUrl}:${model}`;
   const cached = capabilityCache.get(key);
   if (cached && cached.expiresAt > Date.now()) {
     return { capabilities: cached.capabilities, source: "catalog" };
   }
   try {
-    const models = await listProviderModels(credential);
-    const match = models.find((entry) => entry.id === model);
+    const fetched = await fetchProviderModelsForPreset({
+      preset,
+      catalogue,
+      baseUrl,
+      ...(apiKey ? { apiKey } : {}),
+      settings,
+      policy,
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    });
+    const match = fetched.models.find((entry) => entry.id === model);
     if (match?.contextLength) {
       const capabilities: ModelCapabilities = {
-        ...preset?.capabilities,
+        ...preset.capabilities,
         contextWindow: match.contextLength,
-        ...(match.maxOutputTokens !== undefined
-          ? { maxOutputTokens: match.maxOutputTokens }
-          : {}),
-        supportsTools: true,
+        ...(match.maxOutputTokens !== undefined ? { maxOutputTokens: match.maxOutputTokens } : {}),
       };
       capabilityCache.set(key, {
         expiresAt: Date.now() + CAPABILITY_TTL_MS,
@@ -255,10 +274,10 @@ export async function resolveModelCapabilities(
   } catch {
     // Fall through to preset capabilities.
   }
-  if (preset?.capabilities) {
+  if (preset.capabilities) {
     return { capabilities: preset.capabilities, source: "preset" };
   }
-  const warningKey = `${tenantId}:${credential.provider}:${model}`;
+  const warningKey = `${tenantId}:${catalogue.id}:${model}`;
   if (!capabilityWarnings.has(warningKey)) {
     capabilityWarnings.add(warningKey);
     console.warn(
@@ -266,7 +285,7 @@ export async function resolveModelCapabilities(
         level: "warn",
         msg: "model_context_window_unknown",
         tenantId,
-        provider: credential.provider,
+        provider: catalogue.id,
         model,
         fallback: "runtime_default",
       }),
@@ -275,119 +294,45 @@ export async function resolveModelCapabilities(
   return { source: "none" };
 }
 
-function modelListUrl(credential: ProviderCredential): string {
-  const base = credential.baseUrl.replace(/\/$/, "");
-  if (credential.provider === "anthropic") return `${base}/v1/models`;
-  if (credential.provider === "google") {
-    return `${base}/v1beta/models?key=${encodeURIComponent(credential.apiKey)}`;
-  }
-  return `${base}/models`;
-}
-
 export async function listProviderModels(
-  credential: ProviderCredential,
+  credential: {
+    provider: string;
+    baseUrl: string;
+    model: string;
+    apiKey: string;
+    connectionId?: string;
+  },
   fetchImpl: typeof fetch = fetch,
 ): Promise<ProviderModel[]> {
-  const headers: Record<string, string> = {};
-  if (credential.provider === "anthropic") {
-    headers["x-api-key"] = credential.apiKey;
-    headers["anthropic-version"] = "2023-06-01";
-  } else if (credential.provider !== "google") {
-    headers.authorization = `Bearer ${credential.apiKey}`;
-  }
-  const response = await fetchImpl(modelListUrl(credential), {
-    headers,
-    signal: AbortSignal.timeout(10_000),
+  const catalogue = cataloguePreset(credential.provider);
+  const preset = resolveRuntimePreset(credential.provider);
+  if (!catalogue || !preset) throw new Error(`unsupported provider ${credential.provider}`);
+  const fetched = await fetchProviderModelsForPreset({
+    preset,
+    catalogue,
+    baseUrl: credential.baseUrl || catalogue.defaultBaseUrl,
+    ...(credential.apiKey ? { apiKey: credential.apiKey } : {}),
+    settings: {},
+    policy: { allowLocalEndpoints: true },
+    fetchImpl,
   });
-  if (!response.ok) throw new Error(`model list returned HTTP ${response.status}`);
-  const payload = (await response.json()) as {
-    data?: Array<Record<string, unknown>>;
-    models?: Array<Record<string, unknown>>;
-  };
-
-  if (credential.provider === "google") {
-    return (payload.models ?? [])
-      .filter((model) => {
-        const methods = model.supportedGenerationMethods;
-        return !Array.isArray(methods) || methods.includes("generateContent");
-      })
-      .map((model) => ({
-        id: String(model.name ?? "").replace(/^models\//, ""),
-        ...(typeof model.displayName === "string" ? { name: model.displayName } : {}),
-        ...(typeof model.inputTokenLimit === "number" ? { contextLength: model.inputTokenLimit } : {}),
-      }))
-      .filter((model) => model.id);
-  }
-
-  const rows = credential.provider === "openai"
-    ? (payload.data ?? []).filter(
-        (model) => !/embedding|tts|whisper|dall-e|moderation|audio|realtime|transcribe/i.test(String(model.id ?? "")),
-      )
-    : (payload.data ?? []);
-
-  if (credential.provider === "openrouter") {
-    return rows
-      .filter((model) => {
-        const params = model.supported_parameters;
-        return !Array.isArray(params) || params.includes("tools");
-      })
-      .map((model) => {
-        const pricing = (model.pricing ?? {}) as Record<string, unknown>;
-        const free = String(pricing.prompt) === "0" && String(pricing.completion) === "0";
-        const topProvider = (model.top_provider ?? {}) as Record<string, unknown>;
-        return {
-          id: String(model.id ?? ""),
-          ...(typeof model.name === "string" ? { name: model.name } : {}),
-          ...(typeof model.context_length === "number" ? { contextLength: model.context_length } : {}),
-          ...(typeof topProvider.max_completion_tokens === "number"
-            ? { maxOutputTokens: topProvider.max_completion_tokens }
-            : {}),
-          ...(free ? { free: true } : {}),
-        };
-      })
-      .filter((model) => model.id);
-  }
-
-  return rows
-    .map((model) => ({
-      id: String(model.id ?? ""),
-      ...(typeof model.display_name === "string" ? { name: model.display_name } : {}),
-      ...(typeof model.name === "string" ? { name: model.name } : {}),
-      ...(typeof model.context_length === "number" ? { contextLength: model.context_length } : {}),
-      ...(typeof model.max_output_tokens === "number"
-        ? { maxOutputTokens: model.max_output_tokens }
-        : {}),
-      ...(typeof model.maxOutputTokens === "number"
-        ? { maxOutputTokens: model.maxOutputTokens }
-        : {}),
-    }))
-    .filter((model) => model.id);
+  return fetched.models;
 }
 
 export async function getMaskedProvider(
   db: Database,
   tenantId: string,
 ): Promise<MaskedProvider | null> {
-  const row = await db.one<{
-    provider: string;
-    base_url: string | null;
-    model: string | null;
-    updated_at: Date;
-  }>(
-    `select provider, base_url, model, updated_at
-     from provider_credentials where tenant_id = $1`,
-    [tenantId],
-  );
-  if (!row) return null;
-  const preset = resolvePreset(row.provider);
+  const view = await legacyMaskedProviderView(executorFor(db), tenantId);
+  if (!view) return null;
   return {
-    provider: preset?.id ?? row.provider,
-    name: preset ? providerDisplayName(preset) : row.provider,
-    protocol: preset?.protocol ?? "openai-chat",
-    baseUrl: row.base_url || preset?.defaultBaseUrl || "",
-    model: row.model || "",
-    hasApiKey: true,
-    updatedAt: row.updated_at,
+    provider: view.provider,
+    name: view.name,
+    protocol: view.protocol,
+    baseUrl: view.baseUrl,
+    model: view.model,
+    hasApiKey: view.hasApiKey,
+    updatedAt: view.updatedAt,
   };
 }
 
@@ -396,77 +341,209 @@ export async function testProviderConnection(input: {
   baseUrl: string;
   apiKey: string;
 }): Promise<{ ok: true; models: number }> {
-  const preset = resolvePreset(input.provider);
-  if (!preset) throw new Error(`unsupported provider ${input.provider}`);
-  const baseUrl = input.baseUrl.replace(/\/$/, "");
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
-  try {
-    if (preset.protocol === "anthropic-messages") {
-      const response = await fetch(`${baseUrl}/v1/models`, {
-        headers: {
-          "x-api-key": input.apiKey,
-          "anthropic-version": "2023-06-01",
-        },
-        signal: controller.signal,
-      });
-      if (!response.ok) throw new Error(`provider returned HTTP ${response.status}`);
-      const payload = (await response.json()) as { data?: unknown[] };
-      return { ok: true, models: Array.isArray(payload.data) ? payload.data.length : 0 };
-    }
-    if (preset.protocol === "google-gemini") {
-      const response = await fetch(`${baseUrl}/models?key=${encodeURIComponent(input.apiKey)}`, {
-        signal: controller.signal,
-      });
-      if (!response.ok) throw new Error(`provider returned HTTP ${response.status}`);
-      const payload = (await response.json()) as { models?: unknown[] };
-      return { ok: true, models: Array.isArray(payload.models) ? payload.models.length : 0 };
-    }
-    const response = await fetch(`${baseUrl}/models`, {
-      headers: { authorization: `Bearer ${input.apiKey}` },
-      signal: controller.signal,
+  const catalogue = cataloguePreset(input.provider);
+  const preset = resolveRuntimePreset(input.provider);
+  if (!catalogue || !preset) throw new Error(`unsupported provider ${input.provider}`);
+  const result = await fetchProviderModelsForPreset({
+    preset,
+    catalogue,
+    baseUrl: input.baseUrl,
+    apiKey: input.apiKey,
+    settings: {},
+    policy: { allowLocalEndpoints: true },
+    context: "test",
+  });
+  return { ok: true, models: result.models.length };
+}
+
+function guardedProviderFetch(policy: ProviderEndpointPolicy): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    return providerFetch(url, {
+      ...(init?.method ? { method: init.method } : {}),
+      ...(init?.headers ? { headers: init.headers } : {}),
+      ...(init?.body !== undefined && init?.body !== null ? { body: init.body } : {}),
+      ...(init?.signal ? { signal: init.signal } : {}),
+      policy,
+      timeoutMs: 120_000,
+      context: "inference",
     });
-    if (!response.ok) throw new Error(`provider returned HTTP ${response.status}`);
-    const payload = (await response.json()) as { data?: unknown[] };
-    return { ok: true, models: Array.isArray(payload.data) ? payload.data.length : 0 };
-  } finally {
-    clearTimeout(timer);
-  }
+  }) as typeof fetch;
+}
+
+interface ProviderBindingMetadata {
+  connectionId: string | null;
+  presetId: string;
+  protocol: string;
+  model: string;
+  credentialVersion: number | null;
 }
 
 /**
- * Model factory that uses the tenant's saved provider preset and protocol.
- * Falls back to the deployment-level OpenAI-compatible model when unset.
+ * Model factory used by the API and all workers. Explicit agent bindings
+ * (`config.model.connectionId`) resolve only that tenant-owned connection and
+ * never silently fall back to another provider, the environment credential or
+ * the deterministic adapter. Unbound legacy agents keep the documented default
+ * resolution path.
  */
 export function createProviderAwareModelFactory(
   db: Database,
   config: ServerConfig,
 ): ModelFactory {
-  if (config.model.mode === "deterministic") return createDeterministicModelFactory();
   const secret = secretsKeyFor(config);
+  const policy = resolveProviderEndpointPolicy(config);
+  const deterministic = createDeterministicModelFactory();
   const fallback = createDefaultModelFactory(config);
+  const exec = executorFor(db);
   return async (agentConfig, tenantId) => {
-    const provider = await getProviderCredential(db, tenantId, secret);
-    if (!provider) return fallback(agentConfig, tenantId);
+    const bindingId =
+      typeof agentConfig.model.connectionId === "string"
+        ? agentConfig.model.connectionId.trim()
+        : "";
+    const agentFallbacks = (agentConfig.model.fallbacks ?? [])
+      .map((entry) => (typeof entry === "string" ? entry : entry.model))
+      .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+
+    if (bindingId) {
+      const resolved = await resolveProviderConnectionForRuntime(exec, tenantId, bindingId, secret);
+      await assertProviderEndpoint(resolved.baseUrl, policy);
+      const adapter = createProviderModelAdapter({
+        provider: resolved.preset,
+        ...(resolved.apiKey !== undefined ? { apiKey: resolved.apiKey } : {}),
+        baseUrl: resolved.baseUrl,
+        ...(resolved.settings.apiVersion
+          ? { queryParams: { "api-version": resolved.settings.apiVersion } }
+          : {}),
+        fetchImpl: guardedProviderFetch(policy),
+      });
+      const capabilities = await resolveModelCapabilities(db, tenantId, agentConfig, secret, {
+        policy,
+      });
+      if (capabilities.capabilities) {
+        Object.defineProperty(adapter, "capabilities", {
+          value: { ...(adapter.capabilities ?? {}), ...capabilities.capabilities },
+          configurable: true,
+          enumerable: false,
+        });
+      }
+      const binding: ProviderBindingMetadata = {
+        connectionId: resolved.row.id,
+        presetId: resolved.row.preset_id,
+        protocol: resolved.catalogue.protocol,
+        model: agentConfig.model.model || resolved.settings.deployment || "",
+        credentialVersion: Number(resolved.row.credential_version),
+      };
+      Object.defineProperty(adapter, "providerBinding", {
+        value: binding,
+        configurable: true,
+        enumerable: false,
+      });
+      return createResilientModelProvider(adapter, {
+        timeoutMs: config.model.timeoutMs,
+        maxRetries: config.model.maxRetries,
+        ...(agentFallbacks.length ? { fallbackModels: agentFallbacks } : {}),
+        circuitFailureThreshold: config.model.circuitFailureThreshold,
+        circuitCooldownMs: config.model.circuitCooldownMs,
+      });
+    }
+
+    if (config.model.mode === "deterministic") return deterministic(agentConfig, tenantId);
+
+    const credential = await resolveDefaultCredential(exec, tenantId, secret);
+    if (!credential) {
+      const adapter = await fallback(agentConfig, tenantId);
+      Object.defineProperty(adapter, "providerBinding", {
+        value: {
+          connectionId: null,
+          presetId: "environment",
+          protocol: "openai-chat",
+          model: agentConfig.model.model || config.model.model,
+          credentialVersion: null,
+        } satisfies ProviderBindingMetadata,
+        configurable: true,
+        enumerable: false,
+      });
+      return adapter;
+    }
+    const catalogue = cataloguePreset(credential.provider);
+    const preset = resolveRuntimePreset(credential.provider);
+    if (!catalogue || !preset) {
+      throw new ProviderError(
+        "UNSUPPORTED_PROVIDER",
+        `provider credential uses unsupported provider "${credential.provider}"`,
+        { details: { presetId: credential.provider } },
+      );
+    }
+    await assertProviderEndpoint(credential.baseUrl, policy);
     const adapter = createProviderModelAdapter({
-      provider: provider.provider,
-      apiKey: provider.apiKey,
-      ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+      provider: preset,
+      ...(credential.apiKey ? { apiKey: credential.apiKey } : {}),
+      baseUrl: credential.baseUrl,
+      fetchImpl: guardedProviderFetch(policy),
     });
-    const resolved = await resolveModelCapabilities(db, tenantId, agentConfig, secret);
-    if (resolved.capabilities) {
+    const capabilities = await resolveModelCapabilities(db, tenantId, agentConfig, secret, {
+      policy,
+    });
+    if (capabilities.capabilities) {
       Object.defineProperty(adapter, "capabilities", {
-        value: { ...(adapter.capabilities ?? {}), ...resolved.capabilities },
+        value: { ...(adapter.capabilities ?? {}), ...capabilities.capabilities },
         configurable: true,
         enumerable: false,
       });
     }
+    const binding: ProviderBindingMetadata = {
+      connectionId: credential.connectionId ?? null,
+      presetId: credential.provider,
+      protocol: catalogue.protocol,
+      model: agentConfig.model.model || credential.model,
+      credentialVersion: credential.credentialVersion ?? null,
+    };
+    Object.defineProperty(adapter, "providerBinding", {
+      value: binding,
+      configurable: true,
+      enumerable: false,
+    });
+    const agentFallbackModels = [
+      ...(config.model.fallbackModel ? [config.model.fallbackModel] : []),
+      ...agentFallbacks,
+    ];
     return createResilientModelProvider(adapter, {
       timeoutMs: config.model.timeoutMs,
       maxRetries: config.model.maxRetries,
-      ...(config.model.fallbackModel ? { fallbackModel: config.model.fallbackModel } : {}),
+      ...(agentFallbackModels.length ? { fallbackModels: agentFallbackModels } : {}),
       circuitFailureThreshold: config.model.circuitFailureThreshold,
       circuitCooldownMs: config.model.circuitCooldownMs,
     });
   };
+}
+
+// Re-export the policy-aware test helper under the legacy name used by callers.
+export async function testLegacyProviderConnection(params: {
+  db: Database;
+  tenantId: string;
+  secret: string;
+  policy: ProviderEndpointPolicy;
+  input: {
+    connectionId?: string;
+    presetId?: string;
+    baseUrl?: string;
+    apiKey?: string;
+    secretRefId?: string;
+    settings?: unknown;
+  };
+  fetchImpl?: typeof fetch;
+}) {
+  return testProviderConnectionConfig({
+    exec: executorFor(params.db),
+    tenantId: params.tenantId,
+    secret: params.secret,
+    policy: params.policy,
+    input: params.input,
+    ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+  });
 }

@@ -34,6 +34,7 @@ const config: ServerConfig = {
   rateLimitPerMinute: 10_000,
   registrationMode: "invite",
   secretsKey: "connections-test-secrets-key-32chars-long",
+  providers: { allowLocalEndpoints: true },
   mcp: {
     enabled: true,
     catalogueEnabled: true,
