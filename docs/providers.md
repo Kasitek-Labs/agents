@@ -39,7 +39,10 @@ protocol appears automatically: no Nexus database or rendering change is needed.
 - **Agent author (non-admin)**: list active connections (safe display data only)
   and their models, and select an approved connection/model in agent drafts.
 - Every operation is tenant-scoped. Cross-tenant connection IDs are rejected as
-  not found. Audit events record actor, connection ID, action and outcome
+  not found. Project-restricted API keys cannot manage workspace-wide provider
+  connections or use legacy provider writes/tests and see only safe active
+  views/model discovery; existing project scope checks continue to gate agent
+  runs and exports. Audit events record actor, connection ID, action and outcome
   (`provider_connection.*` in `audit_log`) without secrets.
 
 ## Agent Server API
@@ -205,9 +208,12 @@ Automated checks in this repository (tested commits are recorded with the PR):
   discovery pagination/cache/refresh/rotation invalidation, classified test
   errors, keyless local and custom presets, Google/Anthropic header auth with no
   URL keys, legacy default-only compatibility and ambiguous write rejection,
-  migration idempotency/backfill/no-invented-model/review flag, draft default
-  preselection, publish/deploy binding validation, portable export stripping and
-  import rejection.
+  migration idempotency/backfill/no-invented-model/review flag, project-
+  restricted key denial, draft default preselection, publish/deploy binding
+  validation, portable export stripping and import rejection.
+- A populated copy of the provider-mode database was migrated/restored and
+  re-migrated (`schema_migrations` 67, connections, default pair and agents
+  preserved; no plaintext keys) to exercise restore on copied data.
 - `kastek` `@kasitek/cloud-web` typecheck, production build and unit tests passed;
   a Playwright run against the real hosted UI connected to a provider-mode Agent
   Server exercised the full provider manager and agent flows (catalogue search,
