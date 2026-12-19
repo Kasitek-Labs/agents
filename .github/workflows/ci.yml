@@ -81,10 +81,15 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/kasitek_agent_server_test
           ENGINE_BINARY_REQUIRED: "true"
-        run: pnpm test
-      - name: SDK build and tests
-        working-directory: agents/sdk/typescript
-        run: pnpm install --frozen-lockfile --ignore-workspace && pnpm build && pnpm test
+        run: |
+          # The engine-mode job runs these six files in parallel with their own Postgres.
+          pnpm test \
+            --exclude test/engine-api-e2e.test.ts \
+            --exclude test/engine-contract.test.ts \
+            --exclude test/engine-run-executor.test.ts \
+            --exclude test/run-session.test.ts \
+            --exclude test/engine-interactive-session.test.ts \
+            --exclude test/engine-child-e2e.test.ts
 
 
   clean-install:

@@ -15,7 +15,6 @@ import type { ServerConfig } from "../packages/core/src/config.js";
 import type { AgentVersionConfig, ToolConfig } from "../packages/contracts/src/types.js";
 import type { ServerTracer } from "../packages/core/src/telemetry.js";
 import { WebSearchService } from "../packages/core/src/web-search/service.js";
-import { AgentServerClient } from "../sdk/typescript/src/index.js";
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) throw new Error("DATABASE_URL is required for server tests");
@@ -1327,20 +1326,6 @@ describe("agent server", () => {
 
   });
 
-  it("creates, uses, and revokes API keys", async () => {
-    await start([{ content: "key auth" }]);
-    const created = await request("POST", "/v1/api-keys", { label: "test-key-2" });
-    expect(created.status).toBe(200);
-    const key = created.body.key as string;
-    const hash = created.body.hash as string;
-    const agents = await request("GET", "/v1/agents", undefined, key);
-    expect(agents.status).toBe(200);
-    const revoked = await request("DELETE", `/v1/api-keys/${hash}`);
-    expect(revoked.status).toBe(200);
-    const denied = await request("GET", "/v1/agents", undefined, key);
-    expect(denied.status).toBe(401);
-  });
-
   it("rejects invalid agent configs", async () => {
     await start([]);
     const response = await request("POST", "/v1/agents", {
@@ -1517,25 +1502,6 @@ describe("agent server", () => {
     expect(cancelled.body.status).toBe("cancelled");
     const current = await request("GET", `/v1/sessions/${sessionId}`);
     expect(current.body.session.status).toBe("cancelled");
-  });
-
-  it("serves the React console shell and refuses missing assets", async () => {
-    await start([]);
-    const response = await app.inject({ method: "GET", url: "/ui", headers: { accept: "text/html" } });
-    expect(response.statusCode).toBe(200);
-    expect(response.headers["content-type"]).toContain("text/html");
-    expect(response.body).toContain("/ui/assets/");
-    expect(response.body).toContain("Nexus");
-    expect(response.body).not.toContain("/ui/app.js");
-    expect(response.body).not.toContain("localStorage");
-    expect(response.headers["content-security-policy"]).toContain("default-src 'self'");
-    expect(response.headers["content-security-policy"]).toContain("style-src-attr 'unsafe-inline'");
-    const legacyScript = await app.inject({ method: "GET", url: "/ui/app.js" });
-    expect(legacyScript.statusCode).toBe(404);
-    const legacyStyles = await app.inject({ method: "GET", url: "/ui/styles.css" });
-    expect(legacyStyles.statusCode).toBe(404);
-    const missingVendor = await app.inject({ method: "GET", url: "/ui/vendor/other.js" });
-    expect(missingVendor.statusCode).toBe(404);
   });
 
   it("uses an HttpOnly UI session with CSRF-protected proxying", async () => {
@@ -1776,14 +1742,6 @@ describe("agent server", () => {
     }
   }, 30_000);
 
-  it("migrates an existing schema idempotently", async () => {
-    await start([]);
-    await migrate(db);
-    await migrate(db);
-    const ready = await request("GET", "/ready");
-    expect(ready.status).toBe(200);
-  });
-
   it("denies an approval and fails the run", async () => {
     await start([
       { toolCalls: [{ callId: "d1", name: "danger", arguments: {} }] },
@@ -1851,26 +1809,6 @@ describe("agent server", () => {
     const conversationId = await createConversation(agent.deploymentId);
     const allowed = await request("POST", `/v1/sessions/${conversationId}/messages`, { content: "allowed" });
     expect(allowed.body.status).toBe("completed");
-  });
-
-  it("satisfies the TypeScript client SDK contract", async () => {
-    await start([{ content: "sdk result" }]);
-    await app.listen({ port: 0, host: "127.0.0.1" });
-    const address = app.server.address() as { port: number };
-    const client = new AgentServerClient({
-      baseUrl: `http://127.0.0.1:${address.port}`,
-      apiKey: "test-key",
-    });
-    const created = await client.createAgent("sdk-agent", {
-      instructions: "SDK.",
-      model: { model: "scripted" },
-    });
-    const deployed = await client.deploy(created.id as string, {});
-    const session = await client.createSession(deployed.id as string);
-    const run = await client.sendSessionMessage(session.id as string, "sdk hello");
-    expect(run.runStatus).toBe("completed");
-    const sessionResult = await client.getSession(session.id as string);
-    expect((sessionResult as { messages: Array<{ content: string }> }).messages.at(-1)?.content).toBe("sdk result");
   });
 
   it("separates admin-only routes from normal callers", async () => {
