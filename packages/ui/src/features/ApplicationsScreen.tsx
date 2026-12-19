@@ -1595,7 +1595,7 @@ export function ApplicationDetail({ applicationId }: { applicationId: string }) 
                   type="button"
                   className="muted-box row-between"
                   style={{ width: "100%", textAlign: "left", cursor: "pointer" }}
-                  onClick={() => navigate(`/agents/${agent.id}/overview`)}
+                  onClick={() => navigate(`/agents/${agent.id}/playground`)}
                 >
                   <span>
                     <span className="cell-title" style={{ display: "block" }}>{agent.name}</span>

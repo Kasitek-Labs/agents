@@ -19,7 +19,7 @@ fs.mkdirSync(OUT, { recursive: true });
 
 const routes = [
   ["agents", "/#/agents"],
-  ["agent-overview", "/#/agents/ag_campaign_strategist/overview"],
+  ["agent-overview", "/#/agents/ag_campaign_strategist/playground"],
   ["agent-playground", "/#/agents/ag_campaign_strategist/playground"],
   ["agent-configure", "/#/agents/ag_campaign_strategist/configure"],
   ["agent-versions", "/#/agents/ag_campaign_strategist/versions"],

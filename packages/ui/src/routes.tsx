@@ -21,8 +21,8 @@ const EvaluationsScreen = lazy(() => import("./features/ResourceScreens.js").the
 const UsageScreen = lazy(() => import("./features/ResourceScreens.js").then((module) => ({ default: module.UsageScreen })));
 const MemoryScreen = lazy(() => import("./features/MemoryScreen.js").then((module) => ({ default: module.MemoryScreen })));
 
-type AgentTab = "overview" | "playground" | "configure" | "activity" | "versions";
-const agentTabs: AgentTab[] = ["overview", "playground", "configure", "activity", "versions"];
+type AgentTab = "playground" | "configure" | "activity" | "versions";
+const agentTabs: AgentTab[] = ["playground", "configure", "activity", "versions"];
 const developerTabs: DeveloperTab[] = ["quickstart", "api-keys", "webhooks", "documentation"];
 const settingsTabs: SettingsTab[] = ["account", "team", "providers", "governance", "system"];
 
@@ -48,7 +48,7 @@ export function AgentsRouteView({ route }: { route: string }) {
         const agentId = segments[1];
         if (!agentId) return <AgentsDirectory autoOpenCreate={search.get("new") === "1"} />;
         const rawTab = segments[2] as AgentTab | undefined;
-        const tab: AgentTab = rawTab && agentTabs.includes(rawTab) ? rawTab : "overview";
+        const tab: AgentTab = rawTab && agentTabs.includes(rawTab) ? rawTab : "playground";
         return <AgentDetail agentId={decodeURIComponent(agentId)} tab={tab} />;
       }
       case "approvals":

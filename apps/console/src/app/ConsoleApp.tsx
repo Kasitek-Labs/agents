@@ -81,7 +81,7 @@ export function ConsoleApp() {
       hint: agent.project ? `${agent.project} · agent` : "Ungrouped · agent",
       kind: "Agent",
       icon: Bot,
-      onSelect: () => navigate(`/agents/${agent.id}/overview`),
+      onSelect: () => navigate(`/agents/${agent.id}/playground`),
     }));
     const applicationEntries: ShellCommandEntry[] = allApplications.map((application) => ({
       id: `app-${application.id}`,

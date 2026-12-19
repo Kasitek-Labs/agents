@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Activity,
   AlertTriangle,
   ArrowLeft,
   Check,
@@ -26,7 +25,7 @@ import type { AgentFixture } from "../types.js";
 import { Badge, Button, Field, Modal } from "../primitives.js";
 import { agentStatusMeta, statusTone } from "./AgentsDirectory";
 
-type AgentTab = "overview" | "playground" | "configure" | "activity" | "versions";
+type AgentTab = "playground" | "configure" | "activity" | "versions";
 
 interface ChatMessage {
   id: string;
@@ -47,7 +46,6 @@ if (typeof window !== "undefined") {
 export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }) {
   const {
     allAgents,
-    allApplications,
     runs,
     knowledgeBases,
     navigate,
@@ -172,7 +170,6 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
   }
 
   const meta = agentStatusMeta(agent, role);
-  const relatedApps = allApplications.filter((app) => app.usedBy.includes(agent.name));
   const relatedRuns = runs.filter((run) => run.agentId === agent.id);
   const hasPendingChanges = agent.status === "live_with_changes" || agent.status === "blocked";
   const canEdit =
@@ -181,8 +178,7 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
     runtimeMode === "fixture" ? canEdit : permissions.deploy && (agent.can?.deploy ?? true);
   const canTest = runtimeMode === "fixture" ? canEdit : permissions.test && (agent.can?.test ?? true);
   const canInvoke = runtimeMode === "fixture" ? canEdit : permissions.invoke && (agent.can?.invoke ?? true);
-  const tabs: Array<{ id: AgentTab; label: string; icon: typeof Activity }> = [
-    { id: "overview", label: "Overview", icon: Activity },
+  const tabs: Array<{ id: AgentTab; label: string; icon: typeof Play }> = [
     { id: "playground", label: "Playground", icon: Play },
     { id: "configure", label: "Configure", icon: Settings2 },
     { id: "activity", label: "Activity", icon: MessageSquare },
@@ -419,24 +415,6 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
         })}
       </div>
 
-      {tab === "overview" && (
-        <AgentOverview
-          agent={agent}
-          relatedApps={relatedApps}
-          relatedRuns={relatedRuns}
-          onDeploy={() => {
-            if (!canDeploy) {
-              pushToast("Deploy access is required to deploy changes.", "info");
-              return;
-            }
-            setDeployError(null);
-            setDeployOpen(true);
-          }}
-          onPlayground={() => navigate(`/agents/${agent.id}/playground`)}
-          onConfigure={() => navigate(`/agents/${agent.id}/configure`)}
-          canEdit={canEdit}
-        />
-      )}
       {tab === "playground" && (
         <AgentPlayground
           agent={agent}
@@ -696,184 +674,6 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
         </p>
       </Modal>
     </>
-  );
-}
-
-function AgentOverview({
-  agent,
-  relatedApps,
-  relatedRuns,
-  onDeploy,
-  onPlayground,
-  onConfigure,
-  canEdit,
-}: {
-  agent: AgentFixture;
-  relatedApps: Array<{ id: string; name: string; credentialStatus: string }>;
-  relatedRuns: Array<{ id: string; status: string; title: string; startedAt: string }>;
-  onDeploy: () => void;
-  onPlayground: () => void;
-  onConfigure: () => void;
-  canEdit: boolean;
-}) {
-  const { navigate } = useAgentsUi();
-  const pendingChanges = agent.draftChanges.filter((change) => change !== "Draft created");
-  const expandedCredentialIssue = relatedApps.some((app) => app.credentialStatus !== "connected");
-  return (
-    <div className="stack">
-      {agent.blocker ? (
-        <div className="callout callout-warning">
-          <AlertTriangle size={16} />
-          <div>
-            <strong>One blocker before deployment.</strong> {agent.blocker}
-          </div>
-        </div>
-      ) : agent.status === "draft" ? (
-        <div className="callout callout-info">
-          <Sparkles size={16} />
-          <div>
-            <strong>This agent is still a draft.</strong> It is not serving traffic. Try it in the Playground, then
-            review and deploy changes.
-          </div>
-        </div>
-      ) : null}
-
-      <div className="section-grid">
-        <section className="card card-pad">
-          <div className="card-head">
-            <div>
-              <h2 className="card-title">Current state</h2>
-              <p className="card-subtitle">What is serving traffic now, and what is waiting for review.</p>
-            </div>
-            {agent.liveVersion ? <Badge tone="success">Live v{agent.liveVersion}</Badge> : <Badge tone="warning">Draft only</Badge>}
-          </div>
-          <div className="kv-list">
-            <div className="kv-row">
-              <span className="kv-key">Live version</span>
-              <span className="kv-val">{agent.liveVersion ? `v${agent.liveVersion} · ${agent.liveDeployedAt}` : "Not deployed"}</span>
-            </div>
-            <div className="kv-row">
-              <span className="kv-key">Draft candidate</span>
-              <span className="kv-val">v{agent.draftVersion}{pendingChanges.length > 0 ? ` · ${pendingChanges.length} pending changes` : " · no pending changes"}</span>
-            </div>
-            <div className="kv-row">
-              <span className="kv-key">Last meaningful run</span>
-              <span className="kv-val">{agent.lastRun ? `${agent.lastRun.status} · ${agent.lastRun.at}` : "No runs yet"}</span>
-            </div>
-            <div className="kv-row">
-              <span className="kv-key">Model</span>
-              <span className="kv-val mono">{agent.model}</span>
-            </div>
-          </div>
-          {pendingChanges.length > 0 ? (
-            <div style={{ marginTop: 14 }}>
-              <div className="row-between" style={{ marginBottom: 8 }}>
-                <strong style={{ fontSize: 12.5 }}>Pending draft changes</strong>
-                <button type="button" className="chip-btn" onClick={onConfigure} disabled={!canEdit}>
-                  Review in Configure
-                </button>
-              </div>
-              <ul className="diff-list">
-                {pendingChanges.map((change) => (
-                  <li key={change} className="changed">{change}</li>
-                ))}
-              </ul>
-            </div>
-          ) : null}
-          <div className="row wrap" style={{ marginTop: 16 }}>
-            {pendingChanges.length > 0 || agent.liveVersion === null ? (
-              <Button variant="primary" onClick={onDeploy} disabled={!canEdit || Boolean(agent.blocker)}>
-                <UploadCloud size={15} /> Review & deploy
-              </Button>
-            ) : null}
-            <Button variant="secondary" onClick={onPlayground}>
-              <Play size={15} /> Open Playground
-            </Button>
-            <Button variant="ghost" onClick={onConfigure}>
-              <Settings2 size={15} /> Configure
-            </Button>
-          </div>
-        </section>
-
-        <section className="card card-pad">
-          <div className="card-head">
-            <div>
-              <h2 className="card-title">Recent activity</h2>
-              <p className="card-subtitle">Real calls and conversations for this agent.</p>
-            </div>
-            <Button variant="ghost" size="sm" onClick={() => navigate("/activity")}>View all</Button>
-          </div>
-          {relatedRuns.length === 0 ? (
-            <div className="muted-box">
-              <p className="muted" style={{ fontSize: 12.5 }}>No activity yet. Test this agent in the Playground to see a trace.</p>
-            </div>
-          ) : (
-            <div className="stack" style={{ gap: 8 }}>
-              {relatedRuns.map((run) => (
-                <button
-                  key={run.id}
-                  type="button"
-                  className="list-row"
-                  style={{ border: "1px solid var(--line)", borderRadius: 8 }}
-                  onClick={() => navigate(`/activity/${run.id}`)}
-                >
-                  <div className="list-row-title">
-                    {run.title}
-                    <Badge tone={run.status === "failed" ? "danger" : "success"}>{run.status}</Badge>
-                  </div>
-                  <div className="list-row-meta">{run.startedAt} · {run.id}</div>
-                </button>
-              ))}
-            </div>
-          )}
-          <div className="stat-row" style={{ marginTop: 14 }}>
-            <div className="stat-card">
-              <div className="stat-label">Calls · last 7 days</div>
-              <div className="stat-value">{agent.source === "Growth" ? "184" : "—"}</div>
-              <div className="stat-sub">Live conversations</div>
-            </div>
-            <div className="stat-card">
-              <div className="stat-label">Median latency</div>
-              <div className="stat-value">{agent.source === "Growth" ? "1.2s" : "—"}</div>
-              <div className="stat-sub">Live v{agent.liveVersion ?? "—"}</div>
-            </div>
-            <div className="stat-card">
-              <div className="stat-label">Open blockers</div>
-              <div className="stat-value">{expandedCredentialIssue || agent.blocker ? "1" : "0"}</div>
-              <div className="stat-sub">Connection or review</div>
-            </div>
-          </div>
-        </section>
-      </div>
-
-      <section className="card card-pad">
-        <div className="card-head">
-          <div>
-            <h2 className="card-title">Connected applications</h2>
-            <p className="card-subtitle">Tools and connections this agent can use. Permissions are checked at execution time.</p>
-          </div>
-        </div>
-        {relatedApps.length === 0 ? (
-          <div className="muted-box">
-            <p className="muted" style={{ fontSize: 12.5 }}>No connected application is mapped to this agent yet.</p>
-          </div>
-        ) : (
-          <div className="section-grid">
-            {relatedApps.map((app) => (
-              <div key={app.id} className="muted-box row-between">
-                <div>
-                  <div className="cell-title">{app.name}</div>
-                  <div className="cell-sub">{app.credentialStatus === "connected" ? "Credential healthy" : "Credential expired"}</div>
-                </div>
-                <Button size="sm" variant="secondary" onClick={() => navigate(`/applications/${app.id}`)}>
-                  View application
-                </Button>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-    </div>
   );
 }
 

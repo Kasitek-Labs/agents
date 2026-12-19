@@ -374,7 +374,7 @@ export function RunInspector({ runId }: { runId: string }) {
                 <button
                   type="button"
                   className="chip-btn"
-                  onClick={() => navigate(`/agents/${agent.id}/overview`)}
+                  onClick={() => navigate(`/agents/${agent.id}/playground`)}
                 >
                   {agent.name}
                 </button>
@@ -492,7 +492,7 @@ export function RunInspector({ runId }: { runId: string }) {
                     <button
                       type="button"
                       className="chip-btn"
-                      onClick={() => navigate(`/agents/${agent.id}/overview`)}
+                      onClick={() => navigate(`/agents/${agent.id}/playground`)}
                     >
                       {agent.name}
                     </button>

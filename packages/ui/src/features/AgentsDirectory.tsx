@@ -141,7 +141,7 @@ export function AgentsDirectory({ autoOpenCreate = false }: { autoOpenCreate?: b
       });
       setDialogOpen(false);
       pushToast(`${agent.name} created as a draft. Test it before deploying.`);
-      navigate(`/agents/${agent.id}/overview`);
+      navigate(`/agents/${agent.id}/playground`);
     } catch (error) {
       setFormError(errorMessage(error));
     } finally {
@@ -332,7 +332,7 @@ export function AgentsDirectory({ autoOpenCreate = false }: { autoOpenCreate?: b
                   <tr
                     key={agent.id}
                     className="clickable"
-                    onClick={() => navigate(`/agents/${agent.id}/overview`)}
+                    onClick={() => navigate(`/agents/${agent.id}/playground`)}
                   >
                     <td>
                       <div className="agent-name-cell">

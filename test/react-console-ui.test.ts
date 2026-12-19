@@ -237,10 +237,14 @@ describe("React console live acceptance journeys", () => {
       await page.getByRole("heading", { level: 1, name: "Onboarding Agent" }).waitFor({ timeout: 10_000 });
       await page.getByText("Draft only").first().waitFor();
       const agentId = await page.evaluate(() => {
-        const match = window.location.pathname.match(/\/ui\/agents\/([^/]+)\/overview/);
+        const match = window.location.pathname.match(/\/ui\/agents\/([^/]+)\/playground/);
         return match?.[1] ?? "";
       });
       expect(agentId).toBeTruthy();
+
+      // Legacy /overview deep links resolve to the default Playground tab.
+      await page.goto(`${baseUrl}/ui/agents/${agentId}/overview`, { waitUntil: "domcontentloaded" });
+      await page.getByRole("tab", { name: "Playground", selected: true }).waitFor();
 
       // Test safely in Playground (server fixture sandbox) before deploying.
       await page.getByRole("tab", { name: "Playground" }).click();

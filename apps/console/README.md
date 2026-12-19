@@ -33,7 +33,7 @@ serves the synthetic populated/empty/250-agent fixture modes.
 
 ## Routes
 
-- `/ui/agents`, `/ui/agents/:id/overview|playground|configure|activity|versions`
+- `/ui/agents`, `/ui/agents/:id/playground|configure|activity|versions`
 - `/ui/approvals`
 - `/ui/applications`, `/ui/applications/:id`
 - `/ui/knowledge`, `/ui/workflows`

@@ -146,7 +146,7 @@ function assert(condition, message) {
   step("C1. failed filter -> redacted tool call -> reconnect -> retry queued");
 
   // C2. Blocked deploy -> reconnect Field Manager (token validation + eye toggle) -> deploy
-  await fresh("/agents/ag_appointment_recovery/overview");
+  await fresh("/agents/ag_appointment_recovery/playground");
   await page.getByRole("button", { name: "Deploy changes" }).click();
   await dialog().waitFor();
   await dialog().getByText("Blocked:").waitFor();

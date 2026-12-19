@@ -818,7 +818,7 @@ export function OverviewScreen() {
       onOpenAgents={() => navigate("/agents")}
       onOpenActivity={() => navigate("/activity")}
       onOpenRun={(runId) => navigate(`/activity/${encodeURIComponent(runId)}`)}
-      onOpenAgent={(agentId) => navigate(`/agents/${encodeURIComponent(agentId)}/overview`)}
+      onOpenAgent={(agentId) => navigate(`/agents/${encodeURIComponent(agentId)}/playground`)}
       onOpenApprovals={() => navigate("/approvals")}
       onRefresh={refresh}
       refreshBusy={dataLoading}

@@ -76,7 +76,7 @@ function legacyRouteFromQuery(): string | null {
   const params = new URLSearchParams(window.location.search);
   if ([...params.keys()].length === 0) return null;
   const agent = params.get("agent");
-  if (agent) return `/agents/${encodeURIComponent(agent)}/overview`;
+  if (agent) return `/agents/${encodeURIComponent(agent)}/playground`;
   if (params.get("session") || params.get("conversation")) return "/activity";
   const view = params.get("view");
   if (!view) return null;
