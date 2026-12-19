@@ -1,14 +1,14 @@
-# KasiTek Agents
+# Nexus
 
 A self-hostable, fair-code platform for deploying, managing, and operating AI agents.
 
-KasiTek Agents provides the control plane and operational layer around agent execution — including versioning, deployments, sessions, approvals, knowledge retrieval, MCP connectors, and an operator UI. It is built with TypeScript and PostgreSQL, powered by the open-source [KasiTek Runtime](https://github.com/Kasitek-Labs/runtime), and scales from a single process to durable workers backed by the [KasiTek Execution](https://github.com/Kasitek-Labs/execution).
+Nexus provides the control plane and operational layer around agent execution — including versioning, deployments, sessions, approvals, knowledge retrieval, MCP connectors, and an operator UI. It is built with TypeScript and PostgreSQL, powered by the open-source [KasiTek Runtime](https://github.com/Kasitek-Labs/runtime), and scales from a single process to durable workers backed by the [KasiTek Execution](https://github.com/Kasitek-Labs/execution).
 
 ## Offerings
 
 - **Community (Free, Self-Hosted):** Full self-hostable server and operator UI under the [Sustainable Use License v1.0 (`SUL-1.0`)](LICENSE) for internal business, personal, and non-commercial use.
 - **Enterprise:** Self-hosted deployment with enterprise governance, support, and commercial licensing — contact [contact@kasitek.co.za](mailto:contact@kasitek.co.za).
-- **Cloud:** Fully managed KasiTek Agents at [kasitek.co.za](https://kasitek.co.za).
+- **Cloud:** Fully managed Nexus at [kasitek.co.za](https://kasitek.co.za).
 
 ## Features
 
@@ -23,7 +23,7 @@ KasiTek Agents provides the control plane and operational layer around agent exe
 
 ## Self-hosting (Community — Docker Compose)
 
-The fastest way to run KasiTek Agents is the published Docker Compose stack in [`deploy/`](deploy/):
+The fastest way to run Nexus is the published Docker Compose stack in [`deploy/`](deploy/):
 
 ```bash
 git clone https://github.com/Kasitek-Labs/agents.git
@@ -58,7 +58,7 @@ For queue mode, run `EXECUTION_MODE=queue pnpm dev:worker` alongside `dev:api`. 
 
 All `/v1` routes authenticate with `Authorization: Bearer <api-key>` and cover agents, sessions, runs, tools, knowledge, and approvals. See the [OpenAPI schema](docs/openapi.json) for the full contract.
 
-The official TypeScript client (`@kasitek/agents-client`, in [`sdk/typescript`](sdk/typescript)) is licensed under **Apache-2.0** so you can integrate KasiTek Agents into any commercial or open-source application.
+The official TypeScript client (`@kasitek/agents-client`, in [`sdk/typescript`](sdk/typescript)) is licensed under **Apache-2.0** so you can integrate Nexus into any commercial or open-source application.
 
 ## Ecosystem
 
@@ -67,7 +67,7 @@ The official TypeScript client (`@kasitek/agents-client`, in [`sdk/typescript`](
 | [KasiTek Runtime](https://github.com/Kasitek-Labs/runtime) | Lightweight, zero-dependency runtime for building and executing AI agents. | Apache-2.0 |
 | [KasiTek Execution](https://github.com/Kasitek-Labs/execution) | Durable execution, scheduling, and workload management. | Apache-2.0 |
 | [Spectra](https://github.com/Kasitek-Labs/evals) | Evaluation platform for testing agent behaviour, reliability, and performance. | Apache-2.0 |
-| **KasiTek Agents** *(this repo)* | Self-hostable platform for deploying, managing, and operating AI agents. | SUL-1.0 *(SDK: Apache-2.0)* |
+| **Nexus** *(this repo)* | Self-hostable platform for deploying, managing, and operating AI agents. | SUL-1.0 *(SDK: Apache-2.0)* |
 
 ## Documentation
 
@@ -77,7 +77,7 @@ The official TypeScript client (`@kasitek/agents-client`, in [`sdk/typescript`](
 
 ## Licensing
 
-KasiTek Agents is fair-code / source-available under the [Sustainable Use License v1.0 (`SUL-1.0`)](LICENSE). You can use and modify it for free for internal business purposes, personal use, or non-commercial projects. Commercial redistribution, white-labeling, or offering KasiTek Agents as a hosted service requires a commercial license — contact [contact@kasitek.co.za](mailto:contact@kasitek.co.za).
+Nexus is fair-code / source-available under the [Sustainable Use License v1.0 (`SUL-1.0`)](LICENSE). You can use and modify it for free for internal business purposes, personal use, or non-commercial projects. Commercial redistribution, white-labeling, or offering Nexus as a hosted service requires a commercial license — contact [contact@kasitek.co.za](mailto:contact@kasitek.co.za).
 
 The TypeScript client SDK in [`sdk/typescript`](sdk/typescript) is licensed separately under [Apache-2.0](sdk/typescript/LICENSE).
 

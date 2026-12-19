@@ -131,7 +131,7 @@ async function requestJson<T>(path: string, options: RequestOptions = {}): Promi
     });
   } catch (cause) {
     if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
-    throw new ApiError(0, "NETWORK_ERROR", "Unable to reach the KasiTek Agents server. Check your connection and retry.");
+    throw new ApiError(0, "NETWORK_ERROR", "Unable to reach the Nexus server. Check your connection and retry.");
   }
   const text = await response.text();
   let payload: unknown = null;
@@ -204,7 +204,7 @@ export async function apiV1Binary(
       body,
     });
   } catch {
-    throw new ApiError(0, "NETWORK_ERROR", "Unable to reach the KasiTek Agents server. Check your connection and retry.");
+    throw new ApiError(0, "NETWORK_ERROR", "Unable to reach the Nexus server. Check your connection and retry.");
   }
   const text = await response.text();
   let payload: unknown = null;

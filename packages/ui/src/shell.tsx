@@ -35,25 +35,21 @@ export type ShellIcon = ComponentType<{
   strokeWidth?: number | string;
 }>;
 
-/** KasiTek Labs mark: layered squares, matching the console favicon and logo.png. */
-export function KasiTekMark({ size = 24 }: { size?: number }) {
-  const gradientId = `kasitek-mark-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+const NEXUS_MARK_PATH =
+  "M0 22C0 0 32 -10 43 14C61 68 119 68 137 14C148 -10 180 0 180 22C180 34 173 41 163 45C111 63 111 117 163 135C188 144 184 180 158 180C146 180 140 173 136 163C119 112 61 112 44 163C40 173 34 180 22 180C-4 180 -8 144 17 135C69 117 69 63 17 45C7 41 0 34 0 22Z";
+
+/** Nexus mark, using the approved on-light and on-dark product colours. */
+export function NexusMark({ size = 24 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="41 47 364 364" fill="none" aria-hidden="true">
-      <defs>
-        <linearGradient id={gradientId} x1="0%" y1="100%" x2="0%" y2="0%">
-          <stop offset="0%" stopColor="#0E1C2F" />
-          <stop offset="100%" stopColor="#2A5080" />
-        </linearGradient>
-      </defs>
-      <rect x="41" y="47" width="364" height="364" rx="72" fill="#FFFFFF" />
-      <rect x="161" y="167" width="234" height="234" rx="14" fill="#0E1C2F" opacity="0.10" />
-      <rect x="106" y="112" width="234" height="234" rx="14" fill="#0E1C2F" opacity="0.28" />
-      <rect x="51" y="57" width="234" height="234" rx="14" fill={`url(#${gradientId})`} />
-      <rect x="51" y="57" width="46" height="46" rx="8" fill="#C9A84C" />
+    <svg width={size} height={size} viewBox="0 0 186 186" fill="none" aria-hidden="true">
+      <path className="nexus-mark-light" fill="#7032BC" fillRule="evenodd" transform="translate(3 3)" d={NEXUS_MARK_PATH} />
+      <path className="nexus-mark-dark" fill="#AE68FA" fillRule="evenodd" transform="translate(3 3)" d={NEXUS_MARK_PATH} />
     </svg>
   );
 }
+
+/** Backwards-compatible alias for the previous mark export. */
+export const KasiTekMark = NexusMark;
 
 export interface ShellNavItem {
   id: string;
@@ -205,7 +201,7 @@ export function AppShell({
           {brand.onSelect ? (
             <button type="button" className="shell-brand" onClick={brand.onSelect} title={[brand.name, brand.product].filter(Boolean).join(" · ")}>
               <span className="brand-mark" aria-hidden="true">
-                {brand.mark ?? <KasiTekMark />}
+                {brand.mark ?? <NexusMark />}
               </span>
               <span className="shell-brand-copy">
                 <span className="shell-brand-name">{brand.name}</span>
@@ -214,7 +210,7 @@ export function AppShell({
           ) : (
             <div className="shell-brand">
               <span className="brand-mark" aria-hidden="true">
-                {brand.mark ?? <KasiTekMark />}
+                {brand.mark ?? <NexusMark />}
               </span>
               <span className="shell-brand-copy">
                 <span className="shell-brand-name">{brand.name}</span>

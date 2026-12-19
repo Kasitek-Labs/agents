@@ -3758,6 +3758,18 @@ button.shell-brand:hover {
   height: 24px;
 }
 
+.nexus-mark-dark {
+  display: none;
+}
+
+[data-theme="dark"] .nexus-mark-light {
+  display: none;
+}
+
+[data-theme="dark"] .nexus-mark-dark {
+  display: inline;
+}
+
 .shell-brand-name {
   font-size: 17px;
   font-weight: 650;

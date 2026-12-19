@@ -33,7 +33,7 @@ export function buildPasswordResetEmail(input: PasswordResetEmailInput): EmailCo
   const text = [
     greeting,
     "",
-    "Use this link to set a new password for KasiTek Agents:",
+    "Use this link to set a new password for Nexus:",
     input.resetUrl,
     "",
     `The link expires in ${expiry} and can be used once.`,
@@ -43,11 +43,11 @@ export function buildPasswordResetEmail(input: PasswordResetEmailInput): EmailCo
   const safeUrl = escapeHtml(input.resetUrl);
   const html = [
     `<p>${safeGreeting}</p>`,
-    "<p>Use this link to set a new password for KasiTek Agents:</p>",
+    "<p>Use this link to set a new password for Nexus:</p>",
     `<p><a href="${safeUrl}">Reset password</a></p>`,
     `<p>The link expires in ${expiry} and can be used once. If you did not request a password reset, you can ignore this email.</p>`,
   ].join("\n");
-  return { subject: "Reset your KasiTek Agents password", text, html };
+  return { subject: "Reset your Nexus password", text, html };
 }
 
 export function buildInvitationEmail(input: InvitationEmailInput): EmailContent {
@@ -57,7 +57,7 @@ export function buildInvitationEmail(input: InvitationEmailInput): EmailContent 
   const text = [
     "Hi,",
     "",
-    `You've been invited to join KasiTek Agents as a ${roleLabel}.`,
+    `You've been invited to join Nexus as a ${roleLabel}.`,
     "",
     "Accept this invitation:",
     input.inviteUrl,
@@ -67,9 +67,9 @@ export function buildInvitationEmail(input: InvitationEmailInput): EmailContent 
   const safeUrl = escapeHtml(input.inviteUrl);
   const html = [
     "<p>Hi,</p>",
-    `<p>You've been invited to join KasiTek Agents as a ${roleLabel}.</p>`,
+    `<p>You've been invited to join Nexus as a ${roleLabel}.</p>`,
     `<p><a href="${safeUrl}">Accept invitation</a></p>`,
     `<p>This invitation expires in ${expiry}. If you weren't expecting this, you can ignore this email.</p>`,
   ].join("\n");
-  return { subject: "You're invited to KasiTek Agents", text, html };
+  return { subject: "You're invited to Nexus", text, html };
 }

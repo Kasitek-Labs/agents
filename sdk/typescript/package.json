@@ -2,7 +2,7 @@
   "name": "@kasitek/agents-client",
   "version": "0.1.0",
   "type": "module",
-  "description": "TypeScript client for KasiTek Agents.",
+  "description": "TypeScript client for Nexus.",
   "files": [
     "dist",
     "README.md",

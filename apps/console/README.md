@@ -1,4 +1,4 @@
-# KasiTek Agents console (React)
+# Nexus console (React)
 
 React 19 + Vite 6 + TypeScript operator console for issue
 [#126](https://github.com/Kasitek-Labs/agents/issues/126). It is integrated into the

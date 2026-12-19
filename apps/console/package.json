@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "React/Vite operator console prototype and rebuild for KasiTek Agents.",
+  "description": "React/Vite operator console prototype and rebuild for Nexus.",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

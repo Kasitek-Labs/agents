@@ -1,6 +1,6 @@
 # Standalone memory host example
 
-This sample shows optional end-user memory controls in an independent product host. The host backend talks to KasiTek Agents only through the published `@kasitek/agents-client` SDK and Node.js built-ins.
+This sample shows optional end-user memory controls in an independent product host. The host backend talks to Nexus only through the published `@kasitek/agents-client` SDK and Node.js built-ins.
 
 - `backend.mjs` — tiny HTTP host. Resolves the authenticated workspace and end-user subject in the host, checks that the user may use memory controls, then calls the public Agents SDK for list, recall, correct, forget/deletion status and session creation (including `memoryTemporary: true`).
 - `run.mjs` — walkthrough that seeds two subjects, starts the host and exercises workspace isolation, denied access, correction, stale-tab conflict and optional temporary-session selection.
