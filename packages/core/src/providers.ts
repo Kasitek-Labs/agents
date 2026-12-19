@@ -443,13 +443,19 @@ export function createProviderAwareModelFactory(
         configurable: true,
         enumerable: false,
       });
-      return createResilientModelProvider(adapter, {
+      const resilient = createResilientModelProvider(adapter, {
         timeoutMs: config.model.timeoutMs,
         maxRetries: config.model.maxRetries,
         ...(agentFallbacks.length ? { fallbackModels: agentFallbacks } : {}),
         circuitFailureThreshold: config.model.circuitFailureThreshold,
         circuitCooldownMs: config.model.circuitCooldownMs,
       });
+      Object.defineProperty(resilient, "providerBinding", {
+        value: binding,
+        configurable: true,
+        enumerable: false,
+      });
+      return resilient;
     }
 
     if (config.model.mode === "deterministic") return deterministic(agentConfig, tenantId);
@@ -457,8 +463,9 @@ export function createProviderAwareModelFactory(
     const credential = await resolveDefaultCredential(exec, tenantId, secret);
     if (!credential) {
       const adapter = await fallback(agentConfig, tenantId);
+      const existingBinding = (adapter as { providerBinding?: ProviderBindingMetadata }).providerBinding;
       Object.defineProperty(adapter, "providerBinding", {
-        value: {
+        value: existingBinding ?? {
           connectionId: null,
           presetId: "environment",
           protocol: "openai-chat",
@@ -512,13 +519,19 @@ export function createProviderAwareModelFactory(
       ...(config.model.fallbackModel ? [config.model.fallbackModel] : []),
       ...agentFallbacks,
     ];
-    return createResilientModelProvider(adapter, {
+    const resilient = createResilientModelProvider(adapter, {
       timeoutMs: config.model.timeoutMs,
       maxRetries: config.model.maxRetries,
       ...(agentFallbackModels.length ? { fallbackModels: agentFallbackModels } : {}),
       circuitFailureThreshold: config.model.circuitFailureThreshold,
       circuitCooldownMs: config.model.circuitCooldownMs,
     });
+    Object.defineProperty(resilient, "providerBinding", {
+      value: binding,
+      configurable: true,
+      enumerable: false,
+    });
+    return resilient;
   };
 }
 

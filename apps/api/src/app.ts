@@ -3000,6 +3000,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     const versions = await deps.db.query<Record<string, unknown>>(
       `select av.id, av.version, av.config_hash, av.published, av.created_at,
+              av.config->'model'->>'model' as model,
+              av.config->'model'->>'connectionId' as connection_id,
               exists (
                 select 1 from deployments d
                 where d.agent_id = av.agent_id and d.version_id = av.id and d.tenant_id = $2
@@ -3043,14 +3045,29 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       `select lifecycle_mode from agents where id = $1`,
       [loaded.agent.id],
     );
+    type LiveSummary = NonNullable<typeof summary.live>;
+    let liveDetail:
+      | (LiveSummary & { model?: string | null; connectionId?: string | null })
+      | null = summary.live ?? null;
+    if (summary.live?.versionId) {
+      const liveVersion = await deps.db.one<{
+        config: { model?: { model?: string; connectionId?: string } };
+      }>(`select config from agent_versions where id = $1`, [summary.live.versionId]);
+      liveDetail = {
+        ...summary.live,
+        model: liveVersion?.config?.model?.model ?? null,
+        connectionId: liveVersion?.config?.model?.connectionId ?? null,
+      };
+    }
     return {
       agent: {
         ...summary,
         draft: detailDraft,
+        live: liveDetail,
         lifecycleMode: agentRow?.lifecycle_mode ?? summary.lifecycleMode,
       },
       draft: detailDraft,
-      live: summary.live,
+      live: liveDetail,
       versions: versions.map((version) => ({
         id: String(version.id),
         version: Number(version.version),
@@ -3059,6 +3076,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         hasDeployment: Boolean(version.has_deployment),
         activated: Boolean(version.activated),
         currentlyLive: summary.live?.versionId === String(version.id),
+        model: version.model ? String(version.model) : null,
+        connectionId: version.connection_id ? String(version.connection_id) : null,
         createdAt: isoOrNull(version.created_at),
         firstDeploymentAt: isoOrNull(version.first_deployment_at),
         lastActivatedAt: isoOrNull(version.last_activated_at),
@@ -5507,6 +5526,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     let outputText: string | null;
     let resultDigest: string | null;
     let insertedTestRun: Record<string, unknown> | undefined;
+    let resolvedProvider: Record<string, unknown> | null = null;
     try {
       await deps.db.tx(async (client) => {
         await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [`agent-draft-test:${agentId}`]);
@@ -5614,6 +5634,31 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
               : "";
       outputText = redactSecrets(candidateText).slice(0, 2000);
       resultDigest = outputText ? createHash("sha256").update(outputText).digest("hex") : null;
+      const providerEvent = await deps.db.one<{ data: Record<string, unknown> }>(
+        `select data from run_events
+         where run_id = $1 and type = 'provider.resolved'
+         order by id desc limit 1`,
+        [runId],
+      );
+      if (providerEvent?.data) {
+        resolvedProvider = {
+          ...(typeof providerEvent.data.connectionId === "string"
+            ? { connectionId: providerEvent.data.connectionId }
+            : { connectionId: null }),
+          ...(typeof providerEvent.data.presetId === "string"
+            ? { presetId: providerEvent.data.presetId }
+            : {}),
+          ...(typeof providerEvent.data.protocol === "string"
+            ? { protocol: providerEvent.data.protocol }
+            : {}),
+          ...(typeof providerEvent.data.model === "string"
+            ? { model: providerEvent.data.model }
+            : {}),
+          ...(typeof providerEvent.data.credentialVersion === "number"
+            ? { credentialVersion: providerEvent.data.credentialVersion }
+            : {}),
+        };
+      }
       // Record evidence before sandbox teardown cascades the session/run.
       insertedTestRun = await deps.db.one<Record<string, unknown>>(
         `insert into agent_draft_test_runs(
@@ -5654,7 +5699,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       configHash: String(draft.config_hash),
     });
     reply.code(201);
-    return { testRun: serializeDraftTestRun(insertedTestRun!) };
+    return {
+      testRun: {
+        ...serializeDraftTestRun(insertedTestRun!),
+        ...(resolvedProvider ? { provider: resolvedProvider } : {}),
+      },
+    };
   });
 
   app.post("/v1/agent-drafts/:id/publish", async (request, reply) => {

@@ -40,6 +40,9 @@ export interface WorkspaceAgentLive {
   pointerRevision: number;
   paused: boolean;
   updatedAt: string | null;
+  /** Model and connection recorded on the deployed agent version. */
+  model?: string | null;
+  connectionId?: string | null;
 }
 
 export interface WorkspaceAgentSummary {
@@ -76,6 +79,8 @@ export interface WorkspaceAgentDetail {
     hasDeployment: boolean;
     activated: boolean;
     currentlyLive: boolean;
+    model?: string | null;
+    connectionId?: string | null;
     createdAt: string | null;
     firstDeploymentAt: string | null;
     lastActivatedAt: string | null;
@@ -753,6 +758,13 @@ export interface AgentDraftTestRun {
   createdByPrincipalId: string | null;
   createdAt: string;
   completedAt: string | null;
+  /** Safe resolved provider metadata for the draft test run. */
+  provider?: {
+    model?: string;
+    connectionId?: string | null;
+    presetId?: string;
+    credentialVersion?: number | null;
+  };
 }
 
 export interface AgentDraft {

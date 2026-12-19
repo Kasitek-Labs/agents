@@ -517,6 +517,19 @@ describe("provider connection lifecycle and execution isolation", () => {
       });
       expect(secondA.id).not.toBe(connectionA.id);
 
+      const boundFactory = createProviderAwareModelFactory(db, config());
+      const boundAdapter = await boundFactory(
+        { instructions: "Test", model: { model: "shared-model-id", connectionId: connectionA.id } },
+        TENANT_A,
+      );
+      expect((boundAdapter as unknown as { providerBinding?: Record<string, unknown> }).providerBinding).toMatchObject({
+        connectionId: connectionA.id,
+        presetId: "openai",
+        protocol: "openai-chat",
+        model: "shared-model-id",
+        credentialVersion: 1,
+      });
+
       const [resultA, resultB] = await Promise.all([
         runBoundAgent(TENANT_A, connectionA.id, "shared-model-id"),
         runBoundAgent(TENANT_A, connectionB.id, "shared-model-id"),

@@ -161,6 +161,75 @@ rolling back and retain all connection records for compatible workers.
 The restore fence scanner also inspects `provider_connections` for credentials
 matching provider revocation tombstones.
 
+## SDK example
+
+```ts
+import { AgentServerClient } from "@kasitek/agents-sdk";
+
+const client = new AgentServerClient({ baseUrl: "https://agents.example.com", apiKey });
+
+// Discover connections and connect a provider (admin).
+const listed = await client.listProviderConnections();
+const connection = await client.createProviderConnection({
+  name: "Production OpenAI",
+  presetId: "openai",
+  apiKey: process.env.OPENAI_API_KEY!,
+  model: "gpt-4.1-mini",
+  setDefault: true,
+});
+const models = await client.listProviderConnectionModels(connection.connection.id, { refresh: true });
+
+// Bind an agent revision to the connection + exact model ID.
+const agent = await client.createAgent("Support agent", {
+  instructions: "Answer support questions carefully.",
+  model: { connectionId: connection.connection.id, model: models.models[0].id },
+});
+const detail = await client.getWorkspaceAgent(agent.id);
+await client.deployWorkspaceAgent(agent.id, { revision: detail.draft!.revision });
+
+// Rotate without republishing; runs resolve the current credential at execution time.
+await client.rotateProviderConnectionKey(connection.connection.id, { apiKey: nextKey });
+```
+
+## Verification evidence
+
+Automated checks in this repository (tested commits are recorded with the PR):
+
+- `pnpm typecheck` and `pnpm test` passed with provider connection, catalogue,
+  migration, binding, credential rotation/revocation, restore fence, SDK and
+  OpenAPI contract suites included.
+- `test/provider-connections.test.ts` covers: multiple accounts for one preset
+  with distinct sentinel keys on separate controlled HTTP endpoints, tenant
+  isolation and overlapping names across two tenants, encrypted storage and
+  secret-free responses/audit metadata/run diagnostics, endpoint/redirect policy,
+  discovery pagination/cache/refresh/rotation invalidation, classified test
+  errors, keyless local and custom presets, Google/Anthropic header auth with no
+  URL keys, legacy default-only compatibility and ambiguous write rejection,
+  migration idempotency/backfill/no-invented-model/review flag, draft default
+  preselection, publish/deploy binding validation, portable export stripping and
+  import rejection.
+- `kastek` `@kasitek/cloud-web` typecheck, production build and unit tests passed;
+  a Playwright run against the real hosted UI connected to a provider-mode Agent
+  Server exercised the full provider manager and agent flows (catalogue search,
+  connect/test/edit/rotate/default/disable, duplicate-provider connections,
+  auto-preselected model, searchable model picker, draft vs live models,
+  Playground draft/live runs, Activity run diagnostics). Screenshots were captured
+  outside the repository; no raw key appeared in UI text, browser storage, logs or
+  responses.
+- SDK and HTTP verification against the provider-mode Agent Server ran two
+  concurrent agents bound to different connections with overlapping model IDs
+  across OpenAI Chat, Anthropic Messages and Google Gemini controlled endpoints,
+  verified upstream credentials per endpoint, default changes not moving
+  published agents, key rotation without republishing, rollback restoring the
+  original binding, fail-closed disabled connections, in-use delete rejection and
+  persistence across a server restart.
+- **Live vendor verification is still blocked**: no authorized live provider
+  credentials were available in this environment. The controlled HTTP endpoints
+  exercise real wire protocols, auth headers, streaming and isolation, but are
+  not evidence of a real vendor account. Complete the live checklist below with
+  authorized credentials and bounded spend before treating vendor live
+  compatibility as verified.
+
 ## Preset support matrix
 
 Source of truth: `@kasitek/runtime` `BUILTIN_MODEL_PROVIDERS` plus the Agent
