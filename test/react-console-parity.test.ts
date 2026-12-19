@@ -42,7 +42,10 @@ describe("React console API/SDK parity", () => {
         }
       }
     }
-    const files = await sourceFiles(join(repoRoot, "apps/console/src"));
+    const files = [
+      ...(await sourceFiles(join(repoRoot, "apps/console/src"))),
+      ...(await sourceFiles(join(repoRoot, "packages/ui/src"))),
+    ];
     const calls = new Map<string, string>();
     const pattern = /apiV1(?:<[^>]*>)?\(\s*["'](GET|POST|PUT|PATCH|DELETE)["']\s*,\s*(`[^`]+`|"[^"]+"|'[^']+')/g;
     for (const file of files) {
@@ -60,8 +63,8 @@ describe("React console API/SDK parity", () => {
   });
 
   it("documents session/account/stream transport exceptions outside /v1", async () => {
-    const source = await readFile(join(repoRoot, "apps/console/src/app/store.tsx"), "utf8");
-    const apiSource = await readFile(join(repoRoot, "apps/console/src/app/api.ts"), "utf8");
+    const source = await readFile(join(repoRoot, "packages/ui/src/store.tsx"), "utf8");
+    const apiSource = await readFile(join(repoRoot, "packages/ui/src/api.ts"), "utf8");
     // Session/account endpoints use the cookie adapter directly (no public SDK method).
     for (const endpoint of [
       "/ui/auth/config",
@@ -78,7 +81,10 @@ describe("React console API/SDK parity", () => {
     expect(apiSource).toContain("/ui/api");
     expect(apiSource).toContain("startsWith(\"/v1/\")");
     // The React console must not import the server-only SDK module in browser code.
-    const files = await sourceFiles(join(repoRoot, "apps/console/src"));
+    const files = [
+      ...(await sourceFiles(join(repoRoot, "apps/console/src"))),
+      ...(await sourceFiles(join(repoRoot, "packages/ui/src"))),
+    ];
     for (const file of files) {
       const source = await readFile(file, "utf8");
       // Strip code-sample template literals (documentation strings) before checking imports.

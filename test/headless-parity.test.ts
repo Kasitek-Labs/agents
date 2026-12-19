@@ -142,7 +142,10 @@ function readText(relativePath: string): Promise<string> {
   return readFile(new URL(relativePath, import.meta.url), "utf8");
 }
 
-const consoleSourceRoot = fileURLToPath(new URL("../apps/console/src", import.meta.url));
+const consoleSourceRoots = [
+  fileURLToPath(new URL("../apps/console/src", import.meta.url)),
+  fileURLToPath(new URL("../packages/ui/src", import.meta.url)),
+];
 
 async function readConsoleSourcesOf(dir: string): Promise<string[]> {
   const entries = await readdir(dir, { withFileTypes: true });
@@ -156,7 +159,9 @@ async function readConsoleSourcesOf(dir: string): Promise<string[]> {
 }
 
 async function readConsoleSources(): Promise<string> {
-  return (await readConsoleSourcesOf(consoleSourceRoot)).join("\n");
+  const parts: string[] = [];
+  for (const root of consoleSourceRoots) parts.push(...(await readConsoleSourcesOf(root)));
+  return parts.join("\n");
 }
 
 describe("headless parity inventory", () => {

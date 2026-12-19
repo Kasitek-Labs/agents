@@ -10,9 +10,9 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
-import { apiV1, errorMessage } from "../app/api";
-import { useConsole } from "../app/store";
-import { Badge, Button, EmptyState, Field, Modal } from "../components/ui";
+import { apiV1, errorMessage } from "../api.js";
+import { useAgentsUi } from "../context.js";
+import { Badge, Button, EmptyState, Field, Modal } from "../primitives.js";
 
 interface ExplorerStore {
   id: string;
@@ -97,7 +97,7 @@ export function MemoryExplorer({
   runtimeMode: "fixture" | "live";
   tenantId: string;
 }) {
-  const { pushToast, session, isAdmin } = useConsole();
+  const { pushToast, session, isAdmin } = useAgentsUi();
   const [storeId, setStoreId] = useState(stores[0]?.id ?? "");
   const [subjectType, setSubjectType] = useState("customer");
   const [subjectId, setSubjectId] = useState("");

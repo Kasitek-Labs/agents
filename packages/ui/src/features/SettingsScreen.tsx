@@ -10,9 +10,9 @@ import {
   ShieldCheck,
   UserPlus,
 } from "lucide-react";
-import { useConsole } from "../app/store";
-import { apiV1, errorMessage } from "../app/api";
-import { Badge, Button, Field, Modal, PasswordField, cx } from "../components/ui";
+import { useAgentsUi } from "../context.js";
+import { apiV1, errorMessage } from "../api.js";
+import { Badge, Button, Field, Modal, PasswordField, cx } from "../primitives.js";
 
 export type SettingsTab = "account" | "team" | "providers" | "governance" | "system";
 
@@ -25,7 +25,7 @@ const settingsTabs: Array<{ id: SettingsTab; label: string }> = [
 ];
 
 export function SettingsScreen({ tab }: { tab: SettingsTab }) {
-  const { navigate } = useConsole();
+  const { navigate } = useAgentsUi();
   return (
     <>
       <div className="page-head">
@@ -106,7 +106,7 @@ function AccountPanel() {
     permissions,
     changePassword,
     refresh,
-  } = useConsole();
+  } = useAgentsUi();
   const [previewSessionMode, setPreviewSessionMode] = useState<"password" | "api-key">("password");
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -413,7 +413,7 @@ interface TeamRow {
 }
 
 function TeamPanel() {
-  const { members, role, pushToast, runtimeMode, isAdmin } = useConsole();
+  const { members, role, pushToast, runtimeMode, isAdmin } = useAgentsUi();
   const [rows, setRows] = useState<TeamRow[]>(() =>
     members.map((member) => ({
       id: member.id,
@@ -704,7 +704,7 @@ interface ProviderPreset {
 }
 
 function ProvidersPanel() {
-  const { role, pushToast, runtimeMode, isAdmin } = useConsole();
+  const { role, pushToast, runtimeMode, isAdmin } = useAgentsUi();
   const [providers, setProviders] = useState<ProviderRow[]>([
     {
       id: "openai",
@@ -1161,7 +1161,7 @@ function ProvidersPanel() {
 }
 
 function GovernancePanel() {
-  const { role, pushToast, navigate, runtimeMode, isAdmin } = useConsole();
+  const { role, pushToast, navigate, runtimeMode, isAdmin } = useAgentsUi();
   const [policies, setPolicies] = useState({
     requireApproval: true,
     redactToolArguments: true,
@@ -1492,7 +1492,7 @@ function GovernancePanel() {
 }
 
 function SystemPanel() {
-  const { role, navigate, fixtureMode, runtimeMode, isAdmin } = useConsole();
+  const { role, navigate, fixtureMode, runtimeMode, isAdmin } = useAgentsUi();
   const [system, setSystem] = useState<Record<string, unknown> | null>(null);
   const [health, setHealth] = useState<Record<string, unknown> | null>(null);
   const [systemError, setSystemError] = useState<string | null>(null);
@@ -1682,7 +1682,7 @@ interface IdentityProviderRow {
 }
 
 function IdentityProvidersCard() {
-  const { isAdmin, pushToast } = useConsole();
+  const { isAdmin, pushToast } = useAgentsUi();
   const [providers, setProviders] = useState<IdentityProviderRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [featureError, setFeatureError] = useState<string | null>(null);

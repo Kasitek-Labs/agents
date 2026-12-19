@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Bot,
@@ -7,10 +7,10 @@ import {
   Search,
   Sparkles,
 } from "lucide-react";
-import { useConsole } from "../app/store";
-import { errorMessage } from "../app/api";
-import type { AgentFixture, AgentStatus } from "../data/fixtures";
-import { Badge, Button, EmptyState, Field, Modal } from "../components/ui";
+import { useAgentsUi } from "../context.js";
+import { errorMessage } from "../api.js";
+import type { AgentFixture, AgentStatus } from "../types.js";
+import { Badge, Button, EmptyState, Field, Modal } from "../primitives.js";
 
 export function agentStatusMeta(agent: AgentFixture, role: string) {
   switch (agent.status) {
@@ -49,7 +49,7 @@ export function statusTone(status: AgentStatus) {
   return "info" as const;
 }
 
-export function AgentsDirectory() {
+export function AgentsDirectory({ autoOpenCreate = false }: { autoOpenCreate?: boolean }) {
   const {
     agents,
     projects,
@@ -61,10 +61,10 @@ export function AgentsDirectory() {
     runtimeMode,
     permissions,
     dataLoading,
-  } = useConsole();
+  } = useAgentsUi();
   const [query, setQuery] = useState("");
   const [projectFilter, setProjectFilter] = useState<string>("all");
-  const [dialogOpen, setDialogOpen] = useState(false);
+  const [dialogOpen, setDialogOpen] = useState(autoOpenCreate);
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
   const [project, setProject] = useState<string>("");
@@ -106,6 +106,21 @@ export function AgentsDirectory() {
     setModel("openai/gpt-4.1-mini");
     setFormError("");
     setDialogOpen(true);
+  };
+
+  useEffect(() => {
+    if (!autoOpenCreate) return;
+    setName("");
+    setProject("");
+    setInstructions("");
+    setModel("openai/gpt-4.1-mini");
+    setFormError("");
+    setDialogOpen(true);
+  }, [autoOpenCreate]);
+
+  const closeNewAgent = () => {
+    setDialogOpen(false);
+    if (autoOpenCreate) navigate("/agents");
   };
 
   const submitNewAgent = async () => {
@@ -194,7 +209,7 @@ export function AgentsDirectory() {
         </div>
         <NewAgentDialog
           open={dialogOpen}
-          onClose={() => setDialogOpen(false)}
+          onClose={closeNewAgent}
           name={name}
           setName={setName}
           project={project}
@@ -386,7 +401,7 @@ export function AgentsDirectory() {
 
       <NewAgentDialog
         open={dialogOpen}
-        onClose={() => setDialogOpen(false)}
+        onClose={closeNewAgent}
         name={name}
         setName={setName}
         project={project}

@@ -11,9 +11,9 @@ import {
   Server,
   ShieldCheck,
 } from "lucide-react";
-import { ApiError, apiV1, errorMessage } from "../app/api";
-import { useConsole } from "../app/store";
-import { Badge, Button, EmptyState, Field, Modal, cx } from "../components/ui";
+import { ApiError, apiV1, errorMessage } from "../api.js";
+import { useAgentsUi } from "../context.js";
+import { Badge, Button, EmptyState, Field, Modal, cx } from "../primitives.js";
 import { MemoryExplorer } from "./MemoryExplorer";
 
 export type MemoryTab = "records" | "stores" | "categories" | "bindings";
@@ -337,7 +337,7 @@ export function MemoryScreen({ tab }: { tab: MemoryTab }) {
     pushToast,
     navigate,
     allAgents,
-  } = useConsole();
+  } = useAgentsUi();
   const [stores, setStores] = useState<StoreView[]>([]);
   const [categories, setCategories] = useState<CategoryView[]>([]);
   const [bindings, setBindings] = useState<BindingView[]>([]);

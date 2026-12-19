@@ -44,6 +44,7 @@ const scanRoots = [
   "apps/api/src",
   "apps/worker/src",
   "apps/console/src",
+  "packages/ui/src",
   "sdk/typescript/src",
 ];
 const publicSubpaths = new Set([

@@ -1,3 +1,5 @@
+import { resolveUiUrl } from "./api.js";
+
 export interface ConsoleStreamEvent {
   id?: string;
   event?: string;
@@ -114,7 +116,7 @@ export function openConsoleStream(options: ConsoleStreamOptions): ConsoleStreamH
     try {
       const headers: Record<string, string> = { accept: "text/event-stream" };
       if (lastEventId) headers["last-event-id"] = lastEventId;
-      const response = await fetchImpl(options.url, {
+      const response = await fetchImpl(resolveUiUrl(options.url), {
         method: "GET",
         headers,
         credentials: "same-origin",

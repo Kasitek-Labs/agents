@@ -1,9 +1,8 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { AlertTriangle, CheckCircle2, KeyRound, LogIn, Mail, UserPlus } from "lucide-react";
-import { useConsole } from "../app/store";
-import { errorMessage } from "../app/api";
-import { Button, Field, PasswordField } from "../components/ui";
-import { KasitekMark } from "../components/KasitekMark";
+import { useAgentsUi } from "@kasitek/agents-ui/context";
+import { errorMessage } from "@kasitek/agents-ui/api";
+import { Button, Field, KasiTekMark, PasswordField } from "@kasitek/agents-ui";
 
 type AuthMode = "sign-in" | "api-key" | "register" | "forgot";
 
@@ -17,7 +16,7 @@ export function AuthScreen() {
     loginWithApiKey,
     register,
     requestPasswordReset,
-  } = useConsole();
+  } = useAgentsUi();
   const canRegister =
     Boolean(inviteTokenFromUrl) ||
     Boolean(authConfig?.registrationOpen) ||
@@ -121,7 +120,7 @@ export function AuthScreen() {
     <div className="auth-shell">
       <div className="auth-card">
         <div className="row" style={{ gap: 10 }}>
-          <KasitekMark size={26} />
+          <span className="brand-mark" aria-hidden="true"><KasiTekMark size={14} /></span>
           <div>
             <div className="brand" style={{ fontSize: 16 }}>KasiTek Agents</div>
             <div className="cell-sub">Operator console</div>
@@ -286,7 +285,6 @@ export function AuthScreen() {
             </button>
           ) : null}
         </div>
-
       </div>
     </div>
   );
@@ -295,7 +293,7 @@ export function AuthScreen() {
 function AuthBrand() {
   return (
     <div className="row" style={{ gap: 10 }}>
-      <KasitekMark size={26} />
+      <span className="brand-mark" aria-hidden="true"><KasiTekMark size={14} /></span>
       <div>
         <div className="brand" style={{ fontSize: 16 }}>KasiTek Agents</div>
         <div className="cell-sub">Operator console</div>
@@ -305,7 +303,7 @@ function AuthBrand() {
 }
 
 export function ResetPasswordScreen() {
-  const { navigate, resetPassword } = useConsole();
+  const { navigate, resetPassword } = useAgentsUi();
   const [token] = useState(() => new URLSearchParams(window.location.search).get("token")?.trim() ?? "");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -402,7 +400,7 @@ export function OfflineScreen({ message, onRetry }: { message: string | null; on
     <div className="auth-shell">
       <div className="auth-card">
         <div className="row" style={{ gap: 10 }}>
-          <KasitekMark size={26} />
+          <span className="brand-mark" aria-hidden="true"><KasiTekMark size={14} /></span>
           <div className="brand" style={{ fontSize: 16 }}>KasiTek Agents</div>
         </div>
         <div style={{ marginTop: 18 }}>
@@ -425,7 +423,7 @@ export function LoadingScreen() {
     <div className="auth-shell">
       <div className="auth-card" role="status" aria-live="polite">
         <div className="row" style={{ gap: 10 }}>
-          <KasitekMark size={26} />
+          <span className="brand-mark" aria-hidden="true"><KasiTekMark size={14} /></span>
           <div className="brand" style={{ fontSize: 16 }}>KasiTek Agents</div>
         </div>
         <p className="muted" style={{ marginTop: 16 }}>Loading your workspace…</p>

@@ -19,11 +19,11 @@ import {
   UploadCloud,
   Wrench,
 } from "lucide-react";
-import { useConsole } from "../app/store";
-import { ApiError, apiV1, errorMessage, notifyUnauthorized } from "../app/api";
-import { openConsoleStream, type ConsoleStreamHandle } from "../app/stream";
-import type { AgentFixture } from "../data/fixtures";
-import { Badge, Button, Field, Modal } from "../components/ui";
+import { useAgentsUi } from "../context.js";
+import { ApiError, apiV1, errorMessage, notifyUnauthorized } from "../api.js";
+import { openConsoleStream, type ConsoleStreamHandle } from "../stream.js";
+import type { AgentFixture } from "../types.js";
+import { Badge, Button, Field, Modal } from "../primitives.js";
 import { agentStatusMeta, statusTone } from "./AgentsDirectory";
 
 type AgentTab = "overview" | "playground" | "configure" | "activity" | "versions";
@@ -66,7 +66,7 @@ export function AgentDetail({ agentId, tab }: { agentId: string; tab: AgentTab }
     runtimeMode,
     permissions,
     pushToast,
-  } = useConsole();
+  } = useAgentsUi();
   const agent = allAgents.find((item) => item.id === agentId);
   const [detailLoading, setDetailLoading] = useState(true);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -716,7 +716,7 @@ function AgentOverview({
   onConfigure: () => void;
   canEdit: boolean;
 }) {
-  const { navigate } = useConsole();
+  const { navigate } = useAgentsUi();
   const pendingChanges = agent.draftChanges.filter((change) => change !== "Draft created");
   const expandedCredentialIssue = relatedApps.some((app) => app.credentialStatus !== "connected");
   return (
@@ -895,7 +895,7 @@ function AgentPlayground({
     testRunId?: string;
   }>;
 }) {
-  const { pushToast } = useConsole();
+  const { pushToast } = useAgentsUi();
   const cacheKey = `${agent.id}:${runtimeMode === "fixture" ? "fixture" : "live"}`;
   const defaultMessages: ChatMessage[] =
     runtimeMode === "fixture"

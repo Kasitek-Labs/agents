@@ -27,6 +27,7 @@
     "node_modules",
     "dist",
     "test",
-    "apps/console"
+    "apps/console",
+    "packages/ui"
   ]
 }

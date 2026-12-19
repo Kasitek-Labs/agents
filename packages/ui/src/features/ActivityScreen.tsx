@@ -19,11 +19,11 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { useConsole } from "../app/store";
-import { apiV1, errorMessage, notifyUnauthorized } from "../app/api";
-import { openConsoleStream } from "../app/stream";
-import type { RunFixture, RunStepFixture } from "../data/fixtures";
-import { Badge, Button, EmptyState, cx } from "../components/ui";
+import { useAgentsUi } from "../context.js";
+import { apiV1, errorMessage, notifyUnauthorized } from "../api.js";
+import { openConsoleStream } from "../stream.js";
+import type { RunFixture, RunStepFixture } from "../types.js";
+import { Badge, Button, EmptyState, cx } from "../primitives.js";
 
 function readSessionFilter(key: string, fallback: string): string {
   try {
@@ -42,7 +42,7 @@ function saveSessionFilter(key: string, value: string) {
 }
 
 function ActivityOperationsTabs({ active }: { active: "runs" | "operations" }) {
-  const { navigate } = useConsole();
+  const { navigate } = useAgentsUi();
   return (
     <div className="subtabs" role="navigation" aria-label="Activity sections">
       <button
@@ -66,7 +66,7 @@ function ActivityOperationsTabs({ active }: { active: "runs" | "operations" }) {
 }
 
 export function ActivityScreen() {
-  const { runs, allAgents, navigate, fixtureMode } = useConsole();
+  const { runs, allAgents, navigate, fixtureMode } = useAgentsUi();
   const [statusFilter, setStatusFilter] = useState<"all" | "failed" | "completed">(
     () => readSessionFilter("kasitek-activity-status", "all") as "all" | "failed" | "completed",
   );
@@ -270,7 +270,7 @@ function stepIcon(step: RunStepFixture) {
 }
 
 export function RunInspector({ runId }: { runId: string }) {
-  const { runs, allAgents, allApplications, navigate, pushToast, runtimeMode, refresh } = useConsole();
+  const { runs, allAgents, allApplications, navigate, pushToast, runtimeMode, refresh } = useAgentsUi();
   const [retryQueued, setRetryQueued] = useState(false);
   const [streamState, setStreamState] = useState<"idle" | "connecting" | "open" | "reconnecting" | "closed">("idle");
 
@@ -667,12 +667,12 @@ const initialDeadJobs: DeadJobFixture[] = [
 ];
 
 export function OperationsScreen() {
-  const { runtimeMode } = useConsole();
+  const { runtimeMode } = useAgentsUi();
   return runtimeMode === "live" ? <LiveOperationsScreen /> : <FixtureOperationsScreen />;
 }
 
 function LiveOperationsScreen() {
-  const { navigate, pushToast } = useConsole();
+  const { navigate, pushToast } = useAgentsUi();
   const [health, setHealth] = useState<Record<string, unknown> | null>(null);
   const [incidents, setIncidents] = useState<Array<Record<string, unknown>>>([]);
   const [deadJobs, setDeadJobs] = useState<Array<Record<string, unknown>>>([]);
@@ -900,7 +900,7 @@ function LiveOperationsScreen() {
 }
 
 function FixtureOperationsScreen() {
-  const { fixtureMode, allApplications, runs, navigate, pushToast } = useConsole();
+  const { fixtureMode, allApplications, runs, navigate, pushToast } = useAgentsUi();
   const [deadJobs, setDeadJobs] = useState<DeadJobFixture[]>(initialDeadJobs);
   const [correlation, setCorrelation] = useState("");
   const googleWorkspace = allApplications.find((application) => application.id === "app_google_workspace");

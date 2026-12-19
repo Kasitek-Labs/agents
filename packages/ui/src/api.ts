@@ -32,8 +32,44 @@ export class ApiError extends Error {
   }
 }
 
+export interface AgentsUiApiConfig {
+  /** Base for session and stream routes. Defaults to `/ui`. */
+  uiBase?: string;
+  /** Base for `/v1` API calls. Defaults to `/ui/api`. */
+  apiBase?: string;
+  fetchImpl?: typeof fetch;
+  credentials?: RequestCredentials;
+}
+
 let csrfToken = "";
 let unauthorizedHandler: (() => void) | null = null;
+let uiBase = "/ui";
+let apiBase = "/ui/api";
+let transportFetch: typeof fetch | null = null;
+let transportCredentials: RequestCredentials = "same-origin";
+
+export function configureAgentsUiApi(config: AgentsUiApiConfig): void {
+  if (config.uiBase !== undefined) {
+    const trimmed = config.uiBase.replace(/\/+$/, "");
+    uiBase = trimmed || "/";
+  }
+  if (config.apiBase !== undefined) {
+    apiBase = config.apiBase.replace(/\/+$/, "");
+  }
+  if (config.fetchImpl !== undefined) transportFetch = config.fetchImpl;
+  if (config.credentials !== undefined) transportCredentials = config.credentials;
+}
+
+export function resolveUiUrl(path: string): string {
+  if (path === "/ui") return uiBase;
+  if (path.startsWith("/ui/")) return `${uiBase}${path.slice(3)}`;
+  return path;
+}
+
+export function apiUrl(path: string): string {
+  const normalized = path.startsWith("/v1/") ? path : `/v1${path.startsWith("/") ? path : `/${path}`}`;
+  return `${apiBase}${normalized}`;
+}
 
 export function setCsrfToken(token: string): void {
   csrfToken = token;
@@ -75,17 +111,21 @@ export interface RequestOptions {
   headers?: Record<string, string>;
 }
 
-export async function uiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
+function fetcher(): typeof fetch {
+  return transportFetch ?? fetch;
+}
+
+async function requestJson<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const method = options.method ?? "GET";
   const headers: Record<string, string> = { accept: "application/json", ...(options.headers ?? {}) };
   if (options.body !== undefined) headers["content-type"] = "application/json";
   if (!["GET", "HEAD"].includes(method) && csrfToken) headers["x-csrf-token"] = csrfToken;
   let response: Response;
   try {
-    response = await fetch(path, {
+    response = await fetcher()(path, {
       method,
       headers,
-      credentials: "same-origin",
+      credentials: transportCredentials,
       ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
     });
@@ -119,7 +159,11 @@ export async function uiRequest<T>(path: string, options: RequestOptions = {}): 
   return payload as T;
 }
 
-/** Calls the public /v1 API through the same-origin cookie-session adapter. */
+export function uiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  return requestJson<T>(resolveUiUrl(path), options);
+}
+
+/** Calls the public /v1 API through the configured same-origin session adapter. */
 export function apiV1<T>(
   method: RequestOptions["method"],
   path: string,
@@ -130,8 +174,7 @@ export function apiV1<T>(
     headers?: Record<string, string>;
   } = {},
 ): Promise<T> {
-  const normalized = path.startsWith("/v1/") ? path : `/v1${path.startsWith("/") ? path : `/${path}`}`;
-  return uiRequest<T>(`/ui/api${normalized}`, {
+  return requestJson<T>(apiUrl(path), {
     method,
     ...(body !== undefined ? { body } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
@@ -140,14 +183,13 @@ export function apiV1<T>(
   });
 }
 
-/** Binary uploads through the /ui/api adapter (knowledge upload parts). */
+/** Binary uploads through the configured API adapter (knowledge upload parts). */
 export async function apiV1Binary(
   method: "PUT" | "POST",
   path: string,
   body: Blob | ArrayBuffer | string,
   contentType = "application/octet-stream",
 ): Promise<unknown> {
-  const normalized = path.startsWith("/v1/") ? path : `/v1${path.startsWith("/") ? path : `/${path}`}`;
   const headers: Record<string, string> = {
     accept: "application/json",
     "content-type": contentType,
@@ -155,10 +197,10 @@ export async function apiV1Binary(
   if (csrfToken) headers["x-csrf-token"] = csrfToken;
   let response: Response;
   try {
-    response = await fetch(`/ui/api${normalized}`, {
+    response = await fetcher()(apiUrl(path), {
       method,
       headers,
-      credentials: "same-origin",
+      credentials: transportCredentials,
       body,
     });
   } catch {
