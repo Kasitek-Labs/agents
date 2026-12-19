@@ -115,9 +115,15 @@ function readRoute(basePath: string): string {
   const legacy = legacyRouteFromQuery();
   if (legacy) return legacy;
   const pathname = window.location.pathname.replace(/\/+$/, "");
-  if (pathname === basePath || pathname === "" || pathname === "/") return "/agents";
-  if (pathname.startsWith(`${basePath}/`)) return pathname.slice(basePath.length);
-  return "/agents";
+  if (pathname === basePath || pathname === "" || pathname === "/") return "/overview";
+  if (pathname.startsWith(`${basePath}/`)) {
+    const route = pathname.slice(basePath.length);
+    const search = new URLSearchParams(window.location.search);
+    for (const key of ["invite", "email", "view"]) search.delete(key);
+    const query = search.toString();
+    return query ? `${route}?${query}` : route;
+  }
+  return "/overview";
 }
 
 function formatRelative(iso: string | null | undefined): string {
@@ -545,7 +551,7 @@ export function AgentsUiRuntimeProvider({
   authMode = "console",
   routeMode = "history",
   basePath = "/ui",
-  initialRoute = "/agents",
+  initialRoute = "/overview",
   themeKey = "kasitek-console-theme",
 }: AgentsUiRuntimeProviderProps) {
   const runtimeMode: RuntimeMode = mode;
@@ -1004,7 +1010,7 @@ export function AgentsUiRuntimeProvider({
 
   const logout = useCallback(async () => {
     if (runtimeMode === "fixture") {
-      navigate("/agents");
+      navigate("/overview");
       return;
     }
     try {
@@ -1013,7 +1019,7 @@ export function AgentsUiRuntimeProvider({
       // Local session is cleared even if the network request fails.
     }
     logoutLocal();
-    navigate("/agents");
+    navigate("/overview");
   }, [logoutLocal, navigate, runtimeMode]);
 
   const changePassword = useCallback(

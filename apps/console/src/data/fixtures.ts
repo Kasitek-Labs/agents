@@ -66,7 +66,7 @@ export const agents: AgentFixture[] = [
     draftVersion: 1,
     draftChanges: ["Draft created from Growth SDK"],
     updatedAt: "1 hr ago",
-    model: "openai/gpt-4.1-mini",
+    model: "anthropic/claude-sonnet-4",
     instructions:
       "Draft campaign copy for the approved brief. Keep claims grounded in supplied product facts and leave every publish decision to a reviewer.",
     tools: ["crm.read_brief", "content.draft"],
@@ -134,7 +134,7 @@ export const agents: AgentFixture[] = [
     draftVersion: 2,
     draftChanges: ["Draft v2 — not yet tested"],
     updatedAt: "3 days ago",
-    model: "openai/gpt-4.1-mini",
+    model: "openai/gpt-4.1",
     instructions:
       "Prepare a concise proposal from discovery notes. Leave pricing decisions to the account owner and cite only supplied case studies.",
     tools: ["crm.read_notes", "content.draft"],

@@ -49,7 +49,7 @@ export function statusTone(status: AgentStatus) {
   return "info" as const;
 }
 
-export function AgentsDirectory() {
+export function AgentsDirectory({ autoOpenCreate = false }: { autoOpenCreate?: boolean }) {
   const {
     agents,
     projects,
@@ -64,7 +64,7 @@ export function AgentsDirectory() {
   } = useAgentsUi();
   const [query, setQuery] = useState("");
   const [projectFilter, setProjectFilter] = useState<string>("all");
-  const [dialogOpen, setDialogOpen] = useState(false);
+  const [dialogOpen, setDialogOpen] = useState(autoOpenCreate);
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
   const [project, setProject] = useState<string>("");

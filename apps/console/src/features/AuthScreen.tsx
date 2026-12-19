@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { AlertTriangle, KeyRound, LogIn, ShieldCheck, UserPlus } from "lucide-react";
 import { useAgentsUi } from "@kasitek/agents-ui/context";
 import { errorMessage } from "@kasitek/agents-ui/api";
-import { Button, Field, PasswordField } from "@kasitek/agents-ui";
+import { Button, Field, KasiTekMark, PasswordField } from "@kasitek/agents-ui";
 
 type AuthMode = "sign-in" | "api-key" | "register";
 
@@ -79,7 +79,7 @@ export function AuthScreen() {
     <div className="auth-shell">
       <div className="auth-card">
         <div className="row" style={{ gap: 10 }}>
-          <span className="brand-mark" aria-hidden="true">K</span>
+          <span className="brand-mark" aria-hidden="true"><KasiTekMark size={14} /></span>
           <div>
             <div className="brand" style={{ fontSize: 16 }}>KasiTek Agents</div>
             <div className="cell-sub">Operator console</div>
@@ -215,7 +215,7 @@ export function OfflineScreen({ message, onRetry }: { message: string | null; on
     <div className="auth-shell">
       <div className="auth-card">
         <div className="row" style={{ gap: 10 }}>
-          <span className="brand-mark" aria-hidden="true">K</span>
+          <span className="brand-mark" aria-hidden="true"><KasiTekMark size={14} /></span>
           <div className="brand" style={{ fontSize: 16 }}>KasiTek Agents</div>
         </div>
         <div style={{ marginTop: 18 }}>
@@ -238,7 +238,7 @@ export function LoadingScreen() {
     <div className="auth-shell">
       <div className="auth-card" role="status" aria-live="polite">
         <div className="row" style={{ gap: 10 }}>
-          <span className="brand-mark" aria-hidden="true">K</span>
+          <span className="brand-mark" aria-hidden="true"><KasiTekMark size={14} /></span>
           <div className="brand" style={{ fontSize: 16 }}>KasiTek Agents</div>
         </div>
         <p className="muted" style={{ marginTop: 16 }}>Loading your workspace…</p>

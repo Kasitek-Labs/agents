@@ -2,6 +2,7 @@ import { lazy, Suspense } from "react";
 import { useAgentsUi } from "./context.js";
 import { AgentsDirectory } from "./features/AgentsDirectory.js";
 import { AgentDetail } from "./features/AgentDetail.js";
+import { OverviewScreen } from "./features/OverviewScreen.js";
 import type { MemoryTab } from "./features/MemoryScreen.js";
 import type { DeveloperTab } from "./features/DevelopersScreen.js";
 import type { SettingsTab } from "./features/SettingsScreen.js";
@@ -26,22 +27,26 @@ const developerTabs: DeveloperTab[] = ["quickstart", "api-keys", "webhooks", "do
 const settingsTabs: SettingsTab[] = ["account", "team", "providers", "governance", "system"];
 
 function normalizePath(route: string): string {
-  const [path] = route.split("?");
-  const value = (path ?? "/agents").replace(/\/+$/, "");
-  return value === "" ? "/agents" : value;
+  const [path, query] = route.split("?");
+  const value = (path ?? "/overview").replace(/\/+$/, "") || "/overview";
+  return query ? `${value}?${query}` : value;
 }
 
 export function AgentsRouteView({ route }: { route: string }) {
   const { navigate } = useAgentsUi();
   const path = normalizePath(route);
-  const segments = path.split("/").filter(Boolean);
-  const head = segments[0] ?? "agents";
+  const [pathname, queryString = ""] = path.split("?");
+  const search = new URLSearchParams(queryString);
+  const segments = (pathname ?? "/overview").split("/").filter(Boolean);
+  const head = segments[0] ?? "overview";
 
   const screen = (() => {
     switch (head) {
+      case "overview":
+        return <OverviewScreen />;
       case "agents": {
         const agentId = segments[1];
-        if (!agentId) return <AgentsDirectory />;
+        if (!agentId) return <AgentsDirectory autoOpenCreate={search.get("new") === "1"} />;
         const rawTab = segments[2] as AgentTab | undefined;
         const tab: AgentTab = rawTab && agentTabs.includes(rawTab) ? rawTab : "overview";
         return <AgentDetail agentId={decodeURIComponent(agentId)} tab={tab} />;
