@@ -757,21 +757,28 @@ function useLiveUsage(enabled: boolean): OverviewUsageView | null {
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
-    void apiV1<Record<string, unknown>>("GET", "/v1/usage")
+    void apiV1<{ records?: Array<Record<string, unknown>> }>("GET", "/v1/usage-costs?limit=100")
       .then((payload) => {
         if (cancelled) return;
-        const toNumber = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : null);
-        const next: OverviewUsageView = {
-          runs: toNumber(payload.runs),
-          sessions: toNumber(payload.sessions),
-          tokens: toNumber(payload.tokens),
-          costUsd: toNumber(payload.costUsd ?? payload.cost_usd),
-        };
-        if (next.runs === null && next.sessions === null && next.tokens === null && next.costUsd === null) {
+        const records = payload.records ?? [];
+        if (records.length === 0) {
           setUsage(null);
-        } else {
-          setUsage(next);
+          return;
         }
+        let costUsd = 0;
+        let tokens = 0;
+        let hasTokens = false;
+        for (const record of records) {
+          const cost = record.costUsd ?? record.cost_usd;
+          if (typeof cost === "number" && Number.isFinite(cost)) costUsd += cost;
+          for (const field of [record.inputTokens, record.input_tokens, record.outputTokens, record.output_tokens]) {
+            if (typeof field === "number" && Number.isFinite(field)) {
+              tokens += field;
+              hasTokens = true;
+            }
+          }
+        }
+        setUsage({ costUsd, ...(hasTokens ? { tokens } : {}) });
       })
       .catch(() => {
         if (!cancelled) setUsage(null);

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Bot,
@@ -108,6 +108,21 @@ export function AgentsDirectory({ autoOpenCreate = false }: { autoOpenCreate?: b
     setDialogOpen(true);
   };
 
+  useEffect(() => {
+    if (!autoOpenCreate) return;
+    setName("");
+    setProject("");
+    setInstructions("");
+    setModel("openai/gpt-4.1-mini");
+    setFormError("");
+    setDialogOpen(true);
+  }, [autoOpenCreate]);
+
+  const closeNewAgent = () => {
+    setDialogOpen(false);
+    if (autoOpenCreate) navigate("/agents");
+  };
+
   const submitNewAgent = async () => {
     if (creating) return;
     if (!name.trim()) {
@@ -194,7 +209,7 @@ export function AgentsDirectory({ autoOpenCreate = false }: { autoOpenCreate?: b
         </div>
         <NewAgentDialog
           open={dialogOpen}
-          onClose={() => setDialogOpen(false)}
+          onClose={closeNewAgent}
           name={name}
           setName={setName}
           project={project}
@@ -386,7 +401,7 @@ export function AgentsDirectory({ autoOpenCreate = false }: { autoOpenCreate?: b
 
       <NewAgentDialog
         open={dialogOpen}
-        onClose={() => setDialogOpen(false)}
+        onClose={closeNewAgent}
         name={name}
         setName={setName}
         project={project}

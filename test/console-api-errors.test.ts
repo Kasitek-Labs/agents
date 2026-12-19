@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ApiError, errorMessage } from "../apps/console/src/app/api.js";
+import { ApiError, errorMessage } from "../packages/ui/src/api.js";
 
 describe("console errorMessage", () => {
   it("keeps auth and other 4xx messages free of request IDs", () => {

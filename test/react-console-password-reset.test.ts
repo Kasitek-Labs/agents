@@ -133,7 +133,7 @@ describe("React console password reset flow", () => {
       await page.locator('input[type="email"]').fill("reset-ui@example.com");
       await page.locator("#auth-password").fill("new-password-456");
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
-      await page.getByRole("heading", { level: 1, name: "Agents" }).waitFor({ timeout: 15_000 });
+      await page.getByRole("heading", { level: 1, name: "Overview" }).waitFor({ timeout: 15_000 });
     } finally {
       await context.close();
     }

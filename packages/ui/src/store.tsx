@@ -621,6 +621,7 @@ export function AgentsUiRuntimeProvider({
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBaseView[]>([]);
   const liveAgentsRef = useRef<AgentFixture[]>([]);
   liveAgentsRef.current = allAgents;
+  const liveLoadGeneration = useRef(0);
 
   const inviteTokenFromUrl = useMemo(() => new URLSearchParams(window.location.search).get("invite") ?? "", []);
   const inviteEmailFromUrl = useMemo(() => new URLSearchParams(window.location.search).get("email") ?? "", []);
@@ -708,10 +709,12 @@ export function AgentsUiRuntimeProvider({
 
   const logoutLocal = useCallback(
     (notice = "") => {
+      liveLoadGeneration.current += 1;
       window.dispatchEvent(new Event("kasitek:logout"));
       setCsrfToken("");
       setSession(null);
       clearLiveData();
+      setDataLoading(false);
       setConnectionState("unauthenticated");
       setAuthNotice(notice);
     },
@@ -730,6 +733,7 @@ export function AgentsUiRuntimeProvider({
 
   const loadLiveData = useCallback(async (signal?: AbortSignal) => {
     if (runtimeMode !== "live") return;
+    const generation = ++liveLoadGeneration.current;
     setDataLoading(true);
     setLoadError(null);
     try {
@@ -773,7 +777,7 @@ export function AgentsUiRuntimeProvider({
       apiV1<{ knowledgeBases?: Array<Record<string, unknown>> }>("GET", "/v1/knowledge-bases", undefined, { signal }),
       apiV1<{ users?: Array<Record<string, unknown>> }>("GET", "/v1/users", undefined, { signal }),
     ]);
-    if (signal?.aborted) return;
+    if (signal?.aborted || generation !== liveLoadGeneration.current) return;
     const fulfilled = (index: number): Record<string, unknown> => {
       const entry = settled[index];
       return entry && entry.status === "fulfilled" ? asObject(entry.value) : {};
@@ -954,6 +958,7 @@ export function AgentsUiRuntimeProvider({
       setCsrfToken(nextSession.csrfToken);
       setSession(nextSession);
       setAuthNotice("");
+      clearLiveData();
       setConnectionState("authenticated");
       const params = new URLSearchParams(window.location.search);
       if (params.has("invite") || params.has("email")) {
@@ -961,7 +966,7 @@ export function AgentsUiRuntimeProvider({
       }
       await loadLiveData();
     },
-    [loadLiveData],
+    [clearLiveData, loadLiveData],
   );
 
   const login = useCallback(

@@ -286,7 +286,7 @@ describe("React console live acceptance journeys", () => {
       await page.locator("#auth-password").fill("owner-password-456");
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
       await page.getByRole("heading", { level: 1, name: "Overview" }).waitFor({ timeout: 10_000 });
-      await page.getByText("Onboarding Agent").waitFor();
+      await page.getByText("Onboarding Agent").first().waitFor();
       expect(errors).toEqual([]);
     } finally {
       await context.close();
@@ -519,15 +519,19 @@ describe("React console live acceptance journeys", () => {
       await page.getByRole("button", { name: /Use an API key/ }).click();
       await page.locator("#auth-api-key").fill(supportKey.body.key);
       await page.getByRole("button", { name: /Sign in with key/ }).click();
-      await page.getByRole("heading", { name: "Get your first agent live" }).waitFor({ timeout: 10_000 });
+      await page.getByRole("heading", { level: 1, name: "Overview" }).waitFor({ timeout: 10_000 });
       const supportBody = await page.locator("body").innerText();
       expect(supportBody).not.toContain("Campaign Strategist");
       expect(supportBody).not.toContain("Content Writer");
+      await page.getByRole("button", { name: "Agents", exact: true }).first().click();
+      await page.getByRole("heading", { name: "Get your first agent live" }).waitFor({ timeout: 10_000 });
+      await page.getByRole("button", { name: "Overview", exact: true }).first().click();
+      await page.getByRole("heading", { level: 1, name: "Overview" }).waitFor();
 
       // Revoking the login key ends the session on the next authorized call.
       const revoke = await api("DELETE", `/v1/api-keys/${supportKey.body.hash}`);
       expect([200, 204]).toContain(revoke.status);
-      await page.getByRole("button", { name: "Refresh workspace data" }).click();
+      await page.getByRole("button", { name: "Refresh overview" }).click();
       await page.getByRole("heading", { name: "Sign in" }).waitFor({ timeout: 10_000 });
       await page.getByText(/session expired or was revoked/i).waitFor();
       await page.screenshot({ path: "/tmp/opencode/console-live-revoked.png", fullPage: true });
