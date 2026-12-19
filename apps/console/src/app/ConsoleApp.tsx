@@ -187,7 +187,7 @@ export function ConsoleApp() {
 
   return (
     <AppShell
-      brand={{ name: "KasiTek", product: "Agents", onSelect: () => navigate("/overview") }}
+      brand={{ name: "KasiTek Agents", product: "Operator console", onSelect: () => navigate("/overview") }}
       navLabel="Console navigation"
       navGroups={navGroups}
       server={serverContext}

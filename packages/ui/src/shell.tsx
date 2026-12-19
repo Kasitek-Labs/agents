@@ -35,11 +35,22 @@ export type ShellIcon = ComponentType<{
   strokeWidth?: number | string;
 }>;
 
-/** KasiTek mark: the custom geometric K from the approved dashboard design. */
+/** KasiTek Labs mark: layered squares, matching the console favicon and logo.png. */
 export function KasiTekMark({ size = 24 }: { size?: number }) {
+  const gradientId = `kasitek-mark-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <path d="M2 3h5v18H2zm7 8 7-8h6l-8 9 8 9h-6l-7-8z" />
+    <svg width={size} height={size} viewBox="41 47 364 364" fill="none" aria-hidden="true">
+      <defs>
+        <linearGradient id={gradientId} x1="0%" y1="100%" x2="0%" y2="0%">
+          <stop offset="0%" stopColor="#0E1C2F" />
+          <stop offset="100%" stopColor="#2A5080" />
+        </linearGradient>
+      </defs>
+      <rect x="41" y="47" width="364" height="364" rx="72" fill="#FFFFFF" />
+      <rect x="161" y="167" width="234" height="234" rx="14" fill="#0E1C2F" opacity="0.10" />
+      <rect x="106" y="112" width="234" height="234" rx="14" fill="#0E1C2F" opacity="0.28" />
+      <rect x="51" y="57" width="234" height="234" rx="14" fill={`url(#${gradientId})`} />
+      <rect x="51" y="57" width="46" height="46" rx="8" fill="#C9A84C" />
     </svg>
   );
 }
@@ -192,7 +203,7 @@ export function AppShell({
       <aside id={sidebarId} className={cx("shell-sidebar", mobileOpen && "is-open")} aria-label={navLabel}>
         <div className="shell-brand-row">
           {brand.onSelect ? (
-            <button type="button" className="shell-brand" onClick={brand.onSelect} title={`${brand.name} ${brand.product}`}>
+            <button type="button" className="shell-brand" onClick={brand.onSelect} title={[brand.name, brand.product].filter(Boolean).join(" · ")}>
               <span className="brand-mark" aria-hidden="true">
                 {brand.mark ?? <KasiTekMark />}
               </span>
