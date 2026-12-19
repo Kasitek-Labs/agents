@@ -2,14 +2,15 @@ sequenceDiagram
  participant C as Client app
  participant A as Agent API
  participant D as App storage
- participant E as Engine
+ participant E as Engine (queue/engine mode)
  participant W as Worker / runtime
  participant P as Providers
- C->>A: POST /runs + request key
+ C->>A: POST session message + idempotency key
  A->>D: Commit run + outbox
  D-->>A: Run ID
- A-->>C: 202 Accepted
- A->>E: Submit idempotent work
+ A-->>C: Run accepted + run ID
+ Note over A: inline mode executes in the API process
+ A->>E: Queue/engine: submit work
  E->>W: Dispatch / claim
  W->>D: Scoped configuration and history
  D-->>W: Version and context inputs

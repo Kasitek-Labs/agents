@@ -1,4 +1,4 @@
-# Memory control plane (MEM-20)
+# Memory control plane
 
 The Agents API exposes a logical control plane for KasiTek Memory stores, immutable category versions and reusable agent bindings. No store credentials or raw memory values are stored or returned by these endpoints; secrets are referenced by existing `secret_refs` ids.
 
@@ -34,9 +34,9 @@ Memory control-plane routes require separate memory permissions: `memory:manage`
 
 API key or principal grant revocation takes effect on the next request. Memory audit metadata uses an allow-list (`memoryActivityMetadata`) of non-sensitive identifiers such as store/binding/category ids, versions, modes, counts and status codes; values, lookup text, vectors, credentials and raw provider errors are excluded. `memoryActivityMetadata` and permission helpers live in `packages/core/src/memory/auth.ts` for reuse by record/recall/activity routes.
 
-## Records, recall, deletion and activity (MEM-21)
+## Records, recall, deletion and activity
 
-Routes under `/v1/memory` use the separate permissions from MEM-08 and are scoped to the resolved project/environment plus a registered active store:
+Routes under `/v1/memory` use the separate permissions and are scoped to the resolved project/environment plus a registered active store:
 
 | Route | Behavior |
 |---|---|
@@ -50,13 +50,13 @@ Routes under `/v1/memory` use the separate permissions from MEM-08 and are scope
 
 The headless TypeScript SDK exposes `rememberMemoryRecord`, `listMemoryRecords`, `inspectMemoryRecord`, `correctMemoryRecord`, `forgetMemoryRecord`, `getMemoryDeletionStatus`, `recallMemory` and `listMemoryActivity`; OpenAPI/SDK artifacts are regenerated from `docs/openapi.source.json`. A runnable headless example lives at `sdk/typescript/examples/memory-records.ts`.
 
-## Library-backed records and cutover (MEM-21A)
+## Library-backed records and cutover
 
 Agents records, revisions, receipts, ranking, expiry and deletion cleanup live only in the configured `@kasitek/memory` adapter. `packages/core/src/memory/client.ts` is the single subject-bound client factory used by the record API and future Runtime integration. Agents keeps only control-plane metadata and the redacted `memory_activity` audit table.
 
 `memory_record_refs` (migration `0064_memory_record_refs.sql`) is a metadata index from a record id to its immutable store, subject, category version and key. By-id operations use it to construct the bound Memory client; it holds no values, revisions, receipts or deletion state. List requests without a subject fan out through the referenced subjects and merge only library-visible records.
 
-The Agent scope maps to the Memory scope with stable sentinels for legacy null project/environment fields, and the store id is the Memory namespace. For normal scoped records this preserves the record id derivation used by the MEM-21 API. `@kasitek/memory` is currently pinned in `vendor/kasitek-memory-0.1.0.tgz`; `pnpm check:memory-boundaries` verifies its SHA-256, rejects direct `memory_records`/`memory_receipts` code access and rejects private library imports. The only legacy-table reader is the offline cutover tool.
+The Agent scope maps to the Memory scope with stable sentinels for legacy null project/environment fields, and the store id is the Memory namespace. For normal scoped records this preserves the record id derivation used by the record API. `@kasitek/memory` is currently pinned in `vendor/kasitek-memory-0.1.0.tgz`; `pnpm check:memory-boundaries` verifies its SHA-256, rejects direct `memory_records`/`memory_receipts` code access and rejects private library imports. The only legacy-table reader is the offline cutover tool.
 
 For an installation with pre-cutover rows in `memory_records`/`memory_receipts`:
 
@@ -66,7 +66,7 @@ For an installation with pre-cutover rows in `memory_records`/`memory_receipts`:
 4. Resume traffic on the library-backed path. Retire the obsolete `memory_records`/`memory_receipts` tables only in a separate reviewed migration after verification and backup retention are complete.
 5. Rollback before new writes: restore the backed-up Agents and Memory stores. After new writes, stop traffic and recover from the authoritative Memory store plus the latest erasure journal; never restore stale data.
 
-## Runtime-managed recall (MEM-22)
+## Runtime-managed recall
 
 An agent version with `config.memoryBindingId` resolves its binding at run start and resume:
 
@@ -81,7 +81,7 @@ An agent version with `config.memoryBindingId` resolves its binding at run start
 
 `test/memory-runtime-integration.test.ts` covers live recall, correction visibility, subject isolation, temporary sessions with zero recall activity, unbound agents and explicit failure when a required binding has no subject. `test/memory-control-plane.test.ts` covers the configuration contract.
 
-### Engine recovery evidence (MEM-23)
+### Engine recovery evidence
 
 `test/engine-api-e2e.test.ts` runs the managed-memory flow through the real `kasitek-execution-server` worker protocol (`EngineDispatcher` + `EngineWorker` + `EngineExecutionAdapter`) against the pinned Execution engine build. It verifies:
 
@@ -91,7 +91,7 @@ An agent version with `config.memoryBindingId` resolves its binding at run start
 
 Only opaque revision references cross the engine step journal; resolved text is re-created from the live Memory store at the uncommitted model-call boundary. Run this proof with `DATABASE_URL=... pnpm --dir agents exec vitest run test/engine-api-e2e.test.ts -t "managed memory through the engine"` and the Execution engine binary available at `execution/target/debug/kasitek-execution-server` (`ENGINE_BINARY_REQUIRED=true` in CI).
 
-## Explorer and standalone host (MEM-25)
+## Explorer and standalone host
 
 The Memory section's **Explorer** tab lists records for an explicitly entered subject and store, runs a recall probe, shows provenance and expiry, and offers revision-checked correction and conditional forgetting. It uses only the public records/deletion routes. A stale tab receives `412 MEMORY_VERSION_CONFLICT`, displays a conflict message and must reload/review the latest revision; it never retries blindly. A successful forget removes the row immediately and shows cleanup status from `GET /v1/memory/deletions/{id}` until the adapter reports completion. The UI explains that transcripts, tool logs and previous model outputs follow separate retention.
 

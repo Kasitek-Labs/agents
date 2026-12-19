@@ -33,6 +33,39 @@ For per-tenant engine deployments, set `ENGINE_TENANTS_JSON` with a tenant → e
 connection map. Each tenant engine has its own queue, rate limit, key, and retention
 boundary. Tenants without an override use the default engine.
 
+## Failure recovery by execution mode
+
+When a run fails, start from the run record and its events:
+
+```bash
+curl -H "Authorization: Bearer $KEY" "$BASE/v1/runs/$RUN_ID"
+curl -H "Authorization: Bearer $KEY" "$BASE/v1/runs/$RUN_ID/events"
+curl -H "Authorization: Bearer $KEY" "$BASE/v1/runs/$RUN_ID/activity"
+curl -H "Authorization: Bearer $KEY" "$BASE/v1/run-timelines/$RUN_ID"
+curl -H "Authorization: Bearer $KEY" "$BASE/v1/operations/incidents/lookup?q=$RUN_ID"
+```
+
+A failed run reports a structured error (`code`, `message`, `retryable`), the
+run events and activity stream show retries and terminal transitions, the run
+timeline collects the correlated failures and receipts, and the audit log keeps
+the `run.submit` receipt. Queue and engine failures with an outbox job can be
+replayed with `POST /v1/outbox/<id>/replay`, which resets the job to `pending`
+and a failed run to `accepted`; completed and cancelled runs are not
+resurrected. Inline failures have no outbox job: fix the cause and send a new
+message or run.
+
+| Mode | Where execution happens | Recovery behavior | Safe operator action |
+|---|---|---|---|
+| `inline` | API process | No background worker or lease; an API crash loses in-flight work. | Inspect the failed run, fix the cause (provider credential, tool, approval), then send a new message or run; there is no outbox job to replay. |
+| `queue` | Separate worker (`start:worker`) claiming outbox rows with `FOR UPDATE SKIP LOCKED` | Claims carry `lease_owner`, attempt fencing token and `lease_expires_at`; expired claims are reclaimed to `pending` and runs move to `retrying`. A stale worker cannot commit after losing its claim. | Inspect `GET /v1/outbox?status=dead`; `POST /v1/outbox/<id>/replay` resets a dead job and failed run; `POST /v1/outbox/reclaim` releases expired claims. |
+| `engine` | Dispatcher submits outbox rows to the Execution Engine; engine workers lease and journal steps; reconciler and event projector repair projections | The engine owns durable step journals, leases, retries and suspension; the dispatcher submits idempotently and the reconciler repairs terminal status. | Use `GET /v1/run-timelines/$RUN_ID` and the engine run inspector; check dispatcher/reconciler/projector health; replay the dispatcher outbox job with `POST /v1/outbox/<id>/replay` after the engine reports a terminal failure. |
+
+Tool side effects are claimed in `tool_effects` by `(tenant, tool, runId:callId)`
+before invocation; a completed claim returns the stored result without calling
+the external tool again, but exactly-once external effects remain
+provider-dependent. See [dead local jobs](#dead-local-jobs) and
+[replaying a failed engine submission](#replaying-a-failed-engine-submission).
+
 ## Account recovery and password changes
 
 Signed-in email/password accounts change their own password in **Settings →
@@ -241,10 +274,13 @@ Delete by tenant and age; never delete rows needed by an in-flight run.
 
 ## SSE and scale
 
-The current API is single-replica for SSE fan-out. Run one API replica for live
-streams, or add a Redis/event-relay fan-out layer before scaling API replicas.
-Engine workers can scale independently; the engine queue is the coordination
-point.
+API replicas poll shared PostgreSQL for committed run and knowledge events
+using the `Last-Event-ID` cursor (about 250 ms run-event and 500 ms
+knowledge-event latency), so no sticky sessions or Redis relay are required
+([ADR 0009](../decisions/0009-multi-replica-sse.md)). Use
+`RATE_LIMIT_STORE=postgres` when running more than one API replica; the default
+in-memory limiter is per replica. Engine workers can scale independently; the
+engine queue is the coordination point.
 
 ## Alerts
 
@@ -300,8 +336,9 @@ Prometheus/Alertmanager.
 
 ## High availability
 
-- API: stateless behind a load balancer. Live SSE currently requires a single API
-  replica or a Redis/event-relay fan-out layer.
+- API: stateless behind a load balancer. Set `RATE_LIMIT_STORE=postgres`; SSE
+  streams poll shared PostgreSQL with a `Last-Event-ID` cursor, so no sticky
+  sessions are required ([ADR 0009](../decisions/0009-multi-replica-sse.md)).
 - Workers: scale horizontally. Use separate worker pools per tenant engine.
 - Dispatcher/reconciler/projector: run at least one of each; they are safe to
   duplicate because jobs are leased and projections are idempotent.
@@ -345,7 +382,7 @@ back to Web Search. If searches fail, check the provider key, daily quota,
 and the provider’s status page. Cache entries are tenant-scoped and expire
 automatically; no manual purge is normally needed.
 
-## Evaluation governance and worker operations (Plan 6)
+## Evaluation governance and worker operations
 
 - **Capture evidence:** `POST /v1/evaluations/captures` stores a sanitized transform before persistence; `POST /v1/evaluations/captures/:id/withdraw` purges sanitized content and invalidates dependent suite evidence/runs. Reviewers with `evaluations:review` approve controls via `POST .../review`; destination suite drafts are never auto-published.
 - **Deployment gates:** versioned gate policies are authored under `/v1/evaluations/gate-policies`, published with revision CAS, and bound to a scope or agent with `/bind`. Activation and rollback re-evaluate persisted evidence at commit time and record redacted explanations under `evaluation_gate_decisions`; `GET /v1/evaluations/gate-eligibility?agentId=&versionId=` previews the decision. Ungated projects report `not_required`, never a pass.
@@ -353,7 +390,7 @@ automatically; no manual purge is normally needed.
 - **Evaluation worker health:** `GET /v1/evaluations/worker/health` exposes queue depth, active/stale leases, cleanup pending/failed, reservations and limits. `PUT /v1/evaluations/worker/limits` updates per-tenant limits or pauses admissions while keeping evidence readable. The worker process periodically runs `reconcileEvaluationWorker` to reclaim expired leases, settle reservations and clean up sandbox deployments.
 - **Disable-and-drain procedure:** pause admissions with `PUT /v1/evaluations/worker/limits { "paused": true }` or `POST /v1/evaluations/worker/drain`; drain clears in-flight tenant leases and resets running trials to pending without altering terminal runs or retained evidence. Run `POST /v1/evaluations/worker/reconcile` until `cleanupPending`, `cleanupFailed`, `staleLeases` and active reservations settle; quarantined cleanups (for example pointer-active deployments) require operator review before resuming admissions.
 
-## Quarantined restore and self-hosted upgrade rehearsal (Plan 7)
+## Quarantined restore and self-hosted upgrade rehearsal
 
 ### Restore into a disposable environment
 
@@ -380,7 +417,7 @@ Run `scripts/upgrade-rehearsal.sh` to prove the Community stack upgrades from a 
 
 Set `OUTBOUND_EFFECTS_DISABLED=true` on API and worker processes during restore validation. The API rejects non-GET/HEAD/OPTIONS `/v1/*` mutations with `503 OUTBOUND_EFFECTS_DISABLED`, workers claim no jobs, model/tool/webhook/approval/workflow/evaluation effects are disabled, and `/v1/operations/health`/`/v1/system` report the quarantine state. `/health`, `/ready`, `/ui` login and read-only UI/API reads remain available for validation. Remove the flag only after the restore checklist is complete.
 
-## Operations health, metrics, budgets and incident drill-down (Plan 7)
+## Operations health, metrics, budgets and incident drill-down
 
 - `GET /v1/operations/health` returns the caller tenant/project/environment scoped snapshot: agent/workflow/evaluation/knowledge/webhook queues, outbox lag, expired leases, approvals, human waits (separate from worker processing age; timer waits excluded), tool effects, provider latency, spend/budget, cancellations and live worker capacity. It never includes prompts, payloads, URLs or secrets.
 - `GET /v1/operations/metrics` returns the bounded structured metrics snapshot; `GET /metrics` (bearer auth) renders Prometheus text where every sample line carries `tenant="..."` and only bounded labels (`operation`, `mode`, `result_class`, `status`, `kind`). Scrape with the intended `x-project-id`/`x-environment-id` headers to get that scope.
@@ -390,7 +427,7 @@ Set `OUTBOUND_EFFECTS_DISABLED=true` on API and worker processes during restore 
 - Worker heartbeats: API (`<worker-id>-api`) and worker (`<worker-id>`) processes heartbeat every 10s and report `state="stopped"` on shutdown; stale heartbeats (>30s) are shown separately from live capacity. During `OUTBOUND_EFFECTS_DISABLED=true`, workers report `mode=quarantined`/stopped and do not execute effects.
 - Budgets: set `maxSpendUsd` and `spendWindowDays` via `PUT /v1/quotas` (or `WORKSPACE_BUDGET_USD` as fallback). Once spend in the window reaches the limit, new session messages, workflow runs, evaluation runs and activation/resume model work fail with `402 BUDGET_EXHAUSTED`; existing queued work rechecks budget before starting. Leave the limit unset for unlimited usage.
 
-## Private application connectivity pilot (Plan 7)
+## Private application connectivity pilot
 
 Enable with `PRIVATE_CONNECTIVITY_ENABLED=true` on the API (disabled by default; capabilities report `privateConnectivity.enabled`). The pilot supports only two Field Manager capabilities: `field-manager/availability` (read) and `field-manager/create_job` (write). Connectors are outbound-only; no customer endpoint URL is stored or accepted, and invocation only reads/writes PostgreSQL. There is no direct HTTP/MCP fallback.
 
@@ -407,7 +444,7 @@ Admin lifecycle (admin bearer key; scope headers apply):
 4. Callers trigger a capability with `POST /v1/private-connectors/{id}/invoke` (`capability`, `arguments`, optional `toolName`/`runId`/`sessionId`/`idempotencyKey`/`timeoutMs`). The helper holds the request in PostgreSQL until a host claims/completes it; timeout/lease expiry marks the invocation expired with `outcomeUnknown` for claimed writes. Reusing a completed `idempotencyKey` returns the stored result without redelivery.
 5. Rotation/support: rotate enrollment, have the host re-enroll, then update capabilities with CAS. `POST /v1/private-connectors/{id}/disconnect` fails closed (disabled); `.../enable` restores active while retaining the capability grant; `.../revoke` is terminal, revokes sessions, expires pending/claimed invocations with unknown-write markers, and writes a `connector` revocation tombstone that survives restores. Revoked/disabled connectors, unregistered destinations/capabilities and tenant mismatches return 4xx and never attempt network fallback.
 
-## Enterprise identity and external secret resolvers (Plan 7)
+## Enterprise identity and external secret resolvers
 
 Both adapters are optional and disabled by default; Community remains independently runnable without configuring either dependency.
 

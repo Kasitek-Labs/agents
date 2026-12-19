@@ -1,6 +1,6 @@
 # API contract helpers
 
-> Status: current as of 2026-12-15 · Cards: [AGT-05](https://github.com/Kasitek-Labs/engineering/blob/main/products/agents/platform/public-api.md#agt-05), [AGT-07](https://github.com/Kasitek-Labs/engineering/blob/main/products/agents/platform/scope-and-identity.md#agt-07)
+> Status: current as of 2026-12-15
 
 Shared helpers live in [`apps/api/src/contracts.ts`](../apps/api/src/contracts.ts) and are applied to new scoped operations first (`/v1/projects`, `/v1/environments`, `/v1/operator-grants`, readiness and capability discovery).
 

@@ -1,6 +1,6 @@
 # Concepts and public contracts
 
-> Status: proposed v0.1. Validate against implementation as it evolves.
+> Status: current · validated against the implementation and tests in this repository.
 
 | Concept | Meaning |
 |---|---|
@@ -13,6 +13,6 @@
 | Grant | Scoped authority for a capability |
 | Provider | Configured model, tool, memory or knowledge integration |
 
-Expose stable resource IDs, explicit tenant scope, request idempotency, typed errors and versioned API contracts. Candidate REST endpoints and SDK methods are illustrative until an OpenAPI specification and contract tests exist. Never expose engine storage or internal IDs as required client dependencies.
+Expose stable resource IDs, explicit tenant scope, request idempotency, typed errors and versioned API contracts. REST endpoints and SDK methods are defined by the committed OpenAPI schema (`docs/openapi.json`), the generated SDK operations and their contract tests. Never expose engine storage or internal IDs as required client dependencies.
 
 [Documentation index](../README.md)

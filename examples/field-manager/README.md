@@ -1,8 +1,8 @@
 # Field Manager shared-application example
 
-One application installation, two agents, independent grants (AGT-13):
+One application installation, two agents, independent grants:
 
-- `manifest.json` — the versioned Field Manager application manifest (AGT-10).
+- `manifest.json` — the versioned Field Manager application manifest.
 - `backend.mjs` — synthetic backend that independently checks the caller's
   customer and capabilities on every request.
 - `run.mjs` — SDK setup against a live deterministic-mode Agents server:
@@ -16,7 +16,7 @@ pnpm --dir examples/field-manager install
 AGENT_BASE_URL=http://127.0.0.1:3100 AGENT_API_KEY=... node examples/field-manager/run.mjs
 ```
 
-## Embed demo (AGT-31)
+## Embed demo
 
 `embed.mjs` proves the embedded-client path using only published SDK entry
 points (`@kasitek/agents-client`): a host backend mints a deployment-scoped

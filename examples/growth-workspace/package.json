@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "KasiTek Growth reference integration for restricted project keys and the per-agent Draft/Live lifecycle.",
+  "description": "Ripple reference integration for restricted project keys and the per-agent Draft/Live lifecycle.",
   "scripts": {
     "run": "node run.mjs"
   },

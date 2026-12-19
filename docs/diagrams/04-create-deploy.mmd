@@ -2,19 +2,19 @@ sequenceDiagram
  participant C as Client app
  participant A as Agent API
  participant R as Registry
- participant C as Capability store
+ participant K as Capability store
  participant D as App DB
  C->>A: Create draft
  A->>R: Authorize and validate
  R->>D: Persist draft
  D-->>R: Draft ID
  R-->>A: Draft created
- A-->>C: Agent ID
+ A-->>C: Agent ID + draft revision
  C->>A: Attach tools and knowledge
- A->>C: Validate grants and references
- C-->>A: Approved references
- C->>A: Publish version
+ A->>K: Validate grants and references
+ K-->>A: Approved references
+ C->>A: Deploy draft (freeze version)
  A->>R: Freeze configuration
  R->>D: Commit immutable version
  D-->>A: Version ID
- A-->>C: Deployment ID
+ A-->>C: Deployment ID / version

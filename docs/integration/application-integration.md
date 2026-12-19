@@ -1,6 +1,6 @@
 # Application integration
 
-> Status: proposed v0.1. Validate against implementation as it evolves.
+> Status: current · validated against the implementation and tests in this repository.
 
 Host and client applications integrate with Agent Server strictly through its versioned public API, client SDK and extension points. The consuming application manages its own users, billing, domain workflows and domain-specific tools; Agent Server manages generic agent definitions, versions, sessions, capability references and durable runs. The optional management UI is just another API consumer, not a required runtime dependency.
 
