@@ -1,6 +1,6 @@
 # Headless management parity matrix
 
-> Status: current as of 2026-12-16 (Plan 7) · Card: [AGT-01](../../../engineering/products/agents/platform/public-api.md#agt-01), [AGT-02](../../../engineering/products/agents/platform/public-api.md#agt-02)
+> Status: current as of 2026-12-16
 
 This matrix records every route registered by `apps/api/src/app.ts` against the published contract in [`docs/openapi.json`](../openapi.json), and inventories the console's browser adapters. It is enforced by [`test/headless-parity.test.ts`](../../test/headless-parity.test.ts) and the reviewed exception list in [`headless-parity-baseline.json`](headless-parity-baseline.json).
 
@@ -58,16 +58,16 @@ Owners: `internal` → `agents-ops`; `transport` → `agents-oauth`; `browser-ad
 * The console calls public `/v1` operations through the same-origin `/ui/api/*` proxy (cookie session + CSRF). The proxy does not add authority; the underlying `/v1` operation remains the contract.
 * The console's live timelines use browser SSE adapters `/ui/run-events/stream` and `/ui/activity/stream`. Their public equivalents are `GET /v1/runs/{id}/events/stream`, `GET /v1/sessions/{id}/events/stream` and `GET /v1/activity/stream` / `GET /v1/sessions/{id}/activity`.
 * `GET /ui` and `/ui/session` were already documented in OpenAPI and are not exceptions.
-* All unique console `api()` calls map to documented public operations through the `/v1` contract, including the Plan 7 Operations view (`/v1/operations/health`, `/v1/operations/incidents`, `/v1/operations/incidents/lookup`).
+* All unique console `api()` calls map to documented public operations through the `/v1` contract, including the Operations view (`/v1/operations/health`, `/v1/operations/incidents`, `/v1/operations/incidents/lookup`).
 
 ## Fixture verification
 
-The contract test includes the review verification from AGT-01:
+The contract test includes the review verification:
 
 * Removing `POST /v1/agents/{id}/deploy` from a fixture copy of the OpenAPI document makes the inventory report `POST /v1/agents/{id}/deploy` as an unexplained registered method.
 * Adding `apiV1("POST", "/v1/ui-only-action")` to a fixture copy of the React console source makes the console scan report `{ method: "POST", path: "/v1/ui-only-action", screen: "console" }`.
 
-## Scoped management additions (AGT-07 / AGT-40)
+## Scoped management additions
 
 The scoped shell adds and documents these public operations; the parity inventory keeps them in OpenAPI and the SDK:
 
@@ -77,7 +77,7 @@ The scoped shell adds and documents these public operations; the parity inventor
 * `GET|POST /v1/operator-grants`, `POST /v1/operator-grants/{id}/revoke`
 * `GET|POST /v1/template-references`, `GET /v1/template-references/{id}`, `POST /v1/template-references/{id}/revoke`
 
-## Plan 7 operations and pilot surfaces
+## Operations and pilot surfaces
 
 Documented in `docs/openapi.source.json` and the generated SDK operation list:
 
@@ -88,13 +88,13 @@ Documented in `docs/openapi.source.json` and the generated SDK operation list:
 
 The reviewed baseline stays at 21 non-public routes (`GET /metrics` remains an internal Prometheus scrape adapter, now scoped and tenant-labelled). The federated code exchange route is the only unauthenticated `/v1` enterprise path; it is documented in OpenAPI and guarded by the enterprise identity feature flag plus provider/revision/mapping checks.
 
-## Plan 8 ecosystem and package surfaces
+## Ecosystem and package surfaces
 
 Documented in `docs/openapi.source.json` and the generated SDK operation list:
 
 * Portable integration packages: `POST /v1/integration-packages/validate`, `POST /v1/integration-packages/export`, `POST /v1/integration-packages/preview`, `POST /v1/integration-packages/install`, `GET /v1/integration-packages/installs`.
 * AG-UI reference client and declarative components are browser-safe SDK surfaces (`@kasitek/agents-client/ag-ui`) and do not add server routes or bypass existing browser-token permissions.
-* Procurement (AGT-55) uses existing public application, tool, embedded-session and interaction operations; no privileged route was added for the second application.
+* Procurement uses existing public application, tool, embedded-session and interaction operations; no privileged route was added for the second application.
 
 ## Changing the baseline
 

@@ -20,13 +20,13 @@
 | Load smoke | `scripts/load-smoke.mjs` |
 | Backup/restore | `scripts/backup-restore-check.sh` |
 | Live model | OpenRouter smoke run |
-| Multi-replica API | shared Postgres rate limiter; SSE fan-out remains single-replica |
+| Multi-replica API | `test/multi-replica-sse.test.ts`; shared Postgres rate limiter (`RATE_LIMIT_STORE=postgres`) and DB-polled SSE via `Last-Event-ID` (ADR 0009) |
 
 ## Commands
 
 ```bash
 pnpm lint && pnpm typecheck && pnpm build && pnpm test
-(cd ../execution-engine && cargo test -p engine-server)
+(cd ../execution && cargo test -p kasitek-execution-server)
 EXECUTION_MODE=engine ./scripts/compose-smoke.sh
 pnpm smoke:load
 DATABASE_URL=... PG_DUMP=/usr/lib/postgresql/17/bin/pg_dump pnpm backup:check

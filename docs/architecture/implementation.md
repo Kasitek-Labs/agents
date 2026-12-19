@@ -4,7 +4,7 @@
 
 ## Runtime integration
 
-The server imports `agent-runtime` as a package. Workers construct agent definitions from immutable versions, resolve tools/delegates, and run the runtime in-process for the local executor.
+The server imports `@kasitek/runtime` as a packaged dependency. Workers construct agent definitions from immutable versions, resolve tools/delegates, and run the runtime in-process for the local executor.
 
 Server-owned Postgres stores implement `AgentSessionStore` and `SessionRouteStore`; `SessionRouter` persists `activeAgentId`.
 
@@ -12,7 +12,7 @@ Server-owned Postgres stores implement `AgentSessionStore` and `SessionRouteStor
 
 - `inline`: API accepts the run and executes it in the API process.
 - `queue`: API writes a run and outbox job; `worker-main.ts` claims jobs with `FOR UPDATE SKIP LOCKED`.
-- `engine`: API submits the run to `execution-engine`; an engine worker leases it and journals steps through `EngineRunSession`.
+- `engine`: API submits the run to the KasiTek Execution engine; an engine worker leases it and journals steps through `EngineRunSession`.
 
 ## Run states
 
@@ -43,7 +43,9 @@ Server owns tenants, principals, API keys, agents, versions, deployments, tools,
 
 ## Known limits
 
-- SSE fan-out across API replicas is not implemented.
+- Multi-replica API servers use shared PostgreSQL for state and DB-polled SSE
+  (`Last-Event-ID` cursor); no sticky sessions or Redis relay are required
+  ([ADR 0009](../decisions/0009-multi-replica-sse.md)).
 - Exactly-once external effects remain provider-dependent; the server prevents duplicate
   tool invocations for a completed idempotency key but cannot roll back a provider call.
 - Workflow/code migration and multi-language SDKs are out of scope.

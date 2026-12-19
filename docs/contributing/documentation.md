@@ -1,6 +1,6 @@
 # Contributor guide to the architecture
 
-> Status: proposed v0.1. Validate against implementation as it evolves.
+> Status: current · validated against the implementation and tests in this repository.
 
 Begin with system context and components, then read the primary execution journey. Read the relevant lifecycle, security and dependency/data ownership pages before changing a module. Use diagrams as a map, not a substitute for tests or code.
 
@@ -10,6 +10,6 @@ Begin with system context and components, then read the primary execution journe
 - Mark proposals and unresolved decisions explicitly. Link implementation and test evidence once available.
 - Add or update an ADR for significant trade-offs. Include reproducible benchmark evidence for performance claims.
 
-Setup commands, CI workflows, license, support policy and contribution requirements should be completed in the real repository; this starter pack does not invent working commands.
+Setup commands, CI workflows, license, support policy and contribution requirements live in the repository root (`README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `SUPPORT.md`).
 
 [Documentation index](../README.md)

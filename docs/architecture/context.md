@@ -1,6 +1,6 @@
 # System context
 
-> Status: proposed v0.1. Validate against implementation as it evolves.
+> Status: current · validated against the implementation and tests in this repository.
 
 Agent Server is an open-source, API-first, headless, self-hostable agent management application built by KasiTek Labs for any host or client application. Both its optional management UI and integrating host applications (such as KasiTek Platform or third-party SaaS apps) consume the same public contract; none require privileged paths, direct database access or internal worker protocols.
 

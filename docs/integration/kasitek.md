@@ -1,6 +1,6 @@
 # Example integration: KasiTek Platform
 
-> Status: proposed v0.1. Illustrative example of a host application consuming the generic [Application integration contract](application-integration.md).
+> Status: illustrative integration example of a host application consuming the generic [Application integration contract](application-integration.md). Not a required dependency for self-hosting.
 
 KasiTek Platform is one example of a commercial host application built on Agent Server. It uses the exact same public API, TypeScript SDK, SSE/webhook streams and custom tool provider contract available to any third-party adopter—with no privileged integration path and no direct access to Agent Server or Execution Engine databases.
 

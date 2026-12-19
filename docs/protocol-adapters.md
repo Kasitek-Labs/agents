@@ -1,6 +1,6 @@
 # Protocol adapters — AG-UI reference client and A2UI-style declarative subset
 
-> Status: current as of 2026-12-17 (Plan 8, AGT-56) · Versions: `ag-ui-reference/1.0`, `a2ui-declarative/1.0`, canonical state machine `interactions/1.0`
+> Status: current as of 2026-12-17 · Versions: `ag-ui-reference/1.0`, `a2ui-declarative/1.0`, canonical state machine `interactions/1.0`
 
 The second client is a non-React, non-native reference client in the browser-safe
 SDK entry point `@kasitek/agents-client/ag-ui`. It consumes the same canonical
@@ -15,7 +15,7 @@ authoritative machine-readable table; this document mirrors it.
 
 | Adapter | Version | Scope | Claim |
 |---|---|---|---|
-| Canonical interaction state machine | `interactions/1.0` | Server interactions + session SSE + frontend tool bridge | Existing AGT-27/28/29 contract |
+| Canonical interaction state machine | `interactions/1.0` | Server interactions + session SSE + frontend tool bridge | Existing interaction contract |
 | AG-UI reference adapter | `ag-ui-reference/1.0` | Event naming subset + custom envelopes | Supported subset only |
 | A2UI-style declarative components | `a2ui-declarative/1.0` | Allowlisted declarative components + fallback | Supported subset only |
 

@@ -1,6 +1,6 @@
 # Agent Server documentation
 
-> Proposed architecture v0.1 — design baseline, not an implementation or benchmark claim.
+> Current architecture, operating and verification documentation for the implemented Agent Server.
 
 Start with system context and component architecture, then the execution flow and lifecycle. The diagrams are supporting views; these pages document responsibilities, invariants, trade-offs and validation.
 
@@ -34,8 +34,6 @@ Start with system context and component architecture, then the execution flow an
 - [Headless management parity matrix](verification/headless-parity.md)
 - [UI and SDK parity matrix](verification/ui-parity.md)
 - [Clean-install reference scenario](verification/clean-install.md)
-- [Plan 8 expansion handoff](verification/plan-8-handoff.md)
-- [Plan 7 qualification handoff](verification/plan-7-handoff.md)
 
 ## Decisions
 
@@ -47,4 +45,4 @@ Start with system context and component architecture, then the execution flow an
 
 ## Diagram sources
 
-SVG and Mermaid source pairs live in `diagrams/`. The HTML atlas is an offline convenience view. Markdown is the editable documentation source.
+SVG and Mermaid source pairs live in `diagrams/`. Markdown is the editable documentation source.
