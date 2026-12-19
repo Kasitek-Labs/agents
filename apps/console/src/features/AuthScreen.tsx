@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { AlertTriangle, KeyRound, LogIn, ShieldCheck, UserPlus } from "lucide-react";
+import { AlertTriangle, KeyRound, LogIn, UserPlus } from "lucide-react";
 import { useAgentsUi } from "@kasitek/agents-ui/context";
 import { errorMessage } from "@kasitek/agents-ui/api";
 import { Button, Field, KasiTekMark, PasswordField } from "@kasitek/agents-ui";
@@ -196,14 +196,6 @@ export function AuthScreen() {
               <UserPlus size={12} /> Create account
             </button>
           ) : null}
-        </div>
-
-        <div className="callout callout-info" style={{ marginTop: 18 }}>
-          <ShieldCheck size={16} />
-          <div>
-            Password changes live in <strong>Settings → Account &amp; security</strong>. Account recovery requires the
-            server operator command; there is no email reset link.
-          </div>
         </div>
       </div>
     </div>
