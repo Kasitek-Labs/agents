@@ -1,3 +1,5 @@
+> **Headless server:** The bundled management console has been retired and its screens now live in the hosted Nexus frontend. The `/ui` cookie-session, password and OAuth protocol endpoints documented here remain for existing local browser clients and the OAuth bridge; hosted Nexus connects to this server with a scoped Bearer credential. See [UI retirement](verification/ui-retirement.md).
+
 # Accounts and registration
 
 The workspace supports email/password accounts and keeps API keys for SDK,
@@ -63,7 +65,7 @@ session and a short-lived per-login API key used by the BFF to call the server.
 ## Change your password
 
 Any signed-in account linked to an email/password login can change its
-password from **Settings → Account → Account & security**. Enter the current
+password through the account security client (hosted Nexus or a local protocol client). Enter the current
 password and the new password twice (at least 10 characters). The current
 browser session stays signed in; every other browser session and `ui-login`
 key for the account is revoked. Programmatic API keys and OAuth keys are not
@@ -103,9 +105,9 @@ arguments, input or weak password; `3` account not found/ambiguous.
 
 ## Reset a forgotten password by email
 
-The sign-in screen has a **Forgot password?** action. It sends a single-use
-reset link by email when mail delivery is configured; the link opens the
-console's `/ui/reset-password` screen where the user chooses a new password.
+The local sign-in protocol supports a password reset request. It sends a single-use
+reset link by email when mail delivery is configured; the user chooses a new
+password through the reset protocol client.
 
 Configure delivery on the API server:
 
@@ -125,7 +127,7 @@ either mail setting, the sign-in reset action reports that password reset is
 not configured on the server; the operator CLI below still works. For local
 development without an SMTP server, set
 `PASSWORD_RESET_DEBUG_RETURN_LINK=true` to return the reset link from
-`POST /ui/account/forgot-password` and show it in the console. That flag is
+`POST /ui/account/forgot-password` and return it to the client. That flag is
 rejected when `NODE_ENV=production`.
 
 The same mailer sends team invitation emails from

@@ -2,11 +2,11 @@
 
 A self-hostable, fair-code platform for deploying, managing, and operating AI agents.
 
-Nexus provides the control plane and operational layer around agent execution — including versioning, deployments, sessions, approvals, knowledge retrieval, MCP connectors, and an operator UI. It is built with TypeScript and PostgreSQL, powered by the open-source [KasiTek Runtime](https://github.com/Kasitek-Labs/runtime), and scales from a single process to durable workers backed by the [KasiTek Execution](https://github.com/Kasitek-Labs/execution).
+Nexus provides the headless control plane and operational layer around agent execution — including versioning, deployments, sessions, approvals, knowledge retrieval, and MCP connectors — through a versioned HTTP API, SSE streams and TypeScript SDK. It is built with TypeScript and PostgreSQL, powered by the open-source [KasiTek Runtime](https://github.com/Kasitek-Labs/runtime), and scales from a single process to durable workers backed by the [KasiTek Execution](https://github.com/Kasitek-Labs/execution).
 
 ## Offerings
 
-- **Community (Free, Self-Hosted):** Full self-hostable server and operator UI under the [Sustainable Use License v1.0 (`SUL-1.0`)](LICENSE) for internal business, personal, and non-commercial use.
+- **Community (Free, Self-Hosted):** Full self-hostable headless server and SDK under the [Sustainable Use License v1.0 (`SUL-1.0`)](LICENSE) for internal business, personal, and non-commercial use.
 - **Enterprise:** Self-hosted deployment with enterprise governance, support, and commercial licensing — contact [contact@kasitek.co.za](mailto:contact@kasitek.co.za).
 - **Cloud:** Fully managed Nexus at [kasitek.co.za](https://kasitek.co.za).
 
@@ -19,7 +19,7 @@ Nexus provides the control plane and operational layer around agent execution �
 - **Human in the loop:** Configure approval policies, inspect pending requests, and record approve or deny decisions.
 - **Flexible execution modes:** Run agents `inline` in the API process, through a PostgreSQL `queue` worker, or via `engine` mode for step-level crash recovery.
 - **Multi-tenant operations:** Tenant isolation, scoped API keys, quotas, rate limits, Prometheus metrics, and audit logs.
-- **Operator UI:** Built-in React + Vite web console at `/ui` for managing agents, sessions, runs, approvals, and activity. 
+- **Headless server:** No bundled browser management UI. The server ships the `/v1` API, SSE streams, OAuth protocol endpoints and TypeScript SDK; use the hosted Nexus frontend to connect existing local or remote servers, or operate it directly through the API/SDK. Old `/ui` management URLs return JSON 404.
 
 ## Self-hosting (Community — Docker Compose)
 
@@ -33,7 +33,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-Open the operator UI at `http://localhost:3100/ui`.
+Verify the server is running at `http://localhost:3100/health`. The bundled management UI has been retired: connect this server to hosted Nexus (set `CORS_ALLOWED_ORIGINS` to the hosted frontend origin for browser-direct access), or operate it with the API and SDK using `SERVER_API_KEY`.
 
 To run with durable execution via KasiTek Execution Engine, enable the `engine` profile:
 
@@ -71,7 +71,7 @@ The official TypeScript client (`@kasitek/agents-client`, in [`sdk/typescript`](
 
 ## Documentation
 
-- [Documentation](docs/README.md) — architecture, approvals, knowledge and RAG, and the operations runbook.
+- [Documentation](docs/README.md) — architecture, approvals, knowledge and RAG, the operations runbook, and the [UI retirement guide](docs/verification/ui-retirement.md).
 - [Changelog](CHANGELOG.md)
 - [Security policy](SECURITY.md)
 

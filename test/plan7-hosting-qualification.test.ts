@@ -30,8 +30,7 @@ const config: ServerConfig = {
   registrationMode: "invite",
   secretsKey: "plan7-qualification-secrets-key-32chars",
   ui: {
-    enabled: true,
-    sessionSecret: "plan7-qualification-ui-session-secret-32chars",
+        sessionSecret: "plan7-qualification-ui-session-secret-32chars",
     sessionTtlSeconds: 28_800,
     secureCookies: false,
   },
@@ -203,7 +202,7 @@ describe("Plan 7 hosting qualification harness (AGT-54)", () => {
       hostingKind: "community-self-hosted",
       executionModes: { inline: "tested" },
       evaluationModes: { mock: "tested" },
-      uiEnabled: true,
+      uiEnabled: false,
       workerMode: "inline",
     });
     const serialized = JSON.stringify(observation);

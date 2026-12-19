@@ -123,11 +123,6 @@ export const openapiOperations = [
   },
   {
     "method": "GET",
-    "path": "/ui",
-    "description": null
-  },
-  {
-    "method": "GET",
     "path": "/ui/session",
     "description": null
   },

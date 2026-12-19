@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Frontend consolidation: the bundled React management console (`apps/console`), embedded UI assets and `@kasitek/agents-ui` package were retired. The server is now headless: `/ui` management routes, static assets and the SPA catch-all return JSON 404, while required auth/OAuth/session and SSE protocol endpoints remain. The Nexus screens moved to the hosted frontend in the KasiTek Cloud repository (`kastek/products/cloud/web/src/nexus-ui`), and `.github/workflows/publish-ui.yml` no longer publishes `@kasitek/agents-ui`.
+- Direct browser transport: `CORS_ALLOWED_ORIGINS` is an explicit allowlist for hosted frontend origins calling the server directly; `GET /v1/capabilities` exposes server version/API metadata for connection verification.
+
 ### Added
 - Memory explorer and user controls: the Agents console Memory section adds a scoped Explorer for permitted subjects with record list, recall probe, provenance/retention details, copy ID, revision-checked correction with explicit stale-tab conflict recovery, conditional forget with immediate hiding and cleanup-status refresh, and transcript-retention messaging. Live Playground sessions expose optional memory subject binding and a temporary-session switch. Adds a standalone `examples/memory-host` backend using only the public `@kasitek/agents-client` SDK.
 - Engine-managed memory recovery: real Execution-engine runs now prove managed recall and worker crash recovery. A crash after the retrieval journal commit does not restore a preference forgotten before recovery; revoked `memory:read` grants fail the run without a new model call; committed model calls and retained references stay bounded. Handles Runtime's replay-crash error as a worker crash rather than an unrelated execution failure.

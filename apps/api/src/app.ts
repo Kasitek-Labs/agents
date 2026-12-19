@@ -1,5 +1,4 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { PoolClient } from "pg";
@@ -566,51 +565,6 @@ function applyUiSecurityHeaders(reply: FastifyReply): void {
   reply.header("permissions-policy", "camera=(), microphone=(), geolocation=()");
 }
 
-/**
- * Security headers for the React console. Keep the strict self-hosted CSP;
- * style-src-attr is the narrowest allowance for React inline style attributes
- * in prototype components while style elements and scripts remain same-origin.
- */
-function applyReactUiSecurityHeaders(reply: FastifyReply): void {
-  applyUiSecurityHeaders(reply);
-  reply.header(
-    "content-security-policy",
-    "default-src 'self'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-  );
-}
-
-const consoleAssetMime: Record<string, string> = {
-  ".js": "application/javascript; charset=utf-8",
-  ".mjs": "application/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".map": "application/json; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".ico": "image/x-icon",
-  ".woff2": "font/woff2",
-};
-
-async function readConsoleAsset(name: string): Promise<Buffer> {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name) || name.includes("..")) {
-    throw new Error(`Invalid console asset: ${name}`);
-  }
-  const candidates = [
-    new URL(`../../../apps/console/dist/${name}`, import.meta.url),
-    new URL(`../../../../apps/console/dist/${name}`, import.meta.url),
-  ];
-  for (const candidate of candidates) {
-    try {
-      return await readFile(candidate);
-    } catch {
-      // try the next candidate path
-    }
-  }
-  throw new Error(`Console asset not found: ${name}`);
-}
-
 function uiError(reply: FastifyReply, status: number, code: string, message: string): { error: { code: string; message: string; requestId: string } } {
   reply.code(status);
   return { error: { code, message, requestId: reply.request.id } };
@@ -993,16 +947,6 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       observe({ method: route.method, url: route.url });
     });
   }
-  if (deps.config.ui?.enabled === false) {
-    app.addHook("onRequest", async (request, reply) => {
-      if (request.url === "/ui" || request.url.startsWith("/ui/") || request.url.startsWith("/ui?")) {
-        reply.code(404).send({
-          error: { code: "NOT_FOUND", message: "Console assets are disabled", requestId: request.id },
-        });
-        return reply;
-      }
-    });
-  }
   const knowledge =
     deps.knowledge ??
     createKnowledgeService(deps.db, deps.config, { workerId: deps.config.workerId });
@@ -1011,6 +955,29 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     createMcpConnectionService(deps.db, deps.config, {
       ...(deps.tracer ? { tracer: deps.tracer } : {}),
     });
+  const allowedCorsOrigins = new Set(deps.config.corsAllowedOrigins ?? []);
+  const sseCorsHeaders = (request: FastifyRequest): Record<string, string> => {
+    const origin = request.headers.origin;
+    if (!origin || !allowedCorsOrigins.has(origin)) return {};
+    return { "access-control-allow-origin": origin, vary: "Origin" };
+  };
+  if (allowedCorsOrigins.size > 0) {
+    app.addHook("onRequest", async (request, reply) => {
+      const origin = request.headers.origin;
+      if (!origin || !allowedCorsOrigins.has(origin)) return;
+      reply.header("access-control-allow-origin", origin);
+      reply.header("vary", "Origin");
+      if (request.method === "OPTIONS" && request.headers["access-control-request-method"]) {
+        reply.header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD");
+        reply.header(
+          "access-control-allow-headers",
+          "authorization, content-type, accept, x-project-id, x-environment-id, x-workspace-tenant-id, if-match, idempotency-key, last-event-id, x-csrf-token, x-requested-with",
+        );
+        reply.header("access-control-max-age", "600");
+        reply.code(204).send();
+      }
+    });
+  }
   const activity = new ActivityStore(deps.db);
   const memoryClients = createAgentsMemoryClientFactory(deps.db);
   app.addHook("onClose", async () => {
@@ -1097,39 +1064,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   });
 
   // Uniform envelope for unmatched routes (Fastify's default 404 is not
-  // shaped like our other errors).
+  // shaped like our other errors). The server is headless: old management
+  // URLs return JSON 404 and never serve an SPA or redirect to the cloud.
   app.setNotFoundHandler(async (request, reply) => {
-    if (request.method === "GET" || request.method === "HEAD") {
-      const pathname = (request.url.split("?")[0] ?? "").replace(/\/+$/, "") || "/";
-      const reservedPrefixes = [
-        "/ui/api",
-        "/ui/assets",
-        "/ui/oauth",
-        "/ui/login",
-        "/ui/register",
-        "/ui/session",
-        "/ui/account",
-        "/ui/auth",
-        "/ui/activity",
-        "/ui/run-events",
-        "/ui/run-timelines",
-        "/ui/evaluations/runs",
-      ];
-      const accept = String(request.headers.accept ?? "");
-      const htmlNavigation =
-        accept.includes("text/html") || request.headers["sec-fetch-mode"] === "navigate";
-      const looksLikeAsset = /\.[A-Za-z0-9]+$/.test(pathname);
-      if (
-        pathname.startsWith("/ui/") &&
-        htmlNavigation &&
-        !looksLikeAsset &&
-        !reservedPrefixes.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`))
-      ) {
-        applyReactUiSecurityHeaders(reply);
-        reply.type("text/html; charset=utf-8");
-        return readConsoleAsset("index.html");
-      }
-    }
     reply.code(404).send({
       error: {
         code: "NOT_FOUND",
@@ -1329,6 +1266,23 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
   });
   const uiSecureCookies = deps.config.ui?.secureCookies ?? false;
+  const resolveUiOrBearerAuth = async (
+    request: FastifyRequest,
+  ): Promise<{ tenantId: string; principalId: string; role: "admin" | "user"; grants: readonly string[] } | null> => {
+    const token = parseCookies(request.headers.cookie)[sessionCookieName()];
+    const session = token ? await uiSessions.verify(token) : undefined;
+    if (session) {
+      return {
+        tenantId: session.tenantId,
+        principalId: session.principalId,
+        role: session.role,
+        grants: session.grants,
+      };
+    }
+    const auth = await authenticate(deps.db, request.headers.authorization);
+    if (!auth) return null;
+    return { tenantId: auth.tenantId, principalId: auth.principalId, role: auth.role, grants: auth.grants };
+  };
   const sessionPayload = (
     session: { csrfToken: string; expiresAt: Date },
     auth: { tenantId: string; principalId: string; role: "admin" | "user"; grants?: readonly string[] },
@@ -1499,7 +1453,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.type("text/html; charset=utf-8");
       const scopes = String(query.scope ?? "").split(/\s+/).filter(Boolean);
       const params = new URLSearchParams({ ...query, consent: "1" } as Record<string, string>);
-      return `<!doctype html><html><head><meta charset="utf-8"><title>Authorize Spectra</title><link rel="stylesheet" href="/ui/oauth/styles.css"></head><body><main><h1>Authorize Spectra</h1><p>Signed in as <strong>${String(session.principalId).replace(/</g, "&lt;")}</strong> in tenant <strong>${String(session.tenantId).replace(/</g, "&lt;")}</strong>.</p><p>This will allow the evaluation harness to:</p><p>${scopes.map((scope) => `<span class="scope">${scope.replace(/</g, "&lt;")}</span>`).join(" ")}</p><p class="note">The harness will create eval agents, tools, and knowledge bases in this tenant.</p><a href="/ui/oauth/authorize?${params.toString()}"><button>Authorize</button></a><a class="secondary" href="/ui"><button class="secondary">Cancel</button></a></main></body></html>`;
+      const cancel = new URL(redirectUri);
+      cancel.searchParams.set("error", "access_denied");
+      if (query.state) cancel.searchParams.set("state", query.state);
+      return `<!doctype html><html><head><meta charset="utf-8"><title>Authorize Spectra</title><link rel="stylesheet" href="/ui/oauth/styles.css"></head><body><main><h1>Authorize Spectra</h1><p>Signed in as <strong>${String(session.principalId).replace(/</g, "&lt;")}</strong> in tenant <strong>${String(session.tenantId).replace(/</g, "&lt;")}</strong>.</p><p>This will allow the evaluation harness to:</p><p>${scopes.map((scope) => `<span class="scope">${scope.replace(/</g, "&lt;")}</span>`).join(" ")}</p><p class="note">The harness will create eval agents, tools, and knowledge bases in this tenant.</p><a href="/ui/oauth/authorize?${params.toString()}"><button>Authorize</button></a><a class="secondary" href="${cancel.toString().replace(/"/g, "&quot;")}"><button class="secondary">Cancel</button></a></main></body></html>`;
     }
     const code = randomUUID().replace(/-/g, "");
     const scopes = String(query.scope ?? "").split(/\s+/).filter((scope) => oauthScopes.has(scope));
@@ -1564,28 +1521,6 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { revoked: true };
   });
 
-  const serveConsoleIndex = async (reply: FastifyReply): Promise<string | Buffer> => {
-    applyReactUiSecurityHeaders(reply);
-    reply.type("text/html; charset=utf-8");
-    return readConsoleAsset("index.html");
-  };
-  app.get("/ui", async (_request, reply) => serveConsoleIndex(reply));
-  app.get("/ui/", async (_request, reply) => serveConsoleIndex(reply));
-  app.get("/ui/assets/:file", async (request, reply) => {
-    const { file } = request.params as { file: string };
-    const extension = file.includes(".") ? file.slice(file.lastIndexOf(".")).toLowerCase() : "";
-    const contentType = consoleAssetMime[extension];
-    if (!contentType) return uiError(reply, 404, "NOT_FOUND", "Console asset not found");
-    try {
-      const asset = await readConsoleAsset(`assets/${file}`);
-      applyReactUiSecurityHeaders(reply);
-      reply.header("cache-control", "public, max-age=31536000, immutable");
-      reply.type(contentType);
-      return asset;
-    } catch {
-      return uiError(reply, 404, "NOT_FOUND", "Console asset not found");
-    }
-  });
   app.get("/ui/auth/config", async (_request, reply) => {
     reply.header("cache-control", "no-store");
     const mode = deps.config.registrationMode ?? "setup";
@@ -1910,11 +1845,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   });
 
   app.get("/ui/activity/stream", async (request, reply) => {
-    const token = parseCookies(request.headers.cookie)[sessionCookieName()];
-    const session = token ? await uiSessions.verify(token) : undefined;
-    if (!session) {
+    const auth = await resolveUiOrBearerAuth(request);
+    if (!auth) {
       reply.code(401);
-      return { error: { code: "UNAUTHORIZED", message: "No active UI session" } };
+      return { error: { code: "UNAUTHORIZED", message: "Authentication required" } };
     }
     const query = request.query as {
       runId?: string;
@@ -1925,37 +1859,46 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       request,
       reply,
       deps.db,
-      session.tenantId,
+      auth.tenantId,
       {
         ...(query.runId ? { runId: query.runId } : {}),
         ...(query.sessionId ? { sessionId: query.sessionId } : {}),
-        includeInternal: session.role === "admin" && query.includeInternal === "true",
+        includeInternal: auth.role === "admin" && query.includeInternal === "true",
       },
       metrics,
+      sseCorsHeaders(request),
     );
   });
 
   app.get("/ui/run-events/stream", async (request, reply) => {
-    const token = parseCookies(request.headers.cookie)[sessionCookieName()];
-    const session = token ? await uiSessions.verify(token) : undefined;
-    if (!session) {
+    const auth = await resolveUiOrBearerAuth(request);
+    if (!auth) {
       reply.code(401);
-      return { error: { code: "UNAUTHORIZED", message: "No active UI session" } };
+      return { error: { code: "UNAUTHORIZED", message: "Authentication required" } };
     }
     const query = request.query as { runId?: string };
     if (!query.runId) {
       reply.code(400);
       return { error: { code: "INVALID_RUN", message: "runId is required" } };
     }
-    return streamEvents(request, reply, deps.db, session.tenantId, "run_id", query.runId, metrics);
+    return streamEvents(
+      request,
+      reply,
+      deps.db,
+      auth.tenantId,
+      "run_id",
+      query.runId,
+      metrics,
+      undefined,
+      sseCorsHeaders(request),
+    );
   });
 
   app.get("/ui/evaluations/runs/:id/events/stream", async (request, reply) => {
-    const token = parseCookies(request.headers.cookie)[sessionCookieName()];
-    const session = token ? await uiSessions.verify(token) : undefined;
-    if (!session) {
+    const auth = await resolveUiOrBearerAuth(request);
+    if (!auth) {
       reply.code(401);
-      return { error: { code: "UNAUTHORIZED", message: "No active UI session" } };
+      return { error: { code: "UNAUTHORIZED", message: "Authentication required" } };
     }
     const { id } = request.params as { id: string };
     const projectHeader = request.headers["x-project-id"];
@@ -1967,7 +1910,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
        where id = $1 and tenant_id = $2
          and ($3::text is null or project_id = $3)
          and ($4::text is null or environment_id = $4)`,
-      [id, session.tenantId, projectId, environmentId],
+      [id, auth.tenantId, projectId, environmentId],
     );
     if (!run) {
       reply.code(404);
@@ -1981,6 +1924,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       "cache-control": "no-cache, no-transform",
       connection: "keep-alive",
       "x-accel-buffering": "no",
+      ...sseCorsHeaders(request),
     });
     reply.raw.write(`retry: 1000\n\n`);
     metrics.sseConnections += 1;
@@ -1998,7 +1942,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       const events = await deps.db.query<{ id: string; type: string; data: unknown; created_at: Date }>(
         `select id, type, data, created_at from evaluation_run_events
          where tenant_id = $1 and run_id = $2 and id > $3 order by id asc limit 100`,
-        [session.tenantId, id, lastId],
+        [auth.tenantId, id, lastId],
       );
       for (const event of events) {
         lastId = Number(event.id);
@@ -2012,28 +1956,22 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   });
 
   app.get("/ui/run-timelines/:id/stream", async (request, reply) => {
-    const token = parseCookies(request.headers.cookie)[sessionCookieName()];
-    const session = token ? await uiSessions.verify(token) : undefined;
-    if (!session) {
+    const auth = await resolveUiOrBearerAuth(request);
+    if (!auth) {
       reply.code(401);
-      return { error: { code: "UNAUTHORIZED", message: "No active UI session" } };
+      return { error: { code: "UNAUTHORIZED", message: "Authentication required" } };
     }
     const { id } = request.params as { id: string };
     const scope = await resolveScope(
       deps.db,
-      {
-        tenantId: session.tenantId,
-        principalId: session.principalId,
-        role: session.role,
-        grants: session.grants,
-      },
+      auth as AuthContext,
       "runs:read",
       requestedScope(request),
     );
     return streamRunTimelineSse(request, reply, scope, {
-      principalId: session.principalId,
-      role: session.role,
-      grants: session.grants,
+      principalId: auth.principalId,
+      role: auth.role,
+      grants: auth.grants,
     }, id);
   });
 
@@ -2055,49 +1993,6 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return "";
   });
 
-  app.all("/ui/api/*", async (request, reply) => {
-    reply.header("cache-control", "no-store");
-    const token = parseCookies(request.headers.cookie)[sessionCookieName()];
-    const session = token ? await uiSessions.verify(token) : undefined;
-    if (!session) return uiError(reply, 401, "UNAUTHORIZED", "No active UI session");
-    if (!["GET", "HEAD", "OPTIONS"].includes(request.method)) {
-      const csrfToken = request.headers["x-csrf-token"];
-      if (typeof csrfToken !== "string" || !safeTokenEqual(csrfToken, session.csrfToken)) {
-        return uiError(reply, 403, "CSRF_FAILED", "A valid CSRF token is required");
-      }
-    }
-    const target = request.url.slice("/ui/api".length);
-    if (!target.startsWith("/v1/")) return uiError(reply, 404, "NOT_FOUND", "Unsupported UI API path");
-    const headers: Record<string, string> = {
-      authorization: `Bearer ${session.apiKey}`,
-    };
-    const contentType = request.headers["content-type"];
-    if (typeof contentType === "string") headers["content-type"] = contentType;
-    const accept = request.headers.accept;
-    if (typeof accept === "string") headers.accept = accept;
-    for (const name of [
-      "x-project-id",
-      "x-environment-id",
-      "x-workspace-tenant-id",
-      "if-match",
-      "idempotency-key",
-    ]) {
-      const value = request.headers[name];
-      if (typeof value === "string" && value) headers[name] = value;
-    }
-    const injected = await app.inject({
-      method: request.method as "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS",
-      url: target,
-      headers,
-      ...(request.body !== undefined && request.body !== null ? { payload: request.body as object } : {}),
-    });
-    reply.code(injected.statusCode);
-    const responseType = injected.headers["content-type"];
-    if (typeof responseType === "string") reply.type(responseType);
-    const disposition = injected.headers["content-disposition"];
-    if (typeof disposition === "string") reply.header("content-disposition", disposition);
-    return injected.body;
-  });
   app.get("/health", async () => ({ status: "ok" }));
   app.get("/metrics", async (request, reply) => {
     const auth = await authenticate(deps.db, request.headers.authorization);
@@ -2170,6 +2065,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     // tokens (pcs_...), never tenant principal API keys.
     if (request.url.startsWith("/v1/connector/")) return;
     if (!request.url.startsWith("/v1/")) return;
+    if (request.method === "OPTIONS") return;
     await requireAuth(request, reply);
     if (!request.auth) return;
     const authorization = request.headers.authorization;
@@ -2240,6 +2136,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       tenantId: auth.tenantId,
       principalId: auth.principalId,
       role: auth.role,
+      serverVersion: process.env.npm_package_version ?? "0.0.0",
+      apiVersion: "1.0",
       memory: {
         enabled: deps.config.memory?.enabled === true,
       },
@@ -7864,6 +7762,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       "cache-control": "no-cache, no-transform",
       connection: "keep-alive",
       "x-accel-buffering": "no",
+      ...sseCorsHeaders(request),
     });
     reply.raw.write(`retry: 1000\n\n`);
     metrics.sseConnections += 1;
@@ -10254,6 +10153,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       "cache-control": "no-cache, no-transform",
       connection: "keep-alive",
       "x-accel-buffering": "no",
+      ...sseCorsHeaders(request),
     });
     reply.raw.write("retry: 1000\n\n");
     metrics.sseConnections += 1;
@@ -17942,7 +17842,17 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "run not found" } };
     }
-    return streamEvents(request, reply, deps.db, auth.tenantId, "run_id", id, metrics);
+    return streamEvents(
+      request,
+      reply,
+      deps.db,
+      auth.tenantId,
+      "run_id",
+      id,
+      metrics,
+      undefined,
+      sseCorsHeaders(request),
+    );
   });
 
   app.get("/v1/sessions/:id/events/stream", async (request, reply) => {
@@ -17977,7 +17887,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         );
         return Boolean(principal);
       },
-    });
+    }, sseCorsHeaders(request));
   });
 
   // ---------------------------------------------------------------------------
@@ -18767,7 +18677,15 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "knowledge base not found" } };
     }
-    return streamKnowledgeEvents(request, reply, deps.db, auth.tenantId, id, metrics);
+    return streamKnowledgeEvents(
+      request,
+      reply,
+      deps.db,
+      auth.tenantId,
+      id,
+      metrics,
+      sseCorsHeaders(request),
+    );
   });
 
   app.post("/v1/knowledge-bases/:id/evaluate", async (request, reply) => {
@@ -19026,11 +18944,19 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       sessionId?: string;
       includeInternal?: string;
     };
-    return streamActivityEvents(request, reply, deps.db, auth.tenantId, {
-      ...(query.runId ? { runId: query.runId } : {}),
-      ...(query.sessionId ? { sessionId: query.sessionId } : {}),
-      includeInternal: auth.role === "admin" && query.includeInternal === "true",
-    }, metrics);
+    return streamActivityEvents(
+      request,
+      reply,
+      deps.db,
+      auth.tenantId,
+      {
+        ...(query.runId ? { runId: query.runId } : {}),
+        ...(query.sessionId ? { sessionId: query.sessionId } : {}),
+        includeInternal: auth.role === "admin" && query.includeInternal === "true",
+      },
+      metrics,
+      sseCorsHeaders(request),
+    );
   });
 
   // ---------------------------------------------------------------------------
@@ -19381,6 +19307,7 @@ function streamEvents(
     snapshotMessages?: () => Promise<unknown[]>;
     reauthorize?: () => Promise<boolean>;
   } = {},
+  corsHeaders: Record<string, string> = {},
 ): void {
   const query = request.query as { after?: string };
   let lastId = Number(request.headers["last-event-id"] ?? query.after ?? 0);
@@ -19389,6 +19316,7 @@ function streamEvents(
     "cache-control": "no-cache, no-transform",
     connection: "keep-alive",
     "x-accel-buffering": "no",
+    ...corsHeaders,
   });
   reply.raw.write(`retry: 1000\n\n`);
   metrics.sseConnections += 1;
@@ -19455,6 +19383,7 @@ function streamKnowledgeEvents(
   tenantId: string,
   kbId: string,
   metrics: { sseConnections: number },
+  corsHeaders: Record<string, string> = {},
 ): void {
   const query = request.query as { after?: string };
   let lastId = Number(request.headers["last-event-id"] ?? query.after ?? 0);
@@ -19463,6 +19392,7 @@ function streamKnowledgeEvents(
     "cache-control": "no-cache, no-transform",
     connection: "keep-alive",
     "x-accel-buffering": "no",
+    ...corsHeaders,
   });
   reply.raw.write(`retry: 1000\n\n`);
   metrics.sseConnections += 1;
@@ -19505,6 +19435,7 @@ function streamActivityEvents(
   tenantId: string,
   filter: { runId?: string; sessionId?: string; includeInternal?: boolean },
   metrics: { sseConnections: number },
+  corsHeaders: Record<string, string> = {},
 ): void {
   const query = request.query as { after?: string };
   let lastId = Number(request.headers["last-event-id"] ?? query.after ?? 0);
@@ -19513,6 +19444,7 @@ function streamActivityEvents(
     "cache-control": "no-cache, no-transform",
     connection: "keep-alive",
     "x-accel-buffering": "no",
+    ...corsHeaders,
   });
   reply.raw.write(`retry: 1000\n\n`);
   metrics.sseConnections += 1;

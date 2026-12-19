@@ -15,4 +15,4 @@ node reference/clean-install/run.mjs
 
 The client expects the server to run with supported bootstrap configuration and
 the deterministic test model (`MODEL_MODE=deterministic`). `scripts/clean-install-smoke.sh`
-runs the whole scenario twice from a freshly reset schema with `UI_ENABLED=false`.
+runs the whole scenario twice from a freshly reset schema with the headless server (no browser UI assets).

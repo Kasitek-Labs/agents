@@ -43,17 +43,14 @@ fi
 echo "upgrade_complete $UPGRADE_SUMMARY"
 
 run_stack_check() {
-  local ui_enabled="$1"
-  local expected_ui="$2"
   local pid=""
-  local log="/tmp/agent-server-upgrade-${ui_enabled}.log"
+  local log="/tmp/agent-server-upgrade.log"
   if [ -f dist/apps/api/src/api-main.js ]; then
     local cmd=(node dist/apps/api/src/api-main.js)
   else
     local cmd=("${TSX[@]}" apps/api/src/api-main.ts)
   fi
   DATABASE_URL="$UPGRADE_URL" \
-  UI_ENABLED="$ui_enabled" \
   EXECUTION_MODE=inline \
   REGISTRATION_MODE=closed \
   MODEL_MODE=deterministic \
@@ -79,7 +76,7 @@ run_stack_check() {
     sleep 0.5
   done
   if [ "$ready" != "true" ]; then
-    echo "upgrade API did not become ready with UI_ENABLED=$ui_enabled" >&2
+    echo "upgrade API did not become ready" >&2
     cat "$log" >&2 || true
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
@@ -87,8 +84,8 @@ run_stack_check() {
   fi
   local ui_status
   ui_status="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${STACK_PORT}/ui")"
-  if [ "$ui_status" != "$expected_ui" ]; then
-    echo "expected /ui $expected_ui with UI_ENABLED=$ui_enabled, got $ui_status" >&2
+  if [ "$ui_status" != "404" ]; then
+    echo "expected /ui 404 on headless server, got $ui_status" >&2
     cat "$log" >&2 || true
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
@@ -96,10 +93,9 @@ run_stack_check() {
   fi
   kill "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
-  echo "upgrade_stack_ok ui_enabled=$ui_enabled ui_status=$ui_status"
+  echo "upgrade_stack_ok ui_status=$ui_status"
 }
 
-run_stack_check true 200
-run_stack_check false 404
+run_stack_check
 
 echo "upgrade_rehearsal_ok pre_scope_dump=$UPGRADE_DUMP_FILE"

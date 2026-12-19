@@ -34,6 +34,7 @@ Start with system context and component architecture, then the execution flow an
 - [Headless management parity matrix](verification/headless-parity.md)
 - [UI and SDK parity matrix](verification/ui-parity.md)
 - [Clean-install reference scenario](verification/clean-install.md)
+- [UI and package retirement](verification/ui-retirement.md)
 
 ## Decisions
 

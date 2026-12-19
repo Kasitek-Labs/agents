@@ -1,3 +1,5 @@
+> **Superseded 2026-12-19:** The bundled server console and `@kasitek/agents-ui` package were retired; the Nexus screens moved to the hosted frontend in `kastek/products/cloud/web`. This document is retained as historical design/implementation evidence. See [UI retirement](ui-retirement.md).
+
 # Console foundation, live integration and cutover (#126 Phases 2–6)
 
 > Status: implementation and qualification record · 2026-12-17 · Branch `feat/console-foundation` on top of merged #128 (Phase 0/1 prototype) and #129 (#124/#125 backend contracts). The React console is the only console served at `/ui`; legacy `ui/` assets, legacy serving routes, legacy DOM browser suites and vendor sync script have been removed.

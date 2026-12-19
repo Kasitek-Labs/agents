@@ -95,8 +95,8 @@ break-glass recovery path.
 ## Agent lifecycle upgrade and recovery
 
 Agent groups (projects) are optional; operators never need to name
-environments for normal console/SDK use. Before enabling the Draft/Live
-console on an existing database, run the read-only inventory and retain its
+environments for normal hosted Nexus/SDK use. Before enabling the Draft/Live
+hosted Nexus UI on an existing database, run the read-only inventory and retain its
 JSON output with release evidence:
 
 ```bash
@@ -114,7 +114,7 @@ the documented compatibility window.
 Recovery:
 
 - **Agent not deployed:** ordinary invocation returns `409 AGENT_NOT_DEPLOYED`.
-  Open the agent in the console or call the deploy operation; do not create a
+  Open the agent in hosted Nexus or call the deploy operation; do not create a
   deployment by hand.
 - **Stale draft conflict:** reload the agent, reconcile the newer revision and
   save again. Never overwrite by forcing a revision.
@@ -401,7 +401,7 @@ Use `scripts/backup-restore-check.sh` (wrapped by `pnpm backup:check`) against a
 1. The script exports restore fences from the source (`connection_revocations`, completed/unknown `tool_effects` receipts, `idempotency_receipts`, `run_idempotency`, terminal wait responses) into a mode-0600 JSON bundle.
 2. It dumps the source with a matching `pg_dump` client, restores into `RESTORE_DB`, applies all migrations plus `scope_backfill`, and runs `restore-reconcile apply|verify|validate`.
 3. `verify` fails when a revocation tombstone is missing, a completed/unknown effect receipt was downgraded or lost, or an idempotency fence is missing. `validate` fails on unscoped resources, missing default scopes, unresolved `scope_backfill_mismatches`, missing/invalid binding snapshots, dangling deployment pointers, orphaned waits/approvals, or active credential rows older than a revocation tombstone.
-4. With `WITH_STACK=true` the script starts a disposable API with `OUTBOUND_EFFECTS_DISABLED=true` and `UI_ENABLED` set to `true` or `false`, verifies `/health`, `/ready`, `/ui` (200 or 404 as configured), and confirms an effectful `POST /v1/agents` returns `503 OUTBOUND_EFFECTS_DISABLED`.
+4. With `WITH_STACK=true` the script starts a disposable API with `OUTBOUND_EFFECTS_DISABLED=true`, verifies `/health` and `/ready` respond, confirms the retired management UI routes (`/ui`, `/ui/`) return JSON 404, and confirms an effectful `POST /v1/agents` returns `503 OUTBOUND_EFFECTS_DISABLED`.
 5. The summary line records `tables`, `scope_mismatches`, revocation/effect/idempotency counts, wait counts, console mode, and measured restore/migrate/reconcile/downtime seconds.
 
 **Restoring older state:** the restore fence bundle is authoritative for newer revocations, completed/unknown effect receipts and idempotency responses. Re-applying fences blocks restored old credentials (providers, web-search, MCP, HTTP connections, secret refs) at use sites because their timestamps predate the revocation tombstone, and keeps completed provider writes from being re-executed. Explicitly save a fresh credential after a revocation when rotation is intended. Keep `OUTBOUND_EFFECTS_DISABLED=true` until validation passes; clear quarantine only after reconciling current revocations, operation keys and resuming at most one waiting run.
@@ -411,20 +411,20 @@ Use `scripts/backup-restore-check.sh` (wrapped by `pnpm backup:check`) against a
 Run `scripts/upgrade-rehearsal.sh` to prove the Community stack upgrades from a pre-scope snapshot (`schema_migrations` up to `0029`) to current head:
 
 - The script builds a disposable pre-scope database, restores it, runs migrations (including `0030_projects_environments` through current head) and scope backfill, and validates default scopes, ownership links, zero unscoped rows and mismatch reporting.
-- It starts the stack with `UI_ENABLED=true` and `UI_ENABLED=false` (API-only clean-install path); `/ui` returns 200 when enabled and 404 when disabled while `/health` and `/ready` stay 200.
+- It starts the headless stack; `/ui` and `/ui/` return JSON 404 while `/health`, `/ready`, protocol endpoints and `/v1` stay available.
 - A failed migration rolls back its single transaction; if `runScopeBackfill` fails after migrations, inspect `scope_backfill_checkpoints` and `scope_backfill_mismatches`, resume `pnpm migrate` idempotently from the checkpoint, or restore the pre-upgrade dump and redeploy the previously pinned image (`KASITEK_AGENTS_VERSION`). Never run old workers against the new schema or point new workers at a partially validated restore.
 - Record measured downtime and the restore/reconcile summary JSON with the release evidence.
 
 ### Quarantine flag
 
-Set `OUTBOUND_EFFECTS_DISABLED=true` on API and worker processes during restore validation. The API rejects non-GET/HEAD/OPTIONS `/v1/*` mutations with `503 OUTBOUND_EFFECTS_DISABLED`, workers claim no jobs, model/tool/webhook/approval/workflow/evaluation effects are disabled, and `/v1/operations/health`/`/v1/system` report the quarantine state. `/health`, `/ready`, `/ui` login and read-only UI/API reads remain available for validation. Remove the flag only after the restore checklist is complete.
+Set `OUTBOUND_EFFECTS_DISABLED=true` on API and worker processes during restore validation. The API rejects non-GET/HEAD/OPTIONS `/v1/*` mutations with `503 OUTBOUND_EFFECTS_DISABLED`, workers claim no jobs, model/tool/webhook/approval/workflow/evaluation effects are disabled, and `/v1/operations/health`/`/v1/system` report the quarantine state. `/health`, `/ready` and read-only API reads remain available for validation; `/ui` management routes are retired and return 404. Remove the flag only after the restore checklist is complete.
 
 ## Operations health, metrics, budgets and incident drill-down
 
 - `GET /v1/operations/health` returns the caller tenant/project/environment scoped snapshot: agent/workflow/evaluation/knowledge/webhook queues, outbox lag, expired leases, approvals, human waits (separate from worker processing age; timer waits excluded), tool effects, provider latency, spend/budget, cancellations and live worker capacity. It never includes prompts, payloads, URLs or secrets.
 - `GET /v1/operations/metrics` returns the bounded structured metrics snapshot; `GET /metrics` (bearer auth) renders Prometheus text where every sample line carries `tenant="..."` and only bounded labels (`operation`, `mode`, `result_class`, `status`, `kind`). Scrape with the intended `x-project-id`/`x-environment-id` headers to get that scope.
 - `GET /v1/operations/incidents` lists structured incidents (dead jobs, expired leases, stalled workflows, unresolved tool effects, pending human waits, stuck approvals, evaluation cleanup/lease failures, dead webhooks, budget exhaustion) with safe resource ids, correlation ids (`requestId`, `runId`, `workflowRunId`, `stepId`, `approvalId`, `effectKey`) and links to filtered views/timelines. `GET /v1/operations/incidents/lookup?q=...` resolves a request/run/step/approval/provider-key/effect identifier inside the caller scope only.
-- The console **Operations** view renders health cards, human waits, worker capacity, provider latency, incident lists and correlation lookup; incident alert links navigate to the filtered operations view and timeline deep links.
+- The hosted Nexus **Operations** view renders health cards, human waits, worker capacity, provider latency, incident lists and correlation lookup; incident alert links navigate to the filtered operations view and timeline deep links.
 - Request admission stores sanitized `x-request-id` values (or generates one, echoed on the response) and the trace ID from `traceparent` on runs, workflow runs and evaluation runs so incidents can be traced across API, workers and engine steps.
 - Worker heartbeats: API (`<worker-id>-api`) and worker (`<worker-id>`) processes heartbeat every 10s and report `state="stopped"` on shutdown; stale heartbeats (>30s) are shown separately from live capacity. During `OUTBOUND_EFFECTS_DISABLED=true`, workers report `mode=quarantined`/stopped and do not execute effects.
 - Budgets: set `maxSpendUsd` and `spendWindowDays` via `PUT /v1/quotas` (or `WORKSPACE_BUDGET_USD` as fallback). Once spend in the window reaches the limit, new session messages, workflow runs, evaluation runs and activation/resume model work fail with `402 BUDGET_EXHAUSTED`; existing queued work rechecks budget before starting. Leave the limit unset for unlimited usage.

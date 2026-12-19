@@ -10,7 +10,6 @@ The scenario uses supported bootstrap configuration:
 
 ```bash
 MODEL_MODE=deterministic        # deterministic model, no external model credential
-UI_ENABLED=false                # browser assets omitted for the headless run
 EXECUTION_MODE=inline
 SERVER_API_KEY=...              # scoped bootstrap identity (admin for audit evidence)
 SERVER_TENANT_ID=...

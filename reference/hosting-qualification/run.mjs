@@ -647,48 +647,33 @@ export async function runHostingQualificationScenario(options = {}) {
           : `supportWriteDenied=${supportWriteDenied} crossTenantDenied=${crossTenantDenied} supportProviderWrites=${supportProviderWrites}`,
       );
 
-      // Console mirror: exercise the native console session adapter and BFF
-      // against the same deployment, then verify it sees the created agent.
-      const consoleUrl = String(
+      // Headless mirror: the retired console UI must return 404, while the
+      // public bearer API still mirrors the created agent and operations health.
+      const mirrorUrl = String(
         options.consoleUrl ?? process.env.QUALIFICATION_CONSOLE_URL ?? baseUrl,
       ).replace(/\/$/, "");
       if (options.skipConsole === true || process.env.QUALIFICATION_SKIP_CONSOLE === "true") {
-        setCheck("console-mirror", false, "console check skipped by configuration", true);
+        setCheck("console-mirror", false, "headless mirror check skipped by configuration", true);
       } else {
         try {
-          const uiPage = await rawFetch(`${consoleUrl}/ui`);
-          if (uiPage.status !== 200) {
-            setCheck("console-mirror", false, `console page returned HTTP ${uiPage.status}`, true);
-          } else {
-            const sessionResponse = await rawFetch(`${consoleUrl}/ui/session`, {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({ apiKey }),
-            });
-            const cookieHeader = sessionResponse.headers.get("set-cookie") ?? "";
-            const cookie = cookieHeader.split(";")[0];
-            if (sessionResponse.status !== 200 || !cookie) {
-              throw new Error(`console session failed with HTTP ${sessionResponse.status}`);
-            }
-            const mirrorAgents = await rawFetch(`${consoleUrl}/ui/api/v1/agents?limit=100`, {
-              headers: { cookie },
-            });
-            const mirrorAgentsBody = await mirrorAgents.json().catch(() => null);
-            const mirrorHealth = await rawFetch(`${consoleUrl}/ui/api/v1/operations/health`, {
-              headers: { cookie },
-            });
-            const mirrorSeesAgent = (mirrorAgentsBody?.agents ?? []).some(
-              (entry) => entry.id === dispatchAgentId,
-            );
-            const mirrorPassed = mirrorAgents.status === 200 && mirrorSeesAgent && mirrorHealth.status === 200;
-            setCheck(
-              "console-mirror",
-              mirrorPassed,
-              mirrorPassed
-                ? "console session adapter mirrors the created agent and operations health"
-                : `console mirror mismatch (agents=${mirrorAgents.status}, health=${mirrorHealth.status})`,
-            );
-          }
+          const retiredUi = await rawFetch(`${mirrorUrl}/ui`);
+          const mirrorAgents = await api("GET", "/v1/agents?limit=100", { key: apiKey });
+          const mirrorHealth = await api("GET", "/v1/operations/health", { key: apiKey });
+          const mirrorSeesAgent = (mirrorAgents.body?.agents ?? []).some(
+            (entry) => entry.id === dispatchAgentId,
+          );
+          const mirrorPassed =
+            retiredUi.status === 404 &&
+            mirrorAgents.status === 200 &&
+            mirrorSeesAgent &&
+            mirrorHealth.status === 200;
+          setCheck(
+            "console-mirror",
+            mirrorPassed,
+            mirrorPassed
+              ? "headless server returns 404 for retired console UI and bearer API mirrors the created agent and operations health"
+              : `headless mirror mismatch (ui=${retiredUi.status}, agents=${mirrorAgents.status}, health=${mirrorHealth.status})`,
+          );
         } catch (error) {
           setCheck("console-mirror", false, redactError(error, secrets));
         }
@@ -813,7 +798,7 @@ export async function runHostingQualificationScenario(options = {}) {
         hostingKind: deploymentKind,
         executionModes: { [executionMode]: "tested" },
         evaluationModes: { mock: mockEvaluationTested ? "tested" : "untested" },
-        uiEnabled: checkStatuses.get("console-mirror") === "passed",
+        uiEnabled: false,
         workerMode: executionMode,
       };
       // Keep firstRunPassed/secondAgentPassed used for explicit invariants.

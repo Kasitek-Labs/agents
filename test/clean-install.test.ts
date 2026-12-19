@@ -28,7 +28,6 @@ function cleanConfig(): ServerConfig {
   };
   const config = configFromEnv(base);
   config.model.mode = "deterministic";
-  config.ui = { ...config.ui!, enabled: false };
   return config;
 }
 
@@ -59,11 +58,10 @@ describe("AGT-03 clean-install reference client", () => {
   it("supports deterministic model and headless configuration from env", () => {
     const config = cleanConfig();
     expect(config.model.mode).toBe("deterministic");
-    expect(config.ui?.enabled).toBe(false);
+    expect(config.ui?.sessionSecret).toBeTruthy();
     expect(configFromEnv({
       DATABASE_URL: databaseUrl,
       MODEL_MODE: "deterministic",
-      UI_ENABLED: "false",
-    }).ui?.enabled).toBe(false);
+    }).ui?.sessionSecret).toBeTruthy();
   });
 });

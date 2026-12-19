@@ -20,8 +20,6 @@ export default tseslint.config(
       "sdk/typescript/test/**/*.mjs",
       "reference/**/*.mjs",
       "examples/**/*.mjs",
-      "packages/ui/scripts/**/*.mjs",
-      "apps/console/scripts/**/*.cjs",
     ],
     languageOptions: {
       globals: {
@@ -48,33 +46,6 @@ export default tseslint.config(
         navigator: "readonly",
         MutationObserver: "readonly",
       },
-    },
-  },
-  {
-    files: [
-      "apps/console/src/**/*.{ts,tsx}",
-      "apps/console/vite.config.ts",
-      "packages/ui/src/**/*.{ts,tsx}",
-    ],
-    languageOptions: {
-      parserOptions: {
-        ecmaFeatures: { jsx: true },
-      },
-      globals: {
-        window: "readonly",
-        document: "readonly",
-        navigator: "readonly",
-        URL: "readonly",
-        URLSearchParams: "readonly",
-        console: "readonly",
-        fetch: "readonly",
-        setTimeout: "readonly",
-        clearTimeout: "readonly",
-        requestAnimationFrame: "readonly",
-      },
-    },
-    rules: {
-      "no-undef": "off",
     },
   },
   {

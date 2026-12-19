@@ -34,7 +34,7 @@
       "path": "/ui/activity/stream",
       "disposition": "browser-adapter",
       "owner": "agents-console",
-      "reason": "Cookie-session SSE adapter for the console activity timeline; public equivalents are GET /v1/activity/stream and GET /v1/sessions/{id}/activity."
+      "reason": "Protocol SSE endpoint (cookie session or bearer API key) for hosted/local clients; activity timeline; public equivalents are GET /v1/activity/stream and GET /v1/sessions/{id}/activity."
     },
     {
       "method": "GET",
@@ -62,42 +62,42 @@
       "path": "/ui/auth/config",
       "disposition": "browser-adapter",
       "owner": "agents-console",
-      "reason": "Console sign-in page configuration adapter."
+      "reason": "Local server sign-in configuration protocol endpoint."
     },
     {
       "method": "POST",
       "path": "/ui/login",
       "disposition": "browser-adapter",
       "owner": "agents-console",
-      "reason": "Console cookie-session login adapter for human accounts."
+      "reason": "Local server cookie-session login protocol endpoint for human accounts."
     },
     {
       "method": "POST",
       "path": "/ui/register",
       "disposition": "browser-adapter",
       "owner": "agents-console",
-      "reason": "Console first-run account registration adapter."
+      "reason": "Local server first-run account registration protocol endpoint."
     },
     {
       "method": "POST",
       "path": "/ui/account/password",
       "disposition": "browser-adapter",
       "owner": "agents-console",
-      "reason": "Cookie-session self-service password change adapter with CSRF protection and rate limiting."
+      "reason": "Local server cookie-session self-service password change protocol endpoint with CSRF protection and rate limiting."
     },
     {
       "method": "POST",
       "path": "/ui/account/forgot-password",
       "disposition": "browser-adapter",
       "owner": "agents-console",
-      "reason": "Console sign-in password reset request adapter; rate-limited, enumeration-safe response, token delivery by configured SMTP transport."
+      "reason": "Local server password reset request protocol endpoint; rate-limited, enumeration-safe response, token delivery by configured SMTP transport."
     },
     {
       "method": "POST",
       "path": "/ui/account/reset-password",
       "disposition": "browser-adapter",
       "owner": "agents-console",
-      "reason": "Console password reset completion adapter; consumes a single-use hashed reset token and revokes UI sessions and ui-login keys."
+      "reason": "Local server password reset completion protocol endpoint; consumes a single-use hashed reset token and revokes UI sessions and ui-login keys."
     },
     {
       "method": "GET",
@@ -119,55 +119,6 @@
       "disposition": "browser-adapter",
       "owner": "agents-console",
       "reason": "OAuth consent page stylesheet asset."
-    },
-    {
-      "method": "GET",
-      "path": "/ui/api/*",
-      "disposition": "browser-adapter",
-      "owner": "agents-console",
-      "reason": "Console cookie-session same-origin proxy that forwards to /v1 operations; it confers no extra authority and uses CSRF protection."
-    },
-    {
-      "method": "POST",
-      "path": "/ui/api/*",
-      "disposition": "browser-adapter",
-      "owner": "agents-console",
-      "reason": "Console cookie-session same-origin proxy that forwards to /v1 operations; it confers no extra authority and uses CSRF protection."
-    },
-    {
-      "method": "PUT",
-      "path": "/ui/api/*",
-      "disposition": "browser-adapter",
-      "owner": "agents-console",
-      "reason": "Console cookie-session same-origin proxy that forwards to /v1 operations; it confers no extra authority and uses CSRF protection."
-    },
-    {
-      "method": "PATCH",
-      "path": "/ui/api/*",
-      "disposition": "browser-adapter",
-      "owner": "agents-console",
-      "reason": "Console cookie-session same-origin proxy that forwards to /v1 operations; it confers no extra authority and uses CSRF protection."
-    },
-    {
-      "method": "DELETE",
-      "path": "/ui/api/*",
-      "disposition": "browser-adapter",
-      "owner": "agents-console",
-      "reason": "Console cookie-session same-origin proxy that forwards to /v1 operations; it confers no extra authority and uses CSRF protection."
-    },
-    {
-      "method": "GET",
-      "path": "/ui/",
-      "disposition": "browser-adapter",
-      "owner": "agents-console",
-      "reason": "React console HTML shell alias for /ui under the cookie-session console switch; not a public /v1 management operation."
-    },
-    {
-      "method": "GET",
-      "path": "/ui/assets/{file}",
-      "disposition": "browser-adapter",
-      "owner": "agents-console",
-      "reason": "Hashed React console static asset transport (self-hosted immutable assets) under the cookie-session console switch."
     }
   ]
 }

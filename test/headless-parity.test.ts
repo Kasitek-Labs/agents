@@ -1,6 +1,4 @@
-import { readFile, readdir } from "node:fs/promises";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { readFile } from "node:fs/promises";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildApp } from "../apps/api/src/app.js";
@@ -15,7 +13,6 @@ const HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
 
 type Operation = { method: string; path: string };
 type BaselineEntry = Operation & { disposition: string; owner: string; reason: string };
-type UiCall = Operation & { screen: "console" };
 type OpenApiSpec = {
   paths: Record<string, Record<string, unknown>>;
 };
@@ -66,17 +63,6 @@ function normalizeRoutePath(path: string): string {
   return path.replace(/:([A-Za-z0-9_]+)/g, "{$1}");
 }
 
-/** Parameter names do not matter when comparing console calls with routes (e.g. `{id}` vs `:documentId`). */
-function normalizeForMatch(path: string): string {
-  return path
-    .replace(/:([A-Za-z0-9_]+)/g, "{}")
-    .replace(/\{[^}]+\}/g, "{}");
-}
-
-function operationKey(op: Operation): string {
-  return `${op.method.toUpperCase()} ${normalizeForMatch(op.path)}`;
-}
-
 function openApiOperations(spec: OpenApiSpec): Operation[] {
   const operations: Operation[] = [];
   for (const [path, methods] of Object.entries(spec.paths ?? {})) {
@@ -113,55 +99,14 @@ function inventoryNotices(
       return { method, path: rest.join(" ") };
     });
   const unexplained = missing.filter((op) => !baselineKeys.has(`${op.method} ${op.path}`));
-  const stale = baseline.filter((entry) => !registeredKeys.has(`${entry.method} ${entry.path}`) || documented.has(`${entry.method} ${entry.path}`));
+  const stale = baseline.filter(
+    (entry) => !registeredKeys.has(`${entry.method} ${entry.path}`) || documented.has(`${entry.method} ${entry.path}`),
+  );
   return { unexplained, stale };
-}
-
-/** Extract both `/v1` calls made through the console's `api()` helper and served browser adapters. */
-function scanConsoleApiCalls(source: string): UiCall[] {
-  const calls = new Map<string, UiCall>();
-  const callPattern = /(?:api|apiV1)(?:<[^>]*>)?\(\s*["'](GET|POST|PUT|PATCH|DELETE)["']\s*,\s*(`[^`]+`|"[^"]+"|'[^']+')/g;
-  for (const match of source.matchAll(callPattern)) {
-    const raw = match[2]!.slice(1, -1).replace(/\$\{[^}]+\}/g, "{}").split("?")[0]!;
-    const call: UiCall = { method: match[1]!, path: normalizeForMatch(raw), screen: "console" };
-    calls.set(`${call.method} ${call.path}`, call);
-  }
-  return [...calls.values()];
-}
-
-function consoleCallGaps(source: string, openapi: Operation[]): UiCall[] {
-  const documented = new Set(openapi.map(operationKey));
-  return scanConsoleApiCalls(source).filter((call) => !documented.has(`${call.method} ${call.path}`));
 }
 
 async function readJson<T>(relativePath: string): Promise<T> {
   return JSON.parse(await readFile(new URL(relativePath, import.meta.url), "utf8")) as T;
-}
-
-function readText(relativePath: string): Promise<string> {
-  return readFile(new URL(relativePath, import.meta.url), "utf8");
-}
-
-const consoleSourceRoots = [
-  fileURLToPath(new URL("../apps/console/src", import.meta.url)),
-  fileURLToPath(new URL("../packages/ui/src", import.meta.url)),
-];
-
-async function readConsoleSourcesOf(dir: string): Promise<string[]> {
-  const entries = await readdir(dir, { withFileTypes: true });
-  const parts: string[] = [];
-  for (const entry of entries) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) parts.push(...(await readConsoleSourcesOf(full)));
-    else if (/\.(ts|tsx)$/.test(entry.name)) parts.push(await readFile(full, "utf8"));
-  }
-  return parts;
-}
-
-async function readConsoleSources(): Promise<string> {
-  const parts: string[] = [];
-  for (const root of consoleSourceRoots) parts.push(...(await readConsoleSourcesOf(root)));
-  return parts.join("\n");
 }
 
 describe("headless parity inventory", () => {
@@ -194,7 +139,16 @@ describe("headless parity inventory", () => {
     const registeredKeys = new Set(registered.map((op) => `${op.method} ${op.path}`));
     const documentedKeys = new Set(documented.map((op) => `${op.method} ${op.path}`));
     expect([...documentedKeys].filter((key) => !registeredKeys.has(key)), "documented but not registered").toEqual([]);
-    expect([...registeredKeys].filter((key) => !documentedKeys.has(key) && !key.includes("/ui/") && !key.includes("/oauth/") && key !== "GET /metrics"), "registered public routes missing from OpenAPI").toEqual([]);
+    expect(
+      [...registeredKeys].filter(
+        (key) =>
+          !documentedKeys.has(key) &&
+          !key.includes("/ui/") &&
+          !key.includes("/oauth/") &&
+          key !== "GET /metrics",
+      ),
+      "registered public routes missing from OpenAPI",
+    ).toEqual([]);
   });
 
   it("documents all eleven reviewed public candidates in OpenAPI and the SDK operation list", async () => {
@@ -216,7 +170,7 @@ describe("headless parity inventory", () => {
     for (const candidate of candidates) {
       expect(documented, `${candidate.method} ${candidate.path}`).toContain(`${candidate.method} ${candidate.path}`);
     }
-    const generated = await readText("../sdk/typescript/src/generated.ts");
+    const generated = await readFile(new URL("../sdk/typescript/src/generated.ts", import.meta.url), "utf8");
     for (const candidate of candidates) {
       expect(generated, `generated SDK operation ${candidate.method} ${candidate.path}`).toContain(
         `"path": "${candidate.path}"`,
@@ -224,16 +178,7 @@ describe("headless parity inventory", () => {
     }
   });
 
-  it("maps every console api() call to a documented public operation", async () => {
-    const spec = await readJson<OpenApiSpec>("../docs/openapi.json");
-    const uiSource = await readConsoleSources();
-    const documented = openApiOperations(spec);
-    const calls = scanConsoleApiCalls(uiSource);
-    expect(calls.length).toBeGreaterThan(50);
-    expect(consoleCallGaps(uiSource, documented)).toEqual([]);
-  });
-
-  it("surfaces a missing documented method and a console-only action in fixtures", async () => {
+  it("surfaces a missing documented method as an inventory gap in fixtures", async () => {
     const spec = await readJson<OpenApiSpec>("../docs/openapi.json");
     const baseline = await readJson<{ entries: BaselineEntry[] }>(
       "../docs/verification/headless-parity-baseline.json",
@@ -243,13 +188,17 @@ describe("headless parity inventory", () => {
     delete fixtureSpec.paths["/v1/agents/{id}/deploy"];
     const notice = inventoryNotices(registered, openApiOperations(fixtureSpec), baseline.entries);
     expect(notice.unexplained).toContainEqual({ method: "POST", path: "/v1/agents/{id}/deploy" });
+  });
 
-    const uiSource = await readConsoleSources();
-    const fixtureUi = `${uiSource}\napiV1("POST", "/v1/ui-only-action");\n`;
-    expect(consoleCallGaps(fixtureUi, openApiOperations(spec))).toContainEqual({
-      method: "POST",
-      path: "/v1/ui-only-action",
-      screen: "console",
-    });
+  it("registers no retired console shell, asset or BFF adapter routes", () => {
+    const registered = registeredOperations(registeredRaw);
+    const retired = registered.filter(
+      (op) =>
+        op.path === "/ui" ||
+        op.path === "/ui/" ||
+        op.path.startsWith("/ui/assets") ||
+        op.path.startsWith("/ui/api"),
+    );
+    expect(retired).toEqual([]);
   });
 });

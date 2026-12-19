@@ -8,7 +8,6 @@ FENCE_FILE="${FENCE_FILE:-/tmp/agent-server-restore-fences.json}"
 PSQL="${PSQL:-psql}"
 PG_DUMP="${PG_DUMP:-pg_dump}"
 WITH_STACK="${WITH_STACK:-false}"
-UI_ENABLED="${UI_ENABLED:-true}"
 STACK_PORT="${STACK_PORT:-3197}"
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -96,7 +95,6 @@ if [ "$WITH_STACK" = "true" ]; then
     API_CMD=("${TSX[@]}" apps/api/src/api-main.ts)
   fi
   OUTBOUND_EFFECTS_DISABLED=true \
-  UI_ENABLED="$UI_ENABLED" \
   DATABASE_URL="$RESTORE_URL" \
   EXECUTION_MODE=inline \
   REGISTRATION_MODE=closed \
@@ -128,12 +126,8 @@ if [ "$WITH_STACK" = "true" ]; then
     exit 1
   fi
   UI_STATUS="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${STACK_PORT}/ui")"
-  if [ "$UI_ENABLED" = "true" ] && [ "$UI_STATUS" != "200" ]; then
-    echo "expected /ui 200 with UI_ENABLED=true, got $UI_STATUS" >&2
-    exit 1
-  fi
-  if [ "$UI_ENABLED" != "true" ] && [ "$UI_STATUS" != "404" ]; then
-    echo "expected /ui 404 with UI_ENABLED=$UI_ENABLED, got $UI_STATUS" >&2
+  if [ "$UI_STATUS" != "404" ]; then
+    echo "expected /ui 404 on headless server, got $UI_STATUS" >&2
     exit 1
   fi
   BLOCK_RESPONSE="$(curl -s -w '\n%{http_code}' -X POST "http://127.0.0.1:${STACK_PORT}/v1/agents" \

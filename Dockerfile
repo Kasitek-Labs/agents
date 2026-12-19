@@ -7,7 +7,6 @@ WORKDIR /app
 COPY package.json pnpm-lock.yaml tsconfig.json /app/
 COPY apps /app/apps
 COPY packages /app/packages
-COPY ui /app/ui
 COPY scripts /app/scripts
 RUN pnpm install --frozen-lockfile && pnpm build
 
