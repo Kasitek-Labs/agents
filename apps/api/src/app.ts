@@ -15336,11 +15336,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   const providerPolicy = () => resolveProviderEndpointPolicy(deps.config);
   const providerExec = () => executorFor(deps.db);
-  const requireProviderAdmin = (auth: { role: string }) => {
-    if (auth.role !== "admin") {
-      throw new ApiHttpError(403, "FORBIDDEN", "admin role required to manage model provider connections", {
-        retryable: false,
-      });
+  const isProviderAdmin = (auth: { role: string; restrictedProjectId?: string | null }): boolean =>
+    auth.role === "admin" && !auth.restrictedProjectId;
+  const requireProviderAdmin = (auth: { role: string; restrictedProjectId?: string | null }) => {
+    if (!isProviderAdmin(auth)) {
+      throw new ApiHttpError(
+        403,
+        "FORBIDDEN",
+        auth.restrictedProjectId
+          ? "project-restricted API keys cannot manage workspace-wide provider connections"
+          : "admin role required to manage model provider connections",
+        { retryable: false },
+      );
     }
   };
   const auditProviderAction = async (
@@ -15375,11 +15382,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.get("/v1/provider-connections", async (request) => {
     const auth = request.auth!;
     const listed = await listProviderConnections(providerExec(), auth.tenantId, {
-      includeDisabled: auth.role === "admin",
+      includeDisabled: isProviderAdmin(auth),
     });
     return {
       ...listed,
-      canManage: auth.role === "admin",
+      canManage: isProviderAdmin(auth),
       version: PROVIDER_CONNECTION_API_VERSION,
     };
   });
@@ -15543,14 +15550,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const { id } = request.params as { id: string };
     const exec = providerExec();
     const row = await getProviderConnectionRow(exec, auth.tenantId, id);
-    if (!row || (auth.role !== "admin" && row.status !== "active")) {
+    if (!row || (!isProviderAdmin(auth) && row.status !== "active")) {
       throw new ApiHttpError(404, "NOT_FOUND", "provider connection not found", { retryable: false });
     }
     const result = await getProviderConnectionView(exec, auth.tenantId, id);
     return {
       ...result,
-      canManage: auth.role === "admin",
-      ...(auth.role === "admin"
+      canManage: isProviderAdmin(auth),
+      ...(isProviderAdmin(auth)
         ? { dependencies: await connectionDependencies(exec, auth.tenantId, id) }
         : {}),
     };
@@ -15724,7 +15731,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const limit = query.limit !== undefined ? Number(query.limit) : undefined;
     const cursor = typeof query.cursor === "string" && query.cursor ? query.cursor : undefined;
     const row = await getProviderConnectionRow(providerExec(), auth.tenantId, id);
-    if (!row || (auth.role !== "admin" && row.status !== "active")) {
+    if (!row || (!isProviderAdmin(auth) && row.status !== "active")) {
       throw new ApiHttpError(404, "NOT_FOUND", "provider connection not found", { retryable: false });
     }
     const result = await listConnectionModels({
@@ -15736,7 +15743,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       refresh,
       ...(limit !== undefined && Number.isFinite(limit) ? { limit } : {}),
       ...(cursor ? { cursor } : {}),
-      allowDisabled: auth.role === "admin",
+      allowDisabled: isProviderAdmin(auth),
       ...(deps.config.providers?.modelDiscoveryCacheTtlMs !== undefined
         ? { cacheTtlMs: deps.config.providers.modelDiscoveryCacheTtlMs }
         : {}),
@@ -15789,9 +15796,16 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/providers", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
+    if (!isProviderAdmin(auth)) {
       reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+      return {
+        error: {
+          code: "FORBIDDEN",
+          message: auth.restrictedProjectId
+            ? "project-restricted API keys cannot manage workspace-wide provider connections"
+            : "admin role required",
+        },
+      };
     }
     return {
       provider: await getMaskedProvider(deps.db, auth.tenantId),
@@ -15801,9 +15815,16 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.put("/v1/providers", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
+    if (!isProviderAdmin(auth)) {
       reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+      return {
+        error: {
+          code: "FORBIDDEN",
+          message: auth.restrictedProjectId
+            ? "project-restricted API keys cannot manage workspace-wide provider connections"
+            : "admin role required",
+        },
+      };
     }
     const body = (request.body ?? {}) as {
       provider?: string;
@@ -15841,9 +15862,16 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/providers/test", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
+    if (!isProviderAdmin(auth)) {
       reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+      return {
+        error: {
+          code: "FORBIDDEN",
+          message: auth.restrictedProjectId
+            ? "project-restricted API keys cannot manage workspace-wide provider connections"
+            : "admin role required",
+        },
+      };
     }
     const body = (request.body ?? {}) as {
       provider?: string;

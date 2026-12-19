@@ -3,7 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildApp } from "../apps/api/src/app.js";
 import { createDatabase, migrate, resetDatabase, type Database } from "../packages/db/src/db.js";
-import { seedIdentity } from "../packages/core/src/auth.js";
+import { hashApiKey, seedIdentity } from "../packages/core/src/auth.js";
 import { loadMigrations } from "../packages/db/src/migrations.js";
 import { createScriptedModelAdapter } from "@kasitek/runtime";
 import type { ServerConfig } from "../packages/core/src/config.js";
@@ -815,6 +815,65 @@ describe("provider connection lifecycle and execution isolation", () => {
         },
       });
       expect(created.status).toBe(200);
+    } finally {
+      await provider.close();
+    }
+  });
+
+  it("enforces project-restricted API key limits on provider connection management", async () => {
+    const provider = await startMockProvider();
+    try {
+      const project = await api("POST", "/v1/projects", {
+        body: { name: "Restricted project" },
+      });
+      expect([200, 201]).toContain(project.status);
+      const projectId = String(project.json.project?.id ?? project.json.id ?? "");
+      expect(projectId).toBeTruthy();
+      const connection = await createConnection({
+        name: "Tenant wide",
+        presetId: "openai",
+        baseUrl: `${provider.baseUrl}/v1`,
+        apiKey: "sk-tenant-wide-123456",
+        model: "model-a",
+        setDefault: true,
+      });
+      const restrictedKey = "restricted-project-key";
+      await db.query(
+        `insert into api_keys(key_hash, tenant_id, principal_id, label, project_id)
+         values ($1, $2, 'principal-a', 'restricted', $3)`,
+        [hashApiKey(restrictedKey), TENANT_A, projectId],
+      );
+
+      const list = await api("GET", "/v1/provider-connections", { key: restrictedKey });
+      expect(list.status).toBe(200);
+      expect(list.json.canManage).toBe(false);
+      expect(JSON.stringify(list.json)).not.toContain("sk-tenant-wide-123456");
+
+      const denied = [
+        ["POST", "/v1/provider-connections", { name: "Blocked", presetId: "openai", baseUrl: `${provider.baseUrl}/v1`, apiKey: "sk-blocked-123456" }],
+        ["POST", "/v1/provider-connections/test", { presetId: "openai", baseUrl: `${provider.baseUrl}/v1`, apiKey: "sk-blocked-123456" }],
+        ["PATCH", `/v1/provider-connections/${connection.id}`, { name: "Blocked", version: 1 }],
+        ["POST", `/v1/provider-connections/${connection.id}/rotate-key`, { apiKey: "sk-blocked-123456" }],
+        ["POST", `/v1/provider-connections/${connection.id}/disable`, {}],
+        ["DELETE", `/v1/provider-connections/${connection.id}`, undefined],
+        ["PUT", "/v1/provider-connections/default", { connectionId: connection.id, model: "model-b" }],
+        ["PUT", "/v1/providers", { provider: "openai", baseUrl: `${provider.baseUrl}/v1`, model: "model-a", apiKey: "sk-blocked-123456" }],
+        ["POST", "/v1/providers/test", { provider: "openai", baseUrl: `${provider.baseUrl}/v1` }],
+        ["GET", "/v1/providers", undefined],
+      ] as const;
+      for (const [method, url, body] of denied) {
+        const response = await api(method, url, {
+          key: restrictedKey,
+          ...(body !== undefined ? { body } : {}),
+        });
+        expect(response.status, `${method} ${url}`).toBe(403);
+        expect(response.json.error.code).toBe("FORBIDDEN");
+      }
+      // Safe model discovery on an active connection remains allowed for scoped keys.
+      const models = await api("GET", `/v1/provider-connections/${connection.id}/models`, {
+        key: restrictedKey,
+      });
+      expect(models.status).toBe(200);
     } finally {
       await provider.close();
     }
