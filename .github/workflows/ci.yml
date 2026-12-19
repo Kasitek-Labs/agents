@@ -127,7 +127,7 @@ jobs:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/kasitek_agent_server_test
           CLEAN_INSTALL_OUTPUT_DIR: ${{ github.workspace }}/clean-install-artifacts
         run: ./scripts/clean-install-smoke.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: clean-install-evidence
