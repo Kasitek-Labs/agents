@@ -1,4 +1,4 @@
-# Standalone memory host example (MEM-25)
+# Standalone memory host example
 
 This sample shows optional end-user memory controls in an independent product host. The host backend talks to KasiTek Agents only through the published `@kasitek/agents-client` SDK and Node.js built-ins.
 

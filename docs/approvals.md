@@ -102,8 +102,8 @@ with retries and statuses `pending`, `dispatching`, `delivered`, and `failed`.
 
 ## Verification
 
-- Runtime: `pnpm verify` (typecheck, build, 150 tests, pack check).
-- Server: `pnpm lint`, `pnpm typecheck`, `pnpm test` with `DATABASE_URL` set (266 tests).
+- Runtime: `pnpm verify` (typecheck, build, tests, pack check).
+- Server: `pnpm lint`, `pnpm typecheck`, `pnpm test` with `DATABASE_URL` set. Last full run: 115 files, 640 tests (638 passed; 2 failures in `test/react-console-ui.test.ts` from in-progress console UI changes expecting the old `Agents` heading).
 - UI: Playwright coverage in `test/server.test.ts` for mode selection, inline
   cards, approve, deny, scopes, batch inbox, history, mobile layout, and MCP
   approvals.

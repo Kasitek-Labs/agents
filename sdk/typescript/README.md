@@ -73,7 +73,7 @@ guarantees.
 - `@kasitek/agents-client/browser` — deployment-scoped browser client with
   session SSE reconnect, frontend tools, versioned state and persisted
   interactions.
-- `@kasitek/agents-client/ag-ui` — protocol adapter reference client (AGT-56)
+- `@kasitek/agents-client/ag-ui` — protocol adapter reference client
   mapping canonical lifecycle/stream/tool/frontend/wait/result events to a
   documented AG-UI subset, an allowlisted declarative A2UI-style component
   subset with explicit fallback, and out-of-order replay helpers. See

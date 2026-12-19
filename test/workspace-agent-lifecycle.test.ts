@@ -202,15 +202,15 @@ describe("agent-centric workspace lifecycle (issue #125)", () => {
     expect((await call("GET", `/v1/workspace/agents/${created.id}`, "owner-key")).status).toBe(404);
   }, 60_000);
 
-  it("reproduces the KasiTek Growth reference journey with restricted keys, draft isolation, pinned sessions, deploy, rollback and tenant isolation", async () => {
+  it("reproduces the Ripple reference journey with restricted keys, draft isolation, pinned sessions, deploy, rollback and tenant isolation", async () => {
     const admin = new AgentServerClient({ baseUrl, apiKey: "owner-key" });
-    const growthProject = await admin.createProject({ name: "KasiTek Growth", description: "Growth agents" });
+    const growthProject = await admin.createProject({ name: "Ripple", description: "Ripple agents" });
     const engineeringProject = await admin.createProject({ name: "Engineering", description: "Engineering agents" });
     const growthProjectId = growthProject.project.id;
     const engineeringProjectId = engineeringProject.project.id;
 
     const growthKey = await admin.createApiKey({
-      label: "KasiTek Growth backend",
+      label: "Ripple backend",
       projectId: growthProjectId,
       grants: ["agents:read", "agents:author", "agents:test", "agents:deploy", "agents:invoke", "runs:read"],
     });
@@ -271,7 +271,7 @@ describe("agent-centric workspace lifecycle (issue #125)", () => {
     });
     expect(growthInventory.counts).toMatchObject({ all: 2, filtered: 2, draftOnly: 2, live: 0, ungrouped: 0 });
     expect(growthInventory.counts.byProject[growthProjectId]).toBe(2);
-    expect(growthInventory.agents[0]!.createdBy.integration).toBe("KasiTek Growth backend");
+    expect(growthInventory.agents[0]!.createdBy.integration).toBe("Ripple backend");
 
     const adminInventory = await admin.listWorkspaceAgents();
     expect(adminInventory.agents.map((agent) => agent.id).sort()).toEqual(

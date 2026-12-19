@@ -1,6 +1,6 @@
 # Architecture decisions
 
-> Status: proposed v0.1. Validate against implementation as it evolves.
+> Status: current · validated against the implementation and tests in this repository.
 
 Use short numbered architecture decision records (ADRs). Status: proposed, accepted, superseded or rejected. A diagram does not constitute acceptance of a design decision.
 

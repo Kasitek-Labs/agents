@@ -1,6 +1,6 @@
 # Clean-install reference scenario
 
-> Status: current as of 2026-12-15 · Cards: [AGT-03](https://github.com/Kasitek-Labs/engineering/blob/main/products/agents/platform/public-api.md#agt-03), [AGT-04](https://github.com/Kasitek-Labs/engineering/blob/main/products/agents/platform/public-api.md#agt-04)
+> Status: current as of 2026-12-15
 
 ## Headless reference client
 
@@ -39,4 +39,4 @@ DATABASE_URL=postgresql://... pnpm smoke:clean-install
 
 ## UI parity and scoped shell
 
-[`ui-parity.md`](ui-parity.md) holds the UI/SDK parity matrix. [`test/ui-sdk-parity.test.ts`](../../test/ui-sdk-parity.test.ts) compares normalized SDK and browser outcomes, audit actions, stream reconnect deduplication and denied-edit parity, and keeps a fixture that fails on an undocumented console mutation. [`test/scoped-shell-ui.test.ts`](../../test/scoped-shell-ui.test.ts) covers setup completion, builder agent list, production label, environment switching clearing stale streams/caches, the accessible unsaved-changes choice, unauthorized deep links, offline readiness, and legacy bookmarked URLs.
+[`ui-parity.md`](ui-parity.md) holds the UI/SDK parity matrix. [`test/react-console-parity.test.ts`](../../test/react-console-parity.test.ts) maps every typed `/v1` call in the React console to a documented public operation and fails on undocumented mutations. [`test/react-console-ui.test.ts`](../../test/react-console-ui.test.ts) covers first-operator setup, provider connection, agent create/test/deploy, stream reconnect, denied-edit parity, scoped-key directory restrictions, stale-data clearing on user switch and legacy deep links; [`test/react-console-serving.test.ts`](../../test/react-console-serving.test.ts) covers disabled-mode serving and legacy URL translation.

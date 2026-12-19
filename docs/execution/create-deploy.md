@@ -150,9 +150,9 @@ Compatibility and deprecation plan:
 4. Reconcile releases made after cutover from `environment_pointers`, `deployment_history` and `audit_log` (`agent.deploy`, `agent.activate`, `agent.rollback`); all writes are transactional and idempotent receipts live in `idempotency_receipts`.
 5. Application rollback is code-only: leave additive columns in place (they default for old code). Do not drop columns or restore over newer writes without reconciling Live pointers and history.
 
-## KasiTek Growth reference integration
+## Ripple reference integration
 
-See [`examples/growth-workspace`](../../examples/growth-workspace/README.md) for an executable SDK-only flow: create the Growth group, issue a group-restricted backend key, create Campaign Strategist and Content Writer without environment IDs, test a draft, deploy v1, edit/deploy v2, verify a pinned existing conversation, and roll back only Campaign Strategist. The same journey is asserted end-to-end in `test/workspace-agent-lifecycle.test.ts`.
+See [`examples/growth-workspace`](../../examples/growth-workspace/README.md) for an executable SDK-only flow: create the Ripple group, issue a group-restricted backend key, create Campaign Strategist and Content Writer without environment IDs, test a draft, deploy v1, edit/deploy v2, verify a pinned existing conversation, and roll back only Campaign Strategist. The same journey is asserted end-to-end in `test/workspace-agent-lifecycle.test.ts`.
 
 ## Verification
 

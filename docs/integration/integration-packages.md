@@ -1,6 +1,6 @@
 # Portable integration packages
 
-> Status: current as of 2026-12-17 (Plan 8, AGT-57) · Schema version `1.0`
+> Status: current as of 2026-12-17 · Schema version `1.0`
 
 An integration package is a declarative bundle for moving a reusable
 integration setup between tenants without shipping executable code, tenant
