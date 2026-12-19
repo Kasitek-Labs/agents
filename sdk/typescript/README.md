@@ -1,6 +1,6 @@
 # @kasitek/agents-client
 
-Server-side TypeScript client for **KasiTek Agents**, licensed under **Apache-2.0**.
+Server-side TypeScript client for **Nexus**, licensed under **Apache-2.0**.
 
 ## Install
 

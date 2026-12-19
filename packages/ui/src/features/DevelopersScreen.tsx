@@ -90,7 +90,7 @@ export function DevelopersScreen({ tab }: { tab: DeveloperTab }) {
         <div className="page-title-block">
           <h1 className="page-title">Developers</h1>
           <p className="page-subtitle">
-            Connect a product to KasiTek Agents with scoped keys, signed webhooks and the public SDK. No server modules
+            Connect a product to Nexus with scoped keys, signed webhooks and the public SDK. No server modules
             or privileged credentials belong in your client.
           </p>
         </div>

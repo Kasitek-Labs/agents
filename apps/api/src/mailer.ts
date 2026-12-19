@@ -1,6 +1,6 @@
 import { createTransport } from "nodemailer";
 
-export const DEFAULT_MAIL_FROM = "KasiTek Agents <no-reply@kasitek.local>";
+export const DEFAULT_MAIL_FROM = "Nexus <no-reply@kasitek.local>";
 
 export interface MailMessage {
   to: string;

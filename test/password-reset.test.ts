@@ -149,7 +149,7 @@ describe("password reset email content", () => {
       expiresInMinutes: 30,
       displayName: "Ada <Admin>",
     });
-    expect(email.subject).toContain("Reset your KasiTek Agents password");
+    expect(email.subject).toContain("Reset your Nexus password");
     expect(email.text).toContain("https://agents.example.com/ui/reset-password?token=abc");
     expect(email.text).toContain("expires in 30 minutes");
     expect(email.html).toContain("Hi Ada &lt;Admin&gt;,");
@@ -203,7 +203,7 @@ describe("POST /ui/account/forgot-password and reset-password", () => {
       expect(requested.json()).toEqual({ sent: true });
       expect(sent).toHaveLength(1);
       expect(sent[0]!.to).toBe("ada@example.com");
-      expect(sent[0]!.subject).toBe("Reset your KasiTek Agents password");
+      expect(sent[0]!.subject).toBe("Reset your Nexus password");
       expect(sent[0]!.text).toContain("Hi Ada Lovelace,");
       expect(sent[0]!.text).toContain("expires in 30 minutes");
       expect(sent[0]!.html).toContain("Reset password");

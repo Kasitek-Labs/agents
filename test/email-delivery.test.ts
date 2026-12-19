@@ -80,7 +80,7 @@ describe("invitation email template", () => {
       expiresInDays: 7,
       role: "admin",
     });
-    expect(email.subject).toBe("You're invited to KasiTek Agents");
+    expect(email.subject).toBe("You're invited to Nexus");
     expect(email.text).toContain("workspace admin");
     expect(email.text).toContain("expires in 7 days");
     expect(email.text).toContain("invite=secret-token&email=a%40example.com");
@@ -109,7 +109,7 @@ describe("POST /v1/users/invitations email delivery", () => {
       );
       expect(sent).toHaveLength(1);
       expect(sent[0]!.to).toBe("newbie@example.com");
-      expect(sent[0]!.subject).toBe("You're invited to KasiTek Agents");
+      expect(sent[0]!.subject).toBe("You're invited to Nexus");
       expect(sent[0]!.text).toContain(userBody.inviteUrl);
       expect(sent[0]!.text).toContain("workspace member");
       expect(sent[0]!.text).toContain("expires in 7 days");
@@ -206,7 +206,7 @@ describe("Resend HTTP mailer", () => {
     }) as typeof fetch;
     const mailer = createResendMailer({
       apiKey: "re_test_key",
-      from: "KasiTek Agents <no-reply@example.com>",
+      from: "Nexus <no-reply@example.com>",
       fetchImpl: fakeFetch,
     });
     await mailer.send({
@@ -222,7 +222,7 @@ describe("Resend HTTP mailer", () => {
     expect(headers.authorization).toBe("Bearer re_test_key");
     expect(headers["content-type"]).toBe("application/json");
     expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({
-      from: "KasiTek Agents <no-reply@example.com>",
+      from: "Nexus <no-reply@example.com>",
       to: ["team@example.com"],
       subject: "Hello",
       text: "Plain body",

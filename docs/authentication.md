@@ -111,7 +111,7 @@ Configure delivery on the API server:
 
 ```bash
 SMTP_URL=smtps://user:password@smtp.example.com:465
-MAIL_FROM="KasiTek Agents <no-reply@your-company.com>"
+MAIL_FROM="Nexus <no-reply@your-company.com>"
 PUBLIC_BASE_URL=https://agents.your-company.com
 PASSWORD_RESET_TTL_SECONDS=1800   # optional; default 1800 (30 minutes)
 ```

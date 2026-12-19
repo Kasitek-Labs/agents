@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Clean-install reference client for the KasiTek Agents public API/SDK.",
+  "description": "Clean-install reference client for the Nexus public API/SDK.",
   "scripts": {
     "run": "node run.mjs"
   },

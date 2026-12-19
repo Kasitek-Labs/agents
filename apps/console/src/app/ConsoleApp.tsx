@@ -54,7 +54,7 @@ export function ConsoleApp() {
 
   useEffect(() => {
     const title = workspaceRouteTitle(route);
-    document.title = `${title} — KasiTek Agents`;
+    document.title = `${title} — Nexus`;
   }, [route]);
 
   const navGroups = useMemo(
@@ -187,7 +187,7 @@ export function ConsoleApp() {
 
   return (
     <AppShell
-      brand={{ name: "KasiTek Agents", product: "Operator console", onSelect: () => navigate("/overview") }}
+      brand={{ name: "Nexus", product: "AI Agents Platform", onSelect: () => navigate("/overview") }}
       navLabel="Console navigation"
       navGroups={navGroups}
       server={serverContext}

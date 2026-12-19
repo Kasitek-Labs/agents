@@ -2,7 +2,7 @@
   "name": "@kasitek/agents",
   "private": true,
   "version": "0.1.0",
-  "description": "KasiTek Agents — self-hostable platform for deploying, managing, and operating AI agents.",
+  "description": "Nexus — self-hostable platform for deploying, managing, and operating AI agents.",
   "license": "SUL-1.0",
   "type": "module",
   "engines": {

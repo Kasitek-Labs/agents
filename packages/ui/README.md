@@ -1,6 +1,6 @@
 # @kasitek/agents-ui
 
-Shared React components, feature screens, transport helpers, and design tokens for KasiTek Agents and KasiTek Nexus.
+Shared React components, feature screens, transport helpers, and design tokens for Nexus.
 
 ## License
 

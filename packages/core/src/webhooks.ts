@@ -1014,7 +1014,7 @@ export async function sendWebhookTestDelivery(
   const eventId = `evt_${randomUUID()}`;
   const payload = {
     endpointId: endpoint.id,
-    message: "Test delivery from Kasitek Agents",
+    message: "Test delivery from Nexus",
     requestedBy: input.principalId ?? null,
   };
   const deliveryId = randomUUID();
