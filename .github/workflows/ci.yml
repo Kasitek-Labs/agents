@@ -68,14 +68,6 @@ jobs:
         run: |
           docker compose --profile engine config >/dev/null
           docker compose -f deploy/compose.yaml --profile engine config >/dev/null
-      - name: Cache Playwright Chromium
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('agents/pnpm-lock.yaml') }}
-      - name: Install Playwright chromium
-        working-directory: agents
-        run: pnpm exec playwright install --with-deps chromium
       - name: Test
         working-directory: agents
         env:

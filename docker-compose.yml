@@ -26,7 +26,6 @@ services:
       UI_SESSION_SECRET: dev-ui-session-secret-change-me-32chars
       SECRETS_KEY: ${SECRETS_KEY:-dev-secrets-key-change-me-32chars}
       UI_SECURE_COOKIES: "false"
-      UI_ENABLED: ${UI_ENABLED:-true}
       OUTBOUND_EFFECTS_DISABLED: ${OUTBOUND_EFFECTS_DISABLED:-false}
       PRIVATE_CONNECTIVITY_ENABLED: ${PRIVATE_CONNECTIVITY_ENABLED:-false}
       ENTERPRISE_IDENTITY_ENABLED: ${ENTERPRISE_IDENTITY_ENABLED:-false}

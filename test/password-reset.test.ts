@@ -50,7 +50,6 @@ const config = (overrides: Partial<ServerConfig> = {}): ServerConfig => ({
   publicBaseUrl: "https://agents.example.com",
   passwordResetTtlSeconds: 1_800,
   ui: {
-    enabled: true,
     sessionSecret: "password-reset-ui-session-secret-32chars",
     sessionTtlSeconds: 28_800,
     secureCookies: false,

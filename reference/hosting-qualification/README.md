@@ -11,7 +11,7 @@ Scenarios cover:
 - explicit denied write/activation paths (`denial`)
 - deployment activation rollback guard (`rollback-guard`)
 - idempotent retry after a simulated worker crash with no duplicate provider write (`crash-fixture`)
-- native console session/BFF mirror (`console-mirror`)
+- headless retirement + bearer API mirror (`console-mirror`)
 
 It also runs one native mock evaluation so the mode matrix records `evaluationModes.mock: "tested"` only after the path succeeds.
 

@@ -1504,7 +1504,7 @@ describe("agent server", () => {
     expect(current.body.session.status).toBe("cancelled");
   });
 
-  it("uses an HttpOnly UI session with CSRF-protected proxying", async () => {
+  it("keeps the local account session protocol while retiring the console adapter", async () => {
     await start([]);
     const login = await app.inject({
       method: "POST",
@@ -1522,35 +1522,35 @@ describe("agent server", () => {
     const csrfToken = login.json().csrfToken as string;
     expect(csrfToken).toBeTruthy();
 
-    const denied = await app.inject({
+    const current = await app.inject({
       method: "GET",
-      url: "/ui/api/v1/agents",
+      url: "/ui/session",
+      headers: { cookie },
     });
-    expect(denied.statusCode).toBe(401);
+    expect(current.statusCode).toBe(200);
+    expect(current.json().authenticated).toBe(true);
+
+    // The retired console BFF adapter no longer exists; clients use /v1 with a bearer key.
+    for (const url of ["/ui", "/ui/", "/ui/assets/app.js", "/ui/api/v1/agents"]) {
+      const retired = await app.inject({ method: "GET", url, headers: { cookie } });
+      expect(retired.statusCode, url).toBe(404);
+      expect(retired.headers["content-type"]).toContain("application/json");
+    }
+
+    const api = await app.inject({
+      method: "GET",
+      url: "/v1/agents",
+      headers: { authorization: "Bearer test-key" },
+    });
+    expect(api.statusCode).toBe(200);
 
     const noCsrf = await app.inject({
-      method: "POST",
-      url: "/ui/api/v1/agents",
+      method: "DELETE",
+      url: "/ui/session",
       headers: { cookie },
-      payload: { name: "blocked", config: { instructions: "No.", model: { model: "scripted" } } },
     });
     expect(noCsrf.statusCode).toBe(403);
     expect(noCsrf.json().error.code).toBe("CSRF_FAILED");
-
-    const created = await app.inject({
-      method: "POST",
-      url: "/ui/api/v1/agents",
-      headers: { cookie, "x-csrf-token": csrfToken },
-      payload: { name: "via-bff", config: { instructions: "BFF.", model: { model: "scripted" } } },
-    });
-    expect(created.statusCode).toBe(200);
-    const listed = await app.inject({
-      method: "GET",
-      url: "/ui/api/v1/agents",
-      headers: { cookie },
-    });
-    expect(listed.statusCode).toBe(200);
-    expect(listed.json().agents).toHaveLength(1);
 
     const logout = await app.inject({
       method: "DELETE",
@@ -1560,7 +1560,7 @@ describe("agent server", () => {
     expect(logout.statusCode).toBe(204);
     const after = await app.inject({
       method: "GET",
-      url: "/ui/api/v1/agents",
+      url: "/ui/session",
       headers: { cookie },
     });
     expect(after.statusCode).toBe(401);

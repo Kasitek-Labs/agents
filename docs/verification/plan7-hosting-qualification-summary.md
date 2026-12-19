@@ -13,7 +13,7 @@
 | hosted | hosted | untested | HOSTED_ACCESS_UNAVAILABLE | 1 |
 
 ## community-self-hosted checks
-- console-mirror: passed — console session adapter mirrors the created agent and operations health
+- console-mirror: passed — headless server returns 404 for retired console UI and bearer API mirrors the created agent and operations health
 - crash-fixture: passed — idempotent retry returned the existing run with no duplicate provider write
 - denial: passed — supportWriteDenied=true builderWriteDenied=true crossTenantDenied=true
 - first-run-time: passed — first run completed with one verified job in 139ms

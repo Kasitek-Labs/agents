@@ -1,3 +1,5 @@
+> **Superseded 2026-12-19:** The bundled server console and `@kasitek/agents-ui` package were retired; the Nexus screens moved to the hosted frontend in `kastek/products/cloud/web`. This document is retained as historical design/implementation evidence. See [UI retirement](ui-retirement.md).
+
 # Console migration matrix and contract gaps (#126 Phase 0)
 
 > Status: Phase 0/1 inventory for the React console rebuild · Baseline inspected at `origin/main` `a81b6b3` on 2026-12-17 · Historical legacy surface was `ui/index.html`, `ui/app.js`, `ui/styles.css`, `ui/vendor/`; all of it was purged in Phase 6 (`docs/verification/console-cutover.md`). Cross-checked against [`ui-parity.md`](ui-parity.md), [`headless-parity.md`](headless-parity.md) and the #124/#125 contracts; legacy action rows remain as the migration contract.

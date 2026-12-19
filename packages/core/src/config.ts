@@ -10,7 +10,6 @@ export interface EngineConnectionConfig {
 }
 
 export interface UiConfig {
-  enabled?: boolean;
   sessionSecret: string;
   sessionTtlSeconds: number;
   secureCookies: boolean;
@@ -108,6 +107,8 @@ export interface ServerConfig {
   /** Per-tenant engine deployments; falls back to `engine` when absent. */
   engines?: Record<string, EngineConnectionConfig>;
   ui?: UiConfig;
+  /** Explicit operator-approved browser origins allowed to call the API directly. */
+  corsAllowedOrigins: string[];
   registrationMode: "setup" | "invite" | "open" | "closed";
   secretsKey?: string;
   /** Optional memory subsystem (capability discovery only; absent = disabled). */
@@ -186,7 +187,7 @@ const envSchema = z.object({
   ENGINE_TENANT_ID: z.string().min(1).optional(),
   ENGINE_WORKER_SECRET: z.string().optional(),
   ENGINE_TENANTS_JSON: z.string().optional(),
-  UI_ENABLED: z.enum(["true", "false"]).default("true"),
+  CORS_ALLOWED_ORIGINS: z.string().optional(),
   UI_SESSION_SECRET: z.string().min(32).optional(),
   UI_SESSION_TTL_SECONDS: z.coerce.number().int().positive().default(28_800),
   UI_SECURE_COOKIES: z.enum(["true", "false"]).optional(),
@@ -401,13 +402,16 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
       : {}),
     ...(engines ? { engines } : {}),
     ui: {
-      enabled: parsed.UI_ENABLED === "true",
       sessionSecret: parsed.UI_SESSION_SECRET ?? "dev-ui-session-secret-change-me",
       sessionTtlSeconds: parsed.UI_SESSION_TTL_SECONDS,
       secureCookies: parsed.UI_SECURE_COOKIES
         ? parsed.UI_SECURE_COOKIES === "true"
         : production,
     },
+    corsAllowedOrigins: (parsed.CORS_ALLOWED_ORIGINS ?? "")
+      .split(",")
+      .map((value) => value.trim().replace(/\/+$/, ""))
+      .filter(Boolean),
     registrationMode: parsed.REGISTRATION_MODE,
     ...(parsed.SECRETS_KEY ? { secretsKey: parsed.SECRETS_KEY } : {}),
     outboundEffectsDisabled: parsed.OUTBOUND_EFFECTS_DISABLED === "true",

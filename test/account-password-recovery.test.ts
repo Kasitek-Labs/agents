@@ -40,8 +40,7 @@ const config = (overrides: Partial<ServerConfig> = {}): ServerConfig => ({
   registrationMode: "invite",
   publicBaseUrl: "http://localhost:3100",
   ui: {
-    enabled: true,
-    sessionSecret: "account-recovery-ui-session-secret-32chars",
+        sessionSecret: "account-recovery-ui-session-secret-32chars",
     sessionTtlSeconds: 28_800,
     secureCookies: false,
   },
@@ -538,12 +537,6 @@ describe("POST /ui/account/password", () => {
       });
       expect(currentSession.statusCode).toBe(200);
       expect(currentSession.json().email).toBe("self@example.com");
-      const currentApi = await app.inject({
-        method: "GET",
-        url: "/ui/api/v1/auth/me",
-        headers: { cookie: first.cookie },
-      });
-      expect(currentApi.statusCode).toBe(200);
       const otherSession = await app.inject({
         method: "GET",
         url: "/ui/session",

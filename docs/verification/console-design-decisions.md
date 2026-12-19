@@ -1,3 +1,5 @@
+> **Superseded 2026-12-19:** The bundled server console and `@kasitek/agents-ui` package were retired; the Nexus screens moved to the hosted frontend in `kastek/products/cloud/web`. This document is retained as historical design/implementation evidence. See [UI retirement](ui-retirement.md).
+
 # React console design decisions and prototype review (#126 Phase 1)
 
 > Status: prototype selected for product review · 2026-12-17 · Fixture data only, no production calls or business writes · Package: `apps/console` (React 19, Vite 6, TypeScript 5.9) · Issue #126.

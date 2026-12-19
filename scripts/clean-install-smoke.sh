@@ -56,7 +56,6 @@ for run in 1 2; do
   reset_database
   LOG_FILE="${OUTPUT_DIR}/api-${run}.log"
   MODEL_MODE=deterministic \
-  UI_ENABLED=false \
   EXECUTION_MODE=inline \
   REGISTRATION_MODE=closed \
   SERVER_API_KEY="$API_KEY" \
@@ -88,7 +87,7 @@ for run in 1 2; do
   REFERENCE_OUTPUT="${OUTPUT_DIR}/evidence-${run}.json" \
   node reference/clean-install/run.mjs > "${OUTPUT_DIR}/stdout-${run}.json"
 
-  # Console assets are deliberately disabled for the headless clean install.
+  # The server is headless: the retired console URL must never serve UI.
   UI_STATUS="$(curl -s -o /dev/null -w '%{http_code}' "${BASE_URL}/ui")"
   if [ "$UI_STATUS" != "404" ]; then
     echo "expected /ui to be disabled (404), got ${UI_STATUS}" >&2

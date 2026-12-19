@@ -1,3 +1,5 @@
+> **Superseded 2026-12-19:** The bundled server console and `@kasitek/agents-ui` package were retired; the Nexus screens moved to the hosted frontend in `kastek/products/cloud/web`. This document is retained as historical design/implementation evidence. See [UI retirement](ui-retirement.md).
+
 # Console baseline and regression budgets (#126 Phase 0)
 
 > Measured 2026-12-17 against `origin/main` `a81b6b3` and the standalone React prototype in `apps/console` (fixtures only). Reproduce with `apps/console/scripts/measure-baseline.cjs`. This is a local headless baseline, not a production or hosted qualification.

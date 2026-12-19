@@ -41,7 +41,7 @@
     {
       "id": "console-mirror",
       "status": "passed",
-      "detail": "console session adapter mirrors the created agent and operations health"
+      "detail": "headless server returns 404 for retired console UI and bearer API mirrors the created agent and operations health"
     }
   ],
   "metrics": {
@@ -82,7 +82,7 @@
     "evaluationModes": {
       "mock": "tested"
     },
-    "uiEnabled": true,
+    "uiEnabled": false,
     "workerMode": "inline"
   }
 }

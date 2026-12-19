@@ -28,7 +28,6 @@ function configFor(overrides: Partial<ServerConfig>): ServerConfig {
     rateLimitPerMinute: 10_000,
     registrationMode: "invite",
     ui: {
-      enabled: true,
       sessionSecret: "quarantine-session-secret-at-least-32-chars",
       sessionTtlSeconds: 28_800,
       secureCookies: false,
@@ -79,7 +78,7 @@ afterAll(async () => {
 });
 
 describe("Plan 7 restore quarantine (AGT-51)", () => {
-  it("keeps health/reads/console usable while blocking every effectful mutation", async () => {
+  it("keeps health/reads usable while blocking every effectful mutation and retiring /ui", async () => {
     const baseUrl = await start({ outboundEffectsDisabled: true });
     expect((await request("GET", "/health")).status).toBe(200);
     expect((await request("GET", "/ready")).status).toBe(200);
@@ -88,7 +87,9 @@ describe("Plan 7 restore quarantine (AGT-51)", () => {
     expect((await request("GET", "/v1/system")).body.quarantine).toEqual({ outboundEffectsDisabled: true });
     expect((await request("GET", "/v1/capabilities")).body.execution.mode).toBe("inline");
     const ui = await fetch(`${baseUrl}/ui`);
-    expect(ui.status).toBe(200);
+    expect(ui.status).toBe(404);
+    expect(ui.headers.get("content-type")).toContain("application/json");
+    expect((await ui.json()) as { error: { code: string } }).toMatchObject({ error: { code: "NOT_FOUND" } });
 
     const blocked = await request("POST", "/v1/agents", {
       name: "blocked-during-quarantine",
@@ -110,16 +111,8 @@ describe("Plan 7 restore quarantine (AGT-51)", () => {
     expect(() => assertOutboundEffectsAllowed({ outboundEffectsDisabled: true })).toThrow(OutboundEffectsDisabledError);
   });
 
-  it("supports console-less validation when UI is disabled during quarantine", async () => {
-    const baseUrl = await start({
-      outboundEffectsDisabled: true,
-      ui: {
-        enabled: false,
-        sessionSecret: "quarantine-session-secret-at-least-32-chars",
-        sessionTtlSeconds: 28_800,
-        secureCookies: false,
-      },
-    });
+  it("supports console-less validation during quarantine", async () => {
+    const baseUrl = await start({ outboundEffectsDisabled: true });
     expect((await fetch(`${baseUrl}/health`)).status).toBe(200);
     expect((await fetch(`${baseUrl}/ready`)).status).toBe(200);
     expect((await fetch(`${baseUrl}/ui`)).status).toBe(404);

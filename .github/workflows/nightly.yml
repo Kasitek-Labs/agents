@@ -58,7 +58,7 @@ jobs:
           exec docker run --rm --network host mirror.gcr.io/library/postgres:16 pg_dump "$@"
           EOF
           chmod +x /tmp/psql16 /tmp/pg_dump16
-          PSQL=/tmp/psql16 PG_DUMP=/tmp/pg_dump16 WITH_STACK=true UI_ENABLED=false pnpm backup:check
+          PSQL=/tmp/psql16 PG_DUMP=/tmp/pg_dump16 WITH_STACK=true pnpm backup:check
           PSQL=/tmp/psql16 PG_DUMP=/tmp/pg_dump16 pnpm rehearse:upgrade
       - name: Load smoke
         env:
