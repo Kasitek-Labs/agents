@@ -203,7 +203,9 @@ describe("React console live acceptance journeys", () => {
       await page.locator('input[type="email"]').fill("owner@example.com");
       await page.locator("#auth-password").fill("owner-password-123");
       await page.getByRole("button", { name: "Create account", exact: true }).click();
-      await page.getByRole("heading", { level: 1, name: "Agents" }).waitFor({ timeout: 15_000 });
+      await page.getByRole("heading", { level: 1, name: "Overview" }).waitFor({ timeout: 15_000 });
+      await page.getByRole("button", { name: "Agents", exact: true }).first().click();
+      await page.getByRole("heading", { level: 1, name: "Agents" }).waitFor();
       await page.getByRole("heading", { name: "Get your first agent live" }).waitFor();
       await page.screenshot({ path: "/tmp/opencode/console-live-first-run.png", fullPage: true });
 
@@ -283,7 +285,7 @@ describe("React console live acceptance journeys", () => {
       await page.locator('input[type="email"]').fill("owner@example.com");
       await page.locator("#auth-password").fill("owner-password-456");
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
-      await page.getByRole("heading", { level: 1, name: "Agents" }).waitFor({ timeout: 10_000 });
+      await page.getByRole("heading", { level: 1, name: "Overview" }).waitFor({ timeout: 10_000 });
       await page.getByText("Onboarding Agent").waitFor();
       expect(errors).toEqual([]);
     } finally {
@@ -486,6 +488,8 @@ describe("React console live acceptance journeys", () => {
       await page.getByRole("button", { name: /Use an API key/ }).click();
       await page.locator("#auth-api-key").fill(growthKey.body.key);
       await page.getByRole("button", { name: /Sign in with key/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Overview" }).waitFor({ timeout: 10_000 });
+      await page.getByRole("button", { name: "Agents", exact: true }).first().click();
       await page.getByRole("heading", { level: 1, name: "Agents" }).waitFor({ timeout: 10_000 });
       await page.getByText("Campaign Strategist").waitFor();
       await page.getByText("Content Writer").waitFor();
