@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// KasiTek Growth reference integration for the agent-centric workspace contract
+// Ripple reference integration for the agent-centric workspace contract
 // (issue #125). Creates a group, issues a group-restricted backend key, creates
 // two agents without environment IDs, tests a draft, deploys v1, edits/tests/
 // deploys v2, proves existing conversation pinning and rolls back only one
@@ -31,17 +31,17 @@ async function waitForRun(client, runId) {
 
 const admin = new AgentServerClient({ baseUrl, apiKey: adminKey });
 const existingProjects = await admin.listProjects({ limit: 200 });
-let growthProject = existingProjects.projects.find((project) => project.name === "KasiTek Growth");
+let growthProject = existingProjects.projects.find((project) => project.name === "Ripple");
 if (!growthProject) {
   growthProject = (await admin.createProject({
-    name: "KasiTek Growth",
-    description: "KasiTek Growth agents created through the restricted backend integration",
+    name: "Ripple",
+    description: "Ripple agents created through the restricted backend integration",
   })).project;
 }
 const growthProjectId = growthProject.id;
 
 const growthKey = await admin.createApiKey({
-  label: "KasiTek Growth backend",
+  label: "Ripple backend",
   projectId: growthProjectId,
   grants: ["agents:read", "agents:author", "agents:test", "agents:deploy", "agents:invoke", "runs:read"],
 });

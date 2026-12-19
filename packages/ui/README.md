@@ -1,6 +1,6 @@
 # @kasitek/agents-ui
 
-Shared React components, feature screens, transport helpers, and design tokens for KasiTek Agents and KasiTek Cloud.
+Shared React components, feature screens, transport helpers, and design tokens for KasiTek Agents and KasiTek Nexus.
 
 ## License
 
@@ -38,7 +38,7 @@ Importing the package root loads the shared theme and primitive styles. The styl
 Feature screens read data and actions through `useAgentsUi()` rather than importing a store directly. The host application supplies an `AgentsUiStore` provider:
 
 - The open-source Agents console supplies its live Agent Server store and `/ui` transport.
-- KasiTek Cloud can provide the same store contract backed by its Cloud API host proxy.
+- KasiTek Nexus can provide the same store contract backed by its Cloud API host proxy.
 
 The API layer is configurable via `configureAgentsUiApi({ uiBase, apiBase, fetchImpl, credentials })`. Defaults match the console's same-origin `/ui` adapter.
 

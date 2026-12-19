@@ -1,4 +1,4 @@
-# Hosting qualification harness (AGT-54)
+# Hosting qualification harness
 
 `run.mjs` runs the identical public-client and console scenarios through endpoints and environment bindings only, then emits a raw `HostingQualificationObservation` for the Evals `qualify hosting report` normalizer and rollout gate.
 
@@ -27,7 +27,7 @@ node reference/hosting-qualification/run.mjs
 
 If no `QUALIFICATION_FIXTURE_BASE_URL` is set, the script starts the deterministic in-process fixture backend (`fixture-backend.mjs`). The target API process must be able to resolve the env secret ref `QUALIFICATION_FIXTURE_TOKEN` (same as the fixture token). Set `QUALIFICATION_OBSERVATION_OUT` to write the observation JSON and `QUALIFICATION_DEBUG=true` for failure diagnostics.
 
-`community-observation.json` is the recorded Community self-hosted observation from the Plan 7 run. A hosted observation is intentionally absent until hosted access is available: the Evals report marks `hosted` as `untested` (`HOSTED_ACCESS_UNAVAILABLE`) and blocks the parity claim (`rolloutGate.allowed=false`) rather than claiming parity.
+`community-observation.json` is the recorded Community self-hosted observation from the Community self-hosted run. A hosted observation is intentionally absent until hosted access is available: the Evals report marks `hosted` as `untested` (`HOSTED_ACCESS_UNAVAILABLE`) and blocks the parity claim (`rolloutGate.allowed=false`) rather than claiming parity.
 
 ## Hosted run
 

@@ -1,4 +1,4 @@
-# Procurement — second customer application fixture (AGT-55)
+# Procurement — second customer application fixture
 
 An independent second host built only from the public Agents documentation,
 `@kasitek/agents-client` SDK/HTTP contract and Node.js built-ins. It shares

@@ -1,10 +1,10 @@
-# KasiTek Growth workspace example
+# Ripple workspace example
 
 SDK-only reference integration for issue #125. It proves the journey from an
 optional project group and a restricted backend key through Draft, Playground
 test, Live deploy, pinned conversation, edit/deploy v2 and rollback:
 
-1. Create/reuse the **KasiTek Growth** project group.
+1. Create/reuse the **Ripple** project group.
 2. Issue a backend key restricted to that group with separate
    `agents:read`, `agents:author`, `agents:test`, `agents:deploy`,
    `agents:invoke` and `runs:read` grants.
