@@ -28,6 +28,7 @@ import {
   type IntegrationPackageScope,
 } from "../../../packages/core/src/integration-packages.js";
 import { outboundEffectsDisabled } from "../../../packages/core/src/quarantine.js";
+import { registerEvaluationTestScopeRoutes } from "./evaluation-test-scopes.js";
 import {
   BudgetExhaustedError,
   assertTenantBudgetAvailable,
@@ -2210,8 +2211,16 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   });
   app.get("/ready", async () => {
     await deps.db.one("select 1 as ok");
-    return { status: "ready" };
+    const serverVersion = deps.config.serverVersion ?? process.env.npm_package_version ?? "0.0.0";
+    return {
+      status: "ready",
+      serverVersion,
+      ...(deps.config.buildId ? { buildId: deps.config.buildId } : {}),
+      ...(deps.config.buildDigest ? { buildDigest: deps.config.buildDigest } : {}),
+    };
   });
+
+  registerEvaluationTestScopeRoutes(app, deps.db, deps.config);
 
   app.addHook("preHandler", async (request, reply) => {
     if (request.url.startsWith("/v1/mcp/oauth/callback")) return;
@@ -2271,7 +2280,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       principalId: auth.principalId,
       role: auth.role,
       grants: auth.grants,
-      serverVersion: process.env.npm_package_version ?? "0.0.0",
+      serverVersion: deps.config.serverVersion ?? process.env.npm_package_version ?? "0.0.0",
       defaultScope: {
         projectId: defaultScope.projectId,
         environmentId: defaultScope.environmentId,
@@ -2294,7 +2303,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       tenantId: auth.tenantId,
       principalId: auth.principalId,
       role: auth.role,
-      serverVersion: process.env.npm_package_version ?? "0.0.0",
+      serverVersion: deps.config.serverVersion ?? process.env.npm_package_version ?? "0.0.0",
       apiVersion: "1.0",
       memory: {
         enabled: deps.config.memory?.enabled === true,
@@ -2334,6 +2343,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         queueConfigured: deps.config.executionMode === "queue",
         capabilities: workflowModeDiscovery(deps.config).capabilities,
         modes: workflowModeDiscovery(deps.config).modes,
+      },
+      evaluationTestCapabilities: {
+        version: 1,
+        enabled: deps.config.evaluationTestCapabilities === true,
+        operations: deps.config.evaluationTestCapabilities === true ? ["state", "seed", "reset"] : [],
       },
       resourceKinds: [
         "project",
@@ -15854,6 +15868,20 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             ? "project-restricted API keys cannot manage workspace-wide provider connections"
             : "admin role required",
         },
+      };
+    }
+    if (deps.config.model.mode === "deterministic") {
+      return {
+        provider: {
+          provider: "deterministic",
+          name: "Deterministic model",
+          protocol: "deterministic",
+          baseUrl: "",
+          model: "deterministic",
+          hasApiKey: true,
+          updatedAt: new Date().toISOString(),
+        },
+        presets: listProviderPresets(),
       };
     }
     return {

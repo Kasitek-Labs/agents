@@ -25,4 +25,30 @@ describe("engine tenant configuration", () => {
     );
     expect(config.engines?.["tenant-a"]?.token).toBe("token-a");
   });
+
+  it("parses optional build identity and rejects malformed digests", () => {
+    const digest = `sha256:${"a".repeat(64)}`;
+    const config = configFromEnv({
+      DATABASE_URL: "postgres://localhost/test",
+      NEXUS_BUILD_ID: "abc1234",
+      NEXUS_BUILD_DIGEST: digest,
+      NEXUS_SERVER_VERSION: "0.1.0-test",
+    });
+    expect(config.buildId).toBe("abc1234");
+    expect(config.buildDigest).toBe(digest);
+    expect(config.serverVersion).toBe("0.1.0-test");
+
+    const missing = configFromEnv({
+      DATABASE_URL: "postgres://localhost/test",
+      NEXUS_BUILD_DIGEST: "",
+    });
+    expect(missing.buildId).toBeUndefined();
+    expect(missing.buildDigest).toBeUndefined();
+    expect(missing.serverVersion).toBeUndefined();
+
+    expect(() => configFromEnv({
+      DATABASE_URL: "postgres://localhost/test",
+      NEXUS_BUILD_DIGEST: "latest",
+    })).toThrow(/NEXUS_BUILD_DIGEST/);
+  });
 });
