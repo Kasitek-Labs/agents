@@ -199,12 +199,12 @@ export const openapiOperations = [
   {
     "method": "GET",
     "path": "/v1/providers",
-    "description": null
+    "description": "Legacy default-only compatibility view. New clients use /v1/provider-connections with /v1/capabilities negotiation."
   },
   {
     "method": "PUT",
     "path": "/v1/providers",
-    "description": null
+    "description": "Legacy default-only write. Updates only the legacy-managed connection and rejects ambiguous writes with 409 AMBIGUOUS_LEGACY_WRITE."
   },
   {
     "method": "POST",
@@ -2130,6 +2130,76 @@ export const openapiOperations = [
     "method": "GET",
     "path": "/v1/memory/activity",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/provider-connections",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/provider-connections",
+    "description": "Admin only. Accepts Idempotency-Key. Secrets are encrypted server-side and never returned."
+  },
+  {
+    "method": "GET",
+    "path": "/v1/provider-connections/default",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/provider-connections/default",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/provider-connections/test",
+    "description": "Performs model discovery with the same outbound policy as inference. Never runs a billable inference prompt."
+  },
+  {
+    "method": "GET",
+    "path": "/v1/provider-connections/{id}",
+    "description": null
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/provider-connections/{id}",
+    "description": "Admin only. version (or If-Match) is required for stale-edit protection. A fresh credential is required when the destination changes; in-use connections cannot change destination in place."
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/provider-connections/{id}",
+    "description": "Rejected while referenced by a default binding, agent draft, agent version or queued/running run."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/provider-connections/{id}/rotate-key",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/provider-connections/{id}/disable",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/provider-connections/{id}/enable",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/provider-connections/{id}/dependencies",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/provider-connections/{id}/test",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/provider-connections/{id}/models",
+    "description": "Cached by tenant, connection, configuration and credential version. Supports refresh=true and bounded limit/cursor pagination. Manual model IDs remain valid when discovery is unsupported."
   }
 ] as const;
 

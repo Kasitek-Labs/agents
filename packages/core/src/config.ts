@@ -124,6 +124,14 @@ export interface ServerConfig {
   bootstrapAdminEmail?: string;
   bootstrapAdminPassword?: string;
   bootstrapAdminName?: string;
+  /** Optional embedded/versioned build identity reported by readiness; omitted when unavailable. */
+  buildId?: string;
+  /** Immutable image/build digest configured by the deployment, never invented. */
+  buildDigest?: string;
+  /** Optional server version override; defaults to the package version. */
+  serverVersion?: string;
+  /** Versioned test-only scope state/seed/reset capability for persistent evaluation servers. */
+  evaluationTestCapabilities?: boolean;
   approvalWebhookUrl?: string;
   approvalWebhookSecret?: string;
   maxPendingApprovalsPerTenant?: number;
@@ -138,7 +146,25 @@ export interface ServerConfig {
   enterprise?: { identityEnabled?: boolean; secretResolversEnabled?: boolean };
   /** Plan 7: whether the API runs evaluation work inline (default true). */
   evaluationWorkerInline?: boolean;
+  /** Model provider connection policy and discovery cache tuning. */
+  providers?: {
+    /** Operator approval for local/private inference endpoints on the server network. */
+    allowLocalEndpoints: boolean;
+    modelDiscoveryCacheTtlMs?: number;
+    modelDiscoveryMaxModels?: number;
+  };
+  /**
+   * Explicit self-hosted opt-in for KasiTek-hosted free inference. Absent means
+   * the managed provider preset is unavailable and standalone operation is
+   * unchanged. The upstream provider key is never configured on this server.
+   */
+  managedInference?: {
+    endpointUrl: string;
+  };
 }
+
+const emptyToUndefined = (value: unknown) =>
+  typeof value === "string" && value.trim() === "" ? undefined : value;
 
 const envSchema = z.object({
   DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
@@ -285,6 +311,20 @@ const envSchema = z.object({
   MCP_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
   MCP_MAX_CONNECTIONS_PER_TENANT: z.coerce.number().int().positive().default(50),
   MCP_DISCOVERY_CACHE_TTL_MS: z.coerce.number().int().positive().default(300_000),
+  PROVIDER_ALLOW_LOCAL_ENDPOINTS: z.enum(["true", "false"]).default("false"),
+  KASITEK_INFERENCE_URL: z.preprocess(
+    emptyToUndefined,
+    z.string().url().optional(),
+  ),
+  PROVIDER_MODEL_DISCOVERY_CACHE_TTL_MS: z.coerce.number().int().nonnegative().default(300_000),
+  PROVIDER_MODEL_DISCOVERY_MAX_MODELS: z.coerce.number().int().positive().max(10_000).default(2_000),
+  NEXUS_BUILD_ID: z.preprocess(emptyToUndefined, z.string().min(1).optional()),
+  NEXUS_BUILD_DIGEST: z.preprocess(
+    emptyToUndefined,
+    z.string().regex(/^sha256:[a-f0-9]{64}$/i, "NEXUS_BUILD_DIGEST must be an immutable sha256:<64 hex> digest").optional(),
+  ),
+  NEXUS_SERVER_VERSION: z.preprocess(emptyToUndefined, z.string().min(1).optional()),
+  NEXUS_EVALUATION_TEST_CAPABILITIES: z.enum(["true", "false"]).default("false"),
   SMTP_URL: z.preprocess(
     (value) => (value === "" ? undefined : value),
     z.string().min(1).optional(),
@@ -361,6 +401,10 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
     tenantName: parsed.SERVER_TENANT_NAME,
     principalName: parsed.SERVER_PRINCIPAL_NAME,
     role: parsed.SERVER_PRINCIPAL_ROLE,
+    ...(parsed.NEXUS_BUILD_ID ? { buildId: parsed.NEXUS_BUILD_ID } : {}),
+    ...(parsed.NEXUS_BUILD_DIGEST ? { buildDigest: parsed.NEXUS_BUILD_DIGEST } : {}),
+    ...(parsed.NEXUS_SERVER_VERSION ? { serverVersion: parsed.NEXUS_SERVER_VERSION } : {}),
+    ...(parsed.NEXUS_EVALUATION_TEST_CAPABILITIES === "true" ? { evaluationTestCapabilities: true } : {}),
     executionMode: parsed.EXECUTION_MODE,
     model: {
       mode: parsed.MODEL_MODE,
@@ -532,6 +576,14 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
           }
         : {}),
     },
+    providers: {
+      allowLocalEndpoints: parsed.PROVIDER_ALLOW_LOCAL_ENDPOINTS === "true",
+      modelDiscoveryCacheTtlMs: parsed.PROVIDER_MODEL_DISCOVERY_CACHE_TTL_MS,
+      modelDiscoveryMaxModels: parsed.PROVIDER_MODEL_DISCOVERY_MAX_MODELS,
+    },
+    ...(parsed.KASITEK_INFERENCE_URL
+      ? { managedInference: { endpointUrl: parsed.KASITEK_INFERENCE_URL.replace(/\/+$/, "") } }
+      : {}),
     mcp: {
       enabled: parsed.MCP_CONNECTIONS_ENABLED === "true",
       catalogueEnabled: parsed.MCP_CATALOGUE_ENABLED === "true",

@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { Database } from "../../db/src/db.js";
 import type { ServerConfig } from "./config.js";
-import { getMaskedProvider, getProviderCredential, secretsKeyFor, testProviderConnection } from "./providers.js";
+import { getMaskedProvider, getProviderCredential, secretsKeyFor } from "./providers.js";
+import { cataloguePreset, resolveProviderEndpointPolicy } from "./provider-catalog.js";
+import {
+  executorFor,
+  invalidateProviderModelCache,
+  testProviderConnectionConfig,
+} from "./provider-connections.js";
 import { resolveStoredSecret, resolveSecretReference } from "./secrets.js";
 import { decryptUiSecret, encryptUiSecret } from "./ui-auth.js";
 import { decryptMcpCredentials, encryptMcpCredentials } from "./mcp/crypto.js";
@@ -468,7 +474,17 @@ export async function testUnifiedConnection(
     const credential = await getProviderCredential(db, tenantId, secret).catch(() => undefined);
     if (!credential) return done(false, "unavailable", "No provider credential is configured.");
     try {
-      await testProviderConnection(credential);
+      await testProviderConnectionConfig({
+        exec: executorFor(db),
+        tenantId,
+        secret,
+        policy: resolveProviderEndpointPolicy(config),
+        input: {
+          presetId: credential.provider,
+          baseUrl: credential.baseUrl,
+          ...(credential.apiKey ? { apiKey: credential.apiKey } : {}),
+        },
+      });
       return done(true, "available", "Provider connection succeeded.");
     } catch {
       return done(false, "error", "Provider connection test failed.");
@@ -654,6 +670,7 @@ async function getUnifiedConnectionExists(
 ): Promise<boolean> {
   if (kind === "provider") {
     return (await db.one(`select 1 from provider_credentials where tenant_id = $1`, [tenantId])) !== undefined
+      || (await db.one(`select 1 from provider_connections where tenant_id = $1 limit 1`, [tenantId])) !== undefined
       || (await db.one(`select 1 from credential_rotations where tenant_id = $1 and connection_kind = 'provider'`, [tenantId])) !== undefined;
   }
   if (kind === "web-search") {
@@ -779,10 +796,16 @@ export async function rotateConnectionCredential(
     if (kind === "provider") {
       const existing = await getProviderCredential(db, tenantId, secret).catch(() => undefined);
       const stagedKey = decryptUiSecret(secret, stagedEncrypted!);
-      await testProviderConnection({
-        provider: input.provider ?? existing?.provider ?? "openai",
-        baseUrl: input.baseUrl ?? existing?.baseUrl ?? "https://api.openai.com",
-        apiKey: stagedKey,
+      await testProviderConnectionConfig({
+        exec: executorFor(db),
+        tenantId,
+        secret,
+        policy: resolveProviderEndpointPolicy(config),
+        input: {
+          presetId: input.provider ?? existing?.provider ?? "openai",
+          baseUrl: input.baseUrl ?? existing?.baseUrl ?? "https://api.openai.com",
+          apiKey: stagedKey,
+        },
       });
     } else if (kind === "web-search") {
       await webSearch.test(tenantId, {
@@ -874,9 +897,68 @@ export async function rotateConnectionCredential(
           `select provider, base_url, model from provider_credentials where tenant_id = $1 for update`,
           [tenantId],
         );
-        const providerId = input.provider ?? existing.rows[0]?.provider ?? "openai";
-        const baseUrl = input.baseUrl ?? existing.rows[0]?.base_url ?? "https://api.openai.com";
+        const binding = await client.query<{ connection_id: string }>(
+          `select connection_id from provider_default_bindings where tenant_id = $1`,
+          [tenantId],
+        );
+        const connection = binding.rows[0]
+          ? (
+              await client.query<{
+                id: string;
+                preset_id: string;
+                base_url: string;
+                protocol: string;
+              }>(
+                `select id, preset_id, base_url, protocol from provider_connections
+                 where id = $1 and tenant_id = $2 for update`,
+                [binding.rows[0].connection_id, tenantId],
+              )
+            ).rows[0]
+          : (
+              await client.query<{
+                id: string;
+                preset_id: string;
+                base_url: string;
+                protocol: string;
+              }>(
+                `select id, preset_id, base_url, protocol from provider_connections
+                 where tenant_id = $1 and legacy_managed = true
+                 order by created_at asc limit 1 for update`,
+                [tenantId],
+              )
+            ).rows[0];
+        const providerId = input.provider ?? existing.rows[0]?.provider ?? connection?.preset_id ?? "openai";
+        const catalogue = cataloguePreset(providerId);
+        const baseUrl =
+          input.baseUrl ??
+          (connection?.preset_id === providerId && connection?.base_url
+            ? connection.base_url
+            : undefined) ??
+          existing.rows[0]?.base_url ??
+          catalogue?.defaultBaseUrl ??
+          "https://api.openai.com";
         const model = existing.rows[0]?.model ?? null;
+        if (connection) {
+          // Rotate the default/legacy connection and its compatibility mirror
+          // atomically; other tenant connections stay untouched.
+          await client.query(
+            `update provider_connections
+             set preset_id = $3, protocol = $4, base_url = $5,
+                 encrypted_api_key = $6, secret_ref_id = null,
+                 credential_version = credential_version + 1,
+                 version = version + 1, updated_at = now()
+             where id = $1 and tenant_id = $2`,
+            [
+              connection.id,
+              tenantId,
+              providerId,
+              catalogue?.protocol ?? connection.protocol,
+              baseUrl,
+              stagedEncrypted,
+            ],
+          );
+          invalidateProviderModelCache(tenantId, connection.id);
+        }
         await client.query(
           `insert into provider_credentials(tenant_id, provider, base_url, model, encrypted_api_key)
            values ($1, $2, $3, $4, $5)
@@ -970,7 +1052,10 @@ export async function revokeConnectionCredential(
       `credential-rotation:${tenantId}:${kind}:${nativeId}`,
     ]);
     if (kind === "provider") {
+      await client.query(`delete from provider_default_bindings where tenant_id = $1`, [tenantId]);
+      await client.query(`delete from provider_connections where tenant_id = $1`, [tenantId]);
       await client.query(`delete from provider_credentials where tenant_id = $1`, [tenantId]);
+      invalidateProviderModelCache(tenantId);
     } else if (kind === "web-search") {
       await client.query(`delete from web_search_credentials where tenant_id = $1 and provider = $2`, [
         tenantId,

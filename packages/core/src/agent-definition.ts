@@ -171,6 +171,13 @@ export function validatePortableDefinition(
   if (!isRecord(config.model) || typeof config.model.model !== "string" || !config.model.model.trim()) {
     fail("/config/model/model", "MISSING_MODEL", "config.model.model must be a non-empty string");
   }
+  if (isRecord(config.model) && config.model.connectionId !== undefined) {
+    fail(
+      "/config/model/connectionId",
+      "LOCAL_PROVIDER_CONNECTION",
+      "portable definitions must not embed server-local provider connection IDs; export strips them and import requires selecting a connection on the destination server",
+    );
+  }
   if (config.toolIds !== undefined) {
     fail("/config/toolIds", "LOCAL_TOOL_IDS", "portable definitions reference tools by logical toolRefs, not environment-local toolIds; map ids via tool aliases on export");
   }
@@ -372,6 +379,11 @@ export function toPortableDefinition(input: {
 }): PortableAgentDefinition {
   const issues: PortableDefinitionIssue[] = [];
   const config: Record<string, unknown> = { ...(input.config as Record<string, unknown>) };
+  if (isRecord(config.model)) {
+    const model = { ...config.model };
+    delete model.connectionId;
+    config.model = model;
+  }
   const toolIds = Array.isArray(config.toolIds) ? (config.toolIds as string[]) : [];
   delete config.toolIds;
   const toolRefs = new Set<string>(Array.isArray(config.toolRefs) ? (config.toolRefs as string[]) : []);

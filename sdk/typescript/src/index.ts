@@ -40,6 +40,9 @@ export interface WorkspaceAgentLive {
   pointerRevision: number;
   paused: boolean;
   updatedAt: string | null;
+  /** Model and connection recorded on the deployed agent version. */
+  model?: string | null;
+  connectionId?: string | null;
 }
 
 export interface WorkspaceAgentSummary {
@@ -76,6 +79,8 @@ export interface WorkspaceAgentDetail {
     hasDeployment: boolean;
     activated: boolean;
     currentlyLive: boolean;
+    model?: string | null;
+    connectionId?: string | null;
     createdAt: string | null;
     firstDeploymentAt: string | null;
     lastActivatedAt: string | null;
@@ -434,6 +439,82 @@ export interface RequestOptions {
   maxRetries?: number;
 }
 
+export interface ProviderConnection {
+  id: string;
+  name: string;
+  presetId: string;
+  brandId: string;
+  brandName: string;
+  variantName: string;
+  displayName: string;
+  protocol: string;
+  baseUrl: string;
+  settings: Record<string, string>;
+  status: "active" | "disabled";
+  hasApiKey: boolean;
+  hasSecretReference: boolean;
+  credentialVersion: number;
+  version: number;
+  legacyManaged: boolean;
+  isDefault: boolean;
+  defaultModel: string | null;
+  isCustom: boolean;
+  reviewReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProviderDefaultBinding {
+  connectionId: string;
+  connectionName: string;
+  presetId: string;
+  model: string;
+  updatedAt: string;
+}
+
+export interface ProviderConnectionModel {
+  id: string;
+  name?: string;
+  contextLength?: number;
+  maxOutputTokens?: number;
+  free?: boolean;
+}
+
+export interface ProviderConnectionModelsPage {
+  connectionId: string;
+  models: ProviderConnectionModel[];
+  pagination: {
+    total: number;
+    limit: number;
+    hasMore: boolean;
+    nextCursor: string | null;
+  };
+  fetchedAt: string;
+  cached: boolean;
+  credentialVersion: number;
+  truncated: boolean;
+  manualModelEntry?: boolean;
+}
+
+export interface ProviderConnectionDependencies {
+  connectionId: string;
+  inUse: boolean;
+  defaultBinding: boolean;
+  drafts: Array<{ id: string; agentId: string; agentName: string; updatedAt: string }>;
+  versions: Array<{ id: string; version: number; agentId: string; agentName: string; published: boolean }>;
+  deployments: Array<{ id: string; name: string; agentId: string }>;
+  queuedRuns: number;
+}
+
+export interface ProviderConnectionTestResult {
+  ok: true;
+  models: number;
+  truncated: boolean;
+  latencyMs: number;
+  discoverySupported: boolean;
+  inferenceProbe: "not_run";
+}
+
 export interface ScopeOptions {
   projectId?: string;
   environmentId?: string;
@@ -574,6 +655,17 @@ export interface CapabilityDiscovery {
   resourceKinds: string[];
   operations: Record<string, Record<string, boolean>>;
   defaultScope: { projectId: string; environmentId: string };
+  providerCatalogue?: {
+    version: number;
+    presets: Array<Record<string, unknown>>;
+    brands: Array<Record<string, unknown>>;
+  };
+  providerConnections?: {
+    version: number;
+    supported: boolean;
+    canManage: boolean;
+    localEndpointsApproved?: boolean;
+  };
 }
 
 export interface StreamOptions {
@@ -666,6 +758,13 @@ export interface AgentDraftTestRun {
   createdByPrincipalId: string | null;
   createdAt: string;
   completedAt: string | null;
+  /** Safe resolved provider metadata for the draft test run. */
+  provider?: {
+    model?: string;
+    connectionId?: string | null;
+    presetId?: string;
+    credentialVersion?: number | null;
+  };
 }
 
 export interface AgentDraft {
@@ -1202,6 +1301,161 @@ export class AgentServerClient {
       `/v1/integration-packages/installs${query.size ? `?${query}` : ""}`,
       undefined,
       { headers: this.scopeHeaders(options) },
+    );
+  }
+
+  listProviderConnections() {
+    return this.request<{
+      connections: ProviderConnection[];
+      default: ProviderDefaultBinding | null;
+      canManage: boolean;
+      version: number;
+    }>("GET", "/v1/provider-connections");
+  }
+
+  createProviderConnection(
+    input: {
+      name: string;
+      presetId: string;
+      baseUrl?: string;
+      apiKey?: string;
+      secretRefId?: string;
+      settings?: Record<string, string>;
+      model?: string;
+      setDefault?: boolean;
+    },
+    options: RequestOptions = {},
+  ) {
+    return this.request<{ connection: ProviderConnection; default: ProviderDefaultBinding | null }>(
+      "POST",
+      "/v1/provider-connections",
+      input,
+      options,
+    );
+  }
+
+  getProviderConnection(id: string) {
+    return this.request<{
+      connection: ProviderConnection;
+      defaultBinding: ProviderDefaultBinding | null;
+      canManage: boolean;
+      dependencies?: ProviderConnectionDependencies;
+    }>("GET", `/v1/provider-connections/${encodeURIComponent(id)}`);
+  }
+
+  updateProviderConnection(
+    id: string,
+    input: {
+      name?: string;
+      presetId?: string;
+      baseUrl?: string;
+      apiKey?: string;
+      secretRefId?: string;
+      settings?: Record<string, string>;
+      version?: number;
+    },
+  ) {
+    return this.request<{ connection: ProviderConnection }>(
+      "PATCH",
+      `/v1/provider-connections/${encodeURIComponent(id)}`,
+      input,
+    );
+  }
+
+  rotateProviderConnectionKey(
+    id: string,
+    input: { apiKey?: string; secretRefId?: string; version?: number },
+  ) {
+    return this.request<{ connection: ProviderConnection; previousCredentialVersion: number }>(
+      "POST",
+      `/v1/provider-connections/${encodeURIComponent(id)}/rotate-key`,
+      input,
+    );
+  }
+
+  disableProviderConnection(id: string, options: { version?: number } = {}) {
+    return this.request<{ connection: ProviderConnection; dependencies: ProviderConnectionDependencies }>(
+      "POST",
+      `/v1/provider-connections/${encodeURIComponent(id)}/disable`,
+      options.version !== undefined ? { version: options.version } : {},
+    );
+  }
+
+  enableProviderConnection(id: string, options: { version?: number } = {}) {
+    return this.request<{ connection: ProviderConnection }>(
+      "POST",
+      `/v1/provider-connections/${encodeURIComponent(id)}/enable`,
+      options.version !== undefined ? { version: options.version } : {},
+    );
+  }
+
+  deleteProviderConnection(id: string) {
+    return this.request<{ deleted: true; id: string }>(
+      "DELETE",
+      `/v1/provider-connections/${encodeURIComponent(id)}`,
+    );
+  }
+
+  getProviderConnectionDependencies(id: string) {
+    return this.request<ProviderConnectionDependencies>(
+      "GET",
+      `/v1/provider-connections/${encodeURIComponent(id)}/dependencies`,
+    );
+  }
+
+  testProviderConnection(
+    input: {
+      connectionId?: string;
+      presetId?: string;
+      baseUrl?: string;
+      apiKey?: string;
+      secretRefId?: string;
+      settings?: Record<string, string>;
+    },
+    options: RequestOptions = {},
+  ) {
+    return this.request<ProviderConnectionTestResult>(
+      "POST",
+      "/v1/provider-connections/test",
+      input,
+      options,
+    );
+  }
+
+  retestProviderConnection(id: string) {
+    return this.request<ProviderConnectionTestResult>(
+      "POST",
+      `/v1/provider-connections/${encodeURIComponent(id)}/test`,
+      {},
+    );
+  }
+
+  listProviderConnectionModels(
+    id: string,
+    options: { refresh?: boolean; limit?: number; cursor?: string } = {},
+  ) {
+    const query = new URLSearchParams();
+    if (options.refresh) query.set("refresh", "true");
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    if (options.cursor) query.set("cursor", options.cursor);
+    return this.request<ProviderConnectionModelsPage>(
+      "GET",
+      `/v1/provider-connections/${encodeURIComponent(id)}/models${query.size ? `?${query}` : ""}`,
+    );
+  }
+
+  getDefaultProviderBinding() {
+    return this.request<{ default: ProviderDefaultBinding | null }>(
+      "GET",
+      "/v1/provider-connections/default",
+    );
+  }
+
+  setDefaultProviderBinding(connectionId: string, model: string) {
+    return this.request<{ default: ProviderDefaultBinding }>(
+      "PUT",
+      "/v1/provider-connections/default",
+      { connectionId, model },
     );
   }
 

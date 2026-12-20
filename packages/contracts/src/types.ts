@@ -100,7 +100,10 @@ export interface AgentVersionConfig {
   webSearchProvider?: "tavily" | "brave" | "exa";
   model: {
     model: string;
+    /** Legacy provider preset hint. New bindings use connectionId. */
     provider?: string;
+    /** Opaque Agent Server provider connection ID selected for this agent revision. */
+    connectionId?: string;
     maxOutputTokens?: number;
     temperature?: number;
     /** Ordered fallback models tried once each after the primary fails (AGT-58). */

@@ -2194,6 +2194,29 @@ export async function validateRestoredState(
       }
     }
 
+    if (
+      hasColumns(schema, "provider_connections", [
+        "id",
+        "tenant_id",
+        "preset_id",
+        "encrypted_api_key",
+      ])
+    ) {
+      const rows = await safeQuery<{ id: string; tenant_id: string; preset_id: string }>(
+        db,
+        `select id, tenant_id, preset_id
+         from provider_connections
+         where (encrypted_api_key is not null or secret_ref_id is not null)
+           and ($1::text is null or tenant_id = $1)`,
+        params,
+      );
+      for (const row of rows) {
+        if (matchesTombstone(row.tenant_id, "provider", ["default", row.preset_id, row.id])) {
+          flagMatch(row.tenant_id, "provider", row.id === "default" ? "default" : "default");
+        }
+      }
+    }
+
     if (hasColumns(schema, "web_search_credentials", ["tenant_id", "provider", "encrypted_api_key"])) {
       const rows = await safeQuery<{ tenant_id: string; provider: string }>(
         db,

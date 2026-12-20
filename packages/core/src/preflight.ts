@@ -8,6 +8,12 @@ import { workspaceSpendUsd } from "./usage.js";
 import { documentAclAllows, isDocumentExpired } from "./knowledge/access.js";
 import { resolveWorkflowReference } from "./workflows/store.js";
 import {
+  MANAGED_INFERENCE_MODEL,
+  cataloguePreset,
+  isManagedInferenceModelAllowed,
+  isManagedInferencePreset,
+} from "./provider-catalog.js";
+import {
   MemoryControlPlaneError,
   getMemoryBinding,
   previewMemoryBinding,
@@ -116,27 +122,179 @@ export async function preflightAgentDefinition(
   const warn = (path: string, code: string, message: string, remedy: string) =>
     warnings.push({ path, code, message, remedy });
 
-  // Provider: presence only — never decrypt or read the credential value.
+  // Provider: presence/capability checks only — never decrypt or read the
+  // credential value. Explicit bindings resolve their exact connection; legacy
+  // unbound agents use the workspace default compatibility path.
   const modelName = String(cfg.model?.model ?? "");
+  const modelCfg = (cfg.model ?? {}) as Record<string, unknown>;
+  const hasToolRequirements =
+    (cfg.tools?.length ?? 0) > 0 ||
+    (cfg.toolRefs?.length ?? 0) > 0 ||
+    (cfg.delegates?.length ?? 0) > 0 ||
+    (cfg.builtinTools?.length ?? 0) > 0 ||
+    (cfg.handoffs?.length ?? 0) > 0;
+  const requestedConnectionId =
+    typeof modelCfg.connectionId === "string" ? modelCfg.connectionId.trim() : "";
   if (modelName === "deterministic" || modelName === "scripted") {
-    bindings.providerConfigured = true;
-  } else {
+    if (!requestedConnectionId) bindings.providerConfigured = true;
+  }
+  if (modelName !== "deterministic" && modelName !== "scripted" || requestedConnectionId) {
     capabilities.add("provider");
-    const row = await db.one(
-      `select 1 as ok from provider_credentials where tenant_id = $1`,
-      [scope.tenantId],
-    );
-    bindings.providerConfigured = Boolean(row) || Boolean(config.model.apiKey);
-    if (!bindings.providerConfigured) {
-      block("/config/model/model", "PROVIDER_NOT_CONFIGURED", `no provider credential is configured for model "${modelName}"`, "Configure a model provider connection in Settings, or use the deterministic model.");
+    if (requestedConnectionId) {
+      const connection = await db.one<{
+        id: string;
+        name: string;
+        status: string;
+        preset_id: string;
+        encrypted_api_key: string | null;
+        secret_ref_id: string | null;
+      }>(
+        `select id, name, status, preset_id, encrypted_api_key, secret_ref_id from provider_connections
+         where id = $1 and tenant_id = $2`,
+        [requestedConnectionId, scope.tenantId],
+      );
+      if (!connection) {
+        block(
+          "/config/model/connectionId",
+          "CONNECTION_NOT_FOUND",
+          `provider connection "${requestedConnectionId}" is not available in this workspace`,
+          "Select an available provider connection in the agent configuration.",
+        );
+      } else if (connection.status !== "active") {
+        block(
+          "/config/model/connectionId",
+          "CONNECTION_DISABLED",
+          `provider connection "${connection.name}" is disabled`,
+          "Re-enable the provider connection or select another connection in the agent configuration.",
+        );
+      } else {
+        bindings.providerConfigured = true;
+        if (isManagedInferencePreset(connection.preset_id)) {
+          if (!isManagedInferenceModelAllowed(connection.preset_id, modelName)) {
+            block(
+              "/config/model/model",
+              "MODEL_NOT_ALLOWED",
+              `KasiTek Auto only serves ${MANAGED_INFERENCE_MODEL}`,
+              `Set the model to ${MANAGED_INFERENCE_MODEL} or select another provider connection.`,
+            );
+          }
+          if (!config.managedInference?.endpointUrl) {
+            block(
+              "/config/model/model",
+              "MANAGED_INFERENCE_NOT_CONFIGURED",
+              "KasiTek Auto is not enabled on this Agent Server",
+              "Set KASITEK_INFERENCE_URL on the Agent Server and opt in from hosted Nexus.",
+            );
+          }
+          if (!connection.encrypted_api_key && !connection.secret_ref_id) {
+            block(
+              "/config/model/connectionId",
+              "INFERENCE_GRANT_MISSING",
+              `provider connection "${connection.name}" has no workspace inference grant`,
+              "Create a scoped grant in hosted Nexus and rotate the connection credential.",
+            );
+          }
+        }
+        const catalogue = cataloguePreset(connection.preset_id);
+        if (catalogue?.capabilities.known) {
+          if (
+            modelCfg.structuredOutput === true &&
+            catalogue.capabilities.supportsStructuredOutput === false
+          ) {
+            block(
+              "/config/model/structuredOutput",
+              "INCOMPATIBLE_MODEL",
+              `provider connection "${connection.name}" (${catalogue.displayName}) does not support structured outputs`,
+              "Select a connection/model that supports structured outputs or remove the requirement.",
+            );
+          }
+          if (hasToolRequirements && catalogue.capabilities.supportsTools === false) {
+            block(
+              "/config/model/connectionId",
+              "INCOMPATIBLE_MODEL",
+              `provider connection "${connection.name}" (${catalogue.displayName}) does not support tool calling`,
+              "Select a tool-capable provider connection or remove the tool requirements.",
+            );
+          }
+        }
+      }
+    } else {
+      const defaultConnection = await db.one<{
+        id: string;
+        preset_id: string;
+        encrypted_api_key: string | null;
+        secret_ref_id: string | null;
+        model?: string;
+      }>(
+        `select pc.id, pc.preset_id, pc.encrypted_api_key, pc.secret_ref_id, b.model
+         from provider_default_bindings b
+         join provider_connections pc on pc.id = b.connection_id and pc.tenant_id = b.tenant_id
+         where b.tenant_id = $1 and pc.status = 'active'`,
+        [scope.tenantId],
+      );
+      if (defaultConnection && isManagedInferencePreset(defaultConnection.preset_id)) {
+        if (!isManagedInferenceModelAllowed(defaultConnection.preset_id, defaultConnection.model ?? modelName)) {
+          block(
+            "/config/model/model",
+            "MODEL_NOT_ALLOWED",
+            `KasiTek Auto only serves ${MANAGED_INFERENCE_MODEL}`,
+            `Select ${MANAGED_INFERENCE_MODEL} in the workspace default binding or use another connection.`,
+          );
+        }
+        if (!config.managedInference?.endpointUrl) {
+          block(
+            "/config/model/model",
+            "MANAGED_INFERENCE_NOT_CONFIGURED",
+            "KasiTek Auto is not enabled on this Agent Server",
+            "Set KASITEK_INFERENCE_URL on the Agent Server and opt in from hosted Nexus.",
+          );
+        }
+        if (!defaultConnection.encrypted_api_key && !defaultConnection.secret_ref_id) {
+          block(
+            "/config/model/model",
+            "INFERENCE_GRANT_MISSING",
+            "the workspace default KasiTek Auto connection has no inference grant",
+            "Create a scoped grant in hosted Nexus and rotate the connection credential.",
+          );
+        }
+      }
+      let configured = Boolean(defaultConnection) || Boolean(config.model.apiKey);
+      if (!configured) {
+        const legacyConnection = await db.one<{ id: string }>(
+          `select id from provider_connections
+           where tenant_id = $1 and legacy_managed = true and status = 'active'
+           order by created_at asc limit 1`,
+          [scope.tenantId],
+        );
+        configured = Boolean(legacyConnection);
+      }
+      if (!configured) {
+        const anyConnection = await db.one(
+          `select 1 as ok from provider_connections where tenant_id = $1 limit 1`,
+          [scope.tenantId],
+        );
+        if (!anyConnection) {
+          const row = await db.one(
+            `select 1 as ok from provider_credentials where tenant_id = $1`,
+            [scope.tenantId],
+          );
+          configured = Boolean(row);
+        }
+      }
+      bindings.providerConfigured = configured;
+      if (!configured) {
+        block(
+          "/config/model/model",
+          "PROVIDER_NOT_CONFIGURED",
+          `no provider credential is configured for model "${modelName}"`,
+          "Configure a model provider connection in Settings, or use the deterministic model.",
+        );
+      }
     }
   }
 
   // Model routing (AGT-58): bounded fallbacks, capability compatibility,
   // data-location policy and workspace budget — all read-only checks.
-  const modelCfg = (cfg.model ?? {}) as Record<string, unknown>;
-  const hasToolRequirements =
-    (cfg.tools?.length ?? 0) > 0 || (cfg.toolRefs?.length ?? 0) > 0 || (cfg.delegates?.length ?? 0) > 0;
   if (modelCfg.fallbacks !== undefined || modelCfg.structuredOutput !== undefined || modelCfg.toolSupport !== undefined || modelCfg.dataLocation !== undefined) {
     capabilities.add("model-routing");
   }
