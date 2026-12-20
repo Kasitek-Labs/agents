@@ -1,6 +1,7 @@
 import {
   createProviderModelAdapter,
   type ModelCapabilities,
+  type ModelProviderPort,
   type ModelProviderPreset,
 } from "@kasitek/runtime";
 import type { Database } from "../../db/src/db.js";
@@ -9,8 +10,12 @@ import { createResilientModelProvider } from "./resilience.js";
 import { createDefaultModelFactory, createDeterministicModelFactory, type ModelFactory } from "./runtime.js";
 import {
   ProviderError,
+  MANAGED_INFERENCE_MODEL,
+  MANAGED_INFERENCE_PRESET_ID,
   assertProviderEndpoint,
   cataloguePreset,
+  isManagedInferenceModelAllowed,
+  isManagedInferencePreset,
   legacyPresetView,
   providerCatalogue,
   providerFetch,
@@ -29,6 +34,7 @@ import {
   resolveProviderConnectionForRuntime,
   saveLegacyProviderCredential,
   testProviderConnectionConfig,
+  type ResolvedProviderConnection,
 } from "./provider-connections.js";
 
 export type { ProviderModel } from "./provider-catalog.js";
@@ -196,12 +202,12 @@ export async function resolveModelCapabilities(
       ? agentConfig.model.connectionId.trim()
       : "";
   let preset: ModelProviderPreset | undefined;
-  let catalogue = undefined as ReturnType<typeof cataloguePreset>;
-  let baseUrl = "";
+  let catalogue: ReturnType<typeof cataloguePreset>;
+  let baseUrl: string;
   let apiKey: string | undefined;
   let settings: Record<string, string> = {};
-  let fallbackModel = "";
-  let cacheScope = "";
+  let fallbackModel: string;
+  let cacheScope: string;
 
   if (bindingId) {
     const row = await getProviderConnectionRow(exec, tenantId, bindingId).catch(() => undefined);
@@ -400,6 +406,97 @@ export function createProviderAwareModelFactory(
   const deterministic = createDeterministicModelFactory();
   const fallback = createDefaultModelFactory(config);
   const exec = executorFor(db);
+
+  const createManagedModel = async (
+    resolved: ResolvedProviderConnection,
+    model: string,
+    agentConfig: Parameters<ModelFactory>[0],
+    tenantId: string,
+  ): Promise<ModelProviderPort> => {
+    const configuredEndpoint = config.managedInference?.endpointUrl;
+    if (!configuredEndpoint) {
+      throw new ProviderError(
+        "MANAGED_INFERENCE_NOT_CONFIGURED",
+        "KasiTek Auto is not enabled on this Agent Server. Set KASITEK_INFERENCE_URL and opt in from hosted Nexus.",
+        { details: { fieldPath: "baseUrl", presetId: MANAGED_INFERENCE_PRESET_ID } },
+      );
+    }
+    const normalize = (value: string) => value.replace(/\/+$/, "");
+    if (normalize(configuredEndpoint) !== normalize(resolved.baseUrl)) {
+      throw new ProviderError(
+        "ENDPOINT_NOT_ALLOWED",
+        "KasiTek Auto must use the endpoint fixed by the Agent Server operator configuration",
+        { details: { fieldPath: "baseUrl", reason: "managed_endpoint_mismatch" } },
+      );
+    }
+    if (!isManagedInferenceModelAllowed(resolved.row.preset_id, model)) {
+      throw new ProviderError(
+        "MODEL_NOT_ALLOWED",
+        `KasiTek Auto only serves ${MANAGED_INFERENCE_MODEL}; paid model overrides are not accepted`,
+        { details: { fieldPath: "model", allowedModel: MANAGED_INFERENCE_MODEL } },
+      );
+    }
+    const managedPolicy: ProviderEndpointPolicy = { allowLocalEndpoints: true };
+    await assertProviderEndpoint(resolved.baseUrl, managedPolicy);
+    const captureState: { lastServedModel?: string } = {};
+    const baseFetch = guardedProviderFetch(managedPolicy);
+    const capturingFetch: typeof fetch = async (input, init) => {
+      captureState.lastServedModel = undefined;
+      const response = await baseFetch(input, init);
+      const served = response.headers.get("x-kasitek-model");
+      if (served && served.trim()) captureState.lastServedModel = served.trim();
+      return response;
+    };
+    const adapter = createProviderModelAdapter({
+      provider: resolved.preset,
+      ...(resolved.apiKey ? { apiKey: resolved.apiKey } : {}),
+      baseUrl: resolved.baseUrl,
+      fetchImpl: capturingFetch,
+    });
+    Object.defineProperty(adapter, "lastServedModel", {
+      get: () => captureState.lastServedModel,
+      set: (value: unknown) => {
+        captureState.lastServedModel = typeof value === "string" && value.trim() ? value.trim() : undefined;
+      },
+      configurable: true,
+      enumerable: false,
+    });
+    const capabilities = await resolveModelCapabilities(db, tenantId, agentConfig, secret, {
+      policy: managedPolicy,
+    });
+    if (capabilities.capabilities) {
+      Object.defineProperty(adapter, "capabilities", {
+        value: { ...(adapter.capabilities ?? {}), ...capabilities.capabilities },
+        configurable: true,
+        enumerable: false,
+      });
+    }
+    const binding: ProviderBindingMetadata = {
+      connectionId: resolved.row.id || null,
+      presetId: resolved.row.preset_id,
+      protocol: resolved.catalogue.protocol,
+      model,
+      credentialVersion: Number(resolved.row.credential_version),
+    };
+    Object.defineProperty(adapter, "providerBinding", {
+      value: binding,
+      configurable: true,
+      enumerable: false,
+    });
+    const resilient = createResilientModelProvider(adapter, {
+      timeoutMs: config.model.timeoutMs,
+      maxRetries: config.model.maxRetries,
+      circuitFailureThreshold: config.model.circuitFailureThreshold,
+      circuitCooldownMs: config.model.circuitCooldownMs,
+    });
+    Object.defineProperty(resilient, "providerBinding", {
+      value: binding,
+      configurable: true,
+      enumerable: false,
+    });
+    return resilient;
+  };
+
   return async (agentConfig, tenantId) => {
     const bindingId =
       typeof agentConfig.model.connectionId === "string"
@@ -411,6 +508,10 @@ export function createProviderAwareModelFactory(
 
     if (bindingId) {
       const resolved = await resolveProviderConnectionForRuntime(exec, tenantId, bindingId, secret);
+      if (isManagedInferencePreset(resolved.row.preset_id)) {
+        const model = (agentConfig.model.model || "").trim();
+        return createManagedModel(resolved, model, agentConfig, tenantId);
+      }
       await assertProviderEndpoint(resolved.baseUrl, policy);
       const adapter = createProviderModelAdapter({
         provider: resolved.preset,
@@ -484,6 +585,41 @@ export function createProviderAwareModelFactory(
         "UNSUPPORTED_PROVIDER",
         `provider credential uses unsupported provider "${credential.provider}"`,
         { details: { presetId: credential.provider } },
+      );
+    }
+    if (isManagedInferencePreset(credential.provider)) {
+      const model = (agentConfig.model.model || credential.model || "").trim();
+      return createManagedModel(
+        {
+          row: {
+            id: credential.connectionId ?? "",
+            tenant_id: tenantId,
+            name: "KasiTek Auto (Free)",
+            preset_id: credential.provider,
+            protocol: catalogue.protocol,
+            base_url: credential.baseUrl,
+            settings: {},
+            encrypted_api_key: null,
+            secret_ref_id: null,
+            credential_version: credential.credentialVersion ?? 1,
+            status: "active",
+            legacy_managed: false,
+            review_reason: null,
+            version: 1,
+            created_by_principal_id: null,
+            updated_by_principal_id: null,
+            created_at: new Date(0),
+            updated_at: new Date(0),
+          },
+          catalogue,
+          preset,
+          baseUrl: credential.baseUrl,
+          ...(credential.apiKey ? { apiKey: credential.apiKey } : {}),
+          settings: {},
+        },
+        model,
+        agentConfig,
+        tenantId,
       );
     }
     await assertProviderEndpoint(credential.baseUrl, policy);

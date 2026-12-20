@@ -367,9 +367,13 @@ import {
   secretsKeyFor,
 } from "../../../packages/core/src/providers.js";
 import {
+  MANAGED_INFERENCE_MODEL,
+  MANAGED_INFERENCE_PRESET_ID,
   PROVIDER_CONNECTION_API_VERSION,
   ProviderError,
   cataloguePreset,
+  isManagedInferenceModelAllowed,
+  isManagedInferencePreset,
   normalizeBaseUrl,
   providerCatalogue,
   resolveProviderEndpointPolicy,
@@ -640,6 +644,21 @@ async function validateAgentModelBinding(
         details: { connectionId, connectionName: connection.name },
       },
     );
+  }
+  if (isManagedInferencePreset(connection.preset_id)) {
+    const modelName = typeof model.model === "string" ? model.model.trim() : "";
+    if (!isManagedInferenceModelAllowed(connection.preset_id, modelName)) {
+      throw new ApiHttpError(
+        400,
+        "MODEL_NOT_ALLOWED",
+        `KasiTek Auto only serves ${MANAGED_INFERENCE_MODEL}; paid model overrides are not accepted.`,
+        {
+          fieldPath: "config.model.model",
+          retryable: false,
+          details: { connectionId, presetId: connection.preset_id, allowedModel: MANAGED_INFERENCE_MODEL },
+        },
+      );
+    }
   }
   const catalogue = cataloguePreset(connection.preset_id);
   if (catalogue?.capabilities.known) {
@@ -2302,6 +2321,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         localEndpointsApproved: resolveProviderEndpointPolicy(deps.config).allowLocalEndpoints,
         defaultBinding: true,
         authorModelSelection: true,
+        managedInference: {
+          configured: Boolean(deps.config.managedInference?.endpointUrl),
+          presetId: MANAGED_INFERENCE_PRESET_ID,
+          model: MANAGED_INFERENCE_MODEL,
+        },
       },
       execution: {
         mode: deps.config.executionMode,
@@ -5640,7 +5664,19 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
          order by id desc limit 1`,
         [runId],
       );
+      const providerServedEvent = await deps.db.one<{ data: Record<string, unknown> }>(
+        `select data from run_events
+         where run_id = $1 and type = 'provider.served'
+         order by id desc limit 1`,
+        [runId],
+      );
       if (providerEvent?.data) {
+        const servedModel =
+          typeof providerServedEvent?.data?.actualModel === "string"
+            ? providerServedEvent.data.actualModel
+            : typeof providerServedEvent?.data?.model === "string"
+              ? providerServedEvent.data.model
+              : null;
         resolvedProvider = {
           ...(typeof providerEvent.data.connectionId === "string"
             ? { connectionId: providerEvent.data.connectionId }
@@ -5654,6 +5690,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           ...(typeof providerEvent.data.model === "string"
             ? { model: providerEvent.data.model }
             : {}),
+          ...(servedModel ? { actualModel: servedModel } : {}),
           ...(typeof providerEvent.data.credentialVersion === "number"
             ? { credentialVersion: providerEvent.data.credentialVersion }
             : {}),
@@ -15431,6 +15468,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             secret: secretsKeyFor(deps.config),
             policy: providerPolicy(),
             input,
+            ...(deps.config.managedInference?.endpointUrl
+              ? { managedInferenceEndpoint: deps.config.managedInference.endpointUrl }
+              : {}),
           });
           createdId = created.connection.id;
           await recordProviderConnectionAudit(exec, {
@@ -15521,6 +15561,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         tenantId: auth.tenantId,
         secret: secretsKeyFor(deps.config),
         policy: providerPolicy(),
+        ...(deps.config.managedInference?.endpointUrl
+          ? { managedInferenceEndpoint: deps.config.managedInference.endpointUrl }
+          : {}),
         input: {
           ...(connectionId ? { connectionId } : {}),
           ...(presetId ? { presetId } : {}),
@@ -15583,6 +15626,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           principalId: auth.principalId,
           secret: secretsKeyFor(deps.config),
           policy: providerPolicy(),
+          ...(deps.config.managedInference?.endpointUrl
+            ? { managedInferenceEndpoint: deps.config.managedInference.endpointUrl }
+            : {}),
           input: {
             ...(body.name !== undefined ? { name: body.name as string } : {}),
             ...(typeof body.presetId === "string" ? { presetId: body.presetId } : {}),
@@ -15710,6 +15756,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         tenantId: auth.tenantId,
         secret: secretsKeyFor(deps.config),
         policy: providerPolicy(),
+        ...(deps.config.managedInference?.endpointUrl
+          ? { managedInferenceEndpoint: deps.config.managedInference.endpointUrl }
+          : {}),
         input: { connectionId: id },
       });
       await auditProviderAction(auth, "provider_connection.test", id, "success", {

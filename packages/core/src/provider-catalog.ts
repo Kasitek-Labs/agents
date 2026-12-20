@@ -32,6 +32,7 @@ export const PROVIDER_ERROR_STATUS: Record<string, number> = {
   ENDPOINT_NOT_ALLOWED: 400,
   ENDPOINT_UNRESOLVED: 400,
   MODEL_REQUIRED: 400,
+  MODEL_NOT_ALLOWED: 400,
   INVALID_CURSOR: 400,
   NOT_FOUND: 404,
   CONNECTION_NOT_FOUND: 404,
@@ -54,6 +55,7 @@ export const PROVIDER_ERROR_STATUS: Record<string, number> = {
   PROVIDER_FORBIDDEN: 403,
   CREDENTIAL_UNAVAILABLE: 503,
   CREDENTIAL_RESOLUTION_FAILED: 503,
+  MANAGED_INFERENCE_NOT_CONFIGURED: 503,
 };
 
 export type ProviderErrorCode = keyof typeof PROVIDER_ERROR_STATUS;
@@ -129,6 +131,7 @@ export interface ProviderCataloguePreset {
   credentialRequirement: "required" | "optional";
   isCustom: boolean;
   hiddenVariant: boolean;
+  managedInference?: boolean;
   auth: {
     header: string;
     scheme: string;
@@ -309,6 +312,77 @@ const BRAND_OVERRIDES: Record<string, BrandOverride> = {
 
 const CUSTOM_PRESET_ID = "custom";
 
+export const MANAGED_INFERENCE_PRESET_ID = "kasitek-auto";
+export const MANAGED_INFERENCE_MODEL = "openrouter/free";
+
+export function isManagedInferencePreset(presetId: string): boolean {
+  return presetId === MANAGED_INFERENCE_PRESET_ID;
+}
+
+export function isManagedInferenceModelAllowed(presetId: string, model: string | undefined | null): boolean {
+  if (!isManagedInferencePreset(presetId)) return true;
+  return typeof model === "string" && model.trim() === MANAGED_INFERENCE_MODEL;
+}
+
+export function managedPresetDefinition(): ModelProviderPreset {
+  return {
+    id: MANAGED_INFERENCE_PRESET_ID,
+    name: "KasiTek Auto (Free)",
+    protocol: "openai-chat",
+    defaultBaseUrl: "",
+    apiKeyOptional: false,
+    capabilities: {
+      supportsTools: true,
+      supportsStructuredOutput: false,
+      supportsPromptCaching: false,
+    },
+  };
+}
+
+function managedCataloguePreset(): ProviderCataloguePreset {
+  return {
+    id: MANAGED_INFERENCE_PRESET_ID,
+    brandId: "kasitek",
+    brandName: "KasiTek",
+    variantName: "Auto (Free)",
+    displayName: "KasiTek Auto (Free)",
+    description:
+      "KasiTek-hosted free inference. Prompts and tool results are routed through KasiTek Cloud to OpenRouter's openrouter/free model with no paid fallback.",
+    protocol: "openai-chat",
+    defaultBaseUrl: "",
+    apiKeyOptional: false,
+    credentialRequirement: "required",
+    isCustom: false,
+    hiddenVariant: false,
+    managedInference: true,
+    auth: { header: "authorization", scheme: "Bearer" },
+    configurableFields: [
+      {
+        key: "apiKey",
+        label: "Workspace grant",
+        type: "secret",
+        required: true,
+        advanced: false,
+        description:
+          "Scoped, revocable workspace grant created from hosted Nexus. This is never an upstream provider key.",
+      },
+    ],
+    discovery: { supported: false, method: "none", manualModelEntry: false },
+    capabilities: {
+      known: true,
+      contextWindow: null,
+      maxOutputTokens: null,
+      supportsTools: true,
+      supportsStructuredOutput: false,
+      supportsPromptCaching: false,
+    },
+    streaming: true,
+    supportsTools: true,
+    supportsStructuredOutput: false,
+    pricing: null,
+  };
+}
+
 export function customPresetDefinition(): ModelProviderPreset {
   return {
     id: CUSTOM_PRESET_ID,
@@ -460,6 +534,7 @@ function buildCataloguePreset(
     credentialRequirement: preset.apiKeyOptional ? "optional" : "required",
     isCustom,
     hiddenVariant: HIDDEN_VARIANTS.has(preset.id),
+    managedInference: false,
     auth: authFor(preset),
     configurableFields: configurableFieldsFor(preset, isCustom),
     discovery,
@@ -481,6 +556,9 @@ export function providerCatalogue(): ProviderCatalogueView {
   const custom = customPresetDefinition();
   if (!presets.some((preset) => preset.id === custom.id)) {
     presets.push(buildCataloguePreset(custom, true));
+  }
+  if (!presets.some((preset) => preset.id === MANAGED_INFERENCE_PRESET_ID)) {
+    presets.push(managedCataloguePreset());
   }
   const brandsById = new Map<string, ProviderCatalogueBrand>();
   for (const preset of presets) {
@@ -524,6 +602,7 @@ export function legacyPresetView(preset: ProviderCataloguePreset): {
 /** Resolve a runtime preset for adapter creation. Custom keeps its identity. */
 export function resolveRuntimePreset(presetId: string): ModelProviderPreset | undefined {
   if (presetId === CUSTOM_PRESET_ID) return customPresetDefinition();
+  if (presetId === MANAGED_INFERENCE_PRESET_ID) return managedPresetDefinition();
   return getModelProviderPreset(presetId);
 }
 

@@ -145,7 +145,18 @@ export interface ServerConfig {
     modelDiscoveryCacheTtlMs?: number;
     modelDiscoveryMaxModels?: number;
   };
+  /**
+   * Explicit self-hosted opt-in for KasiTek-hosted free inference. Absent means
+   * the managed provider preset is unavailable and standalone operation is
+   * unchanged. The upstream provider key is never configured on this server.
+   */
+  managedInference?: {
+    endpointUrl: string;
+  };
 }
+
+const emptyToUndefined = (value: unknown) =>
+  typeof value === "string" && value.trim() === "" ? undefined : value;
 
 const envSchema = z.object({
   DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
@@ -293,6 +304,10 @@ const envSchema = z.object({
   MCP_MAX_CONNECTIONS_PER_TENANT: z.coerce.number().int().positive().default(50),
   MCP_DISCOVERY_CACHE_TTL_MS: z.coerce.number().int().positive().default(300_000),
   PROVIDER_ALLOW_LOCAL_ENDPOINTS: z.enum(["true", "false"]).default("false"),
+  KASITEK_INFERENCE_URL: z.preprocess(
+    emptyToUndefined,
+    z.string().url().optional(),
+  ),
   PROVIDER_MODEL_DISCOVERY_CACHE_TTL_MS: z.coerce.number().int().nonnegative().default(300_000),
   PROVIDER_MODEL_DISCOVERY_MAX_MODELS: z.coerce.number().int().positive().max(10_000).default(2_000),
   SMTP_URL: z.preprocess(
@@ -547,6 +562,9 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
       modelDiscoveryCacheTtlMs: parsed.PROVIDER_MODEL_DISCOVERY_CACHE_TTL_MS,
       modelDiscoveryMaxModels: parsed.PROVIDER_MODEL_DISCOVERY_MAX_MODELS,
     },
+    ...(parsed.KASITEK_INFERENCE_URL
+      ? { managedInference: { endpointUrl: parsed.KASITEK_INFERENCE_URL.replace(/\/+$/, "") } }
+      : {}),
     mcp: {
       enabled: parsed.MCP_CONNECTIONS_ENABLED === "true",
       catalogueEnabled: parsed.MCP_CATALOGUE_ENABLED === "true",

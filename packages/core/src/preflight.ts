@@ -7,7 +7,12 @@ import { grantsSatisfy } from "./access.js";
 import { workspaceSpendUsd } from "./usage.js";
 import { documentAclAllows, isDocumentExpired } from "./knowledge/access.js";
 import { resolveWorkflowReference } from "./workflows/store.js";
-import { cataloguePreset } from "./provider-catalog.js";
+import {
+  MANAGED_INFERENCE_MODEL,
+  cataloguePreset,
+  isManagedInferenceModelAllowed,
+  isManagedInferencePreset,
+} from "./provider-catalog.js";
 import {
   MemoryControlPlaneError,
   getMemoryBinding,
@@ -136,8 +141,15 @@ export async function preflightAgentDefinition(
   if (modelName !== "deterministic" && modelName !== "scripted" || requestedConnectionId) {
     capabilities.add("provider");
     if (requestedConnectionId) {
-      const connection = await db.one<{ id: string; name: string; status: string; preset_id: string }>(
-        `select id, name, status, preset_id from provider_connections
+      const connection = await db.one<{
+        id: string;
+        name: string;
+        status: string;
+        preset_id: string;
+        encrypted_api_key: string | null;
+        secret_ref_id: string | null;
+      }>(
+        `select id, name, status, preset_id, encrypted_api_key, secret_ref_id from provider_connections
          where id = $1 and tenant_id = $2`,
         [requestedConnectionId, scope.tenantId],
       );
@@ -157,6 +169,32 @@ export async function preflightAgentDefinition(
         );
       } else {
         bindings.providerConfigured = true;
+        if (isManagedInferencePreset(connection.preset_id)) {
+          if (!isManagedInferenceModelAllowed(connection.preset_id, modelName)) {
+            block(
+              "/config/model/model",
+              "MODEL_NOT_ALLOWED",
+              `KasiTek Auto only serves ${MANAGED_INFERENCE_MODEL}`,
+              `Set the model to ${MANAGED_INFERENCE_MODEL} or select another provider connection.`,
+            );
+          }
+          if (!config.managedInference?.endpointUrl) {
+            block(
+              "/config/model/model",
+              "MANAGED_INFERENCE_NOT_CONFIGURED",
+              "KasiTek Auto is not enabled on this Agent Server",
+              "Set KASITEK_INFERENCE_URL on the Agent Server and opt in from hosted Nexus.",
+            );
+          }
+          if (!connection.encrypted_api_key && !connection.secret_ref_id) {
+            block(
+              "/config/model/connectionId",
+              "INFERENCE_GRANT_MISSING",
+              `provider connection "${connection.name}" has no workspace inference grant`,
+              "Create a scoped grant in hosted Nexus and rotate the connection credential.",
+            );
+          }
+        }
         const catalogue = cataloguePreset(connection.preset_id);
         if (catalogue?.capabilities.known) {
           if (
@@ -181,13 +219,45 @@ export async function preflightAgentDefinition(
         }
       }
     } else {
-      const defaultConnection = await db.one<{ id: string }>(
-        `select pc.id
+      const defaultConnection = await db.one<{
+        id: string;
+        preset_id: string;
+        encrypted_api_key: string | null;
+        secret_ref_id: string | null;
+        model?: string;
+      }>(
+        `select pc.id, pc.preset_id, pc.encrypted_api_key, pc.secret_ref_id, b.model
          from provider_default_bindings b
          join provider_connections pc on pc.id = b.connection_id and pc.tenant_id = b.tenant_id
          where b.tenant_id = $1 and pc.status = 'active'`,
         [scope.tenantId],
       );
+      if (defaultConnection && isManagedInferencePreset(defaultConnection.preset_id)) {
+        if (!isManagedInferenceModelAllowed(defaultConnection.preset_id, defaultConnection.model ?? modelName)) {
+          block(
+            "/config/model/model",
+            "MODEL_NOT_ALLOWED",
+            `KasiTek Auto only serves ${MANAGED_INFERENCE_MODEL}`,
+            `Select ${MANAGED_INFERENCE_MODEL} in the workspace default binding or use another connection.`,
+          );
+        }
+        if (!config.managedInference?.endpointUrl) {
+          block(
+            "/config/model/model",
+            "MANAGED_INFERENCE_NOT_CONFIGURED",
+            "KasiTek Auto is not enabled on this Agent Server",
+            "Set KASITEK_INFERENCE_URL on the Agent Server and opt in from hosted Nexus.",
+          );
+        }
+        if (!defaultConnection.encrypted_api_key && !defaultConnection.secret_ref_id) {
+          block(
+            "/config/model/model",
+            "INFERENCE_GRANT_MISSING",
+            "the workspace default KasiTek Auto connection has no inference grant",
+            "Create a scoped grant in hosted Nexus and rotate the connection credential.",
+          );
+        }
+      }
       let configured = Boolean(defaultConnection) || Boolean(config.model.apiKey);
       if (!configured) {
         const legacyConnection = await db.one<{ id: string }>(

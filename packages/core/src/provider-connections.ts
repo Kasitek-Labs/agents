@@ -4,9 +4,12 @@ import type { ModelProviderPreset } from "@kasitek/runtime";
 import type { Database } from "../../db/src/db.js";
 import {
   ProviderError,
+  MANAGED_INFERENCE_MODEL,
   assertProviderEndpoint,
   cataloguePreset,
   classifyProviderHttpStatus,
+  isManagedInferenceModelAllowed,
+  isManagedInferencePreset,
   modelDiscoveryUrl,
   normalizeBaseUrl,
   normalizeConnectionName,
@@ -280,6 +283,48 @@ export interface CreateProviderConnectionParams {
   secret: string;
   policy: ProviderEndpointPolicy;
   input: CreateProviderConnectionInput;
+  managedInferenceEndpoint?: string;
+}
+
+function prepareProviderBaseUrl(
+  presetId: string,
+  requestedBaseUrl: string | undefined,
+  catalogue: ProviderCataloguePreset,
+  managedInferenceEndpoint?: string,
+): string {
+  if (!isManagedInferencePreset(presetId)) {
+    return normalizeBaseUrl(requestedBaseUrl, catalogue);
+  }
+  if (!managedInferenceEndpoint) {
+    throw new ProviderError(
+      "MANAGED_INFERENCE_NOT_CONFIGURED",
+      "KasiTek Auto is not enabled on this Agent Server. Set KASITEK_INFERENCE_URL before opting in.",
+      { details: { fieldPath: "baseUrl", presetId } },
+    );
+  }
+  const configured = normalizeBaseUrl(managedInferenceEndpoint, catalogue);
+  const requested =
+    typeof requestedBaseUrl === "string" && requestedBaseUrl.trim()
+      ? normalizeBaseUrl(requestedBaseUrl, catalogue)
+      : configured;
+  if (requested !== configured) {
+    throw new ProviderError(
+      "ENDPOINT_NOT_ALLOWED",
+      "KasiTek Auto uses the endpoint fixed by the Agent Server operator configuration",
+      { details: { fieldPath: "baseUrl", reason: "managed_endpoint_fixed" } },
+    );
+  }
+  return configured;
+}
+
+function assertAllowedModelForPreset(presetId: string, model: string): void {
+  if (!isManagedInferenceModelAllowed(presetId, model)) {
+    throw new ProviderError(
+      "MODEL_NOT_ALLOWED",
+      `KasiTek Auto only serves ${MANAGED_INFERENCE_MODEL}; paid model overrides are not accepted`,
+      { details: { fieldPath: "model", allowedModel: MANAGED_INFERENCE_MODEL } },
+    );
+  }
 }
 
 async function assertSecretRefOwned(
@@ -333,7 +378,12 @@ export async function createProviderConnectionInTransaction(
     });
   }
   const name = normalizeConnectionName(input.name);
-  const baseUrl = normalizeBaseUrl(input.baseUrl, catalogue);
+  const baseUrl = prepareProviderBaseUrl(
+    presetId,
+    input.baseUrl,
+    catalogue,
+    params.managedInferenceEndpoint,
+  );
   const settings = validateProviderSettings(catalogue, input.settings);
   const credential = normalizeCredentialInput(input);
   if (credential.mode === "none" && !catalogue.apiKeyOptional) {
@@ -344,7 +394,10 @@ export async function createProviderConnectionInTransaction(
   if (credential.mode === "secretRef") {
     await assertSecretRefOwned(exec, tenantId, credential.secretRefId);
   }
-  await assertProviderEndpoint(baseUrl, policy);
+  await assertProviderEndpoint(
+    baseUrl,
+    isManagedInferencePreset(presetId) ? { allowLocalEndpoints: true } : policy,
+  );
   const modelInput = typeof input.model === "string" ? input.model.trim() : "";
   if (input.setDefault === true && !modelInput) {
     throw new ProviderError("MODEL_REQUIRED", "model is required to set the connection as the workspace default", {
@@ -355,6 +408,22 @@ export async function createProviderConnectionInTransaction(
     throw new ProviderError("INVALID_FIELD", "model identifier is too long", {
       details: { fieldPath: "model" },
     });
+  }
+  if (modelInput) assertAllowedModelForPreset(catalogue.id, modelInput);
+  if (isManagedInferencePreset(catalogue.id) && input.setDefault === true) {
+    const existingBinding = await getDefaultBindingRow(exec, tenantId);
+    const existingAgent = await exec.one(`select 1 as ok from agents where tenant_id = $1 limit 1`, [tenantId]);
+    const legacyCredential = await exec.one(
+      `select 1 as ok from provider_credentials where tenant_id = $1 limit 1`,
+      [tenantId],
+    );
+    if (existingBinding || existingAgent || legacyCredential) {
+      throw new ProviderError(
+        "DEFAULT_CHANGED",
+        "existing agents, credentials or a workspace default are present; enable KasiTek Auto without changing the workspace default",
+        { details: { fieldPath: "setDefault", reason: "existing_configuration" } },
+      );
+    }
   }
   const conflict = await exec.one(
     `select id from provider_connections
@@ -403,7 +472,10 @@ export async function createProviderConnectionInTransaction(
   if (!row) throw new ProviderError("INVALID_PROVIDER_CONNECTION", "could not save provider connection");
 
   let binding = await getDefaultBindingRow(exec, tenantId);
-  if (modelInput && (input.setDefault === true || !binding)) {
+  if (
+    modelInput &&
+    (input.setDefault === true || (!binding && !isManagedInferencePreset(catalogue.id)))
+  ) {
     const updated = await exec.one<ProviderDefaultBindingRow>(
       `insert into provider_default_bindings(tenant_id, connection_id, model, updated_by_principal_id)
        values ($1, $2, $3, $4)
@@ -566,6 +638,7 @@ export interface UpdateProviderConnectionParams {
   secret: string;
   policy: ProviderEndpointPolicy;
   input: UpdateProviderConnectionInput;
+  managedInferenceEndpoint?: string;
 }
 
 async function syncLegacyMirror(
@@ -630,10 +703,14 @@ export async function updateProviderConnectionInTransaction(
     });
   }
   const nextName = input.name !== undefined ? normalizeConnectionName(input.name) : row.name;
-  const nextBaseUrl =
+  const nextBaseUrl = prepareProviderBaseUrl(
+    nextPresetId,
     input.baseUrl !== undefined || nextPresetId !== row.preset_id
-      ? normalizeBaseUrl(input.baseUrl ?? (nextPresetId === row.preset_id ? row.base_url : ""), nextCatalogue)
-      : normalizeBaseUrl(row.base_url, nextCatalogue);
+      ? (input.baseUrl ?? (nextPresetId === row.preset_id ? row.base_url : ""))
+      : row.base_url,
+    nextCatalogue,
+    params.managedInferenceEndpoint,
+  );
   const destinationChanged =
     nextPresetId !== row.preset_id || nextBaseUrl !== oldBaseUrl;
   const nextSettings =
@@ -705,7 +782,10 @@ export async function updateProviderConnectionInTransaction(
     });
   }
   if (destinationChanged || credentialChanged || nextSettings !== row.settings) {
-    await assertProviderEndpoint(nextBaseUrl, policy);
+    await assertProviderEndpoint(
+      nextBaseUrl,
+      isManagedInferencePreset(nextPresetId) ? { allowLocalEndpoints: true } : policy,
+    );
   }
   const nameConflict = await exec.one(
     `select id from provider_connections
@@ -1000,6 +1080,7 @@ export async function setDefaultProviderBinding(
         details: { connectionId: params.connectionId },
       });
     }
+    assertAllowedModelForPreset(row.preset_id, model);
     const binding = await exec.one<ProviderDefaultBindingRow>(
       `insert into provider_default_bindings(tenant_id, connection_id, model, updated_by_principal_id)
        values ($1, $2, $3, $4)
@@ -1460,6 +1541,27 @@ export async function listConnectionModels(
     params.secret,
     { allowDisabled: params.allowDisabled },
   );
+  if (isManagedInferencePreset(resolved.row.preset_id)) {
+    const limitRaw = params.limit ?? 100;
+    const limit = Math.max(1, Math.min(500, Number.isFinite(limitRaw) ? Math.floor(limitRaw) : 100));
+    const models: ProviderModel[] = [
+      { id: MANAGED_INFERENCE_MODEL, name: "KasiTek Auto (Free)", free: true },
+    ];
+    return {
+      connectionId: params.connectionId,
+      models: models.slice(0, limit),
+      pagination: {
+        total: models.length,
+        limit,
+        hasMore: false,
+        nextCursor: null,
+      },
+      fetchedAt: new Date().toISOString(),
+      cached: false,
+      credentialVersion: Number(resolved.row.credential_version),
+      truncated: false,
+    };
+  }
   const key = cacheKey(params.tenantId, params.connectionId);
   const fingerprint = settingsFingerprint(
     resolved.row.preset_id,
@@ -1545,6 +1647,7 @@ export interface TestProviderConnectionParams {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   maxModels?: number;
+  managedInferenceEndpoint?: string;
 }
 
 export async function testProviderConnectionConfig(
@@ -1571,9 +1674,11 @@ export async function testProviderConnectionConfig(
   const savedBase = saved
     ? saved.base_url || savedCatalogue?.defaultBaseUrl || ""
     : "";
-  const baseUrl = normalizeBaseUrl(
+  const baseUrl = prepareProviderBaseUrl(
+    presetId,
     input.baseUrl !== undefined ? input.baseUrl : saved ? saved.base_url : "",
     catalogue,
+    params.managedInferenceEndpoint,
   );
   const destinationChanged = Boolean(saved) && (presetId !== saved!.preset_id || baseUrl !== savedBase);
   const settings =
@@ -1613,10 +1718,13 @@ export async function testProviderConnectionConfig(
   }
   const startedAt = Date.now();
   if (!catalogue.discovery.supported) {
-    await assertProviderEndpoint(baseUrl, policy);
+    await assertProviderEndpoint(
+      baseUrl,
+      isManagedInferencePreset(presetId) ? { allowLocalEndpoints: true } : policy,
+    );
     return {
       ok: true,
-      models: 0,
+      models: isManagedInferencePreset(catalogue.id) ? 1 : 0,
       truncated: false,
       latencyMs: Date.now() - startedAt,
       discoverySupported: false,

@@ -88,10 +88,13 @@ export class ResilientModelProvider implements ModelProviderPort {
       const timedOut = new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error("provider timeout")), this.timeoutMs);
       });
-      return await Promise.race([
+      const response = await Promise.race([
         this.primary.generate({ ...request, model }, { ...options, signal }),
         timedOut,
       ]);
+      const served = (this.primary as { lastServedModel?: string }).lastServedModel;
+      this.lastServedModel = typeof served === "string" && served.trim() ? served.trim() : model;
+      return response;
     } finally {
       clearTimeout(timeout);
       if (timer) clearTimeout(timer);
@@ -119,9 +122,7 @@ export class ResilientModelProvider implements ModelProviderPort {
       for (const fallback of this.fallbackChain) {
         try {
           providerMetrics.fallbacks += 1;
-          const response = await this.attempt(request, options, fallback);
-          this.lastServedModel = fallback;
-          return response;
+          return await this.attempt(request, options, fallback);
         } catch {
           continue;
         }
@@ -134,7 +135,6 @@ export class ResilientModelProvider implements ModelProviderPort {
       try {
         const response = await this.attempt(request, options, request.model);
         this.failures = 0;
-        this.lastServedModel = request.model;
         return response;
       } catch (error) {
         lastError = error;
@@ -167,7 +167,6 @@ export class ResilientModelProvider implements ModelProviderPort {
       providerMetrics.fallbacks += 1;
       try {
         const response = await this.attempt(request, options, fallback);
-        this.lastServedModel = fallback;
         return response;
       } catch (error) {
         lastError = error;

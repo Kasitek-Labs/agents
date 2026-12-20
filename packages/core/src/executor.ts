@@ -1585,6 +1585,19 @@ export class LocalRunExecutor implements RunExecutor {
               ) as unknown as typeof outcome.citations,
             }
           : outcome;
+      const servedModel = (model as { lastServedModel?: string }).lastServedModel;
+      const requestedModel = resolvedBinding?.model ?? version.config.model.model;
+      if (typeof servedModel === "string" && servedModel && servedModel !== requestedModel) {
+        enqueueEvent("provider.served", {
+          type: "provider.served",
+          runId: run.id,
+          connectionId: resolvedBinding?.connectionId ?? version.config.model.connectionId ?? null,
+          presetId: resolvedBinding?.presetId ?? null,
+          requestedModel,
+          model: servedModel,
+          actualModel: servedModel,
+        });
+      }
       // Flush asynchronous event/status projections before writing the
       // terminal or waiting status. Otherwise a slow `run.started` projection
       // can race and overwrite `waiting` with `running` after the transaction.
@@ -1884,6 +1897,23 @@ export class LocalRunExecutor implements RunExecutor {
               ) as unknown as typeof outcome.citations,
             }
           : outcome;
+      const resumeServedModel = (model as { lastServedModel?: string }).lastServedModel;
+      const resumeRequestedModel = resumeBinding?.model ?? version.config.model.model;
+      if (
+        typeof resumeServedModel === "string" &&
+        resumeServedModel &&
+        resumeServedModel !== resumeRequestedModel
+      ) {
+        await this.appendEvent(run, "provider.served", {
+          type: "provider.served",
+          runId: run.id,
+          connectionId: resumeBinding?.connectionId ?? version.config.model.connectionId ?? null,
+          presetId: resumeBinding?.presetId ?? null,
+          requestedModel: resumeRequestedModel,
+          model: resumeServedModel,
+          actualModel: resumeServedModel,
+        });
+      }
       await this.commitOutcome(run, sanitizedOutcome, undefined, this.usageRecordsFor({
         run,
         outcome: sanitizedOutcome,
