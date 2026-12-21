@@ -19,7 +19,7 @@ Nexus provides the headless control plane and operational layer around agent exe
 - **Human in the loop:** Configure approval policies, inspect pending requests, and record approve or deny decisions.
 - **Flexible execution modes:** Run agents `inline` in the API process, through a PostgreSQL `queue` worker, or via `engine` mode for step-level crash recovery.
 - **Multi-tenant operations:** Tenant isolation, scoped API keys, quotas, rate limits, Prometheus metrics, and audit logs.
-- **Headless server:** No bundled browser management UI. The server ships the `/v1` API, SSE streams, OAuth protocol endpoints and TypeScript SDK; use the hosted Nexus frontend to connect existing local or remote servers, or operate it directly through the API/SDK. Old `/ui` management URLs return JSON 404.
+- **Headless server:** No bundled browser management UI. The server ships the `/v1` API, SSE streams, OAuth protocol endpoints and TypeScript SDK; use the hosted Nexus frontend to connect existing local or remote servers with a single-use pairing code (`pnpm pairing create`, see [Secure server pairing](docs/operations/secure-pairing.md)), or operate it directly through the API/SDK. Old `/ui` management URLs return JSON 404.
 
 ## Self-hosting (Community — Docker Compose)
 

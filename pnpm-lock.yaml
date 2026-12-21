@@ -26,6 +26,9 @@ importers:
       fflate:
         specifier: ^0.8.3
         version: 0.8.3
+      jose:
+        specifier: 6.3.0
+        version: 6.3.0
       kysely:
         specifier: ^0.29.9
         version: 0.29.9

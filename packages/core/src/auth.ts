@@ -27,6 +27,23 @@ export interface AuthContext {
     businessSubject: string | null;
     expiresAt: string;
   };
+  /**
+   * Set when the caller authenticated with a short-lived Cloud-issued paired
+   * access token constrained by DPoP (RFC 9449). The local principal is an
+   * individual non-admin identity limited to the local pairing ceiling.
+   */
+  paired?: {
+    pairingId: string;
+    cloudIssuer: string;
+    cloudSubject: string;
+    cloudWorkspaceId: string;
+    product: string;
+    dpopJkt: string;
+    tokenJti: string;
+    tokenExpiresAt: string;
+    permissions: readonly string[];
+    serverId: string;
+  };
 }
 
 export function hashApiKey(key: string): string {

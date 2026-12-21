@@ -7,6 +7,19 @@ import type { Database } from "../../../packages/db/src/db.js";
 import type { ServerConfig } from "../../../packages/core/src/config.js";
 import { authenticate, hashApiKey, type AuthContext } from "../../../packages/core/src/auth.js";
 import {
+  PairingError,
+  assertPairedRoutePermission,
+  authenticatePairedRequest,
+  completePairing,
+  createPairingRequest,
+  inspectPairingCode,
+  listPairings,
+  pairedReauthorize,
+  revokePairingByAdmin,
+  revokePairingWithCloudGrant,
+  rotateServerIdentityKey,
+} from "../../../packages/core/src/nexus-pairing.js";
+import {
   evaluateEffectiveAccess,
   grantsSatisfy,
   intersectAccessGrants,
@@ -527,6 +540,8 @@ export interface AppDependencies {
   evaluationMockModelFactory?: ModelFactory;
   /** Optional mailer override (tests or custom transports). Defaults to SMTP_URL or RESEND_API_KEY. */
   mailer?: Mailer;
+  /** Optional fetch implementation for Cloud JWKS verification in isolated tests. */
+  pairingFetch?: typeof fetch;
 }
 
 interface AgentBody {
@@ -942,13 +957,36 @@ async function embeddedRequestDenial(
   return null;
 }
 
-async function requireAuth(request: FastifyRequest, reply: FastifyReply): Promise<void> {
-  const auth = await authenticate((request.server as unknown as { db: Database }).db, request.headers.authorization);
+async function requireAuth(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  config?: ServerConfig,
+  pairingFetch?: typeof fetch,
+): Promise<void> {
+  const server = request.server as unknown as { db: Database };
+  const dpopHeader = request.headers.dpop;
+  const dpop = Array.isArray(dpopHeader) ? dpopHeader[0] : dpopHeader;
+  const pathname = request.url.split("?")[0] ?? request.url;
+  const paired = config
+    ? await authenticatePairedRequest(server.db, config, {
+        authorization: request.headers.authorization,
+        dpop,
+        method: request.method,
+        path: pathname,
+        ...(pairingFetch ? { fetchImpl: pairingFetch } : {}),
+      })
+    : null;
+  const auth =
+    paired ??
+    (await authenticate(server.db, request.headers.authorization));
   if (!auth) {
     reply.code(401).send({ error: { code: "UNAUTHORIZED", message: "A valid bearer API key is required", requestId: request.id } });
     return;
   }
   request.auth = auth;
+  if (auth.paired) {
+    assertPairedRoutePermission(auth, request.method, pathname);
+  }
   if (auth.embedded) {
     const denial = await embeddedRequestDenial(request, auth);
     if (denial) {
@@ -1118,7 +1156,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         reply.header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD");
         reply.header(
           "access-control-allow-headers",
-          "authorization, content-type, accept, x-project-id, x-environment-id, x-workspace-tenant-id, if-match, idempotency-key, last-event-id, x-csrf-token, x-requested-with",
+          "authorization, dpop, content-type, accept, x-project-id, x-environment-id, x-workspace-tenant-id, if-match, idempotency-key, last-event-id, x-csrf-token, x-requested-with",
         );
         reply.header("access-control-max-age", "600");
         reply.code(204).send();
@@ -1147,6 +1185,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof ApiHttpError) {
       reply.code(error.statusCode).send(apiErrorResponse(reply, error));
+      return;
+    }
+    if (error instanceof PairingError) {
+      reply.code(error.statusCode).send({
+        error: { code: error.code, message: error.message, requestId: request.id },
+      });
       return;
     }
     if (error instanceof ProviderError) {
@@ -1427,7 +1471,13 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   const uiSecureCookies = deps.config.ui?.secureCookies ?? false;
   const resolveUiOrBearerAuth = async (
     request: FastifyRequest,
-  ): Promise<{ tenantId: string; principalId: string; role: "admin" | "user"; grants: readonly string[] } | null> => {
+  ): Promise<{
+    tenantId: string;
+    principalId: string;
+    role: "admin" | "user";
+    grants: readonly string[];
+    paired?: AuthContext["paired"];
+  } | null> => {
     const token = parseCookies(request.headers.cookie)[sessionCookieName()];
     const session = token ? await uiSessions.verify(token) : undefined;
     if (session) {
@@ -1437,6 +1487,19 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         role: session.role,
         grants: session.grants,
       };
+    }
+    const dpopHeader = request.headers.dpop;
+    const pathname = request.url.split("?")[0] ?? request.url;
+    const paired = await authenticatePairedRequest(deps.db, deps.config, {
+      authorization: request.headers.authorization,
+      dpop: Array.isArray(dpopHeader) ? dpopHeader[0] : dpopHeader,
+      method: request.method,
+      path: pathname,
+      ...(deps.pairingFetch ? { fetchImpl: deps.pairingFetch } : {}),
+    });
+    if (paired) {
+      assertPairedRoutePermission(paired, request.method, pathname);
+      return paired;
     }
     const auth = await authenticate(deps.db, request.headers.authorization);
     if (!auth) return null;
@@ -2026,6 +2089,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       },
       metrics,
       sseCorsHeaders(request),
+      {
+        reauthorize: async () =>
+          !auth.paired || pairedReauthorize(deps.db, auth as AuthContext),
+      },
     );
   });
 
@@ -2048,7 +2115,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       "run_id",
       query.runId,
       metrics,
-      undefined,
+      {
+        reauthorize: async () =>
+          !auth.paired ||
+          pairedReauthorize(deps.db, auth as AuthContext),
+      },
       sseCorsHeaders(request),
     );
   });
@@ -2096,8 +2167,26 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       clearInterval(heartbeat);
       reply.raw.end();
     };
+    const reauthorize = async () => {
+      if (!auth.paired) return true;
+      if (!(await pairedReauthorize(deps.db, auth as AuthContext))) return false;
+      const currentRun = await deps.db.one<{ id: string }>(
+        `select id from evaluation_runs where id = $1 and tenant_id = $2`,
+        [id, auth.tenantId],
+      );
+      return Boolean(currentRun);
+    };
     const send = async () => {
       if (closed) return;
+      if (!(await reauthorize())) {
+        closed = true;
+        metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
+        clearInterval(timer);
+        clearInterval(heartbeat);
+        reply.raw.write(`event: closed\ndata: ${JSON.stringify({ reason: "authorization_lost" })}\n\n`);
+        reply.raw.end();
+        return;
+      }
       const events = await deps.db.query<{ id: string; type: string; data: unknown; created_at: Date }>(
         `select id, type, data, created_at from evaluation_run_events
          where tenant_id = $1 and run_id = $2 and id > $3 order by id asc limit 100`,
@@ -2131,7 +2220,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       principalId: auth.principalId,
       role: auth.role,
       grants: auth.grants,
-    }, id);
+    }, id, {
+      reauthorize: async () =>
+        !auth.paired || pairedReauthorize(deps.db, auth as AuthContext),
+    });
   });
 
   app.delete("/ui/session", async (request, reply) => {
@@ -2222,9 +2314,102 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   registerEvaluationTestScopeRoutes(app, deps.db, deps.config);
 
+  const pairingLimiter = new FixedWindowRateLimiter();
+  const pairingRateLimited = (request: FastifyRequest, key: string): boolean => {
+    const result = pairingLimiter.check(`nexus-pairing:${key}:${request.ip}`, 60, 60_000);
+    if (result.allowed) return false;
+    throw new PairingError(429, "RATE_LIMITED", "Too many pairing attempts");
+  };
+
+  app.post("/v1/pairing/requests", async (request, reply) => {
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const created = await createPairingRequest(
+      deps.db,
+      deps.config,
+      {
+        cloudIssuer: body.cloudIssuer,
+        cloudWorkspaceId: body.cloudWorkspaceId,
+        serverUrl: body.serverUrl,
+        product: body.product,
+        permissions: body.permissions,
+        ttlSeconds: body.ttlSeconds,
+      },
+      { tenantId: auth.tenantId, principalId: auth.principalId },
+    );
+    reply.code(201);
+    return created;
+  });
+
+  app.get("/v1/pairing", async (request) => {
+    const auth = request.auth!;
+    requireAdmin(auth);
+    return { pairings: await listPairings(deps.db, auth.tenantId) };
+  });
+
+  app.post("/v1/pairing/:pairingId/revoke", async (request) => {
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { pairingId } = request.params as { pairingId: string };
+    return revokePairingByAdmin(deps.db, pairingId, {
+      tenantId: auth.tenantId,
+      principalId: auth.principalId,
+    });
+  });
+
+  app.post("/v1/pairing/key/rotate", async (request) => {
+    const auth = request.auth!;
+    requireAdmin(auth);
+    return rotateServerIdentityKey(deps.db, deps.config, {
+      tenantId: auth.tenantId,
+      principalId: auth.principalId,
+    });
+  });
+
+  app.post("/v1/pairing/inspect", async (request) => {
+    pairingRateLimited(request, "inspect");
+    const body = (request.body ?? {}) as { code?: unknown };
+    return inspectPairingCode(deps.db, deps.config, body.code);
+  });
+
+  app.post("/v1/pairing/complete", async (request) => {
+    pairingRateLimited(request, "complete");
+    const body = (request.body ?? {}) as { code?: unknown };
+    const dpopHeader = request.headers.dpop;
+    return completePairing(deps.db, deps.config, {
+      code: body.code,
+      authorization: request.headers.authorization,
+      dpop: Array.isArray(dpopHeader) ? dpopHeader[0] : dpopHeader,
+      method: request.method,
+      path: request.url.split("?")[0] ?? request.url,
+      ...(deps.pairingFetch ? { fetchImpl: deps.pairingFetch } : {}),
+    });
+  });
+
+  app.post("/v1/pairing/revoke", async (request) => {
+    pairingRateLimited(request, "revoke");
+    const dpopHeader = request.headers.dpop;
+    return revokePairingWithCloudGrant(deps.db, deps.config, {
+      authorization: request.headers.authorization,
+      dpop: Array.isArray(dpopHeader) ? dpopHeader[0] : dpopHeader,
+      method: request.method,
+      path: request.url.split("?")[0] ?? request.url,
+      ...(deps.pairingFetch ? { fetchImpl: deps.pairingFetch } : {}),
+    });
+  });
+
   app.addHook("preHandler", async (request, reply) => {
     if (request.url.startsWith("/v1/mcp/oauth/callback")) return;
     if (request.url.startsWith("/v1/client-portal/")) return;
+    const pairingPath = request.url.split("?")[0] ?? request.url;
+    if (
+      pairingPath === "/v1/pairing/inspect" ||
+      pairingPath === "/v1/pairing/complete" ||
+      pairingPath === "/v1/pairing/revoke"
+    ) {
+      return;
+    }
     // Federated login code exchange is the unauthenticated login step; all
     // other enterprise identity routes require a principal API key.
     if (/^\/v1\/enterprise\/identity-providers\/[^/]+\/exchange(?:\?|$)/.test(request.url)) return;
@@ -2233,7 +2418,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (request.url.startsWith("/v1/connector/")) return;
     if (!request.url.startsWith("/v1/")) return;
     if (request.method === "OPTIONS") return;
-    await requireAuth(request, reply);
+    await requireAuth(request, reply, deps.config, deps.pairingFetch);
     if (!request.auth) return;
     const authorization = request.headers.authorization;
     if (authorization?.startsWith("Bearer ")) {
@@ -10421,6 +10606,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     scope: Awaited<ReturnType<typeof resolveScope>>,
     viewer: ReturnType<typeof timelineViewerOf>,
     id: string,
+    options: { reauthorize?: () => Promise<boolean> } = {},
   ) => {
     let initial: Record<string, unknown>;
     try {
@@ -10470,6 +10656,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     };
     const send = async () => {
       if (closed) return;
+      if (options.reauthorize && !(await options.reauthorize())) {
+        close();
+        return;
+      }
       try {
         const timeline = await buildRunTimeline(deps.db, timelineScopeOf(scope), viewer, id);
         const entries = (Array.isArray(timeline.entries) ? timeline.entries : []) as TimelineEntry[];
@@ -10540,7 +10730,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
     const { id } = request.params as { id: string };
-    return streamRunTimelineSse(request, reply, scope, timelineViewerOf(auth), id);
+    return streamRunTimelineSse(request, reply, scope, timelineViewerOf(auth), id, {
+      reauthorize: async () =>
+        !auth.paired || pairedReauthorize(deps.db, auth),
+    });
   });
 
   app.post("/v1/agents/:id/activate", async (request, reply) => {
@@ -18674,7 +18867,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       "run_id",
       id,
       metrics,
-      undefined,
+      {
+        reauthorize: async () =>
+          !auth.paired || pairedReauthorize(deps.db, auth),
+      },
       sseCorsHeaders(request),
     );
   });
@@ -18705,6 +18901,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           );
           if (!row?.ok) return false;
         }
+        if (auth.paired && !(await pairedReauthorize(deps.db, auth))) return false;
         const principal = await deps.db.one<{ id: string }>(
           `select id from principals where id = $1 and tenant_id = $2`,
           [auth.principalId, auth.tenantId],
@@ -19509,6 +19706,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       id,
       metrics,
       sseCorsHeaders(request),
+      {
+        reauthorize: async () =>
+          !auth.paired || pairedReauthorize(deps.db, auth),
+      },
     );
   });
 
@@ -19780,6 +19981,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       },
       metrics,
       sseCorsHeaders(request),
+      {
+        reauthorize: async () =>
+          !auth.paired || pairedReauthorize(deps.db, auth),
+      },
     );
   });
 
@@ -20208,6 +20413,7 @@ function streamKnowledgeEvents(
   kbId: string,
   metrics: { sseConnections: number },
   corsHeaders: Record<string, string> = {},
+  options: { reauthorize?: () => Promise<boolean> } = {},
 ): void {
   const query = request.query as { after?: string };
   let lastId = Number(request.headers["last-event-id"] ?? query.after ?? 0);
@@ -20221,8 +20427,20 @@ function streamKnowledgeEvents(
   reply.raw.write(`retry: 1000\n\n`);
   metrics.sseConnections += 1;
   let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
+    clearInterval(timer);
+    clearInterval(heartbeat);
+    reply.raw.end();
+  };
   const send = async () => {
     if (closed) return;
+    if (options.reauthorize && !(await options.reauthorize())) {
+      close();
+      return;
+    }
     const events = await db.query<{ id: string; type: string; summary: string; data: unknown; created_at: Date }>(
       `select id, type, summary, data, created_at from knowledge_events
        where tenant_id = $1 and kb_id = $2 and id > $3 order by id asc limit 100`,
@@ -20242,14 +20460,7 @@ function streamKnowledgeEvents(
   const heartbeat = setInterval(() => {
     if (!closed) reply.raw.write(": ping\n\n");
   }, 15000);
-  request.raw.on("close", () => {
-    if (closed) return;
-    closed = true;
-    metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
-    clearInterval(timer);
-    clearInterval(heartbeat);
-    reply.raw.end();
-  });
+  request.raw.on("close", () => close());
 }
 
 function streamActivityEvents(
@@ -20260,6 +20471,7 @@ function streamActivityEvents(
   filter: { runId?: string; sessionId?: string; includeInternal?: boolean },
   metrics: { sseConnections: number },
   corsHeaders: Record<string, string> = {},
+  options: { reauthorize?: () => Promise<boolean> } = {},
 ): void {
   const query = request.query as { after?: string };
   let lastId = Number(request.headers["last-event-id"] ?? query.after ?? 0);
@@ -20273,8 +20485,23 @@ function streamActivityEvents(
   reply.raw.write(`retry: 1000\n\n`);
   metrics.sseConnections += 1;
   let closed = false;
+  const close = (notify = false) => {
+    if (closed) return;
+    closed = true;
+    metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
+    clearInterval(timer);
+    clearInterval(heartbeat);
+    if (notify) {
+      reply.raw.write(`event: closed\ndata: ${JSON.stringify({ reason: "authorization_lost" })}\n\n`);
+    }
+    reply.raw.end();
+  };
   const send = async () => {
     if (closed) return;
+    if (options.reauthorize && !(await options.reauthorize())) {
+      close(true);
+      return;
+    }
     const events = await db.query<{
       id: string;
       run_id: string | null;
@@ -20339,12 +20566,5 @@ function streamActivityEvents(
   const heartbeat = setInterval(() => {
     if (!closed) reply.raw.write(": ping\n\n");
   }, 15000);
-  request.raw.on("close", () => {
-    if (closed) return;
-    closed = true;
-    metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
-    clearInterval(timer);
-    clearInterval(heartbeat);
-    reply.raw.end();
-  });
+  request.raw.on("close", () => close());
 }

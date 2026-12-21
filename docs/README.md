@@ -24,6 +24,7 @@ Start with system context and component architecture, then the execution flow an
 
 - [Model provider connections and agent bindings](providers.md)
 - [KasiTek Auto (Free) managed inference opt-in](operations/managed-inference.md)
+- [Secure Nexus server pairing](operations/secure-pairing.md)
 - [Application integration](integration/application-integration.md)
 - [Portable integration packages](integration/integration-packages.md)
 - [Protocol adapters](protocol-adapters.md)
