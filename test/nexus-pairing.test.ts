@@ -599,6 +599,15 @@ describe("Nexus Agent Server pairing", () => {
     expect(createAgent.statusCode).toBe(403);
     expect(createAgent.json().error.code).toBe("MISSING_PERMISSION");
 
+    const providers = await pairedRequest(tokenB, browser, "GET", "/v1/provider-connections");
+    expect(providers.statusCode).toBe(200);
+    expect(providers.json().canManage).toBe(false);
+    expect((await pairedRequest(tokenB, browser, "GET", "/v1/secret-refs")).statusCode).toBe(403);
+    // Session writes must not authorize any other class of mutation.
+    for (const path of ["/v1/agent-drafts", "/v1/workflow-runs", "/v1/provider-connections", "/v1/approvals/revoke-all"]) {
+      expect((await pairedRequest(token, browser, "POST", path, { payload: {} })).statusCode).toBe(403);
+    }
+
     // DPoP replay defense.
     const url = "/v1/auth/me";
     const proof = await dpopProof(browser, { method: "GET", url: `http://127.0.0.1:3100${url}`, token });

@@ -985,7 +985,7 @@ async function requireAuth(
   }
   request.auth = auth;
   if (auth.paired) {
-    assertPairedRoutePermission(auth, request.method, pathname);
+    assertPairedRoutePermission(auth, request.method, request.routeOptions.url ?? pathname);
   }
   if (auth.embedded) {
     const denial = await embeddedRequestDenial(request, auth);
@@ -1498,7 +1498,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       ...(deps.pairingFetch ? { fetchImpl: deps.pairingFetch } : {}),
     });
     if (paired) {
-      assertPairedRoutePermission(paired, request.method, pathname);
+      assertPairedRoutePermission(paired, request.method, request.routeOptions.url ?? pathname);
       return paired;
     }
     const auth = await authenticate(deps.db, request.headers.authorization);

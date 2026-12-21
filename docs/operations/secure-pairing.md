@@ -77,7 +77,10 @@ plaintext; the persistent server signing key is encrypted at rest with `SECRETS_
   intersection of token permissions and the local ceiling; paired users are never
   mapped to the shared administrator principal.
 - Permission-scoped route enforcement applies to `/v1` and the `/ui` SSE protocol
-  endpoints. Server-admin management routes are denied to paired tokens. Streams
+  endpoints. The matched route determines the permission, while the proof binds
+  to the actual request URL. Unknown route families are denied. Agent readers
+  and authors can discover models without gaining provider management rights.
+  Server-admin management routes are denied to paired tokens. Streams
   re-check pairing/identity state and token expiry and close with
   `authorization_lost` when authorization ends.
 - Standalone SDK Bearer keys, UI session login keys and embedded browser sessions are

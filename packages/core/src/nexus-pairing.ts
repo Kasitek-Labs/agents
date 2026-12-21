@@ -62,49 +62,6 @@ export const NEXUS_PAIRING_PERMISSIONS = [
 
 const ALLOWED_PERMISSION_SET = new Set<string>(NEXUS_PAIRING_PERMISSIONS);
 
-/** Routes that must never be reachable with a delegated Cloud token. */
-const PAIRED_DENIED_PREFIXES = [
-  "/v1/api-keys",
-  "/v1/users",
-  "/v1/enterprise",
-  "/v1/operator-grants",
-  "/v1/template-references",
-  "/v1/private-connectors",
-  "/v1/private-connectors/",
-  "/v1/connector",
-  "/v1/mcp/oauth",
-  "/v1/providers",
-  "/v1/provider-connections",
-  "/v1/release-policies",
-  "/v1/approval-policies",
-  "/v1/webhook-endpoints",
-  "/v1/webhook-deliveries",
-  "/v1/outbox",
-  "/v1/projects/ownership",
-] as const;
-
-const READ_ANY_PERMISSIONS = [
-  "agents:read",
-  "sessions:read",
-  "runs:read",
-  "tools:read",
-  "knowledge:read",
-  "memory:read",
-] as const;
-const WRITE_ANY_PERMISSIONS = [
-  "agents:write",
-  "agents:author",
-  "agents:test",
-  "agents:deploy",
-  "agents:invoke",
-  "sessions:write",
-  "runs:write",
-  "tools:write",
-  "knowledge:write",
-  "memory:write",
-  "approvals:write",
-] as const;
-
 const INFO_TYPE = "nexus-pairing-info";
 const RECEIPT_TYPE = "nexus-pairing-receipt";
 const GRANT_TYPE = "nexus-pairing-grant";
@@ -1375,49 +1332,75 @@ export {
 
 function pairedPermissionCandidates(method: string, pathname: string): readonly string[] | null {
   const read = method === "GET" || method === "HEAD" || method === "OPTIONS";
-  const any = (list: readonly string[]) => list;
-  if (pathname === "/v1/auth/me" || pathname === "/v1/capabilities") return null;
-  if (PAIRED_DENIED_PREFIXES.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`) || pathname.startsWith(prefix))) {
-    return [];
-  }
-  if (pathname.startsWith("/ui/activity/stream") || pathname.startsWith("/ui/run-events/stream") || pathname.startsWith("/ui/run-timelines/")) {
+  // Delegation is opt-in. Unknown route families never inherit a generic read/write grant.
+  if (read && (pathname === "/v1/auth/me" || pathname === "/v1/capabilities")) return null;
+  if (read && /^\/ui\/(activity\/stream|run-events\/stream|run-timelines\/|evaluations\/runs\/)/.test(pathname)) {
     return ["runs:read"];
   }
-  if (pathname.startsWith("/ui/evaluations/runs/")) return ["runs:read"];
-  if (pathname.startsWith("/ui/")) return [];
-  if (pathname.startsWith("/v1/activity") || pathname.startsWith("/v1/run-timelines") || pathname.startsWith("/v1/runs")) {
-    return read ? ["runs:read"] : ["runs:write", "sessions:write"];
+  if (!pathname.startsWith("/v1/")) return [];
+  const resource = pathname.split("/")[2];
+  switch (resource) {
+    case "models":
+    case "provider-connections":
+      // The model picker needs sanitized discovery, never provider administration.
+      return read && /^\/v1\/(models|provider-connections(?:\/default|\/[^/]+\/models)?)$/.test(pathname)
+        ? ["agents:read", "agents:author"] : [];
+    case "workspace":
+      if (!/^\/v1\/workspace\/agents(?:\/|$)/.test(pathname)) return [];
+      return agentRoutePermissions(read, pathname);
+    case "agents":
+    case "agent-definitions":
+    case "agent-drafts":
+    case "workflows":
+    case "workflow-triggers":
+      return agentRoutePermissions(read, pathname);
+    case "deployments":
+      return read ? ["agents:read"] : ["agents:deploy", "agents:write"];
+    case "activity":
+    case "run-timelines":
+    case "usage-costs":
+    case "operations":
+      return read ? ["runs:read"] : [];
+    case "runs":
+    case "workflow-runs":
+      return read ? ["runs:read"] : ["runs:write"];
+    case "sessions":
+      return read ? ["sessions:read"] : ["sessions:write"];
+    case "interactions":
+    case "workflow-approvals":
+    case "approvals":
+      return read ? ["agents:read", "approvals:write"] : ["approvals:write"];
+    case "knowledge-bases":
+    case "knowledge":
+      return read ? ["knowledge:read"] : ["knowledge:write"];
+    case "memory":
+      return read ? ["memory:read"] : ["memory:write"];
+    case "mcp":
+      if (pathname.startsWith("/v1/mcp/oauth")) return [];
+      return read ? ["tools:read"] : ["tools:write"];
+    case "tools":
+    case "http-connections":
+    case "connections":
+    case "applications":
+      return read ? ["tools:read"] : ["tools:write"];
+    case "projects":
+    case "environments":
+      if (pathname.startsWith("/v1/projects/ownership")) return [];
+      return read ? ["projects:read"] : ["agents:write"];
+    case "evaluations":
+      return read ? ["agents:read"] : ["agents:write"];
+    default:
+      return [];
   }
-  if (pathname.startsWith("/v1/sessions") || pathname.startsWith("/v1/interactions") || pathname.startsWith("/v1/auth")) {
-    return read ? ["sessions:read", "runs:read"] : ["sessions:write"];
+}
+
+function agentRoutePermissions(read: boolean, pathname: string): readonly string[] {
+  if (read) return ["agents:read"];
+  if (/\/(deploy|activate|pause|resume|rollback|publish|stop)\/?$/.test(pathname)) {
+    return ["agents:deploy", "agents:write"];
   }
-  if (pathname.startsWith("/v1/workspace/agents") || pathname.startsWith("/v1/agents")) {
-    return read
-      ? ["agents:read"]
-      : ["agents:write", "agents:author", "agents:deploy", "agents:test", "agents:live-test", "agents:invoke"];
-  }
-  if (pathname.startsWith("/v1/knowledge-bases") || pathname.startsWith("/v1/knowledge")) {
-    return read ? ["knowledge:read"] : ["knowledge:write"];
-  }
-  if (pathname.startsWith("/v1/memory")) {
-    return read ? ["memory:read"] : ["memory:write"];
-  }
-  if (pathname.startsWith("/v1/tools") || pathname.startsWith("/v1/http-connections") || pathname.startsWith("/v1/mcp")) {
-    return read ? ["tools:read"] : ["tools:write"];
-  }
-  if (pathname.startsWith("/v1/connections")) {
-    return read ? ["agents:read", "tools:read"] : ["tools:write", "agents:write"];
-  }
-  if (pathname.startsWith("/v1/projects") || pathname.startsWith("/v1/environments")) {
-    return read ? ["agents:read", "projects:read"] : ["agents:write"];
-  }
-  if (pathname.startsWith("/v1/workflow-approvals") || pathname.startsWith("/v1/approvals") || pathname.startsWith("/v1/interactions")) {
-    return read ? ["agents:read", "approvals:write"] : ["approvals:write", "agents:write"];
-  }
-  if (pathname.startsWith("/v1/evaluations") || pathname.startsWith("/v1/applications") || pathname.startsWith("/v1/release-policies")) {
-    return read ? ["agents:read"] : ["agents:write"];
-  }
-  return read ? any(READ_ANY_PERMISSIONS) : any(WRITE_ANY_PERMISSIONS);
+  if (/\/(test-runs|simulate)\/?$/.test(pathname)) return ["agents:test", "agents:write"];
+  return ["agents:author", "agents:write"];
 }
 
 export function assertPairedRoutePermission(auth: AuthContext, method: string, pathname: string): void {
