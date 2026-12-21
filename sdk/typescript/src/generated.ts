@@ -58,6 +58,31 @@ export const openapiOperations = [
   },
   {
     "method": "GET",
+    "path": "/v1/eval/v1/capabilities",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/eval/v1/scopes/{scopeId}/state",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/eval/v1/scopes/{scopeId}/seed",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/eval/v1/scopes/{scopeId}/reset",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/runs/{id}/trajectory",
+    "description": null
+  },
+  {
+    "method": "GET",
     "path": "/v1/runs/{id}/events",
     "description": null
   },

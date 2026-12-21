@@ -5,6 +5,7 @@ import { buildApp } from "../apps/api/src/app.js";
 import { orderDeletionTables, quoteIdentifier } from "../apps/api/src/evaluation-test-scopes.js";
 import { createDatabase, migrate, resetDatabase, type Database } from "../packages/db/src/db.js";
 import { seedIdentity } from "../packages/core/src/auth.js";
+import { ensureDefaultScope } from "../packages/db/src/scopes.js";
 import { configFromEnv, type ServerConfig } from "../packages/core/src/config.js";
 
 describe("evaluation test scope reset ordering", () => {
@@ -101,6 +102,10 @@ describeDb("versioned evaluation test scope capability", () => {
       role: "admin",
       grants: ["*"],
       apiKey: "test-key-b",
+    });
+    await db.tx(async (client) => {
+      await ensureDefaultScope(client, "tenant-a");
+      await ensureDefaultScope(client, "tenant-b");
     });
     app = await startApp(app, config);
     disabledApp = await startApp(disabledApp, { ...config, evaluationTestCapabilities: undefined });

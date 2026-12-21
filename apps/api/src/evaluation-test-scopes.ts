@@ -296,11 +296,14 @@ export function registerEvaluationTestScopeRoutes(
           deleted[table] = result.rowCount ?? 0;
         }
         const state = await client.query<{ generation: number }>(
-          `update evaluation_scope_state
-             set seed = null, generation = generation + 1, updated_at = now()
-           where tenant_id = $1
+          `insert into evaluation_scope_state(tenant_id, scope_id, seed, generation, updated_at)
+           values ($1, $2, null, 1, now())
+           on conflict (tenant_id, scope_id) do update
+             set seed = null,
+                 generation = evaluation_scope_state.generation + 1,
+                 updated_at = now()
            returning generation`,
-          [auth.tenantId],
+          [auth.tenantId, scopeId],
         );
         const counts = await resourceCounts(client, auth.tenantId, tables);
         const remaining = Object.entries(counts).filter(([, count]) => count > 0);

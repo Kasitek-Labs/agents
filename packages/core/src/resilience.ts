@@ -34,6 +34,7 @@ export class ResilientModelProvider implements ModelProviderPort {
   readonly id: string;
   readonly capabilities;
   readonly pricing;
+  readonly reportsProviderAttempts = true;
   private failures = 0;
   private openUntil = 0;
   private readonly timeoutMs: number;
@@ -77,6 +78,8 @@ export class ResilientModelProvider implements ModelProviderPort {
     request: ModelRequest,
     options: ModelGenerateOptions | undefined,
     model: string,
+    attemptNumber = 1,
+    retryCount = 0,
   ): Promise<ModelResponse> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(new Error("provider timeout")), this.timeoutMs);
@@ -84,6 +87,13 @@ export class ResilientModelProvider implements ModelProviderPort {
       ? AbortSignal.any([options.signal, controller.signal])
       : controller.signal;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const observer = options?.modelCallObserver;
+    const provider = request.provider ?? this.primary.id;
+    const callId = observer?.onStart({
+      requestedModel: model,
+      provider,
+      attempt: attemptNumber,
+    });
     try {
       const timedOut = new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error("provider timeout")), this.timeoutMs);
@@ -93,8 +103,40 @@ export class ResilientModelProvider implements ModelProviderPort {
         timedOut,
       ]);
       const served = (this.primary as { lastServedModel?: string }).lastServedModel;
-      this.lastServedModel = typeof served === "string" && served.trim() ? served.trim() : model;
-      return response;
+      const responseServed =
+        typeof response.servedModel === "string" && response.servedModel.trim()
+          ? response.servedModel.trim()
+          : undefined;
+      const servedModel =
+        responseServed ??
+        (typeof served === "string" && served.trim() ? served.trim() : undefined) ??
+        model;
+      this.lastServedModel = servedModel;
+      const finalResponse = responseServed ? response : { ...response, servedModel };
+      if (observer && callId) {
+        observer.onComplete({
+          callId,
+          requestedModel: model,
+          provider,
+          response: finalResponse,
+          retryCount,
+        });
+      }
+      return finalResponse;
+    } catch (error) {
+      if (observer && callId) {
+        const timeoutLikely =
+          error instanceof Error && /timeout|timed out/i.test(error.message);
+        observer.onFail({
+          callId,
+          requestedModel: model,
+          provider,
+          attempt: attemptNumber,
+          error,
+          ...(timeoutLikely ? { retryable: true } : {}),
+        });
+      }
+      throw error;
     } finally {
       clearTimeout(timeout);
       if (timer) clearTimeout(timer);
@@ -118,11 +160,23 @@ export class ResilientModelProvider implements ModelProviderPort {
     options?: ModelGenerateOptions,
   ): Promise<ModelResponse> {
     providerMetrics.requests += 1;
+    let attemptSeq = 0;
+    const nextAttempt = () => {
+      attemptSeq += 1;
+      return { attempt: attemptSeq, retryCount: attemptSeq - 1 };
+    };
     if (Date.now() < this.openUntil) {
       for (const fallback of this.fallbackChain) {
+        const sequence = nextAttempt();
         try {
           providerMetrics.fallbacks += 1;
-          return await this.attempt(request, options, fallback);
+          return await this.attempt(
+            request,
+            options,
+            fallback,
+            sequence.attempt,
+            sequence.retryCount,
+          );
         } catch {
           continue;
         }
@@ -132,8 +186,15 @@ export class ResilientModelProvider implements ModelProviderPort {
 
     let lastError: unknown;
     for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
+      const sequence = nextAttempt();
       try {
-        const response = await this.attempt(request, options, request.model);
+        const response = await this.attempt(
+          request,
+          options,
+          request.model,
+          sequence.attempt,
+          sequence.retryCount,
+        );
         this.failures = 0;
         return response;
       } catch (error) {
@@ -164,9 +225,16 @@ export class ResilientModelProvider implements ModelProviderPort {
       if (!(await this.budgetAllows())) {
         throw new Error("budget exhausted before provider failover");
       }
+      const sequence = nextAttempt();
       providerMetrics.fallbacks += 1;
       try {
-        const response = await this.attempt(request, options, fallback);
+        const response = await this.attempt(
+          request,
+          options,
+          fallback,
+          sequence.attempt,
+          sequence.retryCount,
+        );
         return response;
       } catch (error) {
         lastError = error;
