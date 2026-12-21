@@ -204,6 +204,8 @@ interface TurnState {
   turn: number;
   startTime?: string;
   messageId?: string;
+  messageStartedEventId?: string;
+  messageStartedAt?: string;
   stepEventId?: string;
   assistantContent?: string;
   reasoning: string[];
@@ -229,6 +231,8 @@ interface TrajectoryState {
   startedAt?: string;
   endedAt?: string;
   events: Array<Record<string, unknown>>;
+  rawExtensions: Array<Record<string, unknown>>;
+  lifecycle: Array<Record<string, unknown>>;
   steps: StepState[];
   actionsById: Map<string, ActionState>;
   turns: Map<number, TurnState>;
@@ -600,6 +604,8 @@ export function buildAtifV2FromRun(input: AtifRunInput): AtifV2Bundle {
       ...(opts.agent ? { agent: opts.agent } : {}),
       startedAt: opts.startedAt,
       events: [],
+      rawExtensions: [],
+      lifecycle: [],
       steps: [],
       actionsById: new Map(),
       turns: new Map(),
@@ -890,7 +896,42 @@ export function buildAtifV2FromRun(input: AtifRunInput): AtifV2Bundle {
     const trajectory = ensureTrajectoryForRun(eventRunId, timestamp);
     const turnNumber = asNumber(data.turn) ?? 0;
 
+    // Every persisted run event is preserved verbatim (after redaction) in an
+    // ATIF extension record. Structured handlers below additionally project
+    // the events into steps and actions; this guarantees no event type is
+    // silently dropped and no payload field is lost.
+    const rawExtensionRecord: Record<string, unknown> = {
+      type: "extension",
+      ...(trajectory.sessionId ? { session_id: trajectory.sessionId } : {}),
+      trajectory_id: trajectory.id,
+      extension: {
+        namespace: "com.kasitek.nexus.run-event",
+        data: compact({
+          event_id: rowEventId,
+          run_id: eventRunId,
+          event_type: row.type,
+          turn: asNumber(data.turn),
+          timestamp,
+          payload: redactTrajectoryValue(data),
+        }),
+      },
+    };
+    trajectory.rawExtensions.push(rawExtensionRecord);
+    events.push(rawExtensionRecord);
+
     switch (row.type) {
+      case "state.transition": {
+        trajectory.lifecycle.push(
+          compact({
+            eventId: rowEventId,
+            timestamp,
+            from: asString(data.from),
+            to: asString(data.to),
+            turn: asNumber(data.turn),
+          }),
+        );
+        break;
+      }
       case "run.started": {
         if (trajectory.id === runId) {
           // Root trajectory is already initialized.
@@ -916,6 +957,8 @@ export function buildAtifV2FromRun(input: AtifRunInput): AtifV2Bundle {
       case "message.started": {
         const turn = getTurn(trajectory, turnNumber, timestamp);
         turn.messageId = asString(data.messageId) ?? turn.messageId;
+        turn.messageStartedEventId = rowEventId;
+        turn.messageStartedAt = timestamp;
         turn.startTime = earlierIso(turn.startTime, timestamp);
         break;
       }
@@ -1053,6 +1096,10 @@ export function buildAtifV2FromRun(input: AtifRunInput): AtifV2Bundle {
             runId,
             turn: turnNumber,
             ...(turn.messageId ? { messageId: turn.messageId } : {}),
+            ...(turn.messageStartedEventId
+              ? { messageStartedEventId: turn.messageStartedEventId }
+              : {}),
+            ...(turn.messageStartedAt ? { messageStartedAt: turn.messageStartedAt } : {}),
             ...(completedCall?.completed?.finishReason
               ? { finishReason: completedCall.completed.finishReason }
               : {}),
@@ -1432,6 +1479,9 @@ export function buildAtifV2FromRun(input: AtifRunInput): AtifV2Bundle {
       case "context.managed_memory_retrieved":
       case "context.managed_memory_resolved":
       case "context.managed_memory_failed":
+      case "tool.catalog.loaded":
+      case "tool.search":
+      case "tool.loaded":
       case "memory.written": {
         const turn = getTurn(trajectory, turnNumber, timestamp);
         const safe = redactTrajectoryValue({
@@ -1653,6 +1703,11 @@ export function buildAtifV2FromRun(input: AtifRunInput): AtifV2Bundle {
     }
     const ancestors = ancestorsOf(trajectory);
     const children = childrenByParent.get(trajectory.id) ?? [];
+    if (trajectory.lifecycle.length > 0) {
+      trajectory.extensions = mergeNexusExtension(trajectory.extensions, {
+        lifecycle: trajectory.lifecycle,
+      });
+    }
     const payload: Record<string, unknown> = compact({
       parent_trajectory_id: trajectory.parentTrajectoryId,
       parent_reason: trajectory.parentReason,
@@ -1721,6 +1776,9 @@ export function buildAtifV2FromRun(input: AtifRunInput): AtifV2Bundle {
   for (const entry of trajectoryPayloads) {
     trajectoryRecords.push(entry.record);
     trajectoryRecords.push(...entry.steps);
+  }
+  for (const trajectory of orderedTrajectories) {
+    trajectoryRecords.push(...trajectory.rawExtensions);
   }
 
   const eventRecords = [

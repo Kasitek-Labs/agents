@@ -275,6 +275,9 @@ describe("ATIF v2 trajectory projection", () => {
       metrics: { duration_ms: 75 },
     });
     expect((lookupAction.arguments as Record<string, unknown>).apiKey).toBe("[REDACTED]");
+    expect((firstAgentStep.extensions as Record<string, any>)["com.kasitek.nexus"].messageStartedEventId).toBe(
+      "ev-3",
+    );
     expect(lookupAction.output).toEqual([
       {
         type: "data",
@@ -325,6 +328,135 @@ describe("ATIF v2 trajectory projection", () => {
       .map((record) => record.event as Record<string, unknown>)
       .filter((event) => event.action && (event.action as Record<string, unknown>).action_id === "1:call-2");
     expect(modelEvents.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("preserves every run event type and payload in lossless ATIF extension records", () => {
+    const rows: Array<[string, Record<string, unknown>]> = [
+      ["state.transition", { runId: "run-all", from: "Preparing", to: "BuildingContext", turn: 0 }],
+      ["session.spawned", { runId: "run-all", rootSessionId: "sess-all", sessionId: "child-session", parentSessionId: "sess-all", agentId: "worker", mode: "task", depth: 1 }],
+      ["session.budget_reserved", { runId: "child-session", sessionId: "child-session", tokens: 1000 }],
+      ["session.budget_released", { runId: "child-session", sessionId: "child-session", tokens: 200 }],
+      ["session.status", { runId: "child-session", sessionId: "child-session", status: "live" }],
+      ["session.progress", { runId: "child-session", sessionId: "child-session", message: { id: "m-progress", content: "working" } }],
+      ["session.question", { runId: "child-session", sessionId: "child-session", message: { id: "m-question", content: "which?" } }],
+      ["session.answer", { runId: "child-session", sessionId: "child-session", message: { id: "m-answer", content: "this" } }],
+      ["session.result", { runId: "child-session", sessionId: "child-session", message: { id: "m-result", content: "done" } }],
+      ["session.approval_required", { runId: "child-session", sessionId: "child-session", pendingApprovals: [] }],
+      ["session.error", { runId: "child-session", sessionId: "child-session", message: "session failed" }],
+      ["session.message", { runId: "child-session", sessionId: "child-session", message: { id: "m-msg", content: "secret token=supersecretvalue" } }],
+      ["session.handoff", { runId: "child-session", handoffId: "h1", fromSessionId: "child-session", toAgentId: "helper", context: { mode: "none" } }],
+      ["session.closed", { runId: "child-session", sessionId: "child-session" }],
+      ["turn.started", { runId: "run-all", turn: 1 }],
+      ["step.started", { runId: "run-all", turn: 1, step: "context" }],
+      ["step.completed", { runId: "run-all", turn: 1, step: "context" }],
+      ["message.started", { runId: "run-all", turn: 1, messageId: "msg-all", role: "assistant" }],
+      ["model.started", { runId: "run-all", turn: 1, callId: "m-all", provider: "openai", requestedModel: "gpt", attempt: 1, timestampMs: 10 }],
+      ["text.delta", { runId: "run-all", turn: 1, messageId: "msg-all", delta: "hi" }],
+      ["reasoning.delta", { runId: "run-all", turn: 1, messageId: "msg-all", delta: "thinking" }],
+      ["tool_call.delta", { runId: "run-all", turn: 1, index: 0, callId: "c-all", name: "tool_all", argumentsDelta: "{}" }],
+      ["model.failed", { runId: "run-all", turn: 1, callId: "m-all", provider: "openai", requestedModel: "gpt", attempt: 1, retryable: true, errorCode: "RATE_LIMITED", latencyMs: 4, timestampMs: 14 }],
+      ["model.completed", { runId: "run-all", turn: 1, callId: "m-all", provider: "openai", requestedModel: "gpt", servedModel: "gpt", latencyMs: 5, finishReason: "tool_calls", usage: { inputTokens: 1, outputTokens: 1, cachedTokens: null, reasoningTokens: null }, costUsd: null, costSource: "unavailable", retryCount: 1, timestampMs: 15 }],
+      ["turn.completed", { runId: "run-all", turn: 1, usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } }],
+      ["message.completed", { runId: "run-all", turn: 1, messageId: "msg-all", role: "assistant", content: "calling", toolCalls: [{ callId: "c-all", name: "tool_all", arguments: { query: "x" } }] }],
+      ["tool.catalog.loaded", { runId: "run-all", turn: 1, tools: ["tool_all", "other"] }],
+      ["tool.search", { runId: "run-all", turn: 1, query: "all", matches: ["tool_all"] }],
+      ["tool.loaded", { runId: "run-all", turn: 1, tools: ["tool_all"] }],
+      ["tool.requested", { runId: "run-all", turn: 1, callId: "c-all", toolName: "tool_all", arguments: { query: "x" }, toolSource: "builtin" }],
+      ["tool.denied", { runId: "run-all", turn: 1, callId: "c-all", toolName: "tool_all", reason: "policy" }],
+      ["tool.retried", { runId: "run-all", turn: 1, callId: "c-all", toolName: "tool_all", attempt: 1, delayMs: 1, reason: "transient" }],
+      ["tool.timed_out", { runId: "run-all", turn: 1, callId: "c-all", toolName: "tool_all", timeoutMs: 100 }],
+      ["tool.truncated", { runId: "run-all", turn: 1, callId: "c-all", toolName: "tool_all", originalLength: 100, previewLength: 10 }],
+      ["tool.completed", { runId: "run-all", turn: 1, callId: "c-all", toolName: "tool_all", result: { ok: true }, isError: false, latencyMs: 2, toolSource: "builtin" }],
+      ["context.maintained", { runId: "run-all", turn: 1, prunedToolOutputs: 1, tokensBefore: 10, tokensAfter: 8 }],
+      ["context.compacted", { runId: "run-all", turn: 1, droppedTurns: 1, prunedToolOutputs: 0, tokensBefore: 10, tokensAfter: 5, summary: false }],
+      ["context.usage", { runId: "run-all", turn: 1, contextWindow: 32000, usableTokens: 30000, estimatedInputTokens: 10, usageRatio: 0.1, trigger: "none" }],
+      ["context.retrieval", { runId: "run-all", turn: 1, enrichmentId: "enr", messageId: "user-1", memoryCount: 1, knowledgeCount: 1, estimatedTokens: 10 }],
+      ["context.retrieval_failed", { runId: "run-all", turn: 1, messageId: "user-1", reason: "unavailable", required: false }],
+      ["context.managed_memory_retrieved", { runId: "run-all", turn: 1, messageId: "user-1", retrievalId: "r1", referenceCount: 1, required: false }],
+      ["context.managed_memory_resolved", { runId: "run-all", turn: 1, messageId: "user-1", retrievalId: "r1", resolvedCount: 1, droppedCount: 0, estimatedTokens: 4, required: false }],
+      ["context.managed_memory_failed", { runId: "run-all", turn: 1, messageId: "user-1", retrievalId: "r1", phase: "retrieve", reason: "down", required: false }],
+      ["memory.written", { runId: "run-all", turn: 1, id: "mem", scope: "thread", key: "k" }],
+      ["run.limit_approaching", { runId: "run-all", turn: 1, reason: "turns", remaining: 1 }],
+      ["run.wrapup_started", { runId: "run-all", turn: 1, reason: "turns" }],
+      ["run.paused", { runId: "run-all", turn: 1, reason: "turn_limit", counters: {} }],
+      ["run.auto_continued", { runId: "run-all", turn: 1, reason: "budget", count: 1, extension: 100 }],
+      ["run.retried", { runId: "run-all", turn: 1, attempt: 1, delayMs: 1, reason: "transient" }],
+      ["run.fallback", { runId: "run-all", turn: 1, fromModel: "a", toModel: "b", reason: "down" }],
+      ["output.invalid", { runId: "run-all", turn: 1, attempt: 1, issues: [] }],
+      ["run.waiting", { runId: "run-all", pendingApprovals: [] }],
+      ["approval.requested", { runId: "run-all", turn: 1, request: { requestId: "ar1", opId: "ar1", callId: "c-all", toolName: "tool_all", risk: "read", source: "custom", arguments: {}, fingerprint: "f", reason: "r", policyMode: "custom", scopes: ["once"], turn: 1, actionIndex: 0, createdAtMs: 1 } }],
+      ["approval.decided", { runId: "run-all", turn: 1, requestId: "ar1", approved: true, scope: "once" }],
+      ["approval.expired", { runId: "run-all", turn: 1, requestId: "ar-missing" }],
+      ["provider.resolved", { runId: "run-all", model: "gpt", presetId: "openai" }],
+      ["provider.served", { runId: "run-all", model: "gpt-served", requestedModel: "gpt" }],
+      ["access.denied", { runId: "run-all", toolName: "tool_all", reasonCode: "DENIED" }],
+      ["run.retrying", { runId: "run-all", attempt: 2, reason: "worker_error" }],
+      ["run.dead_letter", { runId: "run-all", attempt: 3, message: "exhausted" }],
+      ["run.steered", { runId: "run-all", turn: 1, message: "change plan", skippedCallIds: [] }],
+      ["run.followup_queued", { runId: "run-all", turn: 1, message: "later", queueLength: 1 }],
+      ["run.handoff", { runId: "run-all", fromAgentId: "a", toAgentId: "b", context: { mode: "none" } }],
+      ["run.completed", { runId: "run-all", output: "done", finishReason: "stop", counters: {} }],
+    ];
+    const events = rows.map(([type, data], index) =>
+      row(index + 1, type, data, `2026-01-01T00:00:${String(index).padStart(2, "0")}.000Z`),
+    );
+    const bundle = buildAtifV2FromRun({
+      run: {
+        id: "run-all",
+        tenant_id: "tenant-1",
+        session_id: "sess-all",
+        agent_id: "agent-1",
+        status: "completed",
+        input: { prompt: "Do everything" },
+        created_at: "2026-01-01T00:00:00.000Z",
+      },
+      events,
+      agentName: "All Events Agent",
+      now: new Date("2026-01-01T00:01:00.000Z"),
+    });
+
+    const rawExtensions = (records: Array<Record<string, unknown>>) =>
+      records
+        .filter((record) => record.type === "extension")
+        .map((record) => {
+          const extension = record.extension as Record<string, unknown>;
+          expect(extension.namespace).toBe("com.kasitek.nexus.run-event");
+          return extension.data as Record<string, unknown>;
+        });
+    const eventExtensions = rawExtensions(bundle.eventRecords);
+    const trajectoryExtensions = rawExtensions(bundle.trajectoryRecords);
+    expect(eventExtensions).toHaveLength(rows.length);
+    expect(trajectoryExtensions).toHaveLength(rows.length);
+    expect(new Set(eventExtensions.map((entry) => entry.event_type))).toEqual(
+      new Set(rows.map(([type]) => type)),
+    );
+    expect(new Set(trajectoryExtensions.map((entry) => entry.event_type))).toEqual(
+      new Set(rows.map(([type]) => type)),
+    );
+    const sessionMessage = eventExtensions.find((entry) => entry.event_type === "session.message")!;
+    expect((sessionMessage.payload as Record<string, any>).message.content).toContain("secret=[REDACTED]");
+    expect(JSON.stringify(sessionMessage)).not.toContain("supersecretvalue");
+    const transitionPayload = eventExtensions.find(
+      (entry) => entry.event_type === "state.transition",
+    )!.payload as Record<string, unknown>;
+    expect(transitionPayload).toMatchObject({
+      from: "Preparing",
+      to: "BuildingContext",
+      turn: 0,
+    });
+    const searchPayload = eventExtensions.find((entry) => entry.event_type === "tool.search")!
+      .payload as Record<string, unknown>;
+    expect(searchPayload).toMatchObject({ query: "all", matches: ["tool_all"] });
+    const messageStarted = eventExtensions.find((entry) => entry.event_type === "message.started")!
+      .payload as Record<string, unknown>;
+    expect(messageStarted).toMatchObject({ messageId: "msg-all", role: "assistant" });
+
+    const trajectoryRecord = bundle.trajectoryRecords.find((record) => record.type === "trajectory")!;
+    const trajectory = trajectoryRecord.trajectory as Record<string, any>;
+    expect(trajectory.extensions["com.kasitek.nexus"].lifecycle).toEqual([
+      expect.objectContaining({ from: "Preparing", to: "BuildingContext", turn: 0 }),
+    ]);
+    expect(bundle.eventsNdjson).not.toContain("supersecretvalue");
   });
 
   it("records model failures, retries and failed runs in ATIF", () => {
