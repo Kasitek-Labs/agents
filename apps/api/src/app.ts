@@ -1565,6 +1565,23 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { run, session };
   };
 
+  /**
+   * Activity and legacy UI streams allow filtering by an unknown runId (they
+   * return an empty stream/list for historical clients), but must hide runs
+   * that exist and belong to another owner or a deleted chat.
+   */
+  const activityRunDenied = async (
+    auth: Pick<AuthContext, "tenantId" | "principalId" | "role" | "embedded" | "paired">,
+    runId: string,
+  ): Promise<boolean> => {
+    const run = await deps.db.one<{ session_id: string }>(
+      `select session_id from runs where id = $1 and tenant_id = $2`,
+      [runId, auth.tenantId],
+    );
+    if (!run) return false;
+    return !(await resolveOwnedSessionRow(auth, run.session_id));
+  };
+
   const ownedSessionTreeIdsSql = (tenantParam: number, ownerParam: number): string =>
     `select owned_root.session_id from sessions owned_root
        where owned_root.tenant_id = $${tenantParam}
@@ -2247,7 +2264,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "session not found" } };
     }
-    if (query.runId && !(await resolveOwnedRun(auth, query.runId))) {
+    if (query.runId && (await activityRunDenied(auth, query.runId))) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "run not found" } };
     }
@@ -2268,7 +2285,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         reauthorize: async () => {
           if (auth.paired && !(await pairedReauthorize(deps.db, auth as AuthContext))) return false;
           if (query.sessionId && !(await resolveOwnedSessionRow(auth, query.sessionId))) return false;
-          if (query.runId && !(await resolveOwnedRun(auth, query.runId))) return false;
+          if (query.runId && (await activityRunDenied(auth, query.runId))) return false;
           return true;
         },
       },
@@ -2286,7 +2303,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(400);
       return { error: { code: "INVALID_RUN", message: "runId is required" } };
     }
-    if (!(await resolveOwnedRun(auth, query.runId))) {
+    if (await activityRunDenied(auth, query.runId)) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "run not found" } };
     }
@@ -2301,7 +2318,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       {
         reauthorize: async () => {
           if (auth.paired && !(await pairedReauthorize(deps.db, auth as AuthContext))) return false;
-          return Boolean(await resolveOwnedRun(auth, query.runId!));
+          return !(await activityRunDenied(auth, query.runId!));
         },
       },
       sseCorsHeaders(request),
@@ -15035,7 +15052,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     body: Record<string, unknown>,
     request: FastifyRequest,
   ): string | undefined => {
-    const rawBody = body.clientRequestId ?? body.requestId ?? body.idempotencyKey;
+    // Keep the legacy body idempotencyKey contract separate: it returns the
+    // original run regardless of a retry's content. clientRequestId (or the
+    // header used by the SDK) is the content-sensitive chat request receipt.
+    const rawBody = body.clientRequestId ?? body.requestId;
     const rawHeader = request.headers["idempotency-key"];
     const value =
       typeof rawBody === "string" && rawBody.trim()
@@ -21575,7 +21595,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         return { error: { code: "NOT_FOUND", message: "session not found" } };
       }
     }
-    if (query.runId && !(await resolveOwnedRun(auth, query.runId))) {
+    if (query.runId && (await activityRunDenied(auth, query.runId))) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "run not found" } };
     }
@@ -21603,7 +21623,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "session not found" } };
     }
-    if (query.runId && !(await resolveOwnedRun(auth, query.runId))) {
+    if (query.runId && (await activityRunDenied(auth, query.runId))) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "run not found" } };
     }
@@ -21625,7 +21645,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         reauthorize: async () => {
           if (auth.paired && !(await pairedReauthorize(deps.db, auth))) return false;
           if (query.sessionId && !(await resolveOwnedSessionRow(auth, query.sessionId))) return false;
-          if (query.runId && !(await resolveOwnedRun(auth, query.runId))) return false;
+          if (query.runId && (await activityRunDenied(auth, query.runId))) return false;
           return true;
         },
       },
