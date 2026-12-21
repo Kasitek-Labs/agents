@@ -2969,6 +2969,72 @@
         }
       }
     },
+    "/v1/eval/v1/capabilities": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "evaluation test capability metadata"
+          }
+        }
+      }
+    },
+    "/v1/eval/v1/scopes/{scopeId}/state": {
+      "get": {
+        "parameters": [
+          {
+            "name": "scopeId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "evaluation test scope state"
+          }
+        }
+      }
+    },
+    "/v1/eval/v1/scopes/{scopeId}/seed": {
+      "post": {
+        "parameters": [
+          {
+            "name": "scopeId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "evaluation test scope seeded"
+          }
+        }
+      }
+    },
+    "/v1/eval/v1/scopes/{scopeId}/reset": {
+      "post": {
+        "parameters": [
+          {
+            "name": "scopeId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "evaluation test scope reset"
+          }
+        }
+      }
+    },
     "/v1/runs/{id}/trajectory": {
       "get": {
         "parameters": [
