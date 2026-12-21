@@ -1,5 +1,13 @@
 import { randomBytes } from "node:crypto";
 
+export type TelemetryAttributeValue =
+  | string
+  | number
+  | boolean
+  | readonly string[]
+  | readonly number[]
+  | readonly boolean[];
+
 export interface SpanContext {
   traceId?: string;
   parentSpanId?: string;
@@ -8,14 +16,16 @@ export interface SpanContext {
 export interface ServerSpan {
   readonly traceId: string;
   readonly spanId: string;
-  setAttribute(key: string, value: string | number | boolean): void;
+  setAttribute(key: string, value: TelemetryAttributeValue): void;
+  setStatus?(status: { code: "OK" | "ERROR"; message?: string }): void;
   end(): void;
 }
 
 export interface ServerTracer {
+  readonly capturesContent?: boolean;
   startSpan(
     name: string,
-    attributes?: Record<string, string | number | boolean>,
+    attributes?: Record<string, TelemetryAttributeValue>,
     context?: SpanContext,
   ): ServerSpan;
 }
@@ -46,17 +56,22 @@ export const noopTracer: ServerTracer = {
   },
 };
 
-export function createConsoleTracer(prefix = "otel"): ServerTracer {
+export function createConsoleTracer(prefix = "otel", contentCapture = false): ServerTracer {
   return {
+    capturesContent: contentCapture,
     startSpan(name, attributes = {}, context) {
       const traceId = context?.traceId ?? createTraceId();
       const spanId = createSpanId();
       const started = Date.now();
+      let status: { code: "OK" | "ERROR"; message?: string } | undefined;
       return {
         traceId,
         spanId,
         setAttribute(key, value) {
           attributes = { ...attributes, [key]: value };
+        },
+        setStatus(nextStatus) {
+          status = nextStatus;
         },
         end() {
           console.log(
@@ -66,6 +81,7 @@ export function createConsoleTracer(prefix = "otel"): ServerTracer {
               spanId,
               parentSpanId: context?.parentSpanId,
               attributes,
+              ...(status ? { status } : {}),
               durationMs: Date.now() - started,
               exporter: prefix,
             }),
@@ -83,6 +99,8 @@ export interface OtlpTracerOptions {
   serviceName?: string;
   headers?: Record<string, string>;
   fetchImpl?: typeof fetch;
+  /** Opt-in safe content capture (disabled by default). */
+  contentCapture?: boolean;
 }
 
 interface FinishedSpan {
@@ -92,13 +110,15 @@ interface FinishedSpan {
   parentSpanId?: string;
   startTime: number;
   endTime: number;
-  attributes: Record<string, string | number | boolean>;
+  attributes: Record<string, TelemetryAttributeValue>;
+  status?: { code: "OK" | "ERROR"; message?: string };
 }
 
-function otlpValue(value: string | number | boolean): Record<string, unknown> {
+function otlpValue(value: TelemetryAttributeValue): Record<string, unknown> {
   if (typeof value === "string") return { stringValue: value };
   if (typeof value === "number") return { doubleValue: value };
-  return { boolValue: value };
+  if (typeof value === "boolean") return { boolValue: value };
+  return { arrayValue: { values: value.map((entry) => otlpValue(entry)) } };
 }
 
 /**
@@ -110,6 +130,7 @@ export class OtlpHttpTracer implements ServerTracer {
   private readonly serviceName: string;
   private readonly headers: Record<string, string>;
   private readonly fetchImpl: typeof fetch;
+  readonly capturesContent: boolean;
   private queue: FinishedSpan[] = [];
   private flushing: Promise<void> | undefined;
   private readonly sampleRatio: number;
@@ -120,22 +141,27 @@ export class OtlpHttpTracer implements ServerTracer {
     this.headers = options.headers ?? {};
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.sampleRatio = Math.min(1, Math.max(0, options.sampleRatio ?? 1));
+    this.capturesContent = options.contentCapture === true;
   }
 
   startSpan(
     name: string,
-    attributes: Record<string, string | number | boolean> = {},
+    attributes: Record<string, TelemetryAttributeValue> = {},
     context?: SpanContext,
   ): ServerSpan {
     const traceId = context?.traceId ?? createTraceId();
     const spanId = createSpanId();
     const startTime = Date.now();
     const sampled = this.shouldSample(traceId);
+    let status: { code: "OK" | "ERROR"; message?: string } | undefined;
     return {
       traceId,
       spanId,
       setAttribute: (key, value) => {
         attributes[key] = value;
+      },
+      setStatus: (nextStatus) => {
+        status = nextStatus;
       },
       end: () => {
         if (!sampled) return;
@@ -147,6 +173,7 @@ export class OtlpHttpTracer implements ServerTracer {
           startTime,
           endTime: Date.now(),
           attributes,
+          ...(status ? { status } : {}),
         });
         void this.flush();
       },
@@ -188,6 +215,14 @@ export class OtlpHttpTracer implements ServerTracer {
                       key,
                       value: otlpValue(value),
                     })),
+                    ...(span.status
+                      ? {
+                          status: {
+                            code: span.status.code === "ERROR" ? 2 : 1,
+                            ...(span.status.message ? { message: span.status.message } : {}),
+                          },
+                        }
+                      : {}),
                   })),
                 },
               ],
@@ -214,7 +249,15 @@ export class OtlpHttpTracer implements ServerTracer {
 export function tracerFromEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): ServerTracer | undefined {
-  if (env.OTEL_TRACES === "console") return createConsoleTracer(env.OTEL_SERVICE_NAME ?? "agent-server");
+  const contentCapture =
+    /^(1|true|yes)$/i.test(
+      env.OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT ??
+        env.OTEL_CONTENT_CAPTURE ??
+        "false",
+    );
+  if (env.OTEL_TRACES === "console") {
+    return createConsoleTracer(env.OTEL_SERVICE_NAME ?? "agent-server", contentCapture);
+  }
   if (env.OTEL_TRACES === "otlp" && env.OTEL_EXPORTER_OTLP_ENDPOINT) {
     const headers = Object.fromEntries(
       (env.OTEL_EXPORTER_OTLP_HEADERS ?? "")
@@ -238,6 +281,7 @@ export function tracerFromEnv(
       serviceName: env.OTEL_SERVICE_NAME ?? "agent-server",
       headers,
       sampleRatio,
+      contentCapture,
     });
   }
   return undefined;

@@ -48,6 +48,63 @@ describe("telemetry", () => {
     });
   });
 
+  it("exports OTLP status and array attributes, and supports opt-in content capture", async () => {
+    let body: any;
+    const tracer = new OtlpHttpTracer({
+      endpoint: "http://collector:4318",
+      contentCapture: true,
+      fetchImpl: async (_url, init) => {
+        body = JSON.parse(String(init?.body));
+        return new Response("", { status: 200 });
+      },
+    });
+    expect(tracer.capturesContent).toBe(true);
+    const span = tracer.startSpan("gen_ai.chat", {
+      "gen_ai.request.model": "gpt-test",
+      "gen_ai.response.finish_reasons": ["stop"],
+    });
+    span.setStatus?.({ code: "ERROR", message: "boom" });
+    span.end();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const exported = body.resourceSpans[0].scopeSpans[0].spans[0];
+    expect(exported.status).toEqual({ code: 2, message: "boom" });
+    expect(exported.attributes).toContainEqual({
+      key: "gen_ai.response.finish_reasons",
+      value: { arrayValue: { values: [{ stringValue: "stop" }] } },
+    });
+  });
+
+  it("preserves parent/child span correlation in exported OTLP payloads", async () => {
+    const batches: any[] = [];
+    const tracer = new OtlpHttpTracer({
+      endpoint: "http://collector:4318",
+      fetchImpl: async (_url, init) => {
+        batches.push(JSON.parse(String(init?.body)));
+        return new Response("", { status: 200 });
+      },
+    });
+    const root = tracer.startSpan("invoke_agent", { "gen_ai.operation.name": "invoke_agent" });
+    const chat = tracer.startSpan(
+      "chat",
+      { "gen_ai.operation.name": "chat" },
+      { traceId: root.traceId, parentSpanId: root.spanId },
+    );
+    chat.setStatus?.({ code: "OK" });
+    chat.end();
+    root.setStatus?.({ code: "OK" });
+    root.end();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const spans = batches.flatMap(
+      (batch) => batch.resourceSpans[0].scopeSpans[0].spans as Array<Record<string, any>>,
+    );
+    const exportedRoot = spans.find((span) => span.name === "invoke_agent")!;
+    const exportedChat = spans.find((span) => span.name === "chat")!;
+    expect(exportedChat.traceId).toBe(exportedRoot.traceId);
+    expect(exportedChat.parentSpanId).toBe(exportedRoot.spanId);
+    expect(exportedRoot.status).toEqual({ code: 1 });
+    expect(exportedChat.status).toEqual({ code: 1 });
+  });
+
   it("honors the configured head sample ratio", async () => {
     let exported = 0;
     const fetchImpl = async () => {

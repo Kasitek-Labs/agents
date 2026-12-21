@@ -99,4 +99,49 @@ describe("provider resilience", () => {
     expect(providerMetrics.circuitOpens).toBe(1);
     expect(providerMetrics.fallbacks).toBe(2);
   });
+
+  it("reports every upstream attempt through the runtime model call observer", async () => {
+    const primary = provider("primary", async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("transient");
+      return {
+        ...response("ok"),
+        servedModel: "served-primary",
+      };
+    });
+    let attempts = 0;
+    const wrapper = new ResilientModelProvider(primary, { maxRetries: 1, retryBaseMs: 1 });
+    expect(wrapper.reportsProviderAttempts).toBe(true);
+    const events: Array<Record<string, unknown>> = [];
+    const observer = {
+      onStart(info: { requestedModel: string; provider?: string; attempt: number }) {
+        const callId = `call-${info.attempt}`;
+        events.push({ kind: "start", callId, ...info });
+        return callId;
+      },
+      onComplete(info: Record<string, unknown>) {
+        events.push({ kind: "complete", ...info });
+      },
+      onFail(info: Record<string, unknown>) {
+        events.push({ kind: "fail", ...info });
+      },
+    };
+    const result = await wrapper.generate(request, { modelCallObserver: observer });
+    expect(result.servedModel).toBe("served-primary");
+    expect(events).toHaveLength(4);
+    expect(events[0]).toMatchObject({ kind: "start", requestedModel: "primary", provider: "primary", attempt: 1 });
+    expect(events[1]).toMatchObject({ kind: "fail", callId: "call-1", attempt: 1 });
+    expect(events[2]).toMatchObject({
+      kind: "start",
+      callId: "call-2",
+      requestedModel: "primary",
+      attempt: 2,
+    });
+    expect(events[3]).toMatchObject({
+      kind: "complete",
+      callId: "call-2",
+      requestedModel: "primary",
+    });
+    expect((events[3]!.response as { servedModel?: string }).servedModel).toBe("served-primary");
+  });
 });

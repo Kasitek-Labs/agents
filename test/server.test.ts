@@ -1629,7 +1629,7 @@ describe("agent server", () => {
     });
     const conversationId = await createConversation(deploymentId);
     await request("POST", `/v1/sessions/${conversationId}/messages`, { content: "trace me" });
-    const runSpan = spans.find((span) => span.name === "agent.run");
+    const runSpan = spans.find((span) => span.name === "invoke_agent");
     expect(runSpan).toBeDefined();
     expect(runSpan?.attributes.runId).toBeTruthy();
     expect(runSpan?.attributes["run.status"]).toBe("Completed");
