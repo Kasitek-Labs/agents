@@ -551,9 +551,15 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** Open a chat with ordered messages and latest run state */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    limit?: number;
+                    /** @description Return messages with sequence below this value to load older turns. */
+                    before?: number;
+                    after?: number;
+                };
                 header?: never;
                 path: {
                     id: string;
@@ -562,21 +568,30 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Session detail */
+                /** @description Chat detail */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": components["schemas"]["ChatDetailResponse"];
+                    };
+                };
+                /** @description Not found or not owned */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
                 };
             };
         };
         put?: never;
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch: {
+        /** Delete a chat, stop active work and remove it from history/search/context immediately */
+        delete: {
             parameters: {
                 query?: never;
                 header?: never;
@@ -587,12 +602,89 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Session updated */
+                /** @description Deleted */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": {
+                            deleted?: boolean;
+                            sessionId?: string;
+                            cancelledRuns?: number;
+                        };
+                    };
+                };
+                /** @description Not found or not owned */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        /** Rename, change/reset model override, archive/restore or detect stale updates */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Expected chat revision; stale updates return 409 REVISION_CONFLICT. */
+                    "If-Match"?: string;
+                };
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ChatUpdateRequest"];
+                };
+            };
+            responses: {
+                /** @description Chat updated */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            session?: components["schemas"]["ChatSession"];
+                            revision?: number;
+                        };
+                    };
+                };
+                /** @description Invalid input */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not found or not owned */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description REVISION_CONFLICT */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
                 };
             };
         };
@@ -607,23 +699,59 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** Send a message to a chat */
         post: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: {
+                    "Idempotency-Key"?: string;
+                };
                 path: {
                     id: string;
                 };
                 cookie?: never;
             };
-            requestBody?: never;
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ChatMessageRequest"];
+                };
+            };
             responses: {
-                /** @description Message accepted */
+                /** @description Turn accepted/completed */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": components["schemas"]["ChatTurn"];
+                    };
+                };
+                /** @description Invalid message or model */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not found or not owned */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description CHAT_BUSY or IDEMPOTENCY_CONFLICT */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
                 };
             };
         };
@@ -5858,25 +5986,49 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** List and search the authenticated owner's chats */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    limit?: number;
+                    /** @description Stable cursor from nextCursor (updated_at + session id tie-breaker). */
+                    cursor?: string;
+                    agentId?: string;
+                    mode?: "live" | "draft";
+                    archived?: "false" | "true" | "only" | "all";
+                    /** @description Search titles and visible message text within the authorized owner scope. */
+                    q?: string;
+                    search?: string;
+                    includeChildren?: boolean;
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;
             };
             requestBody?: never;
             responses: {
-                /** @description Root sessions */
+                /** @description Chats */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": components["schemas"]["ChatListResponse"];
+                    };
+                };
+                /** @description Invalid filter or cursor */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
                 };
             };
         };
         put?: never;
+        /** Create a chat and optionally send the first turn with a client request id */
         post: {
             parameters: {
                 query?: never;
@@ -5884,18 +6036,38 @@ export interface paths {
                 path?: never;
                 cookie?: never;
             };
-            requestBody?: {
+            requestBody: {
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["ChatCreateRequest"];
                 };
             };
             responses: {
-                /** @description Session created */
+                /** @description Chat created and optional first turn result */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": components["schemas"]["ChatSession"] & components["schemas"]["ChatTurn"];
+                    };
+                };
+                /** @description Invalid input */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Conflict such as IDEMPOTENCY_CONFLICT, CHAT_BUSY, NO_ACTIVE_DRAFT or AGENT_NOT_DEPLOYED */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
                 };
             };
         };
@@ -6964,7 +7136,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Stream session run events over SSE */
+        /**
+         * Stream session run events over SSE
+         * @description Resumes from Last-Event-ID or ?after=. An out-of-range cursor reconciles a committed transcript snapshot before streaming live events. Authorization and ownership are revalidated while the stream is open.
+         */
         get: {
             parameters: {
                 query?: {
@@ -29163,6 +29338,647 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sessions/{id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retry the last turn as a distinct attempt without duplicating the user message */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["ChatRetryRequest"];
+                };
+            };
+            responses: {
+                /** @description Retry turn */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ChatTurn"];
+                    };
+                };
+                /** @description NOTHING_TO_RETRY */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not found or not owned */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description CHAT_BUSY or IDEMPOTENCY_CONFLICT */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{id}/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stop the active run in a chat */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["ChatStopRequest"];
+                };
+            };
+            responses: {
+                /** @description Stop result */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            sessionId?: string;
+                            stopped?: boolean;
+                            runId?: string | null;
+                            status?: string;
+                        };
+                    };
+                };
+                /** @description Not found or not owned */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{id}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Archive a chat (reversible) */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Archived */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            session?: components["schemas"]["ChatSession"];
+                            archived?: boolean;
+                        };
+                    };
+                };
+                /** @description Not found or not owned */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Restore an archived chat */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Restored */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            session?: components["schemas"]["ChatSession"];
+                            archived?: boolean;
+                        };
+                    };
+                };
+                /** @description Not found or not owned */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/eval/v1/capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Evaluation test capability discovery */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Evaluation test capability discovery */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/eval/v1/scopes/{scopeId}/state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read isolated evaluation test scope state */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    scopeId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Read isolated evaluation test scope state */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/eval/v1/scopes/{scopeId}/seed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Seed isolated evaluation test scope state */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    scopeId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Seed isolated evaluation test scope state */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/eval/v1/scopes/{scopeId}/reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reset isolated evaluation test scope state */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    scopeId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Reset isolated evaluation test scope state */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/pairing/requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create a single-use Nexus server pairing request */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Create a single-use Nexus server pairing request */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/pairing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Nexus server pairings */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description List Nexus server pairings */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/pairing/{pairingId}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Revoke a Nexus server pairing */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    pairingId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Revoke a Nexus server pairing */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/pairing/key/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rotate the Nexus server pairing identity key */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Rotate the Nexus server pairing identity key */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/pairing/inspect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Inspect a Nexus server pairing code */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Inspect a Nexus server pairing code */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/pairing/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Complete a Nexus server pairing */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Complete a Nexus server pairing */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/pairing/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Revoke a pairing through a Cloud-signed DPoP grant */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Revoke a pairing through a Cloud-signed DPoP grant */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/tools/builtin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List built-in tools available to agents */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description List built-in tools available to agents */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -29982,6 +30798,149 @@ export interface components {
             createdAt?: string | null;
             /** Format: date-time */
             publishedAt?: string | null;
+        };
+        ChatSession: {
+            id: string;
+            sessionId: string;
+            agentId: string | null;
+            activeAgentId?: string | null;
+            /** @enum {string} */
+            kind?: "root" | "fork" | "child";
+            /** @enum {string} */
+            mode: "live" | "draft";
+            title?: string | null;
+            titleManual?: boolean;
+            /** Format: date-time */
+            archivedAt?: string | null;
+            /** Format: date-time */
+            deletedAt?: string | null;
+            revision: number;
+            /** Format: date-time */
+            lastActivityAt?: string | null;
+            /** Format: date-time */
+            createdAt?: string | null;
+            /** Format: date-time */
+            updatedAt?: string | null;
+            deploymentId?: string | null;
+            projectId?: string | null;
+            environmentId?: string | null;
+            model?: string | null;
+            modelConnectionId?: string | null;
+            draftId?: string | null;
+            draftRevision?: number | null;
+            draftConfigHash?: string | null;
+            ownerKind?: string | null;
+            origin?: string;
+            runState?: string | null;
+            latestRunStatus?: string | null;
+            preview?: string | null;
+            messageCount?: number;
+            resolvedModel?: string | null;
+            agentName?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
+        ChatMessage: {
+            id: string;
+            /** @enum {string} */
+            role: "user" | "assistant" | "tool";
+            content: string;
+            sequence: number;
+            /** Format: date-time */
+            createdAt: string;
+            metadata?: {
+                [key: string]: unknown;
+            };
+        } & {
+            [key: string]: unknown;
+        };
+        ChatTurn: {
+            id?: string;
+            sessionId: string;
+            runId: string;
+            status: string;
+            runStatus?: string;
+            attempt?: number;
+            idempotent?: boolean;
+            model?: string | null;
+            draftRevision?: number | null;
+            draftConfigHash?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
+        ChatCreateRequest: {
+            agentId?: string;
+            deploymentId?: string;
+            draftId?: string;
+            /** @enum {string} */
+            mode?: "live" | "draft";
+            /** @description Optional first message. Creates the chat and sends the first turn atomically. */
+            message?: string;
+            /** @description Alias for message. */
+            content?: string;
+            /** @description Stable client idempotency key for create-on-first-send. A retry returns the same chat and turn. */
+            clientRequestId?: string;
+            model?: string | {
+                connectionId?: string | null;
+                model: string;
+            } | null;
+            title?: string | null;
+            memorySubject?: {
+                type?: string;
+                id?: string;
+            } | null;
+            memoryTemporary?: boolean;
+            /** @enum {string} */
+            testMode?: "fixture" | "live";
+        } & {
+            [key: string]: unknown;
+        };
+        ChatUpdateRequest: {
+            title?: string | null;
+            model?: string | {
+                connectionId?: string | null;
+                model: string;
+            } | null;
+            archived?: boolean;
+            expectedRevision?: number;
+            revision?: number;
+        };
+        ChatMessageRequest: {
+            content: string;
+            clientRequestId?: string;
+            idempotencyKey?: string;
+            model?: string | {
+                connectionId?: string | null;
+                model: string;
+            };
+        };
+        ChatRetryRequest: {
+            runId?: string;
+            clientRequestId?: string;
+            model?: string | {
+                connectionId?: string | null;
+                model: string;
+            };
+        };
+        ChatStopRequest: {
+            reason?: string;
+        };
+        ChatListResponse: {
+            sessions: components["schemas"]["ChatSession"][];
+            nextCursor?: string | null;
+        };
+        ChatDetailResponse: {
+            session: components["schemas"]["ChatSession"];
+            sessionId?: string;
+            messages: components["schemas"]["ChatMessage"][];
+            latestRun?: {
+                [key: string]: unknown;
+            } | null;
+            context?: {
+                [key: string]: unknown;
+            };
+            hasMore?: boolean;
+            nextCursor?: string;
         };
     };
     responses: never;

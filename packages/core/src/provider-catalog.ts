@@ -319,15 +319,20 @@ export function isManagedInferencePreset(presetId: string): boolean {
   return presetId === MANAGED_INFERENCE_PRESET_ID;
 }
 
+const MANAGED_FREE_MODEL_PATTERN = /^[~a-z0-9][a-z0-9._~/-]*:free$/i;
+
 export function isManagedInferenceModelAllowed(presetId: string, model: string | undefined | null): boolean {
   if (!isManagedInferencePreset(presetId)) return true;
-  return typeof model === "string" && model.trim() === MANAGED_INFERENCE_MODEL;
+  if (typeof model !== "string") return false;
+  const candidate = model.trim();
+  if (!candidate || candidate.length > 200) return false;
+  return candidate === MANAGED_INFERENCE_MODEL || MANAGED_FREE_MODEL_PATTERN.test(candidate);
 }
 
 export function managedPresetDefinition(): ModelProviderPreset {
   return {
     id: MANAGED_INFERENCE_PRESET_ID,
-    name: "KasiTek Auto (Free)",
+    name: "Nexus Default",
     protocol: "openai-chat",
     defaultBaseUrl: "",
     apiKeyOptional: false,
@@ -342,12 +347,12 @@ export function managedPresetDefinition(): ModelProviderPreset {
 function managedCataloguePreset(): ProviderCataloguePreset {
   return {
     id: MANAGED_INFERENCE_PRESET_ID,
-    brandId: "kasitek",
-    brandName: "KasiTek",
-    variantName: "Auto (Free)",
-    displayName: "KasiTek Auto (Free)",
+    brandId: "nexus",
+    brandName: "Nexus",
+    variantName: "Default",
+    displayName: "Nexus Default",
     description:
-      "KasiTek-hosted free inference. Prompts and tool results are routed through KasiTek Cloud to OpenRouter's openrouter/free model with no paid fallback.",
+      "KasiTek-hosted free inference through OpenRouter free models, defaulting to openrouter/free with no paid fallback.",
     protocol: "openai-chat",
     defaultBaseUrl: "",
     apiKeyOptional: false,

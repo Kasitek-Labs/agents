@@ -31,6 +31,7 @@ import type { AgentVersionConfig, DelegateConfig, ToolConfig } from "../../contr
 import type { CitationMode } from "./knowledge/contracts.js";
 import { createWebSearchTools } from "./web-search/tools.js";
 import type { WebSearchServicePort } from "./web-search/contracts.js";
+import { createUtilityBuiltinTools } from "./builtin-tools.js";
 
 export type ModelFactory = (
   config: AgentVersionConfig,
@@ -362,6 +363,14 @@ export function buildAgentDefinition(
         definitions.push(tool);
         webToolDefinitions.push(tool);
       }
+    }
+  }
+  for (const tool of createUtilityBuiltinTools()) {
+    if (
+      config.builtinTools?.includes(tool.name) &&
+      !definitions.some((entry) => entry.name === tool.name)
+    ) {
+      definitions.push(tool);
     }
   }
   const systemHealth = knowledgeOptions?.systemHealth;

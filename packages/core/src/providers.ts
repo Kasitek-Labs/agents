@@ -417,7 +417,7 @@ export function createProviderAwareModelFactory(
     if (!configuredEndpoint) {
       throw new ProviderError(
         "MANAGED_INFERENCE_NOT_CONFIGURED",
-        "KasiTek Auto is not enabled on this Agent Server. Set KASITEK_INFERENCE_URL and opt in from hosted Nexus.",
+        "Nexus Default is not enabled on this Agent Server. Set KASITEK_INFERENCE_URL and opt in from hosted Nexus.",
         { details: { fieldPath: "baseUrl", presetId: MANAGED_INFERENCE_PRESET_ID } },
       );
     }
@@ -425,15 +425,15 @@ export function createProviderAwareModelFactory(
     if (normalize(configuredEndpoint) !== normalize(resolved.baseUrl)) {
       throw new ProviderError(
         "ENDPOINT_NOT_ALLOWED",
-        "KasiTek Auto must use the endpoint fixed by the Agent Server operator configuration",
+        "Nexus Default must use the endpoint fixed by the Agent Server operator configuration",
         { details: { fieldPath: "baseUrl", reason: "managed_endpoint_mismatch" } },
       );
     }
     if (!isManagedInferenceModelAllowed(resolved.row.preset_id, model)) {
       throw new ProviderError(
         "MODEL_NOT_ALLOWED",
-        `KasiTek Auto only serves ${MANAGED_INFERENCE_MODEL}; paid model overrides are not accepted`,
-        { details: { fieldPath: "model", allowedModel: MANAGED_INFERENCE_MODEL } },
+        "Nexus Default only serves free OpenRouter models; paid model overrides are not accepted",
+        { details: { fieldPath: "model", allowedModel: MANAGED_INFERENCE_MODEL, freeModelsOnly: true } },
       );
     }
     const managedPolicy: ProviderEndpointPolicy = { allowLocalEndpoints: true };
@@ -594,7 +594,7 @@ export function createProviderAwareModelFactory(
           row: {
             id: credential.connectionId ?? "",
             tenant_id: tenantId,
-            name: "KasiTek Auto (Free)",
+            name: "Nexus Default",
             preset_id: credential.provider,
             protocol: catalogue.protocol,
             base_url: credential.baseUrl,

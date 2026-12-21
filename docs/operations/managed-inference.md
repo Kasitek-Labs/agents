@@ -1,4 +1,4 @@
-# KasiTek Auto (Free) managed inference opt-in
+# Nexus Default managed inference opt-in
 
 Status: current as of 2026-12-20.
 
@@ -9,20 +9,25 @@ inference service and does not receive the upstream OpenRouter key.
 ## Behavior
 
 - The catalog exposes the synthetic preset `kasitek-auto`
-  (`KasiTek Auto (Free)`, OpenAI-compatible chat protocol) and reports
+  (`Nexus Default`, OpenAI-compatible chat protocol) and reports
   `providerConnections.managedInference` in `GET /v1/capabilities`.
 - Creating a `kasitek-auto` connection requires `KASITEK_INFERENCE_URL` on the
   Agent Server. The connection endpoint is fixed to that configured value;
   caller-supplied different base URLs are rejected with
   `ENDPOINT_NOT_ALLOWED`.
-- Only the model `openrouter/free` is accepted for managed connections.
-  Default binding and agent draft/version validation reject other models with
-  `MODEL_NOT_ALLOWED`.
+- Managed connections default to `openrouter/free` and accept other OpenRouter
+  `:free` chat model IDs (for example
+  `meta-llama/llama-3.3-70b-instruct:free`). Default binding and agent
+  draft/version validation reject paid model IDs with `MODEL_NOT_ALLOWED`; the
+  Cloud API remains the final check against the live free OpenRouter model
+  list.
 - The connection credential is the workspace grant token, stored encrypted like
   other provider credentials (or via a secret reference in hosted Nexus)
   and never returned. Rotating the connection key replaces the grant.
-- Provider catalogue discovery for `kasitek-auto` returns only the fixed free
-  model and never calls upstream.
+- Provider model discovery for `kasitek-auto` calls
+  `<KASITEK_INFERENCE_URL>/models` with the grant token and lists the free
+  OpenRouter chat models, with `openrouter/free` first. If that list is
+  unavailable, discovery falls back to `openrouter/free` only.
 - Requests go to `<KASITEK_INFERENCE_URL>/chat/completions` with the grant as
   Bearer token, through the same upstream policy/redirect/timeout guard as
   other providers. The Agent Server never sends the upstream provider key.
@@ -59,8 +64,8 @@ inference service and does not receive the upstream OpenRouter key.
    needed for other providers; the managed endpoint is operator-approved and
    validated separately. Restart the API/workers.
 3. In hosted Nexus (signed into a KasiTek workspace) open the connected Agent
-   Server workspace → Settings → Model providers and choose **Enable KasiTek Auto
-   (Free)**. Review the prompt-routing disclosure. Hosted Nexus creates a
+   Server workspace → Settings → Model providers and choose **Enable Nexus
+   Default**. Review the prompt-routing disclosure. Hosted Nexus creates a
    workspace grant and configures the connection. For a new KasiTek-managed
    workspace with no existing provider configuration, this happens automatically
    as the workspace default.
@@ -71,7 +76,7 @@ inference service and does not receive the upstream OpenRouter key.
    # Agent Server (admin API key)
    POST /v1/provider-connections
    {
-     "name": "KasiTek Auto (Free)",
+     "name": "Nexus Default",
      "presetId": "kasitek-auto",
      "apiKey": "<grant token>",
      "model": "openrouter/free"

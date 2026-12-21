@@ -1,0 +1,82 @@
+# Persistent chat verification
+
+Status: local verification evidence. Run with isolated test services only; no production changes or pushes.
+
+## Automated checks
+
+Isolated Postgres (example used in this workspace):
+
+```sh
+/usr/lib/postgresql/18/bin/initdb -D /tmp/opencode/pg-chat-test -U postgres --auth=trust
+/usr/lib/postgresql/18/bin/pg_ctl -D /tmp/opencode/pg-chat-test \
+  -o "-p 55451 -k /tmp/opencode" -l /tmp/opencode/pg-chat-test.log start
+/usr/lib/postgresql/18/bin/createdb -h 127.0.0.1 -p 55451 -U postgres agents_chat_test
+/usr/lib/postgresql/18/bin/createdb -h 127.0.0.1 -p 55451 -U postgres agents_chat_browser
+```
+
+Agent Server/SDK:
+
+```sh
+cd agents
+pnpm -s typecheck
+pnpm -s build
+DATABASE_URL=postgresql://postgres@127.0.0.1:55451/agents_chat_test \
+  pnpm exec vitest run test/persistent-chat.test.ts \
+  test/persistent-chat-migration.test.ts test/persistent-chat-memory-experiment.test.ts \
+  test/agent-drafts.test.ts test/agent-draft-test-publish.test.ts \
+  test/embedded-sessions.test.ts test/embedded-streams.test.ts \
+  test/frontend-tools.test.ts test/interactions.test.ts test/plan8-procurement.test.ts \
+  test/deployment-activation.test.ts test/retention.test.ts test/context-checkpoints.test.ts \
+  test/nexus-pairing.test.ts test/memory-runtime-integration.test.ts test/migrations.test.ts \
+  test/headless-parity.test.ts test/openapi-contract.test.ts test/sdk-contract.test.ts \
+  test/workspace-agent-lifecycle.test.ts test/access-preview.test.ts test/applications.test.ts
+DATABASE_URL=postgresql://postgres@127.0.0.1:55451/agents_chat_test pnpm exec vitest run test/server.test.ts
+pnpm -s generate:openapi && pnpm -s generate:sdk
+cd sdk/typescript && pnpm -s build && pnpm -s test
+```
+
+Nexus web:
+
+```sh
+cd kastek
+pnpm --filter @kasitek/cloud-web typecheck
+pnpm --filter @kasitek/cloud-web test
+pnpm --filter @kasitek/cloud-web build
+cd products/cloud/web
+# Isolated real Agent Server + Postgres + Playwright (fixture chat page uses real HTTP services).
+CHAT_E2E_DATABASE_URL=postgresql://postgres@127.0.0.1:55451/agents_chat_browser \
+  node --test tests/browser/chat.browser.test.mjs
+# Existing legacy feature-flag regression (Chat UI rollback path).
+node --test tests/browser/playground.browser.test.mjs
+```
+
+## Gate coverage
+
+| Gate | Evidence |
+| --- | --- |
+| Migration on empty and populated databases | `test/persistent-chat-migration.test.ts` runs migrations 0001..0069, inserts populated Live/ambiguous/Draft rows, applies 0070 and verifies provable owner backfill, null ambiguous owner and Draft linkage; manual psql run also verified the same behavior. `test/migrations.test.ts` verifies ordered migration registration. |
+| Two users sharing an agent cannot discover/open | `test/persistent-chat.test.ts` checks list/search/open/messages/retry/fork/patch/delete/tree/activity/streams/runs/timelines; real browser test checks UI clears content and shows unavailable/unauthorized state. Cloud pairing/DPoP existing tests cover proxied/direct pairing auth; chat owner derives from verified Cloud subject, not pairing ID. |
+| Create/send idempotency, list/search, pagination, title, model override, stale updates | `test/persistent-chat.test.ts`; OpenAPI/SDK contract tests; browser test reload/rename/archive/restore/delete. |
+| Busy state and concurrent chats | `test/persistent-chat.test.ts` queue-mode simultaneous send returns `CHAT_BUSY` while independent chats are accepted. |
+| Stop, failure and distinct retry without duplicate user message | `test/persistent-chat.test.ts` inline retry; browser test failed-model retry and Stop. |
+| Restart/reconnect/resume | Existing `test/embedded-streams.test.ts` reconnect/Last-Event-ID/snapshot; browser test reloads mid-stream and reconnects to final reply; queue worker in isolated browser server persists across requests. |
+| Draft durability across edits, deploy, restart, cleanup | `test/persistent-chat.test.ts`: draft session survives after sandbox deployment cleanup, uses latest draft revision on next turn, survives publish/restart, no Live/Draft leakage; browser draft reload. |
+| Nexus desktop/mobile UX | `chat.browser.test.mjs`: release goal two chats/per-chat model, direct reload, back, rename/archive/restore/delete, draft, reload mid-stream, stop, retry, ownership identity reset, revoked access, mobile drawer/overflow, long transcript pagination + scroll preservation. |
+| Legacy Playground links/rollback | Routes redirect `/playground` to `/chat`; `legacyChat=1` rollback still passes `playground.browser.test.mjs`. |
+| Memory disabled / opt-in experiments | All persistent chat backend/browser tests run with no memory binding in the agent configuration. `test/persistent-chat-memory-experiment.test.ts` verifies explicit record save, recall on a bound chat, no recall with memory off, scoped binding/subject isolation, another-user chat isolation, forgetting removes future recall, and Draft chats strip production memory bindings. |
+
+## Final check results (this workspace)
+
+- Agent Server `pnpm typecheck`, `pnpm build`, SDK `pnpm build` / `pnpm test`: passed (23 SDK tests).
+- Targeted Agent Server suites above: 194/195 passed in the combined run; the only failure was the 5s default timeout on the durable Draft test under load. After giving that test a 20s timeout it passed individually (`test/persistent-chat.test.ts`: 6/6); the other 22 files passed. `test/access-preview.test.ts` emitted pre-existing background runtime pool-end unhandled rejections during the combined run; its 7 tests passed. Additional individual runs: `test/persistent-chat-memory-experiment.test.ts` 1/1, `test/persistent-chat-migration.test.ts` 1/1, `test/migrations.test.ts` 4/4, `test/interactions.test.ts` 6/6, `test/plan8-procurement.test.ts` 2/2, `test/server.test.ts` 96/96 (after the approval-decision compatibility fix).
+- OpenAPI/SDK regeneration: `373 OpenAPI paths`, `457 operations`; `test/openapi-contract.test.ts` and `test/headless-parity.test.ts` pass. Previously uncommitted pairing/evaluation/builtin routes were documented in OpenAPI to satisfy the repository's bidirectional parity test without reverting that work.
+- Nexus web `typecheck`, `test` (44 tests) and `build`: passed.
+- Real browser `chat.browser.test.mjs`: 6/6 passed against isolated Vite fixture + isolated real Agent Server + isolated Postgres (desktop/mobile, reload, ownership/identity reset/revoked access, reconnection/stop/retry, long transcript scroll, legacy redirect).
+- Legacy rollback `playground.browser.test.mjs`: 7/7 passed with `legacyChat=1`.
+
+## Known gaps / notes
+
+- Delete is immediate logical removal from product surfaces; hard-purge timing for physical rows/backups is a documented release policy decision, not a production job in this workspace (see rollout doc).
+- Migration 0070 expects the additive columns to remain in place during UI rollback; dropping them is not supported by the rollback flag.
+- Browser E2E harness requires `CHAT_E2E_DATABASE_URL` and a local sibling `agents` checkout/Playwright Chromium; without them the suite reports skipped.
+- No production changes, deployments or pushes were performed.

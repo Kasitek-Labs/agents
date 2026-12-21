@@ -1249,15 +1249,22 @@ export class LocalRunExecutor implements RunExecutor {
       const resolvedBinding = (
         model as { providerBinding?: Record<string, unknown> }
       ).providerBinding;
-      enqueueEvent("provider.resolved", {
-        type: "provider.resolved",
-        runId: run.id,
+      const resolvedProvider = {
         connectionId: resolvedBinding?.connectionId ?? version.config.model.connectionId ?? null,
         presetId: resolvedBinding?.presetId ?? null,
         protocol: resolvedBinding?.protocol ?? null,
         model: resolvedBinding?.model ?? version.config.model.model,
         credentialVersion: resolvedBinding?.credentialVersion ?? null,
+      };
+      enqueueEvent("provider.resolved", {
+        type: "provider.resolved",
+        runId: run.id,
+        ...resolvedProvider,
       });
+      await db.query(
+        `update runs set resolved_model = $2, provider = $3::jsonb where id = $1`,
+        [run.id, String(resolvedProvider.model ?? version.config.model.model), JSON.stringify(resolvedProvider)],
+      ).catch(() => undefined);
       if (model instanceof ResilientModelProvider) {
         model.setBudgetGuard(async () => {
           const row = await db.one<{ state: { counters?: Record<string, number> } | null }>(
@@ -1597,6 +1604,16 @@ export class LocalRunExecutor implements RunExecutor {
           model: servedModel,
           actualModel: servedModel,
         });
+        await db.query(
+          `update runs set resolved_model = $2,
+             provider = coalesce(provider, '{}'::jsonb) || $3::jsonb
+           where id = $1`,
+          [
+            run.id,
+            servedModel,
+            JSON.stringify({ requestedModel, actualModel: servedModel, model: servedModel }),
+          ],
+        ).catch(() => undefined);
       }
       // Flush asynchronous event/status projections before writing the
       // terminal or waiting status. Otherwise a slow `run.started` projection
@@ -1681,6 +1698,7 @@ export class LocalRunExecutor implements RunExecutor {
       await Promise.allSettled(toolClosers.map((close) => close()));
       await eventWriteChain.catch(() => undefined);
       await Promise.allSettled(pendingEvents);
+      await this.cleanupDraftChatSandbox(run);
       options.signal?.removeEventListener("abort", onExternalAbort);
       span?.end();
       this.controllers.delete(runId);
@@ -1790,15 +1808,22 @@ export class LocalRunExecutor implements RunExecutor {
         : null;
       const model = this.meterModel(await this.options.modelFactory(version.config, run.tenant_id), run.tenant_id);
       const resumeBinding = (model as { providerBinding?: Record<string, unknown> }).providerBinding;
-      await this.appendEvent(run, "provider.resolved", {
-        type: "provider.resolved",
-        runId: run.id,
+      const resumeResolvedProvider = {
         connectionId: resumeBinding?.connectionId ?? version.config.model.connectionId ?? null,
         presetId: resumeBinding?.presetId ?? null,
         protocol: resumeBinding?.protocol ?? null,
         model: resumeBinding?.model ?? version.config.model.model,
         credentialVersion: resumeBinding?.credentialVersion ?? null,
+      };
+      await this.appendEvent(run, "provider.resolved", {
+        type: "provider.resolved",
+        runId: run.id,
+        ...resumeResolvedProvider,
       });
+      await db.query(
+        `update runs set resolved_model = $2, provider = $3::jsonb where id = $1`,
+        [run.id, String(resumeResolvedProvider.model ?? version.config.model.model), JSON.stringify(resumeResolvedProvider)],
+      ).catch(() => undefined);
       const resumeKnowledge: AgentKnowledgeResolution = resumeIsolated
         ? {}
         : await this.knowledgeFor(
@@ -2017,11 +2042,24 @@ export class LocalRunExecutor implements RunExecutor {
     if (!this.options.generateSessionTitles || !run.session_id) return;
     if (outcome.status !== "Completed" && outcome.status !== "Handoff") return;
     const { db } = this.options;
-    const session = await db.one<{ title: string | null; kind: string }>(
-      `select title, kind from sessions where session_id = $1 and tenant_id = $2`,
+    const session = await db.one<{
+      title: string | null;
+      kind: string;
+      title_manual: boolean;
+      auto_title_at: Date | null;
+      deleted_at: Date | null;
+    }>(
+      `select title, kind, title_manual, auto_title_at, deleted_at
+       from sessions where session_id = $1 and tenant_id = $2`,
       [run.session_id, run.tenant_id],
     );
-    if (!session || session.title || (session.kind !== "root" && session.kind !== "fork")) return;
+    if (
+      !session ||
+      session.deleted_at ||
+      session.title_manual ||
+      session.auto_title_at ||
+      (session.kind !== "root" && session.kind !== "fork")
+    ) return;
     const firstUser = await db.one<{ payload: { content?: unknown } }>(
       `select payload from session_transcript
        where session_id = $1 and role = 'user' order by sequence asc limit 1`,
@@ -2073,10 +2111,45 @@ export class LocalRunExecutor implements RunExecutor {
       title = fallback;
     }
     await db.query(
-      `update sessions set title = $2, updated_at = now()
-       where session_id = $1 and tenant_id = $3 and (title is null or title = '')`,
+      `update sessions set title = $2, auto_title_at = now(), updated_at = now()
+       where session_id = $1 and tenant_id = $3
+         and title_manual = false and auto_title_at is null and deleted_at is null`,
       [run.session_id, title, run.tenant_id],
     );
+  }
+
+  /**
+   * Durable Draft chats own the conversation row and transcript, while the
+   * ephemeral deployment used for a turn is sandbox state. Clean up only the
+   * sandbox deployment after the visible result is committed; never delete the
+   * chat session or its transcript.
+   */
+  private async cleanupDraftChatSandbox(run: RunRow): Promise<void> {
+    if (!run.session_id || run.input?.durableDraftChat !== true) return;
+    const { db } = this.options;
+    try {
+      const current = await db.one<{ status: string }>(
+        `select status from runs where id = $1`,
+        [run.id],
+      );
+      if (current && ["accepted", "queued", "running", "waiting", "retrying", "paused"].includes(current.status)) {
+        return;
+      }
+      const deploymentId =
+        typeof run.input?.ephemeralDeploymentId === "string"
+          ? run.input.ephemeralDeploymentId
+          : (await db.one<{ ephemeral_deployment_id: string | null }>(
+              `select ephemeral_deployment_id from runs where id = $1`,
+              [run.id],
+            ))?.ephemeral_deployment_id;
+      if (!deploymentId) return;
+      await db.query(
+        `delete from deployments where id = $1 and tenant_id = $2`,
+        [deploymentId, run.tenant_id],
+      );
+    } catch {
+      // Sandbox cleanup is best-effort; never hide the completed chat result.
+    }
   }
 
   private async commitTranscript(
@@ -2086,7 +2159,7 @@ export class LocalRunExecutor implements RunExecutor {
   ): Promise<void> {
     if (!run.session_id) return;
     const session = await store.getSession(run.session_id);
-    if (!session) return;
+    if (!session || session.deleted_at) return;
     const { db } = this.options;
     await db.tx(async (client) => {
       // Lock the run row and re-read its terminal status. A client cancel can

@@ -20,6 +20,7 @@ export interface ActivityRecordInput {
 export interface ActivityQuery {
   runId?: string;
   sessionId?: string;
+  ownerPrincipalId?: string;
   kind?: ActivityEvent["kind"];
   after?: string;
   limit?: number;
@@ -110,6 +111,25 @@ export class ActivityStore {
          and ($4::text is null or kind = $4)
          and ($5::boolean or visibility = 'user')
          and id > $6
+         and (
+           $8::text is null
+           or session_id is null
+           or session_id in (
+             select owned_root.session_id from sessions owned_root
+             where owned_root.tenant_id = $1
+               and owned_root.owner_principal_id = $8
+               and owned_root.deleted_at is null
+             union
+             select owned_child.session_id from sessions owned_child
+             join sessions owned_parent
+               on owned_parent.session_id = coalesce(owned_child.root_session_id, owned_child.parent_session_id)
+              and owned_parent.tenant_id = owned_child.tenant_id
+             where owned_child.tenant_id = $1
+               and owned_parent.owner_principal_id = $8
+               and owned_child.deleted_at is null
+               and owned_parent.deleted_at is null
+           )
+         )
        order by id asc limit $7`,
       [
         tenantId,
@@ -119,6 +139,7 @@ export class ActivityStore {
         query.includeInternal ?? false,
         Number.isFinite(after) ? after : 0,
         limit,
+        query.ownerPrincipalId ?? null,
       ],
     );
     return rows.map(rowToEvent);

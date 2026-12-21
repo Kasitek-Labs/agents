@@ -89,3 +89,43 @@ guarantees.
 declarative bundles installed with the destination tenant's own connection
 bindings, explicit tool/permission acceptance and a reviewed update digest.
 See [`docs/integration/integration-packages.md`](../../docs/integration/integration-packages.md).
+
+
+## Persistent chat
+
+`AgentServerClient` exposes the durable chat contract on `/v1/sessions`:
+
+```ts
+const client = new AgentServerClient({ baseUrl, apiKey });
+
+const chatA = await client.createChat({
+  agentId,
+  message: "Remember that my project codename is Alpha.",
+  clientRequestId: crypto.randomUUID(),
+});
+
+const chatB = await client.createChat({
+  agentId,
+  mode: "draft",
+  draftId,
+  message: "Draft a launch checklist.",
+  clientRequestId: crypto.randomUUID(),
+});
+
+const list = await client.listChats({ agentId, mode: "live" });
+const detail = await client.getChat(chatA.sessionId, { limit: 50 });
+const turn = await client.sendChatMessage(chatA.sessionId, "Continue.", {
+  clientRequestId: crypto.randomUUID(),
+});
+for await (const event of client.streamChatEvents(chatA.sessionId, { lastEventId: "0" })) {
+  // run.completed / run.failed / text.delta ...
+}
+await client.updateChat(chatA.sessionId, { title: "Launch notes", expectedRevision: detail.session.revision });
+await client.archiveChat(chatA.sessionId);
+await client.restoreChat(chatA.sessionId);
+await client.retryChat(chatA.sessionId);
+await client.stopChat(chatA.sessionId);
+await client.deleteChat(chatA.sessionId);
+```
+
+`createChat` supports Live and Draft modes, first-message create-on-first-send idempotency, per-chat model override objects, archive/search/pagination, contract-defined errors (`CHAT_BUSY`, `IDEMPOTENCY_CONFLICT`, `REVISION_CONFLICT`) and SSE resume. A runnable example is in `examples/persistent-chat.ts`.

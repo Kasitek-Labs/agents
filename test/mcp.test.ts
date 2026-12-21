@@ -193,13 +193,39 @@ beforeEach(async () => {
 });
 
 describe("MCP catalogue", () => {
-  it("has valid entries and the first-wave connectors", () => {
+  it("has valid entries, unique ids and the expanded default connectors", () => {
     expect(validateCatalogue()).toEqual([]);
     const ids = MCP_CATALOGUE.map((entry) => entry.id);
-    expect(ids).toEqual(expect.arrayContaining(["linear", "notion", "sentry", "atlassian", "stripe"]));
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toEqual(
+      expect.arrayContaining([
+        "linear",
+        "notion",
+        "sentry",
+        "atlassian",
+        "stripe",
+        "vercel",
+        "cloudflare",
+        "neon",
+        "posthog",
+        "gitlab",
+        "datadog",
+        "hubspot",
+        "paypal",
+        "clickup",
+        "monday",
+        "airtable",
+        "box",
+        "zapier",
+      ]),
+    );
+    expect(MCP_CATALOGUE).toHaveLength(24);
     expect(MCP_CATALOGUE.find((entry) => entry.id === "slack")?.requiresSetup).toBe(true);
     for (const entry of MCP_CATALOGUE) {
       expect(catalogueVerification(entry).length).toBeGreaterThan(0);
+      if (entry.registration === "pre_registered") {
+        expect(entry.setupNote?.trim()).toBeTruthy();
+      }
     }
   });
 });

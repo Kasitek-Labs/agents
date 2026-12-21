@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { parseDocument, stringify as stringifyYaml } from "yaml";
 import type { AgentVersionConfig } from "../../contracts/src/types.js";
 import { canonicalManifestJson, findEmbeddedSecrets } from "./applications.js";
+import { BUILTIN_TOOL_CATALOGUE } from "./builtin-tools.js";
 
 /**
  * Portable agent definitions (AGT-20): one versioned envelope parsed from
@@ -88,7 +89,7 @@ const KNOWN_CONFIG_KEYS = new Set([
   "maxLoadedTools",
   "alwaysLoadTools",
 ]);
-const BUILTIN_TOOLS = new Set(["system_health", "web_search", "web_fetch"]);
+const BUILTIN_TOOLS = new Set<string>(BUILTIN_TOOL_CATALOGUE.map((entry) => entry.id));
 const TOOL_KINDS = new Set(["echo", "http", "mcp", "custom"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {

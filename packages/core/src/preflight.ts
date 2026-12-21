@@ -174,15 +174,15 @@ export async function preflightAgentDefinition(
             block(
               "/config/model/model",
               "MODEL_NOT_ALLOWED",
-              `KasiTek Auto only serves ${MANAGED_INFERENCE_MODEL}`,
-              `Set the model to ${MANAGED_INFERENCE_MODEL} or select another provider connection.`,
+              "Nexus Default only serves free OpenRouter models",
+              `Select a free model such as ${MANAGED_INFERENCE_MODEL} or another provider connection.`,
             );
           }
           if (!config.managedInference?.endpointUrl) {
             block(
               "/config/model/model",
               "MANAGED_INFERENCE_NOT_CONFIGURED",
-              "KasiTek Auto is not enabled on this Agent Server",
+              "Nexus Default is not enabled on this Agent Server",
               "Set KASITEK_INFERENCE_URL on the Agent Server and opt in from hosted Nexus.",
             );
           }
@@ -237,15 +237,15 @@ export async function preflightAgentDefinition(
           block(
             "/config/model/model",
             "MODEL_NOT_ALLOWED",
-            `KasiTek Auto only serves ${MANAGED_INFERENCE_MODEL}`,
-            `Select ${MANAGED_INFERENCE_MODEL} in the workspace default binding or use another connection.`,
+            "Nexus Default only serves free OpenRouter models",
+            `Select a free model such as ${MANAGED_INFERENCE_MODEL} in the workspace default binding or use another connection.`,
           );
         }
         if (!config.managedInference?.endpointUrl) {
           block(
             "/config/model/model",
             "MANAGED_INFERENCE_NOT_CONFIGURED",
-            "KasiTek Auto is not enabled on this Agent Server",
+            "Nexus Default is not enabled on this Agent Server",
             "Set KASITEK_INFERENCE_URL on the Agent Server and opt in from hosted Nexus.",
           );
         }
@@ -253,7 +253,7 @@ export async function preflightAgentDefinition(
           block(
             "/config/model/model",
             "INFERENCE_GRANT_MISSING",
-            "the workspace default KasiTek Auto connection has no inference grant",
+            "the workspace default Nexus Default connection has no inference grant",
             "Create a scoped grant in hosted Nexus and rotate the connection credential.",
           );
         }

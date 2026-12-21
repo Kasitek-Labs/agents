@@ -311,10 +311,11 @@ Server must not invent it).
 | `litellm` | LiteLLM | Proxy | openai-chat | `http://127.0.0.1:4000/v1` | Optional | openai-models | Unknown | Unknown | Catalogue/mock harness |
 | `custom` | Custom OpenAI-compatible | — | openai-chat (OpenAI-compatible adapter) | none; `baseUrl` required | Optional | openai-models | Unknown | Unknown | Mocked (identity preserved, key required field, chat inference) |
 
-Managed platform inference (`kasitek-auto` / "KasiTek Auto (Free)") is an
-explicit self-hosted opt-in to KasiTek Cloud's fixed `openrouter/free` route.
+Managed platform inference (`kasitek-auto` / "Nexus Default") is an
+explicit self-hosted opt-in to KasiTek Cloud's free OpenRouter route, defaulting
+to `openrouter/free`.
 It requires `KASITEK_INFERENCE_URL` and a scoped revocable workspace grant, never
-the upstream OpenRouter key. See [Set up KasiTek Auto (Free) managed inference](operations/managed-inference.md).
+the upstream OpenRouter key. See [Set up Nexus Default managed inference](operations/managed-inference.md).
 Existing agents, defaults, legacy credentials and BYOK connections are never
 silently redirected, and standalone operation without `KASITEK_INFERENCE_URL`
 is unchanged.
