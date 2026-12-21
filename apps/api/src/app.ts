@@ -167,6 +167,7 @@ import {
   timelineEntriesAfterCursor,
   type TimelineEntry,
 } from "../../../packages/core/src/run-timeline.js";
+import { loadRunAtifV2 } from "../../../packages/core/src/trajectory/atif-v2.js";
 import {
   activateWorkflowTriggerVersion,
   createWorkflowTrigger,
@@ -5633,7 +5634,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             sessionId,
             agentId,
             ephemeralVersionId,
-            JSON.stringify({ prompt: content, draftTestRunId: testRunId, draftId: id }),
+            JSON.stringify({
+              prompt: content,
+              draftTestRunId: testRunId,
+              draftId: id,
+              ...(typeof request.headers.traceparent === "string"
+                ? { traceparent: request.headers.traceparent }
+                : {}),
+            }),
             scope.projectId,
             scope.environmentId,
             correlation.requestId,
@@ -18639,6 +18647,41 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     });
     const updated = await deps.db.one<RunRow>(`select * from runs where id = $1`, [id]);
     return { runId: id, requestId, scope, status: updated?.status };
+  });
+
+  app.get("/v1/runs/:id/trajectory", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const query = request.query as { format?: unknown };
+    const format = typeof query.format === "string" && query.format ? query.format : "atif-v2";
+    if (format !== "atif-v2" && format !== "atif-v2-events") {
+      throw new ApiHttpError(
+        400,
+        "INVALID_TRAJECTORY_FORMAT",
+        'format must be "atif-v2" or "atif-v2-events"',
+        { fieldPath: "format", retryable: false },
+      );
+    }
+    const bundle = await loadRunAtifV2(
+      deps.db,
+      {
+        tenantId: scope.tenantId,
+        projectId: scope.projectId,
+        environmentId: scope.environmentId,
+        legacyDefault: legacyDefaultAllowed(scope),
+      },
+      id,
+    );
+    if (!bundle) {
+      throw new ApiHttpError(404, "NOT_FOUND", "run not found", { retryable: false });
+    }
+    await audit(deps.db, auth, "run.trajectory.export", "run", id, { format });
+    reply
+      .header("content-type", "application/x-ndjson; charset=utf-8")
+      .header("cache-control", "no-store")
+      .header("x-atif-schema-version", "ATIF-v2.0");
+    return format === "atif-v2-events" ? bundle.eventsNdjson : bundle.trajectoriesNdjson;
   });
 
   app.get("/v1/runs/:id/events", async (request, reply) => {

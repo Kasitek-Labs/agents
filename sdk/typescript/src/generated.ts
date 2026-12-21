@@ -58,6 +58,11 @@ export const openapiOperations = [
   },
   {
     "method": "GET",
+    "path": "/v1/runs/{id}/trajectory",
+    "description": null
+  },
+  {
+    "method": "GET",
     "path": "/v1/runs/{id}/events",
     "description": null
   },

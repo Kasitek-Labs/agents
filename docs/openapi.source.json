@@ -2969,6 +2969,51 @@
         }
       }
     },
+    "/v1/runs/{id}/trajectory": {
+      "get": {
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "atif-v2",
+                "atif-v2-events"
+              ],
+              "default": "atif-v2"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ATIF v2 trajectory or event stream as NDJSON",
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid trajectory format"
+          },
+          "404": {
+            "description": "run not found"
+          }
+        }
+      }
+    },
     "/v1/runs/{id}/events": {
       "get": {
         "parameters": [

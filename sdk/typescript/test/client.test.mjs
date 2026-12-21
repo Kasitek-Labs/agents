@@ -37,6 +37,48 @@ test("token provider is resolved per request", async () => {
   assert.deepEqual(seen, ["Bearer first", "Bearer second"]);
 });
 
+test("fetches ATIF v2 run trajectories with scope headers", async () => {
+  const calls = [];
+  const client = new AgentServerClient({
+    baseUrl: "https://agent.example",
+    apiKey: "key",
+    fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), init });
+      return new Response(
+        [
+          JSON.stringify({
+            type: "meta",
+            meta: { schema_version: "ATIF-v2.0", document_type: "events" },
+          }),
+          JSON.stringify({
+            type: "event",
+            trajectory_id: "run-1",
+            event: { event_id: "ev-1", timestamp: "2026-01-01T00:00:00Z" },
+          }),
+        ].join("\n") + "\n",
+        { status: 200, headers: { "content-type": "application/x-ndjson" } },
+      );
+    },
+  });
+  const result = await client.getRunTrajectory("run-1", {
+    format: "atif-v2-events",
+    projectId: "proj-1",
+    environmentId: "env-1",
+  });
+  assert.equal(result.format, "atif-v2-events");
+  assert.equal(result.schemaVersion, "ATIF-v2.0");
+  assert.equal(result.records.length, 2);
+  assert.equal(result.records[0].type, "meta");
+  assert.match(result.ndjson, /ATIF-v2\.0/);
+  assert.equal(
+    calls[0].url,
+    "https://agent.example/v1/runs/run-1/trajectory?format=atif-v2-events",
+  );
+  assert.equal(calls[0].init.headers.accept, "application/x-ndjson");
+  assert.equal(calls[0].init.headers["x-project-id"], "proj-1");
+  assert.equal(calls[0].init.headers["x-environment-id"], "env-1");
+});
+
 test("requires HTTPS outside localhost", () => {
   assert.throws(
     () => new AgentServerClient({ baseUrl: "http://agent.example", apiKey: "key" }),
