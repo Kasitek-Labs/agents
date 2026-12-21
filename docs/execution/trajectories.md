@@ -50,10 +50,15 @@ The projection maps run events into ATIF steps and actions, including parallel
 tool calls, model retries and usage/cost provenance, tool outputs, MCP
 canonical provenance, approval decisions, retrieval and memory metadata, and
 delegated sub-agent trajectories linked by `parent_trajectory_id`,
-`parent_action_id` and `canonical.subagent`. It is not the console timeline and
-does not expose raw secrets: arguments, outputs, messages, tool results, error
-messages and provider metadata are recursively redacted by key and credential
-patterns before serialization.
+`parent_action_id` and `canonical.subagent`. Every persisted run event also
+has a lossless `com.kasitek.nexus.run-event` ATIF extension record containing
+its redacted payload, so event types without a native ATIF equivalent
+(session events, lifecycle transitions, catalog/search/load events,
+`message.started`, and Agent Server events such as `provider.*` or
+`access.denied`) are preserved verbatim in both formats. It is not the console
+timeline and does not expose raw secrets: arguments, outputs, messages, tool
+results, error messages and provider metadata are recursively redacted by key
+and credential patterns before serialization.
 
 TypeScript clients can fetch both formats through
 `AgentServerClient.getRunTrajectory(runId, { format, projectId, environmentId })`.
