@@ -2557,7 +2557,12 @@ export class AgentServerClient {
 
   testAgentDraft(
     id: string,
-    input: { mode?: "fixture" | "live"; content?: string; live?: boolean } = {},
+    input: {
+      mode?: "fixture" | "live";
+      content?: string;
+      live?: boolean;
+      model?: { connectionId: string; model: string };
+    } = {},
   ) {
     return this.request<{ testRun: AgentDraftTestRun }>(
       "POST",

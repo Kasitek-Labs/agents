@@ -119,6 +119,18 @@ manual refresh invalidate it. Upstream discovery is bounded (10 s timeout, at mo
   Publishing, version creation and deployment additionally require the connection
   to be active and compatible with declared tool/structured-output requirements
   when preset capabilities are known `false` (unknown capabilities do not block).
+- Playground draft test runs accept an optional `model: { connectionId, model }`
+  override on `POST /v1/agent-drafts/:id/test-runs`. The server applies the same
+  tenant, active-connection, capability and managed free-model validation, then
+  uses the override only on the ephemeral sandbox version. The stored draft,
+  published versions, deployments and workspace default stay unchanged; requests
+  without `model` use the draft binding.
+- Live session model overrides (`POST /v1/sessions`,
+  `POST /v1/sessions/:id/messages`, `PATCH /v1/sessions/:id`) accept only a model
+  ID and keep the pinned deployment's connection binding fixed. Bound deployments
+  validate the tenant-owned active connection, capabilities and managed free-model
+  restrictions; `PATCH` with `model: null` clears the per-session override. Unbound
+  legacy deployments keep their existing compatibility path.
 - `createProviderAwareModelFactory` resolves explicit bindings to that exact
   tenant-owned connection at execution time for inline, queue and engine workers.
   A missing, disabled or decrypt-failed binding throws an actionable

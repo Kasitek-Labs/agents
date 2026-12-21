@@ -715,6 +715,37 @@ async function validateAgentModelBinding(
   return changed ? { ...config, model } : config;
 }
 
+/**
+ * Validate a per-session Live model override against the deployment's pinned
+ * revision. Bound connections keep their exact connection ID, remain active
+ * and tenant-scoped, and managed inference stays free-model only. Legacy
+ * unbound deployments keep the existing compatibility path.
+ */
+async function validateDeploymentModelOverride(
+  exec: Executor,
+  tenantId: string,
+  deploymentId: string,
+  modelName: string | null | undefined,
+): Promise<void> {
+  if (!modelName) return;
+  const deployment = await exec.one<{ config: AgentVersionConfig }>(
+    `select av.config
+     from deployments d
+     join agent_versions av on av.id = d.version_id
+     where d.id = $1 and d.tenant_id = $2`,
+    [deploymentId, tenantId],
+  );
+  const config = deployment?.config;
+  const connectionId = typeof config?.model?.connectionId === "string" ? config.model.connectionId.trim() : "";
+  if (!config || !connectionId) return;
+  await validateAgentModelBinding(
+    exec,
+    tenantId,
+    { ...config, model: { ...config.model, model: modelName } },
+    { requireActive: true },
+  );
+}
+
 function applyUiSecurityHeaders(reply: FastifyReply): void {
   reply.header("cache-control", "no-store");
   reply.header(
@@ -5630,10 +5661,29 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     let scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
     const correlation = requestCorrelation(request);
     const { id } = request.params as { id: string };
-    const body = (request.body ?? {}) as { mode?: unknown; content?: unknown; live?: unknown };
+    const body = (request.body ?? {}) as { mode?: unknown; content?: unknown; live?: unknown; model?: unknown };
     const mode = body.mode === "live" ? "live" : body.mode === undefined || body.mode === "fixture" ? "fixture" : null;
     if (!mode) {
       throw new ApiHttpError(400, "INVALID_DRAFT_TEST", 'mode must be "fixture" or "live"', { fieldPath: "mode", retryable: false });
+    }
+    let modelOverride: { connectionId: string; model: string } | null = null;
+    if (body.model !== undefined && body.model !== null) {
+      if (typeof body.model !== "object" || Array.isArray(body.model)) {
+        throw new ApiHttpError(400, "INVALID_DRAFT_TEST", "model override must contain connectionId and model", {
+          fieldPath: "model",
+          retryable: false,
+        });
+      }
+      const raw = body.model as Record<string, unknown>;
+      const connectionId = typeof raw.connectionId === "string" ? raw.connectionId.trim() : "";
+      const modelName = typeof raw.model === "string" ? raw.model.trim() : "";
+      if (!connectionId || !modelName || connectionId.length > 200 || modelName.length > 200) {
+        throw new ApiHttpError(400, "INVALID_DRAFT_TEST", "model override requires a connectionId and model", {
+          fieldPath: "model",
+          retryable: false,
+        });
+      }
+      modelOverride = { connectionId, model: modelName };
     }
     const content = typeof body.content === "string" && body.content.trim() ? body.content.trim() : "Hello";
     if (mode === "live" && body.live !== true) {
@@ -5693,6 +5743,23 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     // no real backend effect can occur; live mode binds the real tools and
     // is grant-gated above.
     let executionConfig: AgentVersionConfig = structuredClone(draftConfig);
+    if (modelOverride) {
+      const overriddenModel: AgentVersionConfig["model"] = {
+        ...executionConfig.model,
+        connectionId: modelOverride.connectionId,
+        model: modelOverride.model,
+      };
+      delete overriddenModel.contextWindow;
+      delete overriddenModel.maxOutputTokens;
+      delete overriddenModel.capabilities;
+      const validated = await validateAgentModelBinding(
+        executorFor(deps.db),
+        scope.tenantId,
+        { ...executionConfig, model: overriddenModel },
+        { requireActive: true },
+      );
+      executionConfig = structuredClone(validated);
+    }
     const sideEffects: Array<{ tool: string; mode: string }> = [];
     if (mode === "fixture") {
       const stubFor = (tool: Record<string, unknown>) => ({
@@ -5933,6 +6000,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       mode,
       status: finalStatus,
       configHash: String(draft.config_hash),
+      ...(modelOverride ? { modelOverride } : {}),
     });
     reply.code(201);
     return {
@@ -15040,6 +15108,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     const sessionId = randomUUID();
     const model = normalizeModel(body.model);
+    if (model) {
+      await validateDeploymentModelOverride(executorFor(deps.db), scope.tenantId, deployment.id, model);
+    }
     const session = await new PgSessionTranscriptStore(deps.db, scope.tenantId).createRootSession({
       sessionId,
       deploymentId: deployment.id,
@@ -15236,8 +15307,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(400);
       return { error: { code: "INVALID_TITLE", message: "title must be a string" } };
     }
-    const row = await deps.db.one<{ kind: string }>(
-      `select kind from sessions s
+    const row = await deps.db.one<{ kind: string; deployment_id: string | null }>(
+      `select kind, deployment_id from sessions s
        where s.session_id = $1 and ${scopeFilterSql(scope, "s", {
          tenant: 2,
          project: 3,
@@ -15253,6 +15324,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (row.kind !== "root" && row.kind !== "fork") {
       reply.code(400);
       return { error: { code: "INVALID_SESSION", message: "child sessions are managed by their parent" } };
+    }
+    const requestedModel = normalizeModel(body.model);
+    if (requestedModel && row.deployment_id) {
+      await validateDeploymentModelOverride(executorFor(deps.db), scope.tenantId, row.deployment_id, requestedModel);
     }
     const session = await deps.db.one(
       `update sessions set
@@ -15397,6 +15472,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (!deployment) {
       reply.code(409);
       return { error: { code: "NO_DEPLOYMENT", message: `No deployment for active agent ${session.active_agent_id}` } };
+    }
+    if (body.model !== undefined && body.model !== null) {
+      const requestedModel = normalizeModel(body.model);
+      if (requestedModel) {
+        await validateDeploymentModelOverride(executorFor(deps.db), scope.tenantId, deployment.id, requestedModel);
+      }
     }
 
     const runId = randomUUID();

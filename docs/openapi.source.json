@@ -12858,6 +12858,22 @@
                   },
                   "live": {
                     "type": "boolean"
+                  },
+                  "model": {
+                    "type": "object",
+                    "description": "Optional per-run model binding override for the ephemeral sandbox version. The stored draft, deployments and workspace defaults are unchanged.",
+                    "properties": {
+                      "connectionId": {
+                        "type": "string"
+                      },
+                      "model": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "connectionId",
+                      "model"
+                    ]
                   }
                 }
               }

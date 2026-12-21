@@ -10369,6 +10369,11 @@ export interface paths {
                         mode?: "fixture" | "live";
                         content?: string;
                         live?: boolean;
+                        /** @description Optional per-run model binding override for the ephemeral sandbox version. The stored draft, deployments and workspace defaults are unchanged. */
+                        model?: {
+                            connectionId: string;
+                            model: string;
+                        };
                     };
                 };
             };
