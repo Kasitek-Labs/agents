@@ -234,7 +234,12 @@ curl -X DELETE -H "Authorization: Bearer $KEY" "$BASE/v1/tenant"
 
 Deletion is refused for legal hold or active runs. Retention runs via
 `pnpm cleanup` or a loop with `CLEANUP_INTERVAL_MS`; it skips tenants under
-legal hold.
+legal hold. Set `CHAT_PURGE_RETENTION_DAYS` to control hard-purge of chats
+soft-deleted longer than that window (defaults to `RETENTION_DAYS`, 30 days);
+`DRY_RUN=true pnpm cleanup` reports counts without deleting. Soft-deleted chats
+past the window are purged only when no active run, pending outbox job or
+pending approval remains; audit logs, usage records, evaluation evidence and
+backups retain their separate policies.
 
 ## Dead local jobs
 

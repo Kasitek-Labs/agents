@@ -64,6 +64,7 @@ node --test tests/browser/playground.browser.test.mjs
 | Nexus desktop/mobile UX | `chat.browser.test.mjs`: release goal two chats/per-chat model, direct reload, back, rename/archive/restore/delete, draft, reload mid-stream, stop, retry, ownership identity reset, revoked access, mobile drawer/overflow, long transcript pagination + scroll preservation. |
 | Legacy Playground links/rollback | Routes redirect `/playground` to `/chat`; `legacyChat=1` rollback still passes `playground.browser.test.mjs`. |
 | Memory disabled / opt-in experiments | All persistent chat backend/browser tests run with no memory binding in the agent configuration. `test/persistent-chat-memory-experiment.test.ts` verifies explicit record save, recall on a bound chat, no recall with memory off, scoped binding/subject isolation, another-user chat isolation, forgetting removes future recall, and Draft chats strip production memory bindings. |
+| Chat hard-purge cleanup job | `test/retention.test.ts` (`purgeDeletedChats`) verifies dry-run counts, transactional hard-purge of an old deleted chat tree and every dependent table, child-session inclusion, and preservation of recent/active/pending-outbox/pending-approval/legal-hold/live chats; `test/migrations.test.ts` verifies migration `0071_persistent_chat_purge`; `DRY_RUN=true pnpm cleanup` checked against an isolated database. |
 
 ## Final check results (this workspace)
 
@@ -76,7 +77,7 @@ node --test tests/browser/playground.browser.test.mjs
 
 ## Known gaps / notes
 
-- Delete is immediate logical removal from product surfaces; hard-purge timing for physical rows/backups is a documented release policy decision, not a production job in this workspace (see rollout doc).
+- Delete is immediate logical removal from product surfaces; physical hard-purge is implemented by `pnpm cleanup` / `purgeDeletedChats` using `CHAT_PURGE_RETENTION_DAYS` (defaults to `RETENTION_DAYS`, 30 days), skipping legal-hold tenants and chats with active runs, pending outbox jobs or pending approvals. See rollout doc for scope and separate retention policies.
 - Migration 0070 expects the additive columns to remain in place during UI rollback; dropping them is not supported by the rollback flag.
 - Browser E2E harness requires `CHAT_E2E_DATABASE_URL` and a local sibling `agents` checkout/Playwright Chromium; without them the suite reports skipped.
 - No production changes, deployments or pushes were performed.

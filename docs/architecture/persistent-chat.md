@@ -62,7 +62,9 @@ Draft runs use the latest saved draft on each turn, strip managed-memory binding
 
 - Archive is reversible and never deletes messages.
 - Delete is immediate for product surfaces: `deleted_at` hides the chat from history/search/context/streams/exports; active runs are cancelled; `chat_requests` and session idempotency rows are removed.
-- A separate retention/purge job should hard-delete deleted sessions and dependent transcripts/runs after the organization's documented purge window, with backups following the same backup retention policy. Audit records remain under the existing audit retention separate from chat content. Until purge, delete remains a logical deletion and UI copy says the chat is removed immediately from product surfaces; any legal-hold or backup-retention exception must be explained in the UI.
+- `pnpm cleanup` (and the `CLEANUP_INTERVAL_MS` loop) runs the hard-purge job `purgeDeletedChats` in addition to general retention. It hard-deletes soft-deleted chats once `deleted_at` is older than `CHAT_PURGE_RETENTION_DAYS` (defaults to `RETENTION_DAYS`, 30 days). `DRY_RUN=true` prints the same counts without deleting.
+- The purge is one transaction and skips tenants under `legal_hold`, plus any chat whose session tree still has an active run, pending outbox job or pending approval. It deletes root/fork chats and their internal child sessions together with ownership links, transcripts, checkpoints, messages, state, chat requests, draft test runs, runs and dependent run/engine events, activity events, approvals/decisions/signoffs/dispatch, outbox jobs, idempotency rows, frontend tool invocations, interaction requests, private connector invocations, knowledge retrieval logs/feedback.
+- Usage/cost records, evaluation/release evidence, audit logs and backups are not chat transcript storage and remain under their separate retention policies; backups follow the documented backup retention window. Until purge, delete remains a logical deletion and UI copy says the chat is removed immediately from product surfaces; legal-hold and backup-retention exceptions are explained in the UI.
 
 ## Memory experiments
 
