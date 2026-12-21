@@ -1081,6 +1081,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     throw new Error("UI_SESSION_SECRET (32+ characters) is required in production");
   }
   const app = Fastify({
+    // Approval IDs include two run UUIDs and a provider-generated tool call ID.
+    routerOptions: { maxParamLength: 512 },
     logger: deps.logger ?? false,
     bodyLimit: 1024 * 1024,
     genReqId: (rawRequest) => {
