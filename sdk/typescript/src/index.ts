@@ -456,6 +456,28 @@ export interface RunEvent {
   created_at?: string;
 }
 
+export type AtifV2Format = "atif-v2" | "atif-v2-events";
+
+export interface AtifV2Record {
+  type: "meta" | "event" | "session" | "trajectory" | "step" | "extension" | string;
+  session_id?: string;
+  trajectory_id?: string;
+  event?: Record<string, unknown>;
+  meta?: Record<string, unknown>;
+  session?: Record<string, unknown>;
+  trajectory?: Record<string, unknown>;
+  step?: Record<string, unknown>;
+  extension?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface AtifV2Trajectory {
+  format: AtifV2Format;
+  schemaVersion: "ATIF-v2.0";
+  ndjson: string;
+  records: AtifV2Record[];
+}
+
 export interface AgentServerClientOptions {
   baseUrl: string;
   apiKey?: string;
@@ -1112,6 +1134,60 @@ export class AgentServerClient {
     if (scope.environmentId) headers["x-environment-id"] = scope.environmentId;
     if (scope.workspaceTenantId) headers["x-workspace-tenant-id"] = scope.workspaceTenantId;
     return Object.keys(headers).length ? headers : undefined;
+  }
+
+  private async requestNdjson(
+    path: string,
+    options: RequestOptions = {},
+  ): Promise<{ ndjson: string; records: AtifV2Record[] }> {
+    const controller = new AbortController();
+    const timeout = setTimeout(
+      () => controller.abort(new Error("request timeout")),
+      options.timeoutMs ?? this.timeoutMs,
+    );
+    const signal = options.signal
+      ? AbortSignal.any([options.signal, controller.signal])
+      : controller.signal;
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method: "GET",
+        headers: {
+          authorization: await this.authorization(),
+          accept: "application/x-ndjson",
+          ...(options.headers ?? {}),
+        },
+        signal,
+      });
+      const text = await response.text();
+      if (!response.ok) {
+        let payload: unknown = null;
+        try {
+          payload = JSON.parse(text);
+        } catch {
+          payload = null;
+        }
+        const error = new Error(`agent server ${response.status}`) as AgentServerError;
+        error.status = response.status;
+        error.body = payload;
+        error.code =
+          typeof payload === "object" && payload && "error" in payload
+            ? ((payload as { error?: { code?: string } }).error?.code)
+            : undefined;
+        error.requestId =
+          typeof payload === "object" && payload && "error" in payload
+            ? ((payload as { error?: { requestId?: string } }).error?.requestId)
+            : undefined;
+        throw error;
+      }
+      const records = text
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as AtifV2Record);
+      return { ndjson: text, records };
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   private async request<T>(method: string, path: string, body?: unknown, options: RequestOptions = {}): Promise<T> {
@@ -4691,6 +4767,24 @@ export class AgentServerClient {
 
   getRun(id: string) { return this.request<{ run: Run; events: RunEvent[] }>("GET", `/v1/runs/${encodeURIComponent(id)}`); }
   getRunEvents(id: string) { return this.request<{ events: RunEvent[] }>("GET", `/v1/runs/${encodeURIComponent(id)}/events`); }
+
+  async getRunTrajectory(
+    id: string,
+    options: ScopeOptions & RequestOptions & { format?: AtifV2Format } = {},
+  ): Promise<AtifV2Trajectory> {
+    const format: AtifV2Format = options.format ?? "atif-v2";
+    const query = new URLSearchParams({ format });
+    const path = `/v1/runs/${encodeURIComponent(id)}/trajectory?${query.size ? query.toString() : ""}`;
+    const { ndjson, records } = await this.requestNdjson(path, {
+      ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
+      headers: this.scopeHeaders(options) ?? {},
+    });
+    return { format, schemaVersion: "ATIF-v2.0", ndjson, records };
+  }
+
   cancelRun(id: string, reason?: string) { return this.request<{ runId: string; status: string }>("POST", `/v1/runs/${encodeURIComponent(id)}/cancel`, { ...(reason ? { reason } : {}) }); }
   approveRun(id: string, approved: boolean, reason?: string) { return this.request<{ runId: string; status: string }>("POST", `/v1/runs/${encodeURIComponent(id)}/approve`, { approved, ...(reason ? { reason } : {}) }); }
 

@@ -488,7 +488,7 @@ describe("agent server", () => {
 
   it("keeps an approved turn in the transcript across the next message", async () => {
     const { model } = await start([
-      { toolCalls: [{ callId: "ar1", name: "write_thing", arguments: { value: "approved" } }] },
+      { toolCalls: [{ callId: "call-5a9dbb8d-80ca-491a-8975-4eecebf463bd", name: "write_thing", arguments: { value: "approved" } }] },
       { content: "the approved write finished" },
       { content: "I remember the approved write" },
     ]);
@@ -512,10 +512,11 @@ describe("agent server", () => {
     });
     expect(first.body.status).toBe("waiting");
     const inbox = await request("GET", "/v1/approvals?status=pending");
-    await request("POST", `/v1/approvals/${inbox.body.approvals[0].id}/decision`, {
+    const decision = await request("POST", `/v1/approvals/${encodeURIComponent(inbox.body.approvals[0].id)}/decision`, {
       approved: true,
       scope: "once",
     });
+    expect(decision.status).toBe(200);
     await pollUntil(async () => {
       const run = await request("GET", `/v1/runs/${first.body.runId}`);
       return run.body.run.status === "completed";
@@ -1629,7 +1630,7 @@ describe("agent server", () => {
     });
     const conversationId = await createConversation(deploymentId);
     await request("POST", `/v1/sessions/${conversationId}/messages`, { content: "trace me" });
-    const runSpan = spans.find((span) => span.name === "agent.run");
+    const runSpan = spans.find((span) => span.name === "invoke_agent");
     expect(runSpan).toBeDefined();
     expect(runSpan?.attributes.runId).toBeTruthy();
     expect(runSpan?.attributes["run.status"]).toBe("Completed");

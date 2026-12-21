@@ -366,6 +366,47 @@ describe("MCP connection service", () => {
         headers: auth,
       });
       expect(transcript.json().messages.at(-1).content).toBe("mcp runtime finished");
+
+      const runId = message.json().runId as string;
+      expect(runId).toBeTruthy();
+      const runEvents = await app.inject({
+        method: "GET",
+        url: `/v1/runs/${runId}/events`,
+        headers: auth,
+      });
+      const completed = (runEvents.json().events as Array<{ type: string; data: Record<string, unknown> }>).find(
+        (event) => event.type === "tool.completed",
+      );
+      expect(completed?.data).toMatchObject({
+        toolName: `${prefix}echo`,
+        toolSource: "mcp",
+        mcpServerName: "Runtime Mock",
+        mcpToolName: "echo",
+      });
+      expect(typeof completed?.data.latencyMs).toBe("number");
+
+      const trajectory = await app.inject({
+        method: "GET",
+        url: `/v1/runs/${runId}/trajectory`,
+        headers: auth,
+      });
+      expect(trajectory.statusCode).toBe(200);
+      const trajectoryRecords = trajectory.body
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, any>);
+      const agentStep = trajectoryRecords
+        .filter((record) => record.type === "step")
+        .map((record) => record.step)
+        .find((step) => step.source === "agent" && step.actions?.length > 0);
+      expect(agentStep.actions[0]).toMatchObject({
+        name: `${prefix}echo`,
+        executor: "external",
+        canonical: {
+          type: "mcp_tool",
+          mcp: { server_name: "Runtime Mock", tool_name: "echo" },
+        },
+      });
     } finally {
       await app.close();
     }

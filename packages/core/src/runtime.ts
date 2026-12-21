@@ -144,6 +144,8 @@ export function toolDefinition(
     ...(tool.connectionId ? { connectionId: tool.connectionId } : {}),
     ...(tool.target ? { target: tool.target } : {}),
     ...(tool.displayName ? { displayName: tool.displayName } : {}),
+    ...(tool.mcpServerName ? { mcpServerName: tool.mcpServerName } : {}),
+    ...(tool.mcpToolName ? { mcpToolName: tool.mcpToolName } : {}),
     ...(tool.annotations ? { annotations: tool.annotations } : {}),
     ...(tool.requiredGrants ? { requiredGrants: tool.requiredGrants } : {}),
     ...(tool.requiresApproval !== undefined ? { requiresApproval: tool.requiresApproval } : {}),

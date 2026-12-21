@@ -58,7 +58,13 @@ Set `OTEL_TRACES=otlp` and `OTEL_EXPORTER_OTLP_ENDPOINT`. Optional settings:
 - `OTEL_SERVICE_NAME` — resource service name.
 - `OTEL_TRACES_SAMPLER` — `always_on` (default), `always_off`, or `traceidratio`.
 - `OTEL_TRACES_SAMPLER_ARG` — ratio for `traceidratio`, `0..1`.
+- `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` — opt-in (`false` by default)
+  for redacted tool arguments/results and run output on GenAI spans.
 
 The API creates a `traceparent`, writes it into the run input, and the
 worker/runtime continue the same trace. Engine submissions carry the traceparent
-in the execution input.
+in the execution input. Runs emit GenAI semantic-convention spans rooted at
+`invoke_agent`, with `chat` spans per model call, `execute_tool` spans per tool
+or MCP call, and retrieval, memory and approval child spans. Delegated
+sub-agents are linked as child `invoke_agent` spans in the same trace. See
+[Run events, observability and ATIF v2 trajectories](../execution/trajectories.md).

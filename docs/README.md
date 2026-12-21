@@ -21,6 +21,7 @@ Start with system context and component architecture, then the execution flow an
 - [Create and deploy an agent](execution/create-deploy.md)
 - [End-to-end execution](execution/execution-flow.md)
 - [Run lifecycle](execution/lifecycle.md)
+- [Run events, observability and ATIF v2 trajectories](execution/trajectories.md)
 
 ## Integration
 

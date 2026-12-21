@@ -44,6 +44,8 @@ import {
   type RunExecutor,
 } from "./run-executor.js";
 import type { ServerTracer } from "./telemetry.js";
+import { parseTraceparent } from "./telemetry.js";
+import { GenAiSpanTracker } from "./genai-observability.js";
 import { recordUsageCosts, type UsageCostRecordInput } from "./usage.js";
 import {
   BudgetExhaustedError,
@@ -57,7 +59,6 @@ import { PgToolEffectStore } from "./tool-effects.js";
 import { resolveStoredSecret } from "./secrets.js";
 import { ResilientModelProvider } from "./resilience.js";
 import { ProviderError } from "./provider-catalog.js";
-import { parseTraceparent } from "./telemetry.js";
 import type { CitationMode } from "./knowledge/contracts.js";
 import type { KnowledgeService, KnowledgeTarget } from "./knowledge/service.js";
 import type { McpConnectionService } from "./mcp/service.js";
@@ -174,6 +175,7 @@ async function mcpTools(
   tool: ToolConfig,
   fallbackGrants?: readonly string[],
   transport?: McpClientTransport,
+  serverName?: string,
 ): Promise<{ always: ToolConfig[]; catalog: ToolConfig[] }> {
   if (tool.kind !== "mcp") return { always: [tool], catalog: [] };
   const mcp = tool.mcp as {
@@ -188,6 +190,7 @@ async function mcpTools(
   if (!mcp?.serverUrl) return { always: [], catalog: [] };
   const adapter = createMcpToolAdapter({
     ...(transport ? { transport } : { serverUrl: mcp.serverUrl }),
+    ...(serverName ? { serverName } : {}),
     ...(!transport && mcp.headers ? { headers: mcp.headers } : {}),
     ...(mcp.prefix ? { toolPrefix: mcp.prefix } : {}),
     ...(mcp.includeTools ? { includeTools: mcp.includeTools } : {}),
@@ -214,7 +217,9 @@ async function mcpTools(
       inputSchema: definition.inputSchema,
       kind: "custom" as const,
       source: "mcp" as const,
-      displayName: definition.displayName ?? definition.name,
+      displayName: definition.mcpToolName ?? definition.name,
+      ...(definition.mcpServerName ? { mcpServerName: definition.mcpServerName } : {}),
+      ...(definition.mcpToolName ? { mcpToolName: definition.mcpToolName } : {}),
       ...(mcp.connectionId ? { connectionId: mcp.connectionId } : {}),
       ...(definition.annotations ? { annotations: definition.annotations } : {}),
       execute: definition.execute,
@@ -404,7 +409,7 @@ export async function loadTools(
         ? await mcp.resolveToolConfig(tenantId, tool)
         : { close: async () => undefined };
     try {
-      const loaded = await mcpTools(tool, undefined, resolved.transport);
+      const loaded = await mcpTools(tool, undefined, resolved.transport, resolved.connectionName);
       for (const resolvedTool of loaded.always) {
         if (sandboxIsolation && !isToolSandboxSafe(resolvedTool)) continue;
         alwaysByName.set(resolvedTool.name, resolvedTool);
@@ -1082,8 +1087,8 @@ export class LocalRunExecutor implements RunExecutor {
       run.base_sequence = baseSequence;
     }
 
-    const version = await db.one<{ config: AgentVersionConfig }>(
-      `select config from agent_versions where id = $1`,
+    const version = await db.one<{ config: AgentVersionConfig; version?: number }>(
+      `select config, version from agent_versions where id = $1`,
       [run.agent_version_id],
     );
     if (!version) throw new Error(`Unknown agent version ${run.agent_version_id}`);
@@ -1157,23 +1162,44 @@ export class LocalRunExecutor implements RunExecutor {
           [session.deployment_id, run.tenant_id],
         ))?.source_package_ref ?? null
       : null;
-    const spanContext = parseTraceparent(
+    const incomingTraceparent = parseTraceparent(
       options.traceparent ??
         (typeof run.input?.traceparent === "string" ? run.input.traceparent : undefined),
     );
-    const span = this.options.tracer?.startSpan(
-      "agent.run",
+    const runTraceId = (run as unknown as { trace_id?: unknown }).trace_id;
+    const rowTraceId =
+      typeof runTraceId === "string" && /^[0-9a-f]{32}$/i.test(runTraceId)
+        ? runTraceId.toLowerCase()
+        : undefined;
+    const spanContext =
+      incomingTraceparent ?? (rowTraceId ? { traceId: rowTraceId } : undefined);
+    const agentMeta = this.options.tracer
+      ? await db
+          .one<{ name: string }>(`select name from agents where id = $1 and tenant_id = $2`, [
+            run.agent_id,
+            run.tenant_id,
+          ])
+          .catch(() => undefined)
+      : undefined;
+    const tracker = this.options.tracer ? new GenAiSpanTracker(this.options.tracer) : undefined;
+    tracker?.startRootRun(
       {
         runId: run.id,
+        tenantId: run.tenant_id,
         sessionId: run.session_id,
         agentId: run.agent_id,
-        tenantId: run.tenant_id,
+        ...(agentMeta?.name ? { agentName: agentMeta.name } : {}),
+        ...(version.version !== undefined ? { agentVersion: String(version.version) } : {}),
+        model: version.config.model.model,
+        ...(version.config.model.provider ? { provider: version.config.model.provider } : {}),
         executionAdapter: executionAdapter?.id ?? "local",
         ...(claim ? { attempt: claim.attempt } : {}),
         ...(executionAdapter ? { engineExecutionId: run.id } : {}),
       },
       spanContext,
     );
+    let terminalStatus: string | undefined;
+    let terminalError: unknown;
     this.options.logger?.info(
       { runId: run.id, sessionId: run.session_id, agentId: run.agent_id },
       "run.started",
@@ -1249,6 +1275,12 @@ export class LocalRunExecutor implements RunExecutor {
       const resolvedBinding = (
         model as { providerBinding?: Record<string, unknown> }
       ).providerBinding;
+      if (resolvedBinding?.presetId) {
+        tracker?.setRootAttribute("gen_ai.provider.name", String(resolvedBinding.presetId));
+      }
+      if (resolvedBinding?.model) {
+        tracker?.setRootAttribute("gen_ai.request.model", String(resolvedBinding.model));
+      }
       const resolvedProvider = {
         connectionId: resolvedBinding?.connectionId ?? version.config.model.connectionId ?? null,
         presetId: resolvedBinding?.presetId ?? null,
@@ -1365,6 +1397,7 @@ export class LocalRunExecutor implements RunExecutor {
         ) {
           return;
         }
+        tracker?.observe(event);
         if (event.type === "text.delta") {
           if (event.runId !== run.id) return;
           if (event.messageId && streamMessageId && event.messageId !== streamMessageId) {
@@ -1571,12 +1604,13 @@ export class LocalRunExecutor implements RunExecutor {
           ...(mainKnowledge.port && !evaluationIsolated ? { knowledge: mainKnowledge.port } : {}),
         },
       );
-      span?.setAttribute("run.status", outcome.status);
+      terminalStatus = outcome.status;
       if (
         outcome.status === "Failed" &&
         outcome.error &&
         /simulated worker crash/i.test(outcome.error.message)
       ) {
+        terminalError = outcome.error;
         throw new WorkerCrashError(outcome.error.message);
       }
       const sanitizedOutcome =
@@ -1638,6 +1672,8 @@ export class LocalRunExecutor implements RunExecutor {
       }
       this.options.logger?.info({ runId: run.id, status: outcome.status }, "run.finished");
     } catch (error) {
+      terminalError = error;
+      terminalStatus = "Failed";
       if (isWorkerCrashError(error)) {
         this.options.logger?.info({ runId }, "run.worker_crash");
         throw error;
@@ -1647,6 +1683,7 @@ export class LocalRunExecutor implements RunExecutor {
         return;
       }
       if (controller.signal.aborted) {
+        terminalStatus = "Cancelled";
         this.options.logger?.info({ runId }, "run.aborted");
         return;
       }
@@ -1661,7 +1698,6 @@ export class LocalRunExecutor implements RunExecutor {
       flushStreamText();
       await eventWriteChain.catch(() => undefined);
       await Promise.allSettled(pendingEvents);
-      span?.setAttribute("run.status", "failed");
       await db.query(
         `update runs set status = 'failed', error = $2::jsonb, updated_at = now() where id = $1`,
         [
@@ -1700,7 +1736,13 @@ export class LocalRunExecutor implements RunExecutor {
       await Promise.allSettled(pendingEvents);
       await this.cleanupDraftChatSandbox(run);
       options.signal?.removeEventListener("abort", onExternalAbort);
-      span?.end();
+      if (tracker) {
+        tracker.finishRoot({
+          status: terminalStatus ?? "Failed",
+          ...(terminalError !== undefined ? { error: terminalError } : {}),
+        });
+        tracker.finishAll();
+      }
       this.controllers.delete(runId);
     }
   }

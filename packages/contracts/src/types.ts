@@ -30,6 +30,8 @@ export interface ToolConfig {
   connectionId?: string;
   target?: string;
   displayName?: string;
+  mcpServerName?: string;
+  mcpToolName?: string;
   annotations?: ToolAnnotations;
   url?: string;
   method?: "POST" | "GET" | "PUT" | "PATCH" | "DELETE";

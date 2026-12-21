@@ -1004,12 +1004,12 @@ export class McpConnectionService {
   async resolveToolTransport(
     tenantId: string,
     connectionId: string,
-  ): Promise<{ transport: McpSdkTransport; close: () => Promise<void> }> {
+  ): Promise<{ transport: McpSdkTransport; connectionName: string; close: () => Promise<void> }> {
     const row = await this.getRow(tenantId, connectionId);
     if (!row) throw new McpError("MCP_NOT_FOUND", "MCP connection not found", 404);
     if (row.status === "disabled") throw new McpConnectionDisabled();
     const transport = await this.transportFor(row, { mode: "run" });
-    return { transport, close: () => transport.close() };
+    return { transport, connectionName: row.name, close: () => transport.close() };
   }
 
   clientMetadataDocument(): JsonObject | undefined {
@@ -1030,12 +1030,16 @@ export class McpConnectionService {
   async resolveToolConfig(
     tenantId: string,
     tool: ToolConfig,
-  ): Promise<{ transport?: McpSdkTransport; close: () => Promise<void> }> {
+  ): Promise<{ transport?: McpSdkTransport; connectionName?: string; close: () => Promise<void> }> {
     if (tool.kind !== "mcp") return { close: async () => undefined };
     const mcp = tool.mcp as { connectionId?: string } | undefined;
     if (!mcp?.connectionId) return { close: async () => undefined };
     const resolved = await this.resolveToolTransport(tenantId, mcp.connectionId);
-    return { transport: resolved.transport, close: resolved.close };
+    return {
+      transport: resolved.transport,
+      connectionName: resolved.connectionName,
+      close: resolved.close,
+    };
   }
 
   private async getRow(tenantId: string, id: string): Promise<McpConnectionRow | undefined> {
