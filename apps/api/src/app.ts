@@ -182,6 +182,11 @@ import {
 } from "../../../packages/core/src/run-timeline.js";
 import { loadRunAtifV2 } from "../../../packages/core/src/trajectory/atif-v2.js";
 import {
+  RUN_ACTIVITY_EVENT_TYPES,
+  RunActivityStore,
+  projectRunActivityEvent,
+} from "../../../packages/core/src/run-activity.js";
+import {
   ProductTelemetryClient,
   detectTelemetryDeployment,
   sanitizeTelemetryError,
@@ -1222,6 +1227,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     });
   }
   const activity = new ActivityStore(deps.db);
+  const runActivity = new RunActivityStore(deps.db);
   const memoryClients = createAgentsMemoryClientFactory(deps.db);
   app.addHook("onClose", async () => {
     await memoryClients.close();
@@ -2377,11 +2383,44 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(401);
       return { error: { code: "UNAUTHORIZED", message: "Authentication required" } };
     }
-    const query = request.query as { runId?: string };
+    const query = request.query as { runId?: string; view?: string };
     if (!query.runId) {
       reply.code(400);
       return { error: { code: "INVALID_RUN", message: "runId is required" } };
     }
+    if (query.view === "activity") {
+      const access = await resolveRunActivityAccess(auth, query.runId, request);
+      if (!access) {
+        reply.code(404);
+        return { error: { code: "NOT_FOUND", message: "run not found" } };
+      }
+      return streamEvents(
+        request,
+        reply,
+        deps.db,
+        auth.tenantId,
+        "run_id",
+        query.runId,
+        metrics,
+        {
+          reauthorize: async () => {
+            if (auth.paired && !(await pairedReauthorize(deps.db, auth as AuthContext))) return false;
+            try {
+              return Boolean(await resolveRunActivityAccess(auth, query.runId!, request));
+            } catch (error) {
+              if (error instanceof ApiHttpError && [401, 403, 404].includes(error.statusCode)) return false;
+              throw error;
+            }
+          },
+          validateCursor: true,
+          eventTypes: RUN_ACTIVITY_EVENT_TYPES,
+          project: projectRunActivityEvent,
+        },
+        sseCorsHeaders(request),
+      );
+    }
+    // Legacy clients keep the raw run-event stream and envelope; the safe
+    // projection is opt-in through `view=activity`.
     if (await activityRunDenied(auth, query.runId)) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "run not found" } };
@@ -2399,6 +2438,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           if (auth.paired && !(await pairedReauthorize(deps.db, auth as AuthContext))) return false;
           return !(await activityRunDenied(auth, query.runId!));
         },
+        validateCursor: true,
       },
       sseCorsHeaders(request),
     );
@@ -15247,6 +15287,32 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { row: owned, scope };
   };
 
+  /**
+   * One access check shared by live activity SSE, activity replay, approval
+   * decisions and transcript summaries: tenant + chat ownership (or admin
+   * read) + project/environment scope + workspace agent visibility.
+   */
+  async function resolveRunActivityAccess(
+    auth: AuthContext,
+    runId: string,
+    request: FastifyRequest,
+  ): Promise<{ run: RunRow; access: { row: Record<string, any>; scope: ResolvedScope } } | undefined> {
+    const run = await deps.db.one<RunRow>(
+      `select * from runs where id = $1 and tenant_id = $2`,
+      [runId, auth.tenantId],
+    );
+    if (!run) return undefined;
+    const access = await resolveChatAccess(
+      auth,
+      run.session_id,
+      "read",
+      "runs:read",
+      requestedScope(request),
+    );
+    if (!access) return undefined;
+    return { run, access };
+  }
+
   const requireDraftTestPermission = (auth: AuthContext, scope: ResolvedScope): void => {
     const perms = workspacePermissions(
       auth,
@@ -16802,6 +16868,19 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       ...(Number.isFinite(beforeNumber) ? { before: beforeNumber } : {}),
       ...(Number.isFinite(afterNumber) ? { after: afterNumber } : {}),
     });
+    const assistantRunIds = messages
+      .filter((message) => message.role === "assistant" && typeof message.runId === "string" && message.runId)
+      .map((message) => message.runId!);
+    const summaries = assistantRunIds.length > 0
+      ? await runActivity.summaries(scope.tenantId, assistantRunIds)
+      : undefined;
+    const messagesWithActivity = summaries
+      ? messages.map((message) => {
+          if (message.role !== "assistant" || !message.runId) return message;
+          const summary = summaries.get(message.runId);
+          return summary ? { ...message, activitySummary: summary } : message;
+        })
+      : messages;
     const earliest = messages[0]?.sequence;
     const older = earliest !== undefined
       ? await deps.db.one<{ exists: boolean }>(
@@ -16812,8 +16891,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           [id, earliest],
         )
       : undefined;
-    const latestRun = await deps.db.one<Record<string, any>>(
-      `select id, status, error, pending_approvals, created_at, updated_at,
+    const latestRunRow = await deps.db.one<Record<string, any>>(
+      `select id, status, principal_id, error, pending_approvals, created_at, updated_at,
               attempt, retry_of_run_id, resolved_model, provider, mode,
               draft_id, draft_revision, config_hash, client_request_id, agent_version_id,
               deployment_id, agent_version, version_source,
@@ -16822,6 +16901,28 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
        order by created_at desc, id desc limit 1`,
       [id, scope.tenantId],
     );
+    let latestRun: Record<string, any> | null = null;
+    if (latestRunRow) {
+      const { principal_id: runPrincipalId, ...restLatestRun } = latestRunRow;
+      if (Array.isArray(restLatestRun.pending_approvals) && restLatestRun.pending_approvals.length > 0) {
+        restLatestRun.pending_approvals = await runActivity.pendingApprovals({
+          tenantId: scope.tenantId,
+          runId: String(latestRunRow.id),
+          run: {
+            id: String(latestRunRow.id),
+            status: String(latestRunRow.status),
+            principal_id: runPrincipalId,
+            pending_approvals: latestRunRow.pending_approvals,
+          },
+          viewer: {
+            principalId: auth.principalId,
+            role: auth.role,
+            grants: auth.grants ?? [],
+          },
+        });
+      }
+      latestRun = restLatestRun;
+    }
     const deploymentRow = await deps.db.one<Record<string, any>>(
       `select s.deployment_id,
               sd.id as session_deployment_id,
@@ -16872,7 +16973,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         ...chatDeploymentExtras({ ...row, ...(deploymentRow ?? {}) }),
       }),
       sessionId: id,
-      messages,
+      messages: messagesWithActivity,
       latestRun: latestRun ?? null,
       context,
       hasMore: Boolean(older?.exists),
@@ -20381,6 +20482,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         error: { code: "INVALID_DECISION", message: "requestId and approved are required" },
       };
     }
+    // Reconcile server-owned deadlines before accepting any decision so an
+    // expired request can never be approved through a stale card.
+    await expirePendingApprovals(deps.db, auth.tenantId);
+    await escalatePendingApprovals(deps.db, auth.tenantId);
     const decisionLimit = await approvalDecisionLimiter.check(
       `approval:${auth.tenantId}:${auth.principalId}`,
       deps.config.approvalDecisionsPerMinute ?? 120,
@@ -20782,7 +20887,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(400);
       return { error: { code: "INVALID_DECISION", message: "approved must be boolean" } };
     }
-    const run = (await resolveOwnedRun(auth, id))?.run;
+    const access = await resolveRunActivityAccess(auth, id, request);
+    const run = access?.run;
     if (!run) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "run not found" } };
@@ -20795,121 +20901,81 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(409);
       return { error: { code: "RUN_TERMINAL", message: `run is already ${run.status}`, status: run.status } };
     }
-    const pendingList = (run.pending_approvals ?? []) as unknown as PendingApproval[];
-    const pending = pendingList.find(
-      (candidate) =>
-        !body.requestId ||
-        candidate.requestId === body.requestId ||
-        candidate.opId === body.requestId,
-    );
-    if (!pending) {
+    const pendingList = Array.isArray(run.pending_approvals)
+      ? (run.pending_approvals as unknown as PendingApproval[])
+      : [];
+    const explicitRequestId =
+      typeof body.requestId === "string" && body.requestId.trim() ? body.requestId.trim() : undefined;
+    let requestId: string | undefined;
+    if (explicitRequestId) {
+      const pending = pendingList.find(
+        (candidate) =>
+          candidate.requestId === explicitRequestId || candidate.opId === explicitRequestId,
+      );
+      if (!pending) {
+        reply.code(409);
+        return { error: { code: "NO_PENDING_APPROVAL", message: "run has no pending approval" } };
+      }
+      requestId = pending.requestId ?? pending.opId ?? explicitRequestId;
+    } else if (pendingList.length === 0) {
+      reply.code(409);
+      return { error: { code: "NO_PENDING_APPROVAL", message: "run has no pending approval" } };
+    } else if (pendingList.length > 1) {
+      // Never select the first of several pending approvals implicitly.
+      reply.code(400);
+      return {
+        error: {
+          code: "REQUEST_ID_REQUIRED",
+          message: "requestId is required when a run has multiple pending approvals",
+        },
+      };
+    } else {
+      // Compatibility for the existing SDK `approveRun` helper: an omitted
+      // requestId is only unambiguous when exactly one request is pending.
+      const only = pendingList[0]!;
+      requestId = only.requestId ?? only.opId;
+    }
+    if (!requestId) {
       reply.code(409);
       return { error: { code: "NO_PENDING_APPROVAL", message: "run has no pending approval" } };
     }
-    const requestId = pending.requestId ?? pending.opId;
-    const approvalRequest = await deps.db.one<{
-      id: string;
-      request_id: string;
-      matched_rule_id: string | null;
-      fingerprint: string;
-      scopes: string[];
-    }>(
-      `select id, request_id, matched_rule_id, fingerprint, scopes from approval_requests
-       where tenant_id = $1 and run_id = $2 and request_id = $3 and status = 'pending'`,
+    const approvalRequest = await deps.db.one<{ request_id: string; status: string }>(
+      `select request_id, status from approval_requests
+       where tenant_id = $1 and run_id = $2 and request_id = $3`,
       [auth.tenantId, id, requestId],
     );
-    if (!approvalRequest) {
+    if (!approvalRequest || approvalRequest.status !== "pending") {
       reply.code(409);
       return { error: { code: "APPROVAL_NOT_PENDING", message: "approval request is no longer pending" } };
     }
-    const scopes = (Array.isArray(approvalRequest.scopes) ? approvalRequest.scopes : ["once"]).map(
-      (value) => (value === "conversation" ? "session" : value),
-    );
     const requestedScope = (body.scope ?? "once") as string;
     const scope = (requestedScope === "conversation" ? "session" : requestedScope) as ApprovalScope;
-    if (!scopes.includes(scope)) {
-      reply.code(400);
-      return { error: { code: "INVALID_SCOPE", message: `scope must be one of ${scopes.join(", ")}` } };
-    }
-    const decision = {
-      approved: body.approved,
+    // One canonical decision path shared with `/v1/approvals/:id/decision`:
+    // it re-checks ownership, principal, escalation eligibility, pending state,
+    // scope, second-approver sign-off and writes the durable decision/dispatch.
+    const outcome = await decideApproval(auth, {
       requestId,
+      approved: body.approved,
       scope,
-      decidedBy: auth.principalId,
-      decidedAtMs: Date.now(),
       ...(body.reason ? { reason: body.reason } : {}),
       ...(body.editedArguments ? { editedArguments: body.editedArguments } : {}),
-    };
-    const scopeKey = approvalScopeKeyForPending(pending, id, scope);
-    const approved = await deps.db.tx(async (client) => {
-      const claimed = await client.query(
-        `update approval_requests
-         set status = $2, updated_at = now()
-         where id = $1 and status = 'pending'`,
-        [approvalRequest.id, body.approved ? "approved" : "denied"],
-      );
-      if ((claimed.rowCount ?? 0) === 0) return false;
-      await client.query(
-        `update runs
-         set pending_approvals = coalesce(
-           (select jsonb_agg(entry)
-            from jsonb_array_elements(pending_approvals) entry
-            where entry->>'requestId' <> $2 and entry->>'opId' <> $2),
-           '[]'::jsonb
-         ), updated_at = now()
-         where id = $1`,
-        [id, requestId],
-      );
-      {
-        await client.query(
-          `insert into approval_decisions(
-             id, tenant_id, run_id, request_id, scope, scope_key, approved, reason,
-             edited_arguments, decided_by, auto_reviewed, policy_rule_id, fingerprint,
-             decided_at
-           ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, false, $11, $12, now())
-           on conflict (tenant_id, scope_key) do update set
-             approved = excluded.approved,
-             reason = excluded.reason,
-             edited_arguments = excluded.edited_arguments,
-             decided_by = excluded.decided_by,
-             policy_rule_id = excluded.policy_rule_id,
-             fingerprint = excluded.fingerprint,
-             decided_at = excluded.decided_at`,
-          [
-            randomUUID(),
-            auth.tenantId,
-            id,
-            requestId,
-            scope,
-            scopeKey,
-            body.approved,
-            body.reason ?? null,
-            JSON.stringify(body.editedArguments ?? null),
-            auth.principalId,
-            approvalRequest.matched_rule_id,
-            approvalRequest.fingerprint,
-          ],
-        );
-      }
-      if (deps.config.executionMode === "engine") {
-        await client.query(
-          `insert into approval_dispatch(tenant_id, run_id, request_id, decision)
-           values ($1, $2, $3, $4::jsonb)
-           on conflict (run_id, request_id) do update set
-             decision = excluded.decision,
-             status = 'pending',
-             attempts = 0,
-             available_at = now(),
-             last_error = null,
-             updated_at = now()`,
-          [auth.tenantId, id, requestId, JSON.stringify(decision)],
-        );
-      }
-      return true;
     });
-    if (!approved) {
+    if (!outcome.ok) {
+      reply.code(outcome.status);
+      return { error: outcome.error };
+    }
+    if (outcome.result.status === "not_pending") {
       reply.code(409);
       return { error: { code: "APPROVAL_NOT_PENDING", message: "approval request is no longer pending" } };
+    }
+    if (outcome.result.status.startsWith("awaiting_second_approver")) {
+      await audit(deps.db, auth, "run.approve", "run", id, {
+        approved: body.approved,
+        requestId,
+        scope,
+        awaiting: true,
+      });
+      return { runId: id, requestId, scope, status: outcome.result.status };
     }
     if (deps.config.executionMode === "engine") {
       await audit(deps.db, auth, "run.approve", "run", id, {
@@ -21003,6 +21069,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           if (auth.paired && !(await pairedReauthorize(deps.db, auth))) return false;
           return Boolean(await resolveOwnedRun(auth, id, { allowAdminRead: true }));
         },
+        validateCursor: true,
       },
       sseCorsHeaders(request),
     );
@@ -22064,12 +22131,57 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.get("/v1/runs/:id/activity", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
-    const run = (await resolveOwnedRun(auth, id, { allowAdminRead: true }))?.run;
-    if (!run) {
+    const query = request.query as {
+      view?: string;
+      after?: string;
+      limit?: string;
+      includeInternal?: string;
+      includeDeltas?: string;
+    };
+    const owned = await resolveRunActivityAccess(auth, id, request);
+    if (!owned) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "run not found" } };
     }
-    const query = request.query as { after?: string; limit?: string; includeInternal?: string };
+    if (query.view === "activity") {
+      let run = owned.run;
+      const hasPending =
+        Array.isArray(run.pending_approvals) && run.pending_approvals.length > 0;
+      if (run.status === "waiting" || hasPending) {
+        await expirePendingApprovals(deps.db, auth.tenantId);
+        await escalatePendingApprovals(deps.db, auth.tenantId);
+        const refreshed = await deps.db.one<RunRow>(
+          `select * from runs where id = $1 and tenant_id = $2`,
+          [id, auth.tenantId],
+        );
+        if (refreshed) run = refreshed;
+      }
+      const events = await runActivity.events({
+        tenantId: auth.tenantId,
+        runId: id,
+        run,
+        ...(query.after !== undefined ? { after: query.after } : {}),
+        includeDeltas: query.includeDeltas !== "0" && query.includeDeltas !== "false",
+      });
+      const pendingApprovals = await runActivity.pendingApprovals({
+        tenantId: auth.tenantId,
+        runId: id,
+        run,
+        viewer: {
+          principalId: auth.principalId,
+          role: auth.role,
+          grants: auth.grants ?? [],
+        },
+      });
+      return {
+        view: "activity",
+        status: run.status,
+        events,
+        pendingApprovals,
+      };
+    }
+    // Legacy `/activity` without `view=activity` keeps its kind-oriented
+    // history shape for existing SDK clients.
     return {
       events: await activity.list(auth.tenantId, {
         runId: id,
@@ -22502,11 +22614,33 @@ function streamEvents(
   options: {
     snapshotMessages?: () => Promise<unknown[]>;
     reauthorize?: () => Promise<boolean>;
+    /** Optional allowlist-style projection shared with replay reads. */
+    project?: (event: {
+      id: string;
+      type: string;
+      data: unknown;
+      created_at: Date;
+    }) => unknown;
+    /** Restrict the SQL cursor to these event types (safe activity view). */
+    eventTypes?: readonly string[];
+    /**
+     * Replay from the beginning when Last-Event-ID is not an event of this
+     * stream (ahead of head, another run/session, or a filtered event).
+     */
+    validateCursor?: boolean;
   } = {},
   corsHeaders: Record<string, string> = {},
 ): void {
   const query = request.query as { after?: string };
-  let lastId = Number(request.headers["last-event-id"] ?? query.after ?? 0);
+  const headerCursor = request.headers["last-event-id"];
+  const rawCursor =
+    typeof headerCursor === "string"
+      ? headerCursor
+      : Array.isArray(headerCursor)
+        ? headerCursor[0]
+        : query.after;
+  const parsedCursor = rawCursor !== undefined && rawCursor !== "" ? Number(rawCursor) : 0;
+  let lastId = Number.isFinite(parsedCursor) && parsedCursor > 0 ? Math.trunc(parsedCursor) : 0;
   reply.raw.writeHead(200, {
     "content-type": "text/event-stream",
     "cache-control": "no-cache, no-transform",
@@ -22517,34 +22651,99 @@ function streamEvents(
   reply.raw.write(`retry: 1000\n\n`);
   metrics.sseConnections += 1;
   let closed = false;
+  let connected = false;
+  let sendActive = false;
+  let sendQueued = false;
+  const timers: {
+    poll?: ReturnType<typeof setInterval>;
+    heartbeat?: ReturnType<typeof setInterval>;
+  } = {};
   const close = (notify = false) => {
     if (closed) return;
     closed = true;
     metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
-    clearInterval(timer);
-    clearInterval(heartbeat);
+    if (timers.poll) clearInterval(timers.poll);
+    if (timers.heartbeat) clearInterval(timers.heartbeat);
     if (notify) {
       reply.raw.write(`event: closed\ndata: ${JSON.stringify({ reason: "authorization_lost" })}\n\n`);
     }
     reply.raw.end();
   };
+  const batchSize = 500;
   const send = async () => {
     if (closed) return;
-    if (options.reauthorize && !(await options.reauthorize())) {
-      close(true);
+    const types = options.eventTypes;
+    let more = true;
+    while (more && !closed) {
+      if (options.reauthorize && !(await options.reauthorize())) {
+        close(true);
+        return;
+      }
+      const events = types?.length
+        ? await db.query<{ id: string; type: string; data: unknown; created_at: Date }>(
+            `select id, type, data, created_at from run_events
+             where tenant_id = $1 and ${column} = $2 and id > $3
+               and type = any($4::text[])
+             order by id asc limit $5`,
+            [tenantId, value, lastId, [...types], batchSize],
+          )
+        : await db.query<{ id: string; type: string; data: unknown; created_at: Date }>(
+            `select id, type, data, created_at from run_events
+             where tenant_id = $1 and ${column} = $2 and id > $3
+             order by id asc limit $4`,
+            [tenantId, value, lastId, batchSize],
+          );
+      if (closed) return;
+      if (events.length === 0) break;
+      for (const event of events) {
+        if (closed) return;
+        const numericId = Number(event.id);
+        if (Number.isFinite(numericId) && numericId > lastId) lastId = numericId;
+        const outbound = options.project ? options.project(event) : event;
+        if (outbound === undefined) continue;
+        reply.raw.write(`id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(outbound)}\n\n`);
+      }
+      more = events.length >= batchSize;
+    }
+  };
+  const runSendLoop = async () => {
+    if (closed) return;
+    if (sendActive) {
+      sendQueued = true;
       return;
     }
-    const events = await db.query<{ id: string; type: string; data: unknown; created_at: Date }>(
-      `select id, type, data, created_at from run_events
-       where tenant_id = $1 and ${column} = $2 and id > $3 order by id asc limit 100`,
-      [tenantId, value, lastId],
-    );
-    for (const event of events) {
-      lastId = Number(event.id);
-      reply.raw.write(`id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    sendActive = true;
+    try {
+      do {
+        sendQueued = false;
+        await send();
+      } while (sendQueued && !closed);
+    } catch {
+      close(false);
+    } finally {
+      sendActive = false;
     }
   };
   const connect = async () => {
+    if (closed) return;
+    // A stale cursor (ahead of head, from another run/session or filtered)
+    // must replay from the beginning instead of skipping history.
+    if (options.validateCursor && lastId > 0) {
+      const types = options.eventTypes;
+      const existing = types?.length
+        ? await db.one<{ id: string }>(
+            `select id from run_events
+             where tenant_id = $1 and ${column} = $2 and id = $3
+               and type = any($4::text[])`,
+            [tenantId, value, lastId, [...types]],
+          )
+        : await db.one<{ id: string }>(
+            `select id from run_events
+             where tenant_id = $1 and ${column} = $2 and id = $3`,
+            [tenantId, value, lastId],
+          );
+      if (!existing) lastId = 0;
+    }
     // Snapshot recovery (AGT-27): a cursor ahead of the head or behind the
     // oldest retained event cannot be resumed incrementally; send the
     // committed transcript snapshot at the head cursor, then stream live.
@@ -22564,11 +22763,19 @@ function streamEvents(
         lastId = head;
       }
     }
-    await send();
   };
-  void connect().catch(() => close(false));
-  const timer = setInterval(() => { void send().catch(() => close(false)); }, 250);
-  const heartbeat = setInterval(() => { if (!closed) reply.raw.write(": ping\n\n"); }, 15000);
+  void connect()
+    .then(() => {
+      connected = true;
+      return runSendLoop();
+    })
+    .catch(() => close(false));
+  timers.poll = setInterval(() => {
+    if (connected) void runSendLoop();
+  }, 250);
+  timers.heartbeat = setInterval(() => {
+    if (!closed) reply.raw.write(": ping\n\n");
+  }, 15000);
   request.raw.on("close", () => close(false));
 }
 
