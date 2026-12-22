@@ -1336,13 +1336,13 @@ function mapOpenAiModelRow(
   };
 }
 
-async function fetchManagedInferenceModels(params: {
+export async function fetchManagedInferenceModels(params: {
   baseUrl: string;
   apiKey?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   refresh?: boolean;
-}): Promise<{ models: ProviderModel[]; truncated: boolean; available: boolean }> {
+}): Promise<{ models: ProviderModel[]; truncated: boolean; available: boolean; constraints?: unknown }> {
   const defaultModel = (): ProviderModel => ({
     id: MANAGED_INFERENCE_MODEL,
     name: "Nexus Default",
@@ -1407,7 +1407,7 @@ async function fetchManagedInferenceModels(params: {
   if (!seen.has(MANAGED_INFERENCE_MODEL)) {
     models.unshift(defaultModel());
   }
-  return { models, truncated: false, available: true };
+  return { models, truncated: false, available: true, constraints: (payload as { constraints?: unknown }).constraints };
 }
 
 export async function fetchProviderModelsForPreset(

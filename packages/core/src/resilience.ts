@@ -1,8 +1,10 @@
 import type {
+  ModelCapabilities,
   ModelGenerateOptions,
   ModelProviderPort,
   ModelRequest,
   ModelResponse,
+  PreparedModelRequest,
 } from "@kasitek/runtime";
 
 export const providerMetrics = {
@@ -34,6 +36,10 @@ export class ResilientModelProvider implements ModelProviderPort {
   readonly id: string;
   readonly capabilities;
   readonly pricing;
+  readonly prepareRequest?: (
+    request: ModelRequest,
+    options?: ModelGenerateOptions,
+  ) => PreparedModelRequest;
   readonly reportsProviderAttempts = true;
   private failures = 0;
   private openUntil = 0;
@@ -62,6 +68,9 @@ export class ResilientModelProvider implements ModelProviderPort {
     this.id = `${primary.id}+resilient`;
     this.capabilities = primary.capabilities;
     this.pricing = primary.pricing;
+    if (typeof primary.prepareRequest === "function") {
+      this.prepareRequest = (request, opts) => primary.prepareRequest!(request, opts);
+    }
     this.timeoutMs = options.timeoutMs ?? 60_000;
     this.maxRetries = options.maxRetries ?? 1;
     this.retryBaseMs = options.retryBaseMs ?? 250;
@@ -143,6 +152,12 @@ export class ResilientModelProvider implements ModelProviderPort {
     }
   }
 
+  capabilitiesFor(
+    request: Pick<ModelRequest, "provider" | "model">,
+  ): ModelCapabilities | undefined {
+    return this.primary.capabilitiesFor?.(request) ?? this.capabilities;
+  }
+
   /**
    * Use only the selected primary model. Summarization must not silently switch
    * to the fallback model; the runtime handles failure with its deterministic
@@ -198,6 +213,10 @@ export class ResilientModelProvider implements ModelProviderPort {
         this.failures = 0;
         return response;
       } catch (error) {
+        // The runtime owns size recovery. Retrying the same oversized
+        // payload here cannot help and can open the provider circuit.
+        if (error instanceof Error && (/HTTP 413\b/.test(error.message) ||
+            (error as { details?: { status?: number } }).details?.status === 413)) throw error;
         lastError = error;
         providerMetrics.failures += 1;
         if (error instanceof Error && /timeout/i.test(error.message)) providerMetrics.timeouts += 1;

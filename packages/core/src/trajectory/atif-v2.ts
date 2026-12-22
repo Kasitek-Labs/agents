@@ -1475,6 +1475,7 @@ export function buildAtifV2FromRun(input: AtifRunInput): AtifV2Bundle {
       case "context.retrieval_failed":
       case "context.compacted":
       case "context.maintained":
+      case "context.budget":
       case "context.usage":
       case "context.managed_memory_retrieved":
       case "context.managed_memory_resolved":

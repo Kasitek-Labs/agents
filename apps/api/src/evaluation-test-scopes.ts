@@ -85,10 +85,21 @@ export function orderDeletionTables(tables: TenantTable[]): string[] {
   return ordered;
 }
 
+function normalizePgReferences(value: unknown): string[] {
+  if (Array.isArray(value)) return value.map(String);
+  if (typeof value !== "string") return [];
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === "{}") return [];
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return [];
+  return trimmed.slice(1, -1).split(",").map((entry) => entry.trim().replace(/^"|"$/g, "")).filter(Boolean);
+}
+
 async function tenantTables(client: PoolClient): Promise<TenantTable[]> {
-  const result = await client.query<{ name: string; references: string[] | null }>(
+  const result = await client.query<{ name: string; references: unknown }>(
     `select c.relname as name,
-            coalesce(array_agg(distinct rc.relname) filter (where rc.relname is not null), '{}') as references
+            -- ON DELETE SET NULL edges never block deleting the parent first;
+            -- excluding them avoids false cycles such as secret_refs <-> secret_resolvers.
+            coalesce(array_agg(distinct rc.relname) filter (where rc.relname is not null and con.confdeltype <> 'n'), '{}')::text[] as references
      from pg_class c
      join pg_namespace n on n.oid = c.relnamespace and n.nspname = current_schema()
      left join pg_constraint con on con.contype = 'f' and con.conrelid = c.oid
@@ -103,7 +114,7 @@ async function tenantTables(client: PoolClient): Promise<TenantTable[]> {
   );
   return result.rows
     .filter((row) => !PROTECTED_TABLES.has(row.name))
-    .map((row) => ({ name: row.name, references: row.references ?? [] }));
+    .map((row) => ({ name: row.name, references: normalizePgReferences(row.references) }));
 }
 
 async function resourceCounts(client: PoolClient, tenantId: string, tables: TenantTable[]): Promise<Record<string, number>> {

@@ -2,6 +2,7 @@ import {
   createAgentRuntime,
   createLocalExecutionAdapter,
   createMcpToolAdapter,
+  planAuxiliaryModelRequest,
   toPublicRunEvent,
   type AgentDefinition,
   type AgentMessage,
@@ -696,53 +697,50 @@ function createRuntimeContextPolicy(
   signal?: AbortSignal,
 ): ContextPolicy {
   const base = config.contextPolicy ?? {};
-  const contextWindow =
-    config.model.contextWindow ??
-    (model as { capabilities?: { contextWindow?: number } }).capabilities?.contextWindow ??
-    32_000;
-  const maxChars = Math.max(24_000, Math.min(400_000, contextWindow));
+  const modelCaps = (
+    model as { capabilities?: { contextWindow?: number; maxInputTokens?: number } }
+  ).capabilities;
+  const boundCandidates = [
+    config.model.contextWindow,
+    config.model.capabilities?.maxInputTokens,
+    modelCaps?.contextWindow,
+    modelCaps?.maxInputTokens,
+  ].filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0);
+  const effectiveInput = boundCandidates.length > 0 ? Math.min(...boundCandidates) : 32_000;
+  const maxChars = Math.min(400_000, Math.max(4_000, effectiveInput * 3));
   const summaryMaxTokens = Math.min(
     2_000,
     Math.max(400, base.summaryMaxTokens ?? 1_200),
   );
+  const minimalAgent: AgentDefinition = {
+    id: "summarizer",
+    instructions: CONTEXT_SUMMARY_PROMPT,
+    model: config.model,
+    context: base,
+  };
   return {
     ...base,
     summarizer: async (messages) => {
       const transcript = formatSummaryTranscript(messages, maxChars);
-      const request = {
-        model: config.model.model,
-        systemInstructions: CONTEXT_SUMMARY_PROMPT,
-        messages: [{ role: "user" as const, content: transcript }],
-        tools: [],
-        maxOutputTokens: summaryMaxTokens,
-        temperature: 0.2,
-      };
       const call = async (extra?: string) => {
+        const planned = planAuxiliaryModelRequest({
+          agent: minimalAgent,
+          model: config.model,
+          ...(model.capabilities ? { modelCapabilities: model.capabilities } : {}),
+          instructions: CONTEXT_SUMMARY_PROMPT,
+          messages: [
+            { role: "user" as const, content: transcript },
+            ...(extra ? [{ role: "user" as const, content: extra }] : []),
+          ],
+          maxOutputTokens: summaryMaxTokens,
+          temperature: 0.2,
+          ...(model.prepareRequest
+            ? { prepareRequest: (req) => model.prepareRequest!(req) }
+            : {}),
+        });
         const response = await (model instanceof ResilientModelProvider
-          ? model.generatePrimary(
-              {
-                ...request,
-                messages: extra
-                  ? [
-                      ...request.messages,
-                      { role: "user" as const, content: extra },
-                    ]
-                  : request.messages,
-              },
-              { ...(signal ? { signal } : {}) },
-            )
-          : model.generate(
-              {
-                ...request,
-                messages: extra
-                  ? [
-                      ...request.messages,
-                      { role: "user" as const, content: extra },
-                    ]
-                  : request.messages,
-              },
-              { ...(signal ? { signal } : {}) },
-            ));
+          ? model.generatePrimary(planned.request, { ...(signal ? { signal } : {}) })
+          : model.generate(planned.request, { ...(signal ? { signal } : {}) }));
         return response.content.trim();
       };
       let summary = await call();
@@ -2173,26 +2171,34 @@ export class LocalRunExecutor implements RunExecutor {
         15000,
       );
       try {
-        const response = await model.generate(
-          {
-            model: config.model.model,
-            systemInstructions:
-              "You name chat sessions. Return only a short, specific title of 3 to 6 words. " +
-              "Use the same language as the user. Do not use quotes, markdown, or trailing punctuation.",
-            messages: [
-              {
-                role: "user",
-                content:
-                  `User message:\n${userText.slice(0, 2000)}\n\n` +
-                  `Assistant reply:\n${assistantText.slice(0, 2000)}`,
-              },
-            ],
-            tools: [],
-            maxOutputTokens: 32,
-            temperature: 0.2,
+        const systemInstructions =
+          "You name chat sessions. Return only a short, specific title of 3 to 6 words. " +
+          "Use the same language as the user. Do not use quotes, markdown, or trailing punctuation.";
+        const planned = planAuxiliaryModelRequest({
+          agent: {
+            id: "session-title",
+            instructions: systemInstructions,
+            model: config.model,
+            context: config.contextPolicy ?? {},
           },
-          { signal: controller.signal },
-        );
+          model: config.model,
+          ...(model.capabilities ? { modelCapabilities: model.capabilities } : {}),
+          instructions: systemInstructions,
+          messages: [
+            {
+              role: "user",
+              content:
+                `User message:\n${userText.slice(0, 2000)}\n\n` +
+                `Assistant reply:\n${assistantText.slice(0, 2000)}`,
+            },
+          ],
+          maxOutputTokens: 32,
+          temperature: 0.2,
+          ...(model.prepareRequest
+            ? { prepareRequest: (req) => model.prepareRequest!(req) }
+            : {}),
+        });
+        const response = await model.generate(planned.request, { signal: controller.signal });
         title = normalizeSessionTitle(response.content) || null;
       } finally {
         clearTimeout(timer);

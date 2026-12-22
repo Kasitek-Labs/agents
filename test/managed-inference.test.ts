@@ -11,7 +11,10 @@ import {
   MANAGED_INFERENCE_PRESET_ID,
   providerCatalogue,
 } from "../packages/core/src/provider-catalog.js";
-import { createProviderAwareModelFactory } from "../packages/core/src/providers.js";
+import {
+  clearManagedDiscoveryCache,
+  createProviderAwareModelFactory,
+} from "../packages/core/src/providers.js";
 import { preflightAgentDefinition } from "../packages/core/src/preflight.js";
 import type { PortableAgentDefinition } from "../packages/core/src/agent-definition.js";
 
@@ -37,13 +40,13 @@ interface MockCloud {
     body: Record<string, unknown>;
     aborted: boolean;
   }>;
-  setMode: (mode: "json" | "stream" | "error429" | "error401" | "hang") => void;
+  setMode: (mode: "json" | "stream" | "error429" | "error401" | "error413" | "hang") => void;
   close: () => Promise<void>;
 }
 
 async function startMockCloud(): Promise<MockCloud> {
   const calls: MockCloud["calls"] = [];
-  let mode: "json" | "stream" | "error429" | "error401" | "hang" = "json";
+  let mode: "json" | "stream" | "error429" | "error401" | "error413" | "hang" = "json";
   const server = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk as Buffer));
@@ -78,6 +81,7 @@ async function startMockCloud(): Promise<MockCloud> {
       response.end(
         JSON.stringify({
           defaultModel: MANAGED_INFERENCE_MODEL,
+          constraints: { version: 1, accounting: "nexus-v1", limits: { maxInputTokens: 8192, maxTools: 42 } },
           models: [
             { id: MANAGED_INFERENCE_MODEL, name: "Free Models Router", free: true, contextLength: 200_000 },
             { id: FREE_MODEL, name: "Meta: Llama 3.3 70B Instruct (free)", free: true, contextLength: 131_072 },
@@ -99,6 +103,11 @@ async function startMockCloud(): Promise<MockCloud> {
     if (mode === "error401") {
       response.writeHead(401, { "content-type": "application/json" });
       response.end(JSON.stringify({ error: { code: "GRANT_REVOKED", message: "The inference grant has been revoked" } }));
+      return;
+    }
+    if (mode === "error413") {
+      response.writeHead(413, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: { code: "INPUT_TOO_LARGE", message: "too large", details: { limit: 8192, estimated: 9000 } } }));
       return;
     }
     if (mode === "hang") {
@@ -518,7 +527,7 @@ describe("managed inference provider opt-in and isolation", () => {
       });
       expect(managedResult.content).toBe("managed-ok");
       expect((managedAdapter as { lastServedModel?: string }).lastServedModel).toBe(ACTUAL_MODEL);
-      expect(cloud.calls).toHaveLength(1);
+      expect(cloud.calls.map(c => c.method)).toEqual(["GET", "POST"]);
       expect(byokCalls).toEqual(["byok-model"]);
 
       // A brand-new workspace can use Nexus Default as the working default without BYOK.
@@ -615,8 +624,11 @@ describe("managed inference provider opt-in and isolation", () => {
       expect(response.usage.totalTokens).toBe(22);
       expect(toolDeltas.length).toBeGreaterThan(0);
       expect((adapter as { lastServedModel?: string }).lastServedModel).toBe(ACTUAL_MODEL);
-      expect(cloud.calls).toHaveLength(1);
-      const call = cloud.calls[0]!;
+      expect(cloud.calls.map(c => c.method)).toEqual(["GET", "POST"]);
+      expect(adapter.capabilities).toMatchObject({
+        contextWindow: 200_000, maxInputTokens: 8192, maxTools: 42, inputAccounting: "nexus-v1",
+      });
+      const call = cloud.calls[1]!;
       expect(call.path).toBe("/v1/inference/chat/completions");
       expect(call.authorization).toBe(`Bearer ${GRANT_TOKEN}`);
       expect(call.body.model).toBe(MANAGED_INFERENCE_MODEL);
@@ -759,6 +771,56 @@ describe("managed inference provider opt-in and isolation", () => {
       });
       expect(missingGrant.blockers.map((blocker) => blocker.code)).toContain("INFERENCE_GRANT_MISSING");
     } finally {
+      await cloud.close();
+    }
+  });
+
+  it("caches managed model discovery across runs and invalidates on HTTP 413", async () => {
+    clearManagedDiscoveryCache();
+    const cloud = await startMockCloud();
+    try {
+      const config = serverConfig({ managedInference: { endpointUrl: cloud.baseUrl } });
+      await buildTestApp(config);
+      const created = await api("POST", "/v1/provider-connections", {
+        body: {
+          name: "Nexus Default",
+          presetId: MANAGED_INFERENCE_PRESET_ID,
+          apiKey: GRANT_TOKEN,
+          model: MANAGED_INFERENCE_MODEL,
+          setDefault: true,
+        },
+      });
+      const connectionId = created.json.connection.id as string;
+      const factory = createProviderAwareModelFactory(
+        db,
+        config,
+        async () => createScriptedModelAdapter([]),
+      );
+      const agentConfig = { model: { model: MANAGED_INFERENCE_MODEL, connectionId } };
+      const req = {
+        model: MANAGED_INFERENCE_MODEL,
+        systemInstructions: "Sys",
+        messages: [{ role: "user" as const, content: "hi" }],
+        tools: [],
+      };
+      const first = await factory(agentConfig, "tenant-managed-a");
+      expect(typeof first.prepareRequest).toBe("function");
+      await first.generate(req);
+      const second = await factory(agentConfig, "tenant-managed-a");
+      await second.generate(req);
+      const getsBefore413 = cloud.calls.filter((call) => call.method === "GET");
+      const postsBefore413 = cloud.calls.filter((call) => call.method === "POST");
+      expect(getsBefore413).toHaveLength(1);
+      expect(postsBefore413).toHaveLength(2);
+
+      // HTTP 413 invalidates the discovery cache so the next factory refreshes limits.
+      cloud.setMode("error413");
+      await expect(second.generate(req)).rejects.toThrow("413");
+      cloud.setMode("json");
+      await factory(agentConfig, "tenant-managed-a");
+      expect(cloud.calls.filter((call) => call.method === "GET")).toHaveLength(2);
+    } finally {
+      clearManagedDiscoveryCache();
       await cloud.close();
     }
   });
