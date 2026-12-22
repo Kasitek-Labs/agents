@@ -13,6 +13,11 @@ export const openapiOperations = [
   },
   {
     "method": "GET",
+    "path": "/v1/telemetry",
+    "description": null
+  },
+  {
+    "method": "GET",
     "path": "/v1/agents",
     "description": null
   },

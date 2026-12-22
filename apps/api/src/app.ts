@@ -182,6 +182,11 @@ import {
 } from "../../../packages/core/src/run-timeline.js";
 import { loadRunAtifV2 } from "../../../packages/core/src/trajectory/atif-v2.js";
 import {
+  ProductTelemetryClient,
+  detectTelemetryDeployment,
+  sanitizeTelemetryError,
+} from "../../../packages/core/src/product-telemetry.js";
+import {
   activateWorkflowTriggerVersion,
   createWorkflowTrigger,
   createWorkflowTriggerVersion,
@@ -553,6 +558,8 @@ export interface AppDependencies {
   mailer?: Mailer;
   /** Optional fetch implementation for Cloud JWKS verification in isolated tests. */
   pairingFetch?: typeof fetch;
+  /** Optional anonymous product telemetry client override. */
+  productTelemetry?: ProductTelemetryClient;
 }
 
 interface AgentBody {
@@ -1233,6 +1240,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.server.headersTimeout = deps.config.requestTimeoutMs ?? 30_000;
   app.server.timeout = deps.config.requestTimeoutMs ?? 30_000;
   app.server.maxRequestsPerSocket = deps.config.maxRequestsPerSocket ?? 1_000;
+  const productTelemetry =
+    deps.productTelemetry ??
+    new ProductTelemetryClient({
+      product: "agent-server",
+      version: deps.config.serverVersion ?? "0.1.0",
+      deployment: detectTelemetryDeployment(process.env, "self-hosted"),
+      env: process.env,
+    });
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof ApiHttpError) {
       reply.code(error.statusCode).send(apiErrorResponse(reply, error));
@@ -1278,6 +1293,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       });
       return;
     }
+    void productTelemetry.emit("error.unhandled", {
+      errorCode: "internal",
+      errorStage: "unknown",
+      success: false,
+      ...sanitizeTelemetryError(error),
+    });
     reply.code(500).send({
       error: {
         code: "INTERNAL_ERROR",
@@ -1345,6 +1366,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     memoryClients,
     ...(deps.approvalClassifier ? { approvalClassifier: deps.approvalClassifier } : {}),
     ...(deps.generateSessionTitles ? { generateSessionTitles: true } : {}),
+    productTelemetry,
     webSearch,
     logger: app.log,
   });
@@ -2509,6 +2531,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   });
 
   app.get("/health", async () => ({ status: "ok" }));
+  app.get("/v1/telemetry", async () => productTelemetry.publicStatus());
   app.get("/metrics", async (request, reply) => {
     const auth = await authenticate(deps.db, request.headers.authorization);
     if (!auth) {
@@ -2664,6 +2687,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   });
 
   app.addHook("preHandler", async (request, reply) => {
+    if (request.method === "GET" && (request.url === "/v1/telemetry" || request.url.startsWith("/v1/telemetry?"))) return;
     if (request.url.startsWith("/v1/mcp/oauth/callback")) return;
     if (request.url.startsWith("/v1/client-portal/")) return;
     const pairingPath = request.url.split("?")[0] ?? request.url;

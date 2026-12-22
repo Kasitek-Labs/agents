@@ -90,6 +90,14 @@ import {
   type AgentsMemoryClientFactory,
 } from "./memory/client.js";
 import { resolveManagedMemoryRuntime } from "./memory/runtime-port.js";
+import {
+  ProductTelemetryClient,
+  bucketDurationMs,
+  bucketToolCount,
+  classifyModelFamily,
+  classifyProviderType,
+  sanitizeTelemetryError,
+} from "./product-telemetry.js";
 
 interface ExecutorOptions {
   db: Database;
@@ -105,6 +113,7 @@ interface ExecutorOptions {
   generateSessionTitles?: boolean;
   webSearch?: WebSearchServicePort;
   memoryClients?: AgentsMemoryClientFactory;
+  productTelemetry?: ProductTelemetryClient;
 }
 
 interface AgentKnowledgeResolution {
@@ -2582,6 +2591,79 @@ export class LocalRunExecutor implements RunExecutor {
       });
       await router.route(handoffSessionId, outcome);
     }
+    if (committed && (outcome.status === "Completed" || outcome.status === "Failed")) {
+      void this.emitRunTelemetry(run, outcome, usageRecords);
+    }
     return committed;
+  }
+
+  private emitRunTelemetry(
+    run: RunRow,
+    outcome: Extract<RunOutcome, { status: "Completed" | "Failed" }>,
+    usageRecords?: readonly UsageCostRecordInput[],
+  ): void {
+    const telemetry = this.options.productTelemetry;
+    if (!telemetry) return;
+    try {
+      const modelUsage = usageRecords?.find((record) => record.kind === "model");
+      const rawProvider =
+        modelUsage?.provider ??
+        (this.options.config.model.mode === "deterministic"
+          ? "none"
+          : this.options.config.model.baseUrl?.includes("openrouter")
+            ? "openrouter"
+            : this.options.config.model.baseUrl?.includes("anthropic")
+              ? "anthropic"
+              : this.options.config.model.baseUrl?.includes("openai")
+                ? "openai"
+                : this.options.config.model.baseUrl?.includes("ollama")
+                  ? "ollama"
+                  : this.options.config.model.baseUrl
+                    ? "openai-compatible"
+                    : "other");
+      const rawModel = modelUsage?.model ?? this.options.config.model.model;
+      const counters = outcome.counters;
+      const durationMs = Math.max(0, Date.now() - new Date(run.created_at).getTime());
+      const common = {
+        providerType: classifyProviderType(rawProvider),
+        modelFamily: classifyModelFamily(rawModel),
+        toolCountBucket: bucketToolCount(counters.toolCalls ?? 0),
+        durationBucket: bucketDurationMs(durationMs),
+        usesMcp: Boolean(this.options.mcp),
+        usesApprovals: Boolean(run.pending_approvals?.length),
+        usesOtlp: Boolean(this.options.tracer),
+        ...(Number.isFinite(counters.inputTokens) ? { inputTokens: counters.inputTokens } : {}),
+        ...(Number.isFinite(counters.outputTokens) ? { outputTokens: counters.outputTokens } : {}),
+        ...(Number.isFinite(counters.totalTokens) ? { totalTokens: counters.totalTokens } : {}),
+        ...(Number.isFinite(counters.costUsd) ? { costUsd: counters.costUsd } : {}),
+      };
+      if (outcome.status === "Completed") {
+        void telemetry.emit("run.completed", { ...common, success: true });
+        return;
+      }
+      const code = outcome.error?.code?.toUpperCase() ?? "";
+      const errorCode = code.includes("RATE")
+        ? "rate_limit"
+        : code.includes("AUTH")
+          ? "auth"
+          : code.includes("TIMEOUT")
+            ? "timeout"
+            : code.includes("PROVIDER")
+              ? "provider"
+              : code.includes("CONFIG")
+                ? "configuration"
+                : "internal";
+      const err = new Error(outcome.error?.message ?? "run failed");
+      if (outcome.error?.code) err.name = outcome.error.code.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 64) || "RunError";
+      void telemetry.emit("run.completed", {
+        ...common,
+        success: false,
+        errorCode,
+        errorStage: "model",
+        ...sanitizeTelemetryError(err),
+      });
+    } catch {
+      // Telemetry must never affect run completion.
+    }
   }
 }
