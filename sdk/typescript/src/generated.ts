@@ -2218,6 +2218,11 @@ export const openapiOperations = [
   },
   {
     "method": "POST",
+    "path": "/v1/sessions/{id}/continue",
+    "description": "Only valid when the latest visible assistant message was persisted with finishReason=max_tokens and truncated=true. The continuation prompt is kept in model context but is not shown in the visible transcript."
+  },
+  {
+    "method": "POST",
     "path": "/v1/sessions/{id}/stop",
     "description": null
   },

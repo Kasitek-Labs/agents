@@ -2722,6 +2722,57 @@
               "null"
             ]
           },
+          "deploymentPinned": {
+            "type": "boolean",
+            "description": "True when the chat is pinned to deploymentVersion for tests/evaluation or because it is an embedded host chat."
+          },
+          "deploymentVersion": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Version of the chat's current deployment."
+          },
+          "activeDeploymentId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Currently active deployment for the agent, when it differs from a pinned deployment."
+          },
+          "activeVersion": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Version of the currently active deployment."
+          },
+          "effectiveDeploymentId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Deployment the chat's next message will use: the pinned deployment, otherwise the active deployment."
+          },
+          "effectiveVersion": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Version the chat's next message will use."
+          },
+          "versionSource": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "pinned",
+              "active",
+              "draft",
+              null
+            ]
+          },
           "projectId": {
             "type": [
               "string",
@@ -2843,7 +2894,40 @@
           },
           "metadata": {
             "type": "object",
-            "additionalProperties": true
+            "additionalProperties": true,
+            "description": "Message-level flags. The final assistant message of a completed turn carries finishReason; a provider length stop also sets truncated=true and resumable=true."
+          },
+          "runId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deploymentId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Deployment that produced this turn."
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Agent version that produced this turn. Immutable run metadata used for inline version transitions."
+          },
+          "versionSource": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "pinned",
+              "active",
+              "draft",
+              null
+            ]
           }
         },
         "additionalProperties": true
@@ -2895,6 +2979,30 @@
               "string",
               "null"
             ]
+          },
+          "deploymentId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "versionSource": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "pinned",
+              "active",
+              "draft",
+              null
+            ]
           }
         },
         "additionalProperties": true
@@ -2907,6 +3015,10 @@
           },
           "deploymentId": {
             "type": "string"
+          },
+          "pinned": {
+            "type": "boolean",
+            "description": "Pin the chat to the deployment resolved at creation instead of following the agent's active deployment on each new message. Supplying deploymentId or using an embedded browser session also pins the chat. Use for tests and evaluation."
           },
           "draftId": {
             "type": "string"
@@ -3112,6 +3224,14 @@
                 ]
               }
             ]
+          }
+        }
+      },
+      "ChatContinueRequest": {
+        "type": "object",
+        "properties": {
+          "clientRequestId": {
+            "type": "string"
           }
         }
       },
@@ -33190,6 +33310,64 @@
           },
           "409": {
             "description": "CHAT_BUSY or IDEMPOTENCY_CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/continue": {
+      "post": {
+        "summary": "Manually continue an assistant response that stopped for output length",
+        "description": "Only valid when the latest visible assistant message was persisted with finishReason=max_tokens and truncated=true. The continuation prompt is kept in model context but is not shown in the visible transcript.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatContinueRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Continuation turn",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatTurn"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found or not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CHAT_BUSY, NOTHING_TO_CONTINUE or IDEMPOTENCY_CONFLICT",
             "content": {
               "application/json": {
                 "schema": {

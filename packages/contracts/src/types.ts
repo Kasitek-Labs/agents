@@ -207,6 +207,9 @@ export interface RunRow {
   config_hash?: string | null;
   mode?: "live" | "draft" | null;
   ephemeral_deployment_id?: string | null;
+  deployment_id?: string | null;
+  agent_version?: number | null;
+  version_source?: "pinned" | "active" | "draft" | null;
   parent_run_id?: string | null;
   root_run_id?: string | null;
   depth?: number;

@@ -2263,12 +2263,22 @@ export class LocalRunExecutor implements RunExecutor {
       if (outcome.status !== "Completed" && outcome.status !== "Handoff") return;
 
       const sources = collectWebSources(outcome.state.messages);
+      const finishReason = outcome.status === "Completed" ? outcome.finishReason : undefined;
+      // A provider length stop is persisted on the final assistant message so
+      // clients can offer a manual continuation after reload. The metadata is
+      // only consumed when that message has visible text and no pending tool
+      // calls (see commitMessages), which keeps it to genuine resumable text.
+      const finalAssistantMetadata = {
+        ...(sources.length > 0 ? { sources } : {}),
+        ...(finishReason ? { finishReason } : {}),
+        ...(finishReason === "max_tokens" ? { truncated: true, resumable: true } : {}),
+      };
       const committed = await store.commitMessages(client, {
         sessionId: run.session_id!,
         runId: run.id,
         agentId: run.agent_id,
         messages: outcome.state.messages,
-        ...(sources.length > 0 ? { finalAssistantMetadata: { sources } } : {}),
+        ...(Object.keys(finalAssistantMetadata).length > 0 ? { finalAssistantMetadata } : {}),
       });
 
       const previousCompaction = session.compaction ?? undefined;

@@ -48,6 +48,8 @@ export interface SessionRow {
   draft_revision: number | null;
   draft_config_hash: string | null;
   model_connection_id: string | null;
+  deployment_pinned: boolean;
+  deployment_pinned_at: Date | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -75,6 +77,10 @@ export interface SessionMessage {
   sequence: number;
   createdAt: string;
   metadata?: Record<string, unknown>;
+  runId?: string | null;
+  deploymentId?: string | null;
+  version?: number | null;
+  versionSource?: "pinned" | "active" | "draft" | null;
 }
 
 export interface SessionRunContext {
@@ -108,6 +114,7 @@ export interface CreateRootSessionInput {
   draftId?: string | null;
   draftRevision?: number | null;
   draftConfigHash?: string | null;
+  deploymentPinned?: boolean;
 }
 
 const TOOL_OUTPUT_CAP_BYTES = 32 * 1024;
@@ -161,7 +168,8 @@ export class PgSessionTranscriptStore {
          active_agent_id, parent_agent_id, model, title, descriptor, created_at, updated_at,
          project_id, environment_id, memory_subject_type, memory_subject_id, memory_temporary,
          mode, owner_principal_id, owner_kind, origin, title_manual, archived_at, revision,
-         last_activity_at, draft_id, draft_revision, draft_config_hash, model_connection_id
+         last_activity_at, draft_id, draft_revision, draft_config_hash, model_connection_id,
+         deployment_pinned, deployment_pinned_at
        ) values (
          $1, $2, 'root', 'user', $1, $3, $4, $5, $6, $7,
          jsonb_build_object(
@@ -173,7 +181,8 @@ export class PgSessionTranscriptStore {
          ),
          now(), now(), $8, $9, $10, $11, $12,
          $13, $14, $15, $16, $17, null, 1,
-         now(), $18, $19, $20, $21
+         now(), $18, $19, $20, $21,
+         $22, case when $22 then now() else null end
        )
        on conflict (session_id) do update set
          kind = 'root', visibility = 'user', root_session_id = excluded.root_session_id,
@@ -222,6 +231,7 @@ export class PgSessionTranscriptStore {
         input.draftRevision ?? null,
         input.draftConfigHash ?? null,
         input.modelConnectionId ?? null,
+        input.deploymentPinned === true,
       ],
     );
     return row!;
@@ -314,6 +324,8 @@ export class PgSessionTranscriptStore {
       messageId: string;
       content: string;
       agentId?: string;
+      /** Hidden prompts stay in context but are not part of the visible transcript. */
+      uiVisible?: boolean;
     },
   ): Promise<{ sequence: number }> {
     const head = await client.query<{ head_sequence: string }>(
@@ -329,7 +341,7 @@ export class PgSessionTranscriptStore {
       `insert into session_transcript(
          session_id, sequence, message_id, run_id, agent_id, role, payload,
          ui_visible, include_in_context
-       ) values ($1, $2, $3, $4, $5, 'user', $6::jsonb, true, true)
+       ) values ($1, $2, $3, $4, $5, 'user', $6::jsonb, $7, true)
        on conflict (session_id, message_id) do nothing`,
       [
         params.sessionId,
@@ -338,6 +350,7 @@ export class PgSessionTranscriptStore {
         params.runId,
         params.agentId ?? null,
         JSON.stringify({ id: params.messageId, role: "user", content: params.content }),
+        params.uiVisible !== false,
       ],
     );
     return { sequence };
@@ -528,12 +541,21 @@ export class PgSessionTranscriptStore {
       payload: Message;
       created_at: Date;
       metadata: Record<string, unknown>;
+      run_id: string | null;
+      run_deployment_id: string | null;
+      run_agent_version: number | null;
+      run_version_source: "pinned" | "active" | "draft" | null;
     }>(
-      `select sequence, payload, created_at, metadata from session_transcript
-       where session_id = $1 and ui_visible = true
-         and ($2::bigint is null or sequence < $2)
-         and ($4::bigint is null or sequence > $4)
-       order by sequence desc limit $3`,
+      `select t.sequence, t.payload, t.created_at, t.metadata, t.run_id,
+              r.deployment_id as run_deployment_id,
+              r.agent_version as run_agent_version,
+              r.version_source as run_version_source
+       from session_transcript t
+       left join runs r on r.id = t.run_id
+       where t.session_id = $1 and t.ui_visible = true
+         and ($2::bigint is null or t.sequence < $2)
+         and ($4::bigint is null or t.sequence > $4)
+       order by t.sequence desc limit $3`,
       [sessionId, options.before ?? null, limit, options.after ?? null],
     );
     return rows
@@ -548,6 +570,12 @@ export class PgSessionTranscriptStore {
         sequence: numberValue(row.sequence),
         createdAt: row.created_at.toISOString(),
         metadata: row.metadata,
+        runId: row.run_id ?? null,
+        deploymentId: row.run_deployment_id ?? null,
+        version: row.run_agent_version === null || row.run_agent_version === undefined
+          ? null
+          : Number(row.run_agent_version),
+        versionSource: row.run_version_source ?? null,
       }));
   }
 

@@ -29460,6 +29460,69 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sessions/{id}/continue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Manually continue an assistant response that stopped for output length
+         * @description Only valid when the latest visible assistant message was persisted with finishReason=max_tokens and truncated=true. The continuation prompt is kept in model context but is not shown in the visible transcript.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["ChatContinueRequest"];
+                };
+            };
+            responses: {
+                /** @description Continuation turn */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ChatTurn"];
+                    };
+                };
+                /** @description Not found or not owned */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description CHAT_BUSY, NOTHING_TO_CONTINUE or IDEMPOTENCY_CONFLICT */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sessions/{id}/stop": {
         parameters: {
             query?: never;
@@ -30877,6 +30940,20 @@ export interface components {
             /** Format: date-time */
             updatedAt?: string | null;
             deploymentId?: string | null;
+            /** @description True when the chat is pinned to deploymentVersion for tests/evaluation or because it is an embedded host chat. */
+            deploymentPinned?: boolean;
+            /** @description Version of the chat's current deployment. */
+            deploymentVersion?: number | null;
+            /** @description Currently active deployment for the agent, when it differs from a pinned deployment. */
+            activeDeploymentId?: string | null;
+            /** @description Version of the currently active deployment. */
+            activeVersion?: number | null;
+            /** @description Deployment the chat's next message will use: the pinned deployment, otherwise the active deployment. */
+            effectiveDeploymentId?: string | null;
+            /** @description Version the chat's next message will use. */
+            effectiveVersion?: number | null;
+            /** @enum {string|null} */
+            versionSource?: "pinned" | "active" | "draft" | null;
             projectId?: string | null;
             environmentId?: string | null;
             model?: string | null;
@@ -30903,9 +30980,17 @@ export interface components {
             sequence: number;
             /** Format: date-time */
             createdAt: string;
+            /** @description Message-level flags. The final assistant message of a completed turn carries finishReason; a provider length stop also sets truncated=true and resumable=true. */
             metadata?: {
                 [key: string]: unknown;
             };
+            runId?: string | null;
+            /** @description Deployment that produced this turn. */
+            deploymentId?: string | null;
+            /** @description Agent version that produced this turn. Immutable run metadata used for inline version transitions. */
+            version?: number | null;
+            /** @enum {string|null} */
+            versionSource?: "pinned" | "active" | "draft" | null;
         } & {
             [key: string]: unknown;
         };
@@ -30920,12 +31005,18 @@ export interface components {
             model?: string | null;
             draftRevision?: number | null;
             draftConfigHash?: string | null;
+            deploymentId?: string | null;
+            version?: number | null;
+            /** @enum {string|null} */
+            versionSource?: "pinned" | "active" | "draft" | null;
         } & {
             [key: string]: unknown;
         };
         ChatCreateRequest: {
             agentId?: string;
             deploymentId?: string;
+            /** @description Pin the chat to the deployment resolved at creation instead of following the agent's active deployment on each new message. Supplying deploymentId or using an embedded browser session also pins the chat. Use for tests and evaluation. */
+            pinned?: boolean;
             draftId?: string;
             /** @enum {string} */
             mode?: "live" | "draft";
@@ -30976,6 +31067,9 @@ export interface components {
                 connectionId?: string | null;
                 model: string;
             };
+        };
+        ChatContinueRequest: {
+            clientRequestId?: string;
         };
         ChatStopRequest: {
             reason?: string;

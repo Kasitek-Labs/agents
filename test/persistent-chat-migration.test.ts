@@ -94,8 +94,10 @@ describe("persistent chat migration 0070 on populated data", () => {
       draft_id: string | null;
       draft_config_hash: string | null;
       last_activity_at: Date | null;
+      deployment_pinned: boolean;
     }>(
-      `select session_id, mode, owner_principal_id, owner_kind, draft_id, draft_config_hash, last_activity_at
+      `select session_id, mode, owner_principal_id, owner_kind, draft_id, draft_config_hash,
+              last_activity_at, deployment_pinned
        from sessions where tenant_id = 't-mig' order by session_id`,
     );
     const byId = Object.fromEntries(rows.map((row) => [row.session_id, row]));
@@ -103,21 +105,36 @@ describe("persistent chat migration 0070 on populated data", () => {
       mode: "live",
       owner_principal_id: "principal:p-one",
       owner_kind: "principal",
+      deployment_pinned: true,
     });
     expect(byId["s-live"]?.last_activity_at).toBeTruthy();
     expect(byId["s-ambiguous"]?.owner_principal_id).toBeNull();
     expect(byId["s-ambiguous"]?.mode).toBe("live");
+    expect(byId["s-ambiguous"]?.deployment_pinned).toBe(true);
     expect(byId["s-draft"]).toMatchObject({
       mode: "draft",
       owner_principal_id: null,
       draft_id: "draft-mig",
       draft_config_hash: "draft-hash",
+      deployment_pinned: false,
     });
 
     const run = await db.one<{ mode: string; draft_id: string | null }>(
       `select mode, draft_id from runs where id = 'r-live'`,
     );
     expect(run).toMatchObject({ mode: "live", draft_id: null });
+    const runProvenance = await db.one<{
+      deployment_id: string;
+      agent_version: number;
+      version_source: string;
+    }>(
+      `select deployment_id, agent_version, version_source from runs where id = 'r-live'`,
+    );
+    expect(runProvenance).toMatchObject({
+      deployment_id: "d-mig",
+      agent_version: 1,
+      version_source: "pinned",
+    });
     const draftRun = await db.one<{ mode: string; draft_id: string | null }>(
       `select mode, draft_id from runs where id = 'r-a1'`,
     );

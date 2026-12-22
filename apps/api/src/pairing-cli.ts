@@ -4,7 +4,7 @@
  *
  * Usage:
  *   pnpm pairing create --cloud-issuer <https-origin> --cloud-workspace <id> \
- *     --server-url <this-server-origin> --permissions <csv> [--ttl-seconds 300] [--yes]
+ *     --server-url <this-server-origin> (--preset <full|operator|readonly> | --permissions <csv>) [--ttl-seconds 300] [--yes]
  *   pnpm pairing list
  *   pnpm pairing revoke <pairingId>
  *   pnpm pairing rotate-key
@@ -15,6 +15,7 @@
  */
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
+import { PAIRING_PERMISSION_PRESETS } from "../../../packages/core/src/nexus-pairing.js";
 
 const baseUrl = (process.env.AGENTS_API_URL ?? process.env.NEXUS_LOCAL_URL ?? "http://127.0.0.1:3100").replace(/\/+$/, "");
 const adminKey = process.env.AGENTS_ADMIN_API_KEY ?? process.env.SERVER_API_KEY ?? "";
@@ -23,7 +24,7 @@ function usage(): never {
   process.stderr.write(
     [
       "Usage:",
-      "  pairing create --cloud-issuer <url> --cloud-workspace <id> --server-url <origin> --permissions <csv> [--ttl-seconds <1-300>] [--yes]",
+      "  pairing create --cloud-issuer <url> --cloud-workspace <id> --server-url <origin> (--preset <full|operator|readonly> | --permissions <csv>) [--ttl-seconds <1-300>] [--yes]",
       "  pairing list",
       "  pairing revoke <pairingId>",
       "  pairing rotate-key",
@@ -91,10 +92,21 @@ async function main(): Promise<void> {
     const cloudIssuer = values.get("--cloud-issuer");
     const cloudWorkspaceId = values.get("--cloud-workspace");
     const serverUrl = values.get("--server-url");
-    const permissions = (values.get("--permissions") ?? "")
+    const presetName = values.get("--preset");
+    const presetPermissions: string[] = [];
+    if (presetName !== undefined) {
+      if (!Object.prototype.hasOwnProperty.call(PAIRING_PERMISSION_PRESETS, presetName)) {
+        throw new Error(
+          `Invalid --preset "${presetName}". Expected one of: ${Object.keys(PAIRING_PERMISSION_PRESETS).join(", ")}`,
+        );
+      }
+      presetPermissions.push(...PAIRING_PERMISSION_PRESETS[presetName as keyof typeof PAIRING_PERMISSION_PRESETS]);
+    }
+    const extraPermissions = (values.get("--permissions") ?? "")
       .split(",")
       .map((entry) => entry.trim())
       .filter(Boolean);
+    const permissions = [...new Set([...presetPermissions, ...extraPermissions])];
     if (!cloudIssuer || !cloudWorkspaceId || !serverUrl || permissions.length === 0) usage();
     const ttlRaw = values.get("--ttl-seconds");
     const ttlSeconds = ttlRaw === undefined ? undefined : Number(ttlRaw);

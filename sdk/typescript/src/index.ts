@@ -4605,6 +4605,16 @@ export class AgentServerClient {
     );
   }
 
+  continueChat(id: string, options: { clientRequestId?: string } = {}) {
+    return this.request<ChatTurn>(
+      "POST",
+      `/v1/sessions/${encodeURIComponent(id)}/continue`,
+      {
+        ...(options.clientRequestId ? { clientRequestId: options.clientRequestId } : {}),
+      },
+    );
+  }
+
   stopChat(id: string, reason?: string) {
     return this.request<{ sessionId: string; stopped: boolean; runId: string | null; status?: string }>(
       "POST",

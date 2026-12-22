@@ -42,7 +42,7 @@ Persist the user turn and durable work request together. Reconcile interrupted r
 
 Use a short first-message title initially. Preserve manual renames. Revalidate provider permissions and model availability on send. Show the actual model used where available. Never silently switch a user-selected model. Keep Live provider restrictions and agent defaults intact.
 
-Continue on the existing Live version while supported. When a newer version exists, show the version and offer to start a new chat on the latest. If an old deployment is unavailable, keep history readable and explain how to continue safely.
+Live chats follow the agent's currently active deployment on each new message, including rollback, while keeping the chat ID and transcript. Show the effective version in the header and mark inline version transitions. Keep in-flight runs on their starting version, preserve explicit pinning for tests/evaluation, and keep Draft chats on the saved draft. If a pinned deployment is unavailable, keep history readable and explain how to continue safely.
 
 Gate — restart the server mid-conversation, reconnect mid-stream, retry a timed-out send and resume from another SDK client. Verify one user turn and at most one successful response per attempt.
 

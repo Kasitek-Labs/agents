@@ -16,6 +16,10 @@ import { buildApp } from "../apps/api/src/app.js";
 import { createDatabase, migrate, resetDatabase, type Database } from "../packages/db/src/db.js";
 import { seedIdentity } from "../packages/core/src/auth.js";
 import type { ServerConfig } from "../packages/core/src/config.js";
+import {
+  NEXUS_PAIRING_PERMISSIONS,
+  PAIRING_PERMISSION_PRESETS,
+} from "../packages/core/src/nexus-pairing.js";
 import { createScriptedModelAdapter } from "@kasitek/runtime";
 
 const databaseUrl = process.env.DATABASE_URL;
@@ -754,6 +758,164 @@ describe("Nexus Agent Server pairing", () => {
     const afterRevoke = await pairedRequest(token, browser, "GET", url);
     expect(afterRevoke.statusCode).toBe(403);
     expect(afterRevoke.json().error.code).toBe("PAIRING_REVOKED");
+  });
+
+  it("limits provider and web search management grants to the local ceiling", async () => {
+    expect([...PAIRING_PERMISSION_PRESETS.full]).toEqual([...NEXUS_PAIRING_PERMISSIONS]);
+    expect(PAIRING_PERMISSION_PRESETS.full).toContain("providers:manage");
+    expect(PAIRING_PERMISSION_PRESETS.full).toContain("web_search:manage");
+    expect(PAIRING_PERMISSION_PRESETS.operator).not.toContain("providers:manage");
+    expect(PAIRING_PERMISSION_PRESETS.operator).not.toContain("web_search:manage");
+    expect(PAIRING_PERMISSION_PRESETS.readonly).not.toContain("providers:manage");
+    expect(PAIRING_PERMISSION_PRESETS.readonly).not.toContain("web_search:manage");
+
+    const browser = await makeBrowserKey();
+    const workspaceId = `ws-${randomUUID()}`;
+    const ceiling = ["agents:read", "providers:manage", "web_search:manage"];
+    const created = await createPairing({ workspaceId, permissions: ceiling });
+    const inspected = await inspect(created.code);
+    expect(inspected.statusCode).toBe(200);
+    const info = decodeJwt(inspected.json().serverInfo);
+    const grant = await signCloudToken({
+      type: "nexus-pairing-grant",
+      token_use: "nexus-pairing-grant",
+      aud: String(info.serverId),
+      sub: "owner-manage",
+      email: "owner@example.com",
+      name: "Owner",
+      workspace: workspaceId,
+      pairing: String(info.pairingId),
+      product: "nexus",
+      permissions: ceiling,
+      cnf: { jkt: browser.jkt },
+    });
+    const completed = await complete({ code: created.code, grant, key: browser, token: grant });
+    expect(completed.statusCode).toBe(200);
+
+    const managerToken = await accessToken({
+      pairingId: String(info.pairingId),
+      workspaceId,
+      subject: "owner-manage",
+      permissions: ceiling,
+      key: browser,
+    });
+    const me = await pairedRequest(managerToken, browser, "GET", "/v1/auth/me");
+    expect(me.statusCode).toBe(200);
+    expect(me.json().capabilities).toEqual({ manageProviders: true, manageWebSearch: true });
+
+    const connections = await pairedRequest(managerToken, browser, "GET", "/v1/provider-connections");
+    expect(connections.statusCode).toBe(200);
+    expect(connections.json().canManage).toBe(true);
+
+    const createdConnection = await pairedRequest(managerToken, browser, "POST", "/v1/provider-connections", {
+      payload: {
+        name: "Paired owner connection",
+        presetId: "openai",
+        apiKey: "sk-paired-owner-123456",
+      },
+    });
+    expect(createdConnection.statusCode).toBe(201);
+
+    // Management grants never widen into local administrator surfaces.
+    for (const path of [
+      "/v1/api-keys",
+      "/v1/users",
+      "/v1/pairing",
+      "/v1/secret-refs",
+      "/v1/webhook-endpoints",
+    ]) {
+      const denied = await pairedRequest(managerToken, browser, "GET", path);
+      expect(denied.statusCode).toBe(403);
+      expect(denied.json().error.code).toBe("PAIRED_ROUTE_FORBIDDEN");
+    }
+
+    const savedWebSearch = await pairedRequest(managerToken, browser, "PUT", "/v1/web-search", {
+      payload: { provider: "tavily", enabled: false, apiKey: "tvly-paired-owner-test" },
+    });
+    expect(savedWebSearch.statusCode).toBe(200);
+    expect(savedWebSearch.json().enabled).toBe(false);
+
+    // Approval screens may read the organization policy, but only local admin
+    // sessions can change it.
+    const approvalPolicies = await pairedRequest(managerToken, browser, "GET", "/v1/approval-policies");
+    expect(approvalPolicies.statusCode).toBe(200);
+    expect(Array.isArray(approvalPolicies.json().policies)).toBe(true);
+    const approvalPolicyWrite = await pairedRequest(managerToken, browser, "PUT", "/v1/approval-policies", {
+      payload: {},
+    });
+    expect(approvalPolicyWrite.statusCode).toBe(403);
+
+    // A paired read-only user can browse models/providers but cannot change them.
+    const readToken = await accessToken({
+      pairingId: String(info.pairingId),
+      workspaceId,
+      subject: "reader",
+      permissions: ["agents:read"],
+      key: browser,
+    });
+    const readMe = await pairedRequest(readToken, browser, "GET", "/v1/auth/me");
+    expect(readMe.statusCode).toBe(200);
+    expect(readMe.json().capabilities).toEqual({ manageProviders: false, manageWebSearch: false });
+    const readConnections = await pairedRequest(readToken, browser, "GET", "/v1/provider-connections");
+    expect(readConnections.statusCode).toBe(200);
+    expect(readConnections.json().canManage).toBe(false);
+    const readWebSearch = await pairedRequest(readToken, browser, "GET", "/v1/web-search");
+    expect(readWebSearch.statusCode).toBe(403);
+    expect(readWebSearch.json().error.code).toBe("MISSING_PERMISSION");
+    const readConnectionCreate = await pairedRequest(readToken, browser, "POST", "/v1/provider-connections", {
+      payload: { name: "Denied", presetId: "openai", apiKey: "sk-denied-123456" },
+    });
+    expect(readConnectionCreate.statusCode).toBe(403);
+    expect(readConnectionCreate.json().error.code).toBe("MISSING_PERMISSION");
+    const readWebSearchUpdate = await pairedRequest(readToken, browser, "PUT", "/v1/web-search", {
+      payload: { provider: "tavily", enabled: false },
+    });
+    expect(readWebSearchUpdate.statusCode).toBe(403);
+    expect(readWebSearchUpdate.json().error.code).toBe("MISSING_PERMISSION");
+
+    // Local admin keys and non-admin keys keep their existing authority.
+    const adminMe = await app.inject({ method: "GET", url: "/v1/auth/me", headers: adminHeaders });
+    expect(adminMe.statusCode).toBe(200);
+    expect(adminMe.json().capabilities).toEqual({ manageProviders: true, manageWebSearch: true });
+    expect((await app.inject({ method: "GET", url: "/v1/web-search", headers: adminHeaders })).statusCode).toBe(200);
+    const userHeaders = { authorization: "Bearer user-key" };
+    const userMe = await app.inject({ method: "GET", url: "/v1/auth/me", headers: userHeaders });
+    expect(userMe.statusCode).toBe(200);
+    expect(userMe.json().capabilities).toEqual({ manageProviders: false, manageWebSearch: false });
+    expect((await app.inject({ method: "GET", url: "/v1/web-search", headers: userHeaders })).statusCode).toBe(403);
+
+    // A pairing whose ceiling excludes the grants cannot receive them, even from
+    // a Cloud token that claims them.
+    const restricted = await createPairing({ workspaceId: `ws-${randomUUID()}`, permissions: ["agents:read"] });
+    const restrictedInfo = decodeJwt((await inspect(restricted.code)).json().serverInfo);
+    const restrictedGrant = await signCloudToken({
+      type: "nexus-pairing-grant",
+      token_use: "nexus-pairing-grant",
+      aud: String(restrictedInfo.serverId),
+      sub: "restricted-owner",
+      workspace: String(restrictedInfo.cloudWorkspaceId),
+      pairing: String(restrictedInfo.pairingId),
+      product: "nexus",
+      permissions: ["agents:read"],
+      cnf: { jkt: browser.jkt },
+    });
+    const restrictedComplete = await complete({
+      code: restricted.code,
+      grant: restrictedGrant,
+      key: browser,
+      token: restrictedGrant,
+    });
+    expect(restrictedComplete.statusCode).toBe(200);
+    const escalatedToken = await accessToken({
+      pairingId: String(restrictedInfo.pairingId),
+      workspaceId: String(restrictedInfo.cloudWorkspaceId),
+      subject: "restricted-owner",
+      permissions: ["agents:read", "providers:manage", "web_search:manage"],
+      key: browser,
+    });
+    const escalated = await pairedRequest(escalatedToken, browser, "GET", "/v1/auth/me");
+    expect(escalated.statusCode).toBe(403);
+    expect(escalated.json().error.code).toBe("PERMISSION_CEILING_EXCEEDED");
   });
 
   it("supports Cloud key rotation via JWKS refresh and safe re-pairing rotation of the old pairing", async () => {

@@ -60,7 +60,45 @@ export const NEXUS_PAIRING_PERMISSIONS = [
   "projects:read",
   "web:search",
   "agents:delegate",
+  "providers:manage",
+  "web_search:manage",
 ] as const;
+
+export const PAIRING_PERMISSION_PRESETS = {
+  readonly: [
+    "agents:read",
+    "sessions:read",
+    "runs:read",
+    "tools:read",
+    "knowledge:read",
+    "memory:read",
+    "projects:read",
+  ],
+  operator: [
+    "agents:read",
+    "agents:write",
+    "agents:author",
+    "agents:test",
+    "agents:deploy",
+    "agents:live-test",
+    "agents:invoke",
+    "sessions:read",
+    "sessions:write",
+    "runs:read",
+    "runs:write",
+    "tools:read",
+    "tools:write",
+    "knowledge:read",
+    "knowledge:write",
+    "memory:read",
+    "memory:write",
+    "approvals:write",
+    "projects:read",
+    "web:search",
+    "agents:delegate",
+  ],
+  full: [...NEXUS_PAIRING_PERMISSIONS],
+} as const satisfies Record<string, readonly (typeof NEXUS_PAIRING_PERMISSIONS)[number][]>;
 
 const ALLOWED_PERMISSION_SET = new Set<string>(NEXUS_PAIRING_PERMISSIONS);
 
@@ -1343,10 +1381,16 @@ function pairedPermissionCandidates(method: string, pathname: string): readonly 
   const resource = pathname.split("/")[2];
   switch (resource) {
     case "models":
+      return read ? ["agents:read", "agents:author", "providers:manage"] : [];
     case "provider-connections":
-      // The model picker needs sanitized discovery, never provider administration.
-      return read && /^\/v1\/(models|provider-connections(?:\/default|\/[^/]+\/models)?)$/.test(pathname)
-        ? ["agents:read", "agents:author"] : [];
+      if (read && /^\/v1\/provider-connections(?:\/default|\/[^/]+\/models)?$/.test(pathname)) {
+        return ["agents:read", "agents:author", "providers:manage"];
+      }
+      return ["providers:manage"];
+    case "providers":
+      return ["providers:manage"];
+    case "web-search":
+      return ["web_search:manage"];
     case "workspace":
       if (!/^\/v1\/workspace\/agents(?:\/|$)/.test(pathname)) return [];
       return agentRoutePermissions(read, pathname);
@@ -1372,6 +1416,8 @@ function pairedPermissionCandidates(method: string, pathname: string): readonly 
     case "workflow-approvals":
     case "approvals":
       return read ? ["agents:read", "approvals:write"] : ["approvals:write"];
+    case "approval-policies":
+      return read ? ["agents:read", "approvals:write"] : [];
     case "knowledge-bases":
     case "knowledge":
       return read ? ["knowledge:read"] : ["knowledge:write"];

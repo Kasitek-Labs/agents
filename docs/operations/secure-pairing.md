@@ -23,7 +23,7 @@ pnpm pairing create \
   --cloud-issuer https://nexus.example.com \
   --cloud-workspace "<cloud-workspace-id>" \
   --server-url https://agents.example.com \
-  --permissions agents:read,runs:read,sessions:write,sessions:read \
+  --preset operator \
   --ttl-seconds 300 \
   --yes
 ```
@@ -33,11 +33,22 @@ pnpm pairing create \
   once, stored as SHA-256 hashes, rate-limited, single-use and expire within 300 seconds.
 - `--server-url` must match `PUBLIC_BASE_URL` when it is configured. HTTPS is required
   except for HTTP IPv4/IPv6 loopback development origins.
-- `--permissions` is the local permission ceiling. Supported grants:
+- Use `--preset readonly`, `--preset operator` or `--preset full`, or pass an explicit
+  `--permissions` CSV as the local permission ceiling. `full` is the complete supported
+  grant list, including `providers:manage` and `web_search:manage`; reserve it for a
+  trusted operator's own managed preview. Presets are applied only when a pairing is
+  created, so existing pairings retain their stored ceiling until they are explicitly
+  re-paired. `--preset` and `--permissions` can be combined; the result is the union.
+- Supported grants:
   `agents:read`, `agents:write`, `agents:author`, `agents:test`, `agents:deploy`,
   `agents:live-test`, `agents:invoke`, `sessions:read`, `sessions:write`, `runs:read`,
   `runs:write`, `tools:read`, `tools:write`, `knowledge:read`, `knowledge:write`,
-  `memory:read`, `memory:write`, `approvals:write`, `projects:read`.
+  `memory:read`, `memory:write`, `approvals:write`, `projects:read`, `web:search`,
+  `agents:delegate`, `providers:manage`, `web_search:manage`.
+- Cloud owners and admins may receive `providers:manage` and `web_search:manage` only
+  when the local ceiling includes them. Members never receive either grant. Local
+  administrator routes (API keys, users, secrets, pairing and server settings) remain
+  unavailable to every paired grant.
 
 Other commands:
 
@@ -80,7 +91,12 @@ plaintext; the persistent server signing key is encrypted at rest with `SECRETS_
   endpoints. The matched route determines the permission, while the proof binds
   to the actual request URL. Unknown route families are denied. Agent readers
   and authors can discover models without gaining provider management rights.
-  Server-admin management routes are denied to paired tokens. Streams
+  Provider connection mutations require `providers:manage`; web search settings,
+  credential and test routes require `web_search:manage`. Paired tokens may read
+  approval policies for the Approvals screen; writes remain local-administrator
+  only. Local administrator routes (API keys, users, secrets, pairing and server
+  settings) remain denied to paired tokens even when other management grants are
+  present. Streams
   re-check pairing/identity state and token expiry and close with
   `authorization_lost` when authorization ends.
 - Standalone SDK Bearer keys, UI session login keys and embedded browser sessions are
