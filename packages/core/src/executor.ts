@@ -2164,7 +2164,7 @@ export class LocalRunExecutor implements RunExecutor {
       ));
     const userText = candidate.text;
     const assistantText = transcriptText(assistant?.payload.content);
-    let title: string | null = null;
+    let title: string | null;
     try {
       const model = this.meterModel(await this.options.modelFactory(config, run.tenant_id), run.tenant_id);
       const controller = new AbortController();

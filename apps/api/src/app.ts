@@ -6096,7 +6096,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     let resultDigest: string | null;
     let insertedTestRun: Record<string, unknown> | undefined;
     let resolvedProvider: Record<string, unknown> | null = null;
-    let testRunError: { code?: string; message?: string } | null = null;
+    let testRunError: { code?: string; message?: string } | null;
     try {
       await deps.db.tx(async (client) => {
         await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [`agent-draft-test:${agentId}`]);

@@ -677,6 +677,7 @@ function createJsonExtractTool(): ToolDefinition {
           } catch (error) {
             throw new Error(
               `Invalid JSON: ${error instanceof Error ? error.message : String(error)}`,
+              { cause: error },
             );
           }
         } else if (raw !== null && typeof raw === "object") {
