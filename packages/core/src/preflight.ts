@@ -338,7 +338,7 @@ export async function preflightAgentDefinition(
     );
     bindings.webSearchEnabled = settings?.enabled === true;
     if (!bindings.webSearchEnabled) {
-      block("/config/builtinTools", "WEB_SEARCH_DISABLED", "web search tools are requested but web search is not enabled in this workspace", "Enable web search in Settings, or remove the builtin web tools.");
+      block("/config/builtinTools", "WEB_SEARCH_DISABLED", "Web search tools are requested, but web search is not enabled in this workspace", "Enable web search in Settings, or remove the built-in web tools.");
     }
   }
 
