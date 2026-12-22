@@ -577,13 +577,6 @@ function transcriptText(value: unknown): string {
   }
 }
 
-function fallbackSessionTitle(text: string): string {
-  const cleaned = text.replace(/\s+/g, " ").trim();
-  if (!cleaned) return "New chat";
-  const words = cleaned.split(" ").slice(0, 6).join(" ");
-  return words.length > 60 ? `${words.slice(0, 57)}...` : words;
-}
-
 function normalizeSessionTitle(text: string): string {
   const cleaned = text
     .replace(/^```[\w-]*\s*/i, "")
@@ -595,6 +588,33 @@ function normalizeSessionTitle(text: string): string {
     .trim();
   if (!cleaned) return "";
   return cleaned.length > 60 ? `${cleaned.slice(0, 57)}...` : cleaned;
+}
+
+const TITLE_GREETING_TOKENS = new Set([
+  "hi", "hello", "hey", "hiya", "yo", "sup", "wassup", "greetings",
+  "good", "morning", "afternoon", "evening", "night",
+  "how", "are", "you", "doing", "is", "it", "going",
+  "whats", "what", "up",
+  "thanks", "thank", "thx", "much", "so", "very",
+  "ok", "okay", "yes", "yeah", "yep", "no", "nope", "sure",
+  "cool", "great", "nice", "test", "testing",
+  "there", "everyone", "team", "all", "assistant", "bot", "friend",
+  "to", "see", "meet", "again",
+]);
+
+/** A greeting/acknowledgement-only first turn should not lock in a permanent chat title. */
+function isGreetingOnlyTitlePrompt(text: string): boolean {
+  const tokens = text
+    .toLowerCase()
+    .replace(/[’']/g, "")
+    .replace(/[^a-z0-9\s]+/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+  return (
+    tokens.length > 0 &&
+    tokens.length <= 5 &&
+    tokens.every((token) => TITLE_GREETING_TOKENS.has(token))
+  );
 }
 
 function isWorkerCrashError(error: unknown): boolean {
@@ -2102,27 +2122,46 @@ export class LocalRunExecutor implements RunExecutor {
       session.auto_title_at ||
       (session.kind !== "root" && session.kind !== "fork")
     ) return;
-    const firstUser = await db.one<{ payload: { content?: unknown } }>(
-      `select payload from session_transcript
-       where session_id = $1 and role = 'user' order by sequence asc limit 1`,
+    const recentUsers = await db.query<{
+      payload: { content?: unknown };
+      sequence: string | number;
+    }>(
+      `select payload, sequence from session_transcript
+       where session_id = $1 and role = 'user'
+       order by sequence desc limit 20`,
       [run.session_id],
     );
-    const assistant = await db.one<{ payload: { content?: unknown } }>(
-      `select payload from session_transcript
-       where session_id = $1 and role = 'assistant' order by sequence desc limit 1`,
-      [run.session_id],
-    );
-    const userText = transcriptText(firstUser?.payload.content);
+    let candidate: { text: string; sequence: string | number } | undefined;
+    for (const row of recentUsers) {
+      const text = transcriptText(row.payload.content).trim();
+      if (!text || isGreetingOnlyTitlePrompt(text)) continue;
+      candidate = { text, sequence: row.sequence };
+      break;
+    }
+    // Greeting-only exchanges stay pending: the next meaningful turn retries.
+    if (!candidate) return;
+    const assistant =
+      (await db.one<{ payload: { content?: unknown } }>(
+        `select payload from session_transcript
+         where session_id = $1 and role = 'assistant' and sequence > $2
+         order by sequence asc limit 1`,
+        [run.session_id, candidate.sequence],
+      )) ??
+      (await db.one<{ payload: { content?: unknown } }>(
+        `select payload from session_transcript
+         where session_id = $1 and role = 'assistant'
+         order by sequence desc limit 1`,
+        [run.session_id],
+      ));
+    const userText = candidate.text;
     const assistantText = transcriptText(assistant?.payload.content);
-    if (!userText) return;
-    const fallback = fallbackSessionTitle(userText);
-    let title: string;
+    let title: string | null = null;
     try {
       const model = this.meterModel(await this.options.modelFactory(config, run.tenant_id), run.tenant_id);
       const controller = new AbortController();
       const timer = setTimeout(
         () => controller.abort(new Error("title generation timeout")),
-        8000,
+        15000,
       );
       try {
         const response = await model.generate(
@@ -2135,7 +2174,7 @@ export class LocalRunExecutor implements RunExecutor {
               {
                 role: "user",
                 content:
-                  `First user message:\n${userText.slice(0, 2000)}\n\n` +
+                  `User message:\n${userText.slice(0, 2000)}\n\n` +
                   `Assistant reply:\n${assistantText.slice(0, 2000)}`,
               },
             ],
@@ -2145,13 +2184,16 @@ export class LocalRunExecutor implements RunExecutor {
           },
           { signal: controller.signal },
         );
-        title = normalizeSessionTitle(response.content) || fallback;
+        title = normalizeSessionTitle(response.content) || null;
       } finally {
         clearTimeout(timer);
       }
     } catch {
-      title = fallback;
+      title = null;
     }
+    // Failures/timeouts keep auto_title_at null so a later completed turn retries;
+    // the short first-message title remains visible meanwhile.
+    if (!title) return;
     await db.query(
       `update sessions set title = $2, auto_title_at = now(), updated_at = now()
        where session_id = $1 and tenant_id = $3

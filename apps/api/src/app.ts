@@ -1480,6 +1480,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     mode: row.mode ?? "live",
     title: row.title ?? null,
     titleManual: row.title_manual === true,
+    titlePending:
+      deps.generateSessionTitles === true &&
+      (row.kind === "root" || row.kind === "fork") &&
+      row.title_manual !== true &&
+      !row.auto_title_at &&
+      !row.deleted_at,
     archivedAt: isoOrNullValue(row.archived_at),
     deletedAt: isoOrNullValue(row.deleted_at),
     revision: Number(row.revision ?? 1),

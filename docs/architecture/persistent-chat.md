@@ -47,7 +47,7 @@ Compatibility details:
 
 - A second simultaneous send in one chat returns `409 CHAT_BUSY` with `retryable: true` and the active run ID; independent chats run concurrently.
 - Stale updates from another tab/device return `409 REVISION_CONFLICT` with `details.currentRevision`.
-- Create sends short first-message titles immediately; model-generated titles only replace non-manual titles. Manual renames are preserved.
+- Create sends short first-message titles immediately; model-generated titles only replace non-manual titles. Manual renames are preserved. Greeting/acknowledgement-only first turns stay pending instead of becoming permanent titles; a failed/timed-out model title call (15s timeout) also stays pending and retries after a later completed turn. Session list/detail expose `titlePending` so Nexus can refresh the sidebar once the generated title lands.
 - Retry reuses the existing user turn row, restores it to context, and records a new run with `attempt + 1` and `retry_of_run_id`; user text is not duplicated.
 - Stop/delete cancel active provider work, stop late events from restoring deleted chats, and remove deleted chats from history, search and context immediately.
 - The SDK exposes `createChat`, `listChats`, `searchChats`, `getChat`, `updateChat`, `archiveChat`, `restoreChat`, `deleteChat`, `sendChatMessage`, `retryChat`, `stopChat`, `streamChatEvents` and a standalone `sdk/typescript/examples/persistent-chat.ts` example that starts two chats and resumes one from a new process.

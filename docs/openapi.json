@@ -2673,6 +2673,10 @@
           "titleManual": {
             "type": "boolean"
           },
+          "titlePending": {
+            "type": "boolean",
+            "description": "True when the server can still replace the placeholder title with a model-generated title after a completed turn."
+          },
           "archivedAt": {
             "type": [
               "string",

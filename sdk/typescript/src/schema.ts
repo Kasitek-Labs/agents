@@ -30863,6 +30863,8 @@ export interface components {
             mode: "live" | "draft";
             title?: string | null;
             titleManual?: boolean;
+            /** @description True when the server can still replace the placeholder title with a model-generated title after a completed turn. */
+            titlePending?: boolean;
             /** Format: date-time */
             archivedAt?: string | null;
             /** Format: date-time */
