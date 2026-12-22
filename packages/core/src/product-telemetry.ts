@@ -279,8 +279,11 @@ export class ProductTelemetryClient {
 }
 
 export {
+  sanitizeTelemetryError,
+  sanitizeTelemetryErrorText,
   sanitizeTelemetryEvent,
   sanitizeTelemetryProperties,
+  sanitizeTelemetryStack,
   telemetryNoticeText,
 } from "../../contracts/src/product-telemetry.js";
 export type { ProductTelemetryEvent, ProductTelemetryProduct, ProductTelemetryDeployment };
