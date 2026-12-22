@@ -92,7 +92,8 @@ plaintext; the persistent server signing key is encrypted at rest with `SECRETS_
   to the actual request URL. Unknown route families are denied. Agent readers
   and authors can discover models without gaining provider management rights.
   Provider connection mutations require `providers:manage`; web search settings,
-  credential and test routes require `web_search:manage`. Paired tokens may read
+  credential and test routes require `web_search:manage`; MCP connection and
+  application administration require `tools:write`. Paired tokens may read
   approval policies for the Approvals screen; writes remain local-administrator
   only. Local administrator routes (API keys, users, secrets, pairing and server
   settings) remain denied to paired tokens even when other management grants are

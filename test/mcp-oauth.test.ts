@@ -19,6 +19,23 @@ let baseUrl = "";
 let mcpUrl = "";
 let badIssuer = false;
 let registrations = 0;
+let identityClaims: { email: string; name: string; sub?: string } = {
+  email: "owner@linear.test",
+  name: "Linear Owner",
+};
+
+function mockIdToken(): string {
+  const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
+  const payload = Buffer.from(
+    JSON.stringify({
+      iss: baseUrl,
+      sub: identityClaims.sub ?? `user-${identityClaims.email}`,
+      email: identityClaims.email,
+      name: identityClaims.name,
+    }),
+  ).toString("base64url");
+  return `${header}.${payload}.`;
+}
 
 const config: ServerConfig = {
   port: 0,
@@ -201,6 +218,7 @@ async function handleOAuth(request: IncomingMessage, response: ServerResponse, u
         expires_in: 3600,
         refresh_token: "refresh-1",
         scope: "mcp",
+        id_token: mockIdToken(),
       });
       return true;
     }
@@ -256,6 +274,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
   registrations = 0;
+  identityClaims = { email: "owner@linear.test", name: "Linear Owner" };
   await resetDatabase(db);
   await seedIdentity(db, {
     tenantId: "tenant-a",
@@ -266,6 +285,58 @@ beforeEach(async () => {
 });
 
 describe("MCP OAuth", () => {
+  it("records the authorized account email and rejects duplicate accounts for the same tool", async () => {
+    const service = createMcpConnectionService(db, config);
+    const connect = async (name: string) => {
+      const connection = await service.create("tenant-a", "principal-a", {
+        name,
+        serverUrl: mcpUrl,
+        authType: "oauth",
+      });
+      const started = await service.startOAuth("tenant-a", "principal-a", connection.id);
+      const authorization = await fetch(started.authorizationUrl!, { redirect: "manual" });
+      const callback = new URL(authorization.headers.get("location")!);
+      return {
+        connection,
+        complete: () =>
+          service.finishOAuth(
+            callback.searchParams.get("state")!,
+            callback.searchParams.get("code")!,
+            callback.searchParams.get("iss") ?? undefined,
+          ),
+      };
+    };
+
+    const first = await connect("Work Linear");
+    await expect(
+      service.create("tenant-a", "principal-a", {
+        name: "Pending Duplicate",
+        serverUrl: mcpUrl,
+        authType: "oauth",
+      }),
+    ).rejects.toMatchObject({ code: "MCP_OAUTH_PENDING", statusCode: 409 });
+    await first.complete();
+    const firstView = await service.get("tenant-a", first.connection.id);
+    expect(firstView?.account_email).toBe("owner@linear.test");
+    expect(firstView?.account_label).toBe("owner@linear.test");
+    expect(firstView?.status).toBe("connected");
+
+    identityClaims = { email: "second@linear.test", name: "Second Linear" };
+    const second = await connect("Support Linear");
+    await second.complete();
+    expect((await service.get("tenant-a", second.connection.id))?.account_email).toBe("second@linear.test");
+
+    identityClaims = { email: "owner@linear.test", name: "Linear Owner" };
+    const duplicate = await connect("Duplicate Linear");
+    await expect(duplicate.complete()).rejects.toMatchObject({
+      code: "MCP_ACCOUNT_ALREADY_CONNECTED",
+      statusCode: 409,
+    });
+    const duplicateView = await service.get("tenant-a", duplicate.connection.id);
+    expect(duplicateView?.last_error).toContain("already connected");
+    expect((await service.list("tenant-a")).filter((entry) => entry.account_email === "owner@linear.test")).toHaveLength(1);
+  });
+
   it("surfaces an insufficient-scope challenge as a reconnect requirement", async () => {
     const service = createMcpConnectionService(db, config);
     const connection = await service.create("tenant-a", "principal-a", {

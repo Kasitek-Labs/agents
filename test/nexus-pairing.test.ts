@@ -245,6 +245,14 @@ function config(): ServerConfig {
     dbPoolMax: 10,
     registrationMode: "invite",
     secretsKey: "test-secrets-key-with-at-least-32-chars",
+    mcp: {
+      enabled: true,
+      catalogueEnabled: true,
+      allowPrivateUrls: true,
+      requestTimeoutMs: 5_000,
+      maxConnectionsPerTenant: 50,
+      discoveryCacheTtlMs: 60_000,
+    },
   };
 }
 
@@ -771,7 +779,7 @@ describe("Nexus Agent Server pairing", () => {
 
     const browser = await makeBrowserKey();
     const workspaceId = `ws-${randomUUID()}`;
-    const ceiling = ["agents:read", "providers:manage", "web_search:manage"];
+    const ceiling = ["agents:read", "providers:manage", "web_search:manage", "tools:write"];
     const created = await createPairing({ workspaceId, permissions: ceiling });
     const inspected = await inspect(created.code);
     expect(inspected.statusCode).toBe(200);
@@ -801,7 +809,11 @@ describe("Nexus Agent Server pairing", () => {
     });
     const me = await pairedRequest(managerToken, browser, "GET", "/v1/auth/me");
     expect(me.statusCode).toBe(200);
-    expect(me.json().capabilities).toEqual({ manageProviders: true, manageWebSearch: true });
+    expect(me.json().capabilities).toEqual({
+      manageProviders: true,
+      manageWebSearch: true,
+      manageTools: true,
+    });
 
     const connections = await pairedRequest(managerToken, browser, "GET", "/v1/provider-connections");
     expect(connections.statusCode).toBe(200);
@@ -845,6 +857,26 @@ describe("Nexus Agent Server pairing", () => {
     });
     expect(approvalPolicyWrite.statusCode).toBe(403);
 
+    // Tool managers can create and remove MCP connections but still cannot
+    // touch local administrator surfaces.
+    const createdMcp = await pairedRequest(managerToken, browser, "POST", "/v1/mcp/connections", {
+      payload: {
+        name: "Paired owner MCP",
+        serverUrl: "http://127.0.0.1:4300/mcp",
+        authType: "oauth",
+      },
+    });
+    expect(createdMcp.statusCode).toBe(201);
+    const mcpConnectionId = String(createdMcp.json().connection.id);
+    const removedMcp = await pairedRequest(
+      managerToken,
+      browser,
+      "DELETE",
+      `/v1/mcp/connections/${encodeURIComponent(mcpConnectionId)}`,
+    );
+    expect(removedMcp.statusCode).toBe(200);
+    expect(removedMcp.json().deleted).toBe(true);
+
     // A paired read-only user can browse models/providers but cannot change them.
     const readToken = await accessToken({
       pairingId: String(info.pairingId),
@@ -855,7 +887,11 @@ describe("Nexus Agent Server pairing", () => {
     });
     const readMe = await pairedRequest(readToken, browser, "GET", "/v1/auth/me");
     expect(readMe.statusCode).toBe(200);
-    expect(readMe.json().capabilities).toEqual({ manageProviders: false, manageWebSearch: false });
+    expect(readMe.json().capabilities).toEqual({
+      manageProviders: false,
+      manageWebSearch: false,
+      manageTools: false,
+    });
     const readConnections = await pairedRequest(readToken, browser, "GET", "/v1/provider-connections");
     expect(readConnections.statusCode).toBe(200);
     expect(readConnections.json().canManage).toBe(false);
@@ -876,12 +912,20 @@ describe("Nexus Agent Server pairing", () => {
     // Local admin keys and non-admin keys keep their existing authority.
     const adminMe = await app.inject({ method: "GET", url: "/v1/auth/me", headers: adminHeaders });
     expect(adminMe.statusCode).toBe(200);
-    expect(adminMe.json().capabilities).toEqual({ manageProviders: true, manageWebSearch: true });
+    expect(adminMe.json().capabilities).toEqual({
+      manageProviders: true,
+      manageWebSearch: true,
+      manageTools: true,
+    });
     expect((await app.inject({ method: "GET", url: "/v1/web-search", headers: adminHeaders })).statusCode).toBe(200);
     const userHeaders = { authorization: "Bearer user-key" };
     const userMe = await app.inject({ method: "GET", url: "/v1/auth/me", headers: userHeaders });
     expect(userMe.statusCode).toBe(200);
-    expect(userMe.json().capabilities).toEqual({ manageProviders: false, manageWebSearch: false });
+    expect(userMe.json().capabilities).toEqual({
+      manageProviders: false,
+      manageWebSearch: false,
+      manageTools: false,
+    });
     expect((await app.inject({ method: "GET", url: "/v1/web-search", headers: userHeaders })).statusCode).toBe(403);
 
     // A pairing whose ceiling excludes the grants cannot receive them, even from

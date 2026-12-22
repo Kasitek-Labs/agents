@@ -18,6 +18,9 @@ export interface McpConnectionRow {
   encrypted_credentials: string | null;
   status: McpConnectionStatus;
   last_error: string | null;
+  account_identity: string | null;
+  account_label: string | null;
+  account_email: string | null;
   created_by: string | null;
   created_at: Date;
   updated_at: Date;
@@ -111,6 +114,8 @@ export interface McpConnectionView {
   auth_config: JsonObject;
   status: McpConnectionStatus;
   last_error: string | null;
+  account_label: string | null;
+  account_email: string | null;
   /** Exact redirect URI to register with an OAuth provider. */
   oauth_callback_url?: string;
   created_by: string | null;
@@ -201,6 +206,7 @@ export interface McpCredentials {
     refresh_token?: string;
     scope?: string;
     issuer?: string;
+    id_token?: string;
   };
   client?: {
     client_id: string;

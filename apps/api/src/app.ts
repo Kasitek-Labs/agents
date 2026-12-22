@@ -1758,7 +1758,13 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   };
   const sessionPayload = (
     session: { csrfToken: string; expiresAt: Date },
-    auth: { tenantId: string; principalId: string; role: "admin" | "user"; grants?: readonly string[] },
+    auth: {
+      tenantId: string;
+      principalId: string;
+      role: "admin" | "user";
+      grants?: readonly string[];
+      restrictedProjectId?: string | null;
+    },
     account?: { email: string; display_name: string | null },
   ) => ({
     authenticated: true,
@@ -1769,6 +1775,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     capabilities: {
       manageProviders: canManageProviders(auth),
       manageWebSearch: canManageWebSearch(auth),
+      manageTools: canManageTools(auth),
     },
     hasPasswordAccount: Boolean(account),
     ...(account ? { email: account.email, displayName: account.display_name } : {}),
@@ -2759,6 +2766,33 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   }): boolean {
     return !auth.restrictedProjectId && (auth.role === "admin" || grantsSatisfy(auth.grants, ["web_search:manage"]));
   }
+  function canManageTools(auth: {
+    role: string;
+    grants?: readonly string[];
+    restrictedProjectId?: string | null;
+  }): boolean {
+    return !auth.restrictedProjectId && (auth.role === "admin" || grantsSatisfy(auth.grants, ["tools:write"]));
+  }
+  function canManageConnection(
+    auth: { role: string; grants?: readonly string[]; restrictedProjectId?: string | null },
+    compositeId: string,
+  ): boolean {
+    if (auth.restrictedProjectId) return false;
+    if (auth.role === "admin") return true;
+    const parsed = parseConnectionId(compositeId);
+    if (!parsed) return false;
+    const grant =
+      parsed.kind === "provider"
+        ? "providers:manage"
+        : parsed.kind === "web-search"
+          ? "web_search:manage"
+          : "tools:write";
+    return grantsSatisfy(auth.grants, [grant]);
+  }
+  const toolsAccessError = (reply: FastifyReply) => {
+    reply.code(403);
+    return { error: { code: "FORBIDDEN", message: "tools:write permission or admin role required" } };
+  };
 
   app.get("/v1/auth/me", async (request) => {
     const auth = request.auth!;
@@ -2771,6 +2805,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       capabilities: {
         manageProviders: canManageProviders(auth),
         manageWebSearch: canManageWebSearch(auth),
+        manageTools: canManageTools(auth),
       },
       serverVersion: deps.config.serverVersion ?? process.env.npm_package_version ?? "0.0.0",
       defaultScope: {
@@ -4856,7 +4891,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/applications", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
-    requireWorkspaceAdmin(auth, scope.tenantId);
+    if (!canManageTools(auth) || auth.tenantId !== scope.tenantId) return toolsAccessError(reply);
     const body = (request.body ?? {}) as Record<string, unknown>;
     const manifestInput = (body.manifest ?? body) as unknown;
     const validated = validateApplicationManifest(manifestInput);
@@ -5017,7 +5052,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         if (!row || row.tenant_id !== auth.tenantId) {
           throw new ApiHttpError(404, "NOT_FOUND", "application not found", { retryable: false });
         }
-        requireWorkspaceAdmin(auth, String(row.tenant_id));
+        if (!canManageTools(auth) || auth.tenantId !== String(row.tenant_id)) {
+          throw new ApiHttpError(403, "FORBIDDEN", "tools:write permission or admin role required", {
+            retryable: false,
+          });
+        }
         if (expected === undefined) {
           throw new ApiHttpError(400, "REVISION_REQUIRED", "If-Match or revision is required", {
             fieldPath: "revision",
@@ -13989,10 +14028,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/mcp/connections", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
-      reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
-    }
+    if (!canManageTools(auth)) return toolsAccessError(reply);
     const body = request.body as McpConnectionInput;
     try {
       const connection = await mcp.create(auth.tenantId, auth.principalId, body);
@@ -14021,10 +14057,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.patch("/v1/mcp/connections/:id", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
-      reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
-    }
+    if (!canManageTools(auth)) return toolsAccessError(reply);
     const { id } = request.params as { id: string };
     try {
       const connection = await mcp.update(auth.tenantId, id, request.body as McpConnectionPatch);
@@ -14041,10 +14074,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.delete("/v1/mcp/connections/:id", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
-      reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
-    }
+    if (!canManageTools(auth)) return toolsAccessError(reply);
     const { id } = request.params as { id: string };
     try {
       const result = await mcp.delete(auth.tenantId, id);
@@ -14057,10 +14087,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/mcp/connections/:id/discover", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
-      reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
-    }
+    if (!canManageTools(auth)) return toolsAccessError(reply);
     const { id } = request.params as { id: string };
     try {
       const connection = await mcp.discover(auth.tenantId, id, auth.principalId);
@@ -14091,10 +14118,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/mcp/connections/:id/discovery/accept", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
-      reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
-    }
+    if (!canManageTools(auth)) return toolsAccessError(reply);
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as { snapshotId?: unknown; names?: unknown };
     const snapshotId = typeof body.snapshotId === "string" && body.snapshotId ? body.snapshotId : undefined;
@@ -14127,10 +14151,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/mcp/connections/:id/discovery/reject", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
-      reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
-    }
+    if (!canManageTools(auth)) return toolsAccessError(reply);
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as { snapshotId?: unknown };
     const snapshotId = typeof body.snapshotId === "string" && body.snapshotId ? body.snapshotId : undefined;
@@ -14265,11 +14286,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/connections/:id/test", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
-      reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
-    }
     const { id } = request.params as { id: string };
+    if (!canManageConnection(auth, id)) return toolsAccessError(reply);
     const result = await testUnifiedConnection(deps.db, deps.config, webSearch, auth.tenantId, id);
     if (!result) {
       reply.code(404);
@@ -14296,11 +14314,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/connections/:id/rotations", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
-      reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
-    }
     const { id } = request.params as { id: string };
+    if (!canManageConnection(auth, id)) return toolsAccessError(reply);
     const rotations = await listConnectionRotations(deps.db, auth.tenantId, id);
     if (!rotations) {
       reply.code(404);
@@ -14311,11 +14326,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/connections/:id/rotate", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
-      reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
-    }
     const { id } = request.params as { id: string };
+    if (!canManageConnection(auth, id)) return toolsAccessError(reply);
     const body = (request.body ?? {}) as Record<string, unknown>;
     if (typeof body.expectedVersion !== "number" || !Number.isInteger(body.expectedVersion) || body.expectedVersion < 0) {
       reply.code(400);
@@ -14354,11 +14366,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/connections/:id/revoke", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
-      reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
-    }
     const { id } = request.params as { id: string };
+    if (!canManageConnection(auth, id)) return toolsAccessError(reply);
     const body = (request.body ?? {}) as { reason?: unknown };
     try {
       const result = await revokeConnectionCredential(deps.db, deps.config, auth.tenantId, id, {
@@ -14375,7 +14384,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/http-connections", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
-    requireWorkspaceAdmin(auth, scope.tenantId);
+    if (!canManageTools(auth) || auth.tenantId !== scope.tenantId) return toolsAccessError(reply);
     const body = (request.body ?? {}) as {
       name?: unknown;
       baseUrl?: unknown;
@@ -14580,7 +14589,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         if (!row || row.tenant_id !== auth.tenantId) {
           throw new ApiHttpError(404, "NOT_FOUND", "HTTP connection not found", { retryable: false });
         }
-        requireWorkspaceAdmin(auth, String(row.tenant_id));
+        if (!canManageTools(auth) || auth.tenantId !== String(row.tenant_id)) {
+          throw new ApiHttpError(403, "FORBIDDEN", "tools:write permission or admin role required", {
+            retryable: false,
+          });
+        }
         if (Number(row.revision) !== expected) {
           throw new ApiHttpError(409, "REVISION_CONFLICT", "HTTP connection was updated concurrently", {
             retryable: false,
@@ -14651,7 +14664,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "HTTP connection not found" } };
     }
-    requireWorkspaceAdmin(auth, String(row.tenant_id));
+    if (!canManageTools(auth) || auth.tenantId !== String(row.tenant_id)) return toolsAccessError(reply);
     const refs = await deps.db.one<{ count: number }>(
       `select count(*)::int as count from tools where http_connection_id = $1 and tenant_id = $2`,
       [id, auth.tenantId],
@@ -14672,10 +14685,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/mcp/connections/:id/oauth/start", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
-      reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
-    }
+    if (!canManageTools(auth)) return toolsAccessError(reply);
     const { id } = request.params as { id: string };
     try {
       const result = await mcp.startOAuth(auth.tenantId, auth.principalId, id);
@@ -14690,10 +14700,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.patch("/v1/mcp/connections/:id/oauth/client", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
-      reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
-    }
+    if (!canManageTools(auth)) return toolsAccessError(reply);
     const { id } = request.params as { id: string };
     const body = request.body as { clientId?: string; clientSecret?: string; scope?: string };
     try {
@@ -14711,10 +14718,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/mcp/connections/:id/oauth/disconnect", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
-      reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
-    }
+    if (!canManageTools(auth)) return toolsAccessError(reply);
     const { id } = request.params as { id: string };
     const connection = await mcp.disconnect(auth.tenantId, id);
     if (!connection) {
