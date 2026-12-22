@@ -1,8 +1,10 @@
 import type {
+  ModelCapabilities,
   ModelGenerateOptions,
   ModelProviderPort,
   ModelRequest,
   ModelResponse,
+  PreparedModelRequest,
 } from "@kasitek/runtime";
 
 export const providerMetrics = {
@@ -34,6 +36,10 @@ export class ResilientModelProvider implements ModelProviderPort {
   readonly id: string;
   readonly capabilities;
   readonly pricing;
+  readonly prepareRequest?: (
+    request: ModelRequest,
+    options?: ModelGenerateOptions,
+  ) => PreparedModelRequest;
   readonly reportsProviderAttempts = true;
   private failures = 0;
   private openUntil = 0;
@@ -62,6 +68,9 @@ export class ResilientModelProvider implements ModelProviderPort {
     this.id = `${primary.id}+resilient`;
     this.capabilities = primary.capabilities;
     this.pricing = primary.pricing;
+    if (typeof primary.prepareRequest === "function") {
+      this.prepareRequest = (request, opts) => primary.prepareRequest!(request, opts);
+    }
     this.timeoutMs = options.timeoutMs ?? 60_000;
     this.maxRetries = options.maxRetries ?? 1;
     this.retryBaseMs = options.retryBaseMs ?? 250;
@@ -141,6 +150,12 @@ export class ResilientModelProvider implements ModelProviderPort {
       clearTimeout(timeout);
       if (timer) clearTimeout(timer);
     }
+  }
+
+  capabilitiesFor(
+    request: Pick<ModelRequest, "provider" | "model">,
+  ): ModelCapabilities | undefined {
+    return this.primary.capabilitiesFor?.(request) ?? this.capabilities;
   }
 
   /**

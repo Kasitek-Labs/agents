@@ -160,6 +160,18 @@ const capabilityCache = new Map<string, CapabilityCacheEntry>();
 const capabilityWarnings = new Set<string>();
 const CAPABILITY_TTL_MS = 10 * 60_000;
 
+interface ManagedDiscoveryCacheEntry {
+  expiresAt: number;
+  discovery: Awaited<ReturnType<typeof fetchManagedInferenceModels>>;
+}
+
+const managedDiscoveryCache = new Map<string, ManagedDiscoveryCacheEntry>();
+const MANAGED_DISCOVERY_TTL_MS = 60_000;
+
+export function clearManagedDiscoveryCache(): void {
+  managedDiscoveryCache.clear();
+}
+
 /**
  * Resolve the selected model's real context window. Prefer the per-agent
  * persisted value; fall back to the provider's model catalog; finally use the
@@ -440,11 +452,15 @@ export function createProviderAwareModelFactory(
     }
     const managedPolicy: ProviderEndpointPolicy = { allowLocalEndpoints: true };
     await assertProviderEndpoint(resolved.baseUrl, managedPolicy);
+    const discoveryCacheKey = `${normalize(resolved.baseUrl)}::${resolved.row.credential_version ?? 0}::${Boolean(resolved.apiKey)}`;
     const captureState: { lastServedModel?: string } = {};
     const baseFetch = guardedProviderFetch(managedPolicy);
     const capturingFetch: typeof fetch = async (input, init) => {
       captureState.lastServedModel = undefined;
       const response = await baseFetch(input, init);
+      if (response.status === 413) {
+        managedDiscoveryCache.delete(discoveryCacheKey);
+      }
       const served = response.headers.get("x-kasitek-model");
       if (served && served.trim()) captureState.lastServedModel = served.trim();
       return response;
@@ -465,11 +481,21 @@ export function createProviderAwareModelFactory(
     });
     // Discover against the verified connection even for an explicit model
     // window. The gateway can enforce a smaller independent input ceiling.
-    const discovery = await fetchManagedInferenceModels({
-      baseUrl: resolved.baseUrl,
-      ...(resolved.apiKey ? { apiKey: resolved.apiKey } : {}),
-      timeoutMs: 3000,
-    });
+    const cachedDiscovery = managedDiscoveryCache.get(discoveryCacheKey);
+    const discovery =
+      cachedDiscovery && Date.now() < cachedDiscovery.expiresAt
+        ? cachedDiscovery.discovery
+        : await fetchManagedInferenceModels({
+            baseUrl: resolved.baseUrl,
+            ...(resolved.apiKey ? { apiKey: resolved.apiKey } : {}),
+            timeoutMs: 3000,
+          });
+    if ((!cachedDiscovery || Date.now() >= cachedDiscovery.expiresAt) && discovery.available) {
+      managedDiscoveryCache.set(discoveryCacheKey, {
+        expiresAt: Date.now() + MANAGED_DISCOVERY_TTL_MS,
+        discovery,
+      });
+    }
     const limits = managedLimits(discovery.constraints, model, agentConfig.model,
       discovery.models.find(entry => entry.id === model)?.contextLength);
     Object.defineProperty(adapter, "capabilities", {
