@@ -2653,6 +2653,58 @@
         }
       }
     },
+    "/v1/telemetry": {
+      "get": {
+        "security": [],
+        "summary": "Get anonymous product telemetry status",
+        "responses": {
+          "200": {
+            "description": "Safe anonymous product telemetry status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "enabled",
+                    "active",
+                    "endpointConfigured",
+                    "debug",
+                    "docsUrl",
+                    "optOutEnvVars"
+                  ],
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "active": {
+                      "type": "boolean"
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "endpointConfigured": {
+                      "type": "boolean"
+                    },
+                    "debug": {
+                      "type": "boolean"
+                    },
+                    "docsUrl": {
+                      "type": "string"
+                    },
+                    "optOutEnvVars": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/agents": {
       "get": {
         "responses": {
