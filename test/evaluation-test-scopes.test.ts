@@ -195,13 +195,36 @@ describeDb("versioned evaluation test scope capability", () => {
     expect(await db.one<{ count: number }>(`select count(*)::int as count from projects where tenant_id = 'tenant-a'`)).toEqual({ count: 1 });
     expect(await db.one<{ count: number }>(`select count(*)::int as count from api_keys where tenant_id = 'tenant-a'`)).toEqual({ count: 1 });
 
+    // Runs referenced from agent versions must be removed before the agent
+    // delete cascades to agent_versions (real FK graph with runs -> agent_versions).
+    await db.query(
+      `insert into agents(id, tenant_id, name) values ('agent-order', 'tenant-a', 'Order Agent')`,
+    );
+    await db.query(
+      `insert into agent_versions(id, agent_id, version, config, config_hash)
+       values ('version-order', 'agent-order', 1, '{}', 'hash')`,
+    );
+    await db.query(
+      `insert into sessions(session_id, tenant_id, kind, visibility, root_session_id, descriptor)
+       values ('session-order', 'tenant-a', 'chat', 'private', 'session-order', '{}')`,
+    );
+    await db.query(
+      `insert into runs(id, tenant_id, principal_id, session_id, agent_id, agent_version_id, status, input)
+       values ('run-order', 'tenant-a', 'principal-a', 'session-order', 'agent-order', 'version-order', 'completed', '{}')`,
+    );
+    const resetReferenced = await request(app, "POST", "/v1/eval/v1/scopes/scope-a/reset");
+    expect(resetReferenced.status).toBe(200);
+    expect(resetReferenced.body).toMatchObject({ ok: true, empty: true });
+    expect(resetReferenced.body.deleted.runs).toBe(1);
+    expect(resetReferenced.body.deleted.agents).toBe(1);
+
     const clean = await request(app, "GET", "/v1/eval/v1/scopes/scope-a/state");
     expect(clean.body.empty).toBe(true);
     expect(clean.body.nonzero).toEqual([]);
 
     const seeded = await request(app, "POST", "/v1/eval/v1/scopes/scope-a/seed", { data: { records: [{ id: "r1" }] } });
     expect(seeded.status).toBe(200);
-    expect(seeded.body).toMatchObject({ ok: true, generation: 2 });
+    expect(seeded.body).toMatchObject({ ok: true, generation: 3 });
     const seededState = await request(app, "GET", "/v1/eval/v1/scopes/scope-a/state");
     expect(seededState.body.empty).toBe(false);
     expect(seededState.body.seed).toEqual({ records: [{ id: "r1" }] });
@@ -209,7 +232,7 @@ describeDb("versioned evaluation test scope capability", () => {
 
     const resetSeeded = await request(app, "POST", "/v1/eval/v1/scopes/scope-a/reset");
     expect(resetSeeded.status).toBe(200);
-    expect(resetSeeded.body).toMatchObject({ ok: true, empty: true, generation: 3 });
+    expect(resetSeeded.body).toMatchObject({ ok: true, empty: true, generation: 4 });
     const cleanAgain = await request(app, "GET", "/v1/eval/v1/scopes/scope-a/state");
     expect(cleanAgain.body.empty).toBe(true);
     expect(cleanAgain.body.seed).toBeNull();
