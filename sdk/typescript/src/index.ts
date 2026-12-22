@@ -4361,6 +4361,7 @@ export class AgentServerClient {
     options: {
       model?: string | ChatModelSelection;
       title?: string;
+      pinned?: boolean;
       message?: string;
       content?: string;
       clientRequestId?: string;
@@ -4377,6 +4378,7 @@ export class AgentServerClient {
       "/v1/sessions",
       {
         agentId,
+        ...(options.pinned !== undefined ? { pinned: options.pinned } : {}),
         ...(options.mode ? { mode: options.mode } : {}),
         ...(options.draftId ? { draftId: options.draftId } : {}),
         ...(options.testMode ? { testMode: options.testMode } : {}),
