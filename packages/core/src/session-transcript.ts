@@ -8,6 +8,7 @@ import {
   type ToolApprovalDecision,
 } from "@kasitek/runtime";
 import type { Database } from "../../db/src/db.js";
+import type { RunActivitySummary } from "./run-activity.js";
 
 export interface SessionRow {
   session_id: string;
@@ -81,6 +82,8 @@ export interface SessionMessage {
   deploymentId?: string | null;
   version?: number | null;
   versionSource?: "pinned" | "active" | "draft" | null;
+  /** Compact per-run summary batched with the chat transcript page. */
+  activitySummary?: RunActivitySummary;
 }
 
 export interface SessionRunContext {
