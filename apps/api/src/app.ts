@@ -22560,14 +22560,16 @@ function streamEvents(
   let connected = false;
   let sendActive = false;
   let sendQueued = false;
-  let timer: ReturnType<typeof setInterval> | undefined;
-  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  const timers: {
+    poll?: ReturnType<typeof setInterval>;
+    heartbeat?: ReturnType<typeof setInterval>;
+  } = {};
   const close = (notify = false) => {
     if (closed) return;
     closed = true;
     metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
-    if (timer) clearInterval(timer);
-    if (heartbeat) clearInterval(heartbeat);
+    if (timers.poll) clearInterval(timers.poll);
+    if (timers.heartbeat) clearInterval(timers.heartbeat);
     if (notify) {
       reply.raw.write(`event: closed\ndata: ${JSON.stringify({ reason: "authorization_lost" })}\n\n`);
     }
@@ -22674,10 +22676,10 @@ function streamEvents(
       return runSendLoop();
     })
     .catch(() => close(false));
-  timer = setInterval(() => {
+  timers.poll = setInterval(() => {
     if (connected) void runSendLoop();
   }, 250);
-  heartbeat = setInterval(() => {
+  timers.heartbeat = setInterval(() => {
     if (!closed) reply.raw.write(": ping\n\n");
   }, 15000);
   request.raw.on("close", () => close(false));
