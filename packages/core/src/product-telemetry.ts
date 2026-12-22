@@ -194,7 +194,7 @@ export class ProductTelemetryClient {
   ): Promise<boolean> {
     try {
       let state = await this.readState();
-      let config = resolveProductTelemetryConfig({
+      const config = resolveProductTelemetryConfig({
         env: this.env,
         endpoint: this.endpointOption,
         config: state,
