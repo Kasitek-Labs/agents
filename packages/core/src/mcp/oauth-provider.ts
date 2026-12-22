@@ -157,6 +157,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
       ...(tokens.refresh_token ? { refresh_token: tokens.refresh_token } : {}),
       ...(tokens.scope ? { scope: tokens.scope } : {}),
       ...(tokens.issuer ? { issuer: tokens.issuer } : {}),
+      ...(tokens.id_token ? { id_token: tokens.id_token } : {}),
     };
   }
 
@@ -172,6 +173,9 @@ export class McpOAuthProvider implements OAuthClientProvider {
         ...(tokens.refresh_token ? { refresh_token: tokens.refresh_token } : {}),
         ...(tokens.scope ? { scope: tokens.scope } : {}),
         ...(tokens.issuer ? { issuer: tokens.issuer } : {}),
+        ...((tokens.id_token ?? this.credentials.tokens?.id_token)
+          ? { id_token: tokens.id_token ?? this.credentials.tokens?.id_token }
+          : {}),
       },
     };
     await this.persist();

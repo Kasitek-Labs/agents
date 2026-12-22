@@ -101,6 +101,63 @@ function validateIcon(iconData: string | undefined | null): string | null {
   return iconData;
 }
 
+function decodeJwtClaims(token: unknown): Record<string, unknown> | undefined {
+  if (typeof token !== "string") return undefined;
+  const encoded = token.split(".")[1];
+  if (!encoded) return undefined;
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizedEmail(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const email = value.trim().toLowerCase();
+  return email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : undefined;
+}
+
+interface OAuthAccountIdentity {
+  accountIdentity: string;
+  accountLabel: string;
+  accountEmail: string | null;
+}
+
+function identityFromClaims(
+  claims: Record<string, unknown>,
+  fallbackIssuer?: string,
+): OAuthAccountIdentity | undefined {
+  const email =
+    normalizedEmail(claims.email) ??
+    normalizedEmail(claims.preferred_username) ??
+    normalizedEmail(claims.upn);
+  const name = typeof claims.name === "string" && claims.name.trim() ? claims.name.trim() : undefined;
+  const username =
+    typeof claims.preferred_username === "string" && claims.preferred_username.trim()
+      ? claims.preferred_username.trim()
+      : undefined;
+  const subject = typeof claims.sub === "string" && claims.sub.trim() ? claims.sub.trim() : undefined;
+  const issuer =
+    typeof claims.iss === "string" && claims.iss.trim()
+      ? claims.iss.trim()
+      : fallbackIssuer?.trim();
+  if (email) {
+    return { accountIdentity: `email:${email}`, accountLabel: email, accountEmail: email };
+  }
+  if (subject && issuer) {
+    return {
+      accountIdentity: `subject:${issuer.toLowerCase()}|${subject}`,
+      accountLabel: name ?? username ?? subject,
+      accountEmail: null,
+    };
+  }
+  return undefined;
+}
+
 function asAuthConfig(value: unknown): JsonObject {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonObject) : {};
 }
@@ -246,6 +303,22 @@ export class McpConnectionService {
     );
     if (existing) throw new McpError("MCP_NAME_TAKEN", "A connection with that name already exists", 409);
     const authType: McpAuthType = input.authType ?? entry?.auth ?? "none";
+    if (authType === "oauth") {
+      const pending = await this.db.one<{ name: string }>(
+        `select name from mcp_connections
+         where tenant_id = $1 and auth_type = 'oauth' and status = 'pending'
+           and coalesce(catalogue_id, server_url) = coalesce($2, $3)
+         limit 1`,
+        [tenantId, input.catalogueId ?? null, serverUrl],
+      );
+      if (pending) {
+        throw new McpError(
+          "MCP_OAUTH_PENDING",
+          `A ${entry?.name ?? "connection"} authorization is already pending as “${pending.name}”. Complete or remove it before adding another.`,
+          409,
+        );
+      }
+    }
     const headers = validateHeaders(input.headers);
     if (input.token) headers.Authorization = `Bearer ${input.token}`;
     if (authType === "oauth" && Object.keys(headers).some((key) => key.toLowerCase() === "authorization")) {
@@ -908,6 +981,62 @@ export class McpConnectionService {
         authorizationCode: code,
         fetchFn: guardedFetch,
       });
+      const authorized = await this.getRow(row.tenant_id, row.connection_id);
+      if (authorized) {
+        const identity = await this.resolveOAuthIdentity(authorized, guardedFetch);
+        if (identity) {
+          const duplicate = await this.db.one<{ name: string }>(
+            `select name from mcp_connections
+             where tenant_id = $1
+               and coalesce(catalogue_id, server_url) = coalesce($2, $3)
+               and account_identity = $4
+               and id <> $5
+             limit 1`,
+            [
+              row.tenant_id,
+              authorized.catalogue_id,
+              authorized.server_url,
+              identity.accountIdentity,
+              authorized.id,
+            ],
+          );
+          if (duplicate) {
+            throw new McpError(
+              "MCP_ACCOUNT_ALREADY_CONNECTED",
+              `This account (${identity.accountLabel}) is already connected as “${duplicate.name}”. Remove the duplicate or reconnect the existing connection.`,
+              409,
+            );
+          }
+          try {
+            await this.db.query(
+              `update mcp_connections
+               set account_identity = $3, account_label = $4, account_email = $5, updated_at = now()
+               where id = $1 and tenant_id = $2`,
+              [
+                row.connection_id,
+                row.tenant_id,
+                identity.accountIdentity,
+                identity.accountLabel,
+                identity.accountEmail,
+              ],
+            );
+          } catch (error) {
+            if (
+              error &&
+              typeof error === "object" &&
+              "code" in error &&
+              (error as { code?: string }).code === "23505"
+            ) {
+              throw new McpError(
+                "MCP_ACCOUNT_ALREADY_CONNECTED",
+                `This account (${identity.accountLabel}) is already connected to this tool.`,
+                409,
+              );
+            }
+            throw error;
+          }
+        }
+      }
       await this.discover(row.tenant_id, row.connection_id);
       return {
         tenantId: row.tenant_id,
@@ -1049,6 +1178,79 @@ export class McpConnectionService {
     );
   }
 
+  private async resolveOAuthIdentity(
+    row: McpConnectionRow,
+    guardedFetch: typeof fetch,
+  ): Promise<OAuthAccountIdentity | undefined> {
+    const credentials = decryptMcpCredentials(this.secret, row.encrypted_credentials);
+    const tokens = credentials.tokens;
+    if (!tokens) return undefined;
+    const authConfig = asAuthConfig(row.auth_config);
+    const discovery = authConfig.discovery as
+      | {
+          authorizationServerMetadata?: {
+            userinfo_endpoint?: unknown;
+            issuer?: unknown;
+          };
+        }
+      | undefined;
+    const metadata = discovery?.authorizationServerMetadata;
+    let claims = decodeJwtClaims(tokens.id_token);
+    const userinfoEndpoint =
+      typeof metadata?.userinfo_endpoint === "string" ? metadata.userinfo_endpoint : undefined;
+    if (userinfoEndpoint && tokens.access_token) {
+      try {
+        const response = await guardedFetch(userinfoEndpoint, {
+          headers: { accept: "application/json", authorization: `Bearer ${tokens.access_token}` },
+        });
+        if (response.ok) {
+          const body = (await response.json().catch(() => null)) as unknown;
+          if (body && typeof body === "object" && !Array.isArray(body)) {
+            claims = { ...(claims ?? {}), ...(body as Record<string, unknown>) };
+          }
+        }
+      } catch {
+        // Identity enrichment is best-effort; authorization itself succeeded.
+      }
+    }
+    const metadataIssuer = typeof metadata?.issuer === "string" ? metadata.issuer : undefined;
+    const resolved = claims ? identityFromClaims(claims, metadataIssuer ?? row.server_url) : undefined;
+    if (resolved?.accountEmail) return resolved;
+    // Linear's MCP OAuth tokens may not include an id_token or userinfo
+    // endpoint, so resolve the viewer email from the Linear API directly.
+    if (row.catalogue_id === "linear" && tokens.access_token) {
+      try {
+        const response = await guardedFetch("https://api.linear.app/graphql", {
+          method: "POST",
+          headers: {
+            accept: "application/json",
+            "content-type": "application/json",
+            authorization: `Bearer ${tokens.access_token}`,
+          },
+          body: JSON.stringify({ query: "query Viewer { viewer { id email name } }" }),
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (response.ok) {
+          const payload = (await response.json().catch(() => null)) as
+            | { data?: { viewer?: { id?: unknown; email?: unknown; name?: unknown } } }
+            | null;
+          const viewer = payload?.data?.viewer;
+          const linearClaims = {
+            sub: viewer?.id,
+            email: viewer?.email,
+            name: viewer?.name,
+            iss: "https://linear.app",
+          };
+          const linearIdentity = identityFromClaims(linearClaims);
+          if (linearIdentity) return linearIdentity;
+        }
+      } catch {
+        // Fall back to any generic claims when the provider probe fails.
+      }
+    }
+    return resolved;
+  }
+
   private toView(row: McpConnectionRow, toolCount: number, tools?: McpConnectionToolView[]): McpConnectionView {
     return {
       id: row.id,
@@ -1062,6 +1264,8 @@ export class McpConnectionService {
       auth_config: asAuthConfig(row.auth_config),
       status: row.status,
       last_error: row.last_error,
+      account_label: row.account_label ?? null,
+      account_email: row.account_email ?? null,
       ...(row.auth_type === "oauth"
         ? { oauth_callback_url: mcpOAuthCallbackUrl(this.config) }
         : {}),
