@@ -14734,8 +14734,90 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { health: await mcp.health(auth.tenantId) };
   });
 
+  const escapeCallbackHtml = (value: string): string =>
+    value
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+
+  const renderMcpOAuthCallbackPage = (input: { ok: boolean; title: string; detail: string }): string => {
+    const title = escapeCallbackHtml(input.title);
+    const detail = escapeCallbackHtml(input.detail);
+    const badgeColor = input.ok ? "#16a34a" : "#dc2626";
+    const symbol = input.ok ? "&#10003;" : "!";
+    return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>${title}</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: Canvas;
+    color: CanvasText;
+  }
+  .card {
+    max-width: 420px;
+    width: 100%;
+    padding: 28px;
+    border-radius: 14px;
+    border: 1px solid color-mix(in srgb, CanvasText 14%, transparent);
+    background: color-mix(in srgb, Canvas 94%, CanvasText 6%);
+    text-align: center;
+  }
+  .icon {
+    width: 44px;
+    height: 44px;
+    margin: 0 auto 14px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 22px;
+    font-weight: 700;
+    color: #fff;
+    background: ${badgeColor};
+  }
+  h1 { margin: 0 0 8px; font-size: 20px; font-weight: 600; }
+  p { margin: 0 0 20px; font-size: 14px; line-height: 1.5; opacity: 0.8; overflow-wrap: anywhere; }
+  button {
+    padding: 9px 18px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, CanvasText 18%, transparent);
+    background: Canvas;
+    color: CanvasText;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  button:hover { background: color-mix(in srgb, CanvasText 8%, Canvas); }
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="icon" aria-hidden="true">${symbol}</div>
+    <h1>${title}</h1>
+    <p>${detail}</p>
+    <button type="button" onclick="window.close()">Close tab</button>
+  </main>
+</body>
+</html>`;
+  };
+
   app.get("/v1/mcp/oauth/callback", async (request, reply) => {
     reply.header("cache-control", "no-store");
+    reply.header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'");
     const query = request.query as {
       code?: string;
       state?: string;
@@ -14743,10 +14825,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       error_description?: string;
       iss?: string;
     };
-    const baseUrl = (deps.config.publicBaseUrl ?? `http://localhost:${deps.config.port}`).replace(/\/$/, "");
     if (query.error) {
       const message = query.error_description ?? query.error;
-      return reply.redirect(`${baseUrl}/ui?mcp=error&message=${encodeURIComponent(message)}`);
+      reply.code(400).type("text/html; charset=utf-8");
+      return renderMcpOAuthCallbackPage({
+        ok: false,
+        title: "Connection failed",
+        detail: message,
+      });
     }
     if (!query.code || !query.state) {
       reply.code(400);
@@ -14762,12 +14848,20 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         result.connectionId,
         { connectionName: result.connectionName },
       );
-      return reply.redirect(
-        `${baseUrl}/ui?mcp=connected&connection=${encodeURIComponent(result.connectionId)}&name=${encodeURIComponent(result.connectionName)}`,
-      );
+      reply.code(200).type("text/html; charset=utf-8");
+      return renderMcpOAuthCallbackPage({
+        ok: true,
+        title: `${result.connectionName} connected`,
+        detail: "You can close this tab and return to Nexus.",
+      });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      return reply.redirect(`${baseUrl}/ui?mcp=error&message=${encodeURIComponent(message)}`);
+      reply.code(400).type("text/html; charset=utf-8");
+      return renderMcpOAuthCallbackPage({
+        ok: false,
+        title: "Connection failed",
+        detail: message,
+      });
     }
   });
 
