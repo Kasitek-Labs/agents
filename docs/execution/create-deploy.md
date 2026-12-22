@@ -81,7 +81,7 @@ curl -X POST "$BASE/v1/sessions" \
   -d '{"agentId":"'$AGENT'","title":"Live chat"}'
 # Before Deploy -> 409 { error: { code: "AGENT_NOT_DEPLOYED" } } with zero sessions/jobs/deployments created.
 
-# Roll back only this agent (pinned sessions keep their starting deployment)
+# Roll back only this agent (Live chats follow on their next message)
 curl -X POST "$BASE/v1/workspace/agents/$AGENT/rollback" \
   -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"expectedLiveRevision":1}'
@@ -110,8 +110,8 @@ Multi-tenant and delegated callers are filtered by tenant, principal, operator g
 | Entry point | Resolution for lifecycle agents | Legacy compatibility |
 | --- | --- | --- |
 | Direct `POST /v1/sessions` with `agentId` | Live pointer only; `AGENT_NOT_DEPLOYED` if absent. Paused pointer stays paused. | Legacy `lifecycle_mode=false` agents keep pointer → recent explicit deployment → implicit latest-version deployment (bounded compatibility path). |
-| Direct `POST /v1/sessions` with `deploymentId` | Deployment must belong to the agent/tenant and caller permissions; sessions pin `deployment_id`. | Existing explicit-deployment callers unchanged. |
-| Session messages, streams, retries, approvals, resumes, worker/scheduled runs | Use the session's pinned deployment and transcript; no draft lookup. `POST /v1/sessions/{id}/messages` only accepts new work on a root/fork session; paused deployments deny tool effects. | Existing sessions remain pinned. |
+| Direct `POST /v1/sessions` with `deploymentId` | Deployment must belong to the agent/tenant and caller permissions; the session is pinned to `deployment_id` (use `pinned: true` with `agentId` to pin to the creation-time pointer). | Existing explicit-deployment callers unchanged. |
+| Session messages, streams, retries, approvals, resumes, worker/scheduled runs | Unpinned Live sessions resolve the agent's active deployment on each new message; pinned sessions use their pinned deployment. Run rows keep the deployment/version that executed. Draft turns use the latest saved draft. Paused deployments deny tool effects. | Existing non-paired sessions are marked pinned on migration; new unpinned chats follow the pointer. |
 | Embedded browser sessions `POST /v1/embedded-sessions` | With `agentId`, resolves Live pointer only; `AGENT_NOT_DEPLOYED` if absent. Renewal refuses a superseded pointer. | Legacy deployed agents keep existing resolution. |
 | Workflows/triggers | Bind an explicit deployment/revision at creation; they do not guess a version from an agent ID. | Unchanged. |
 | Evaluations | Target `agentId` + explicit `versionId`; mock/sandbox runs use that immutable candidate and never move Live. | Unchanged. |

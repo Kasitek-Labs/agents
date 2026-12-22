@@ -77,7 +77,7 @@ async function seedAgent() {
   });
   expect(activated.status).toBe(201);
   deploymentId = activated.body.pointer.deploymentId;
-  const session = await request("POST", "/v1/sessions", { deploymentId });
+  const session = await request("POST", "/v1/sessions", { deploymentId }, "test-key-user");
   expect(session.status).toBe(200);
   sessionId = session.body.id;
 }

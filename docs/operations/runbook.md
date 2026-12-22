@@ -121,9 +121,10 @@ Recovery:
 - **Failed deploy/gate:** the previous Live pointer is unchanged because deploy
   is transactional. Fix the reported blockers (provider/tool/MCP/evidence) and
   retry with the same reviewed revision/config digest.
-- **Rollback:** rolls back only the selected agent and preserves drafts. Existing
-  sessions stay pinned to their starting deployment; start a new conversation
-  for the rolled-back version.
+- **Rollback:** rolls back only the selected agent and preserves drafts. Live
+  chats keep their id and history and use the rolled-back deployment on their
+  next message; in-flight turns finish on their original version. Explicitly
+  pinned chats (tests/evaluation/embedded) stay on their pinned deployment.
 - **Group removal:** nonempty groups require explicit reassignment or
   ungrouping. Agents with deployment history are blocked from group moves;
   create a new agent in the destination group instead.
@@ -234,7 +235,12 @@ curl -X DELETE -H "Authorization: Bearer $KEY" "$BASE/v1/tenant"
 
 Deletion is refused for legal hold or active runs. Retention runs via
 `pnpm cleanup` or a loop with `CLEANUP_INTERVAL_MS`; it skips tenants under
-legal hold.
+legal hold. Set `CHAT_PURGE_RETENTION_DAYS` to control hard-purge of chats
+soft-deleted longer than that window (defaults to `RETENTION_DAYS`, 30 days);
+`DRY_RUN=true pnpm cleanup` reports counts without deleting. Soft-deleted chats
+past the window are purged only when no active run, pending outbox job or
+pending approval remains; audit logs, usage records, evaluation evidence and
+backups retain their separate policies.
 
 ## Dead local jobs
 

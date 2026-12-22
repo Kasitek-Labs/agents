@@ -34,6 +34,22 @@ export interface SessionRow {
   memory_temporary: boolean;
   project_id: string | null;
   environment_id: string | null;
+  mode: "live" | "draft";
+  owner_principal_id: string | null;
+  owner_kind: string | null;
+  origin: string;
+  title_manual: boolean;
+  auto_title_at: Date | null;
+  archived_at: Date | null;
+  deleted_at: Date | null;
+  revision: number;
+  last_activity_at: Date | null;
+  draft_id: string | null;
+  draft_revision: number | null;
+  draft_config_hash: string | null;
+  model_connection_id: string | null;
+  deployment_pinned: boolean;
+  deployment_pinned_at: Date | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -61,6 +77,10 @@ export interface SessionMessage {
   sequence: number;
   createdAt: string;
   metadata?: Record<string, unknown>;
+  runId?: string | null;
+  deploymentId?: string | null;
+  version?: number | null;
+  versionSource?: "pinned" | "active" | "draft" | null;
 }
 
 export interface SessionRunContext {
@@ -69,6 +89,8 @@ export interface SessionRunContext {
   loadedTools: string[];
   approvalDecisions: Record<string, ToolApprovalDecision>;
   headSequence: number;
+  omittedBeforeSequence?: number;
+  omittedMessages?: number;
   session: SessionRow;
 }
 
@@ -78,11 +100,21 @@ export interface CreateRootSessionInput {
   activeAgentId: string;
   parentAgentId?: string;
   model?: string | null;
+  modelConnectionId?: string | null;
   title?: string | null;
+  titleManual?: boolean;
   projectId?: string | null;
   environmentId?: string | null;
   memorySubject?: { type: string; id: string } | null;
   memoryTemporary?: boolean;
+  mode?: "live" | "draft";
+  ownerPrincipalId?: string | null;
+  ownerKind?: string | null;
+  origin?: string;
+  draftId?: string | null;
+  draftRevision?: number | null;
+  draftConfigHash?: string | null;
+  deploymentPinned?: boolean;
 }
 
 const TOOL_OUTPUT_CAP_BYTES = 32 * 1024;
@@ -134,7 +166,10 @@ export class PgSessionTranscriptStore {
       `insert into sessions(
          session_id, tenant_id, kind, visibility, root_session_id, deployment_id,
          active_agent_id, parent_agent_id, model, title, descriptor, created_at, updated_at,
-         project_id, environment_id, memory_subject_type, memory_subject_id, memory_temporary
+         project_id, environment_id, memory_subject_type, memory_subject_id, memory_temporary,
+         mode, owner_principal_id, owner_kind, origin, title_manual, archived_at, revision,
+         last_activity_at, draft_id, draft_revision, draft_config_hash, model_connection_id,
+         deployment_pinned, deployment_pinned_at
        ) values (
          $1, $2, 'root', 'user', $1, $3, $4, $5, $6, $7,
          jsonb_build_object(
@@ -144,7 +179,10 @@ export class PgSessionTranscriptStore {
            'createdAtMs', (extract(epoch from now()) * 1000)::bigint,
            'updatedAtMs', (extract(epoch from now()) * 1000)::bigint
          ),
-         now(), now(), $8, $9, $10, $11, $12
+         now(), now(), $8, $9, $10, $11, $12,
+         $13, $14, $15, $16, $17, null, 1,
+         now(), $18, $19, $20, $21,
+         $22, case when $22 then now() else null end
        )
        on conflict (session_id) do update set
          kind = 'root', visibility = 'user', root_session_id = excluded.root_session_id,
@@ -157,12 +195,24 @@ export class PgSessionTranscriptStore {
          memory_subject_type = coalesce(excluded.memory_subject_type, sessions.memory_subject_type),
          memory_subject_id = coalesce(excluded.memory_subject_id, sessions.memory_subject_id),
          memory_temporary = excluded.memory_temporary,
+         mode = excluded.mode,
+         owner_principal_id = coalesce(excluded.owner_principal_id, sessions.owner_principal_id),
+         owner_kind = coalesce(excluded.owner_kind, sessions.owner_kind),
+         origin = excluded.origin,
+         title_manual = excluded.title_manual,
+         draft_id = coalesce(excluded.draft_id, sessions.draft_id),
+         draft_revision = coalesce(excluded.draft_revision, sessions.draft_revision),
+         draft_config_hash = coalesce(excluded.draft_config_hash, sessions.draft_config_hash),
+         model_connection_id = coalesce(excluded.model_connection_id, sessions.model_connection_id),
+         deleted_at = null,
+         archived_at = null,
+         last_activity_at = now(),
          updated_at = now()
        returning *`,
       [
         sessionId,
         this.tenantId,
-        input.deploymentId,
+        input.deploymentId ?? null,
         input.activeAgentId,
         input.parentAgentId ?? null,
         input.model ?? null,
@@ -172,6 +222,16 @@ export class PgSessionTranscriptStore {
         input.memorySubject?.type ?? null,
         input.memorySubject?.id ?? null,
         input.memoryTemporary === true,
+        input.mode ?? "live",
+        input.ownerPrincipalId ?? null,
+        input.ownerKind ?? null,
+        input.origin ?? "api",
+        input.titleManual === true,
+        input.draftId ?? null,
+        input.draftRevision ?? null,
+        input.draftConfigHash ?? null,
+        input.modelConnectionId ?? null,
+        input.deploymentPinned === true,
       ],
     );
     return row!;
@@ -205,17 +265,54 @@ export class PgSessionTranscriptStore {
 
   async updateSession(
     sessionId: string,
-    patch: { model?: string | null; title?: string | null; activeAgentId?: string | null },
+    patch: {
+      model?: string | null;
+      modelConnectionId?: string | null;
+      title?: string | null;
+      titleManual?: boolean;
+      activeAgentId?: string | null;
+      archivedAt?: Date | null;
+      draftId?: string | null;
+      draftRevision?: number | null;
+      draftConfigHash?: string | null;
+    },
   ): Promise<SessionRow | undefined> {
     return this.db.one<SessionRow>(
       `update sessions set
-         model = coalesce($3, model),
-         title = coalesce($4, title),
-         active_agent_id = coalesce($5, active_agent_id),
+         model = case when $3::boolean then $4 else model end,
+         model_connection_id = case when $5::boolean then $6 else model_connection_id end,
+         title = case when $7::boolean then $8 else title end,
+         title_manual = case when $9::boolean then $10 else title_manual end,
+         active_agent_id = coalesce($11, active_agent_id),
+         archived_at = case when $12::boolean then $13 else archived_at end,
+         draft_id = case when $14::boolean then $15 else draft_id end,
+         draft_revision = case when $16::boolean then $17 else draft_revision end,
+         draft_config_hash = case when $18::boolean then $19 else draft_config_hash end,
+         revision = revision + 1,
          updated_at = now()
-       where session_id = $1 and tenant_id = $2
+       where session_id = $1 and tenant_id = $2 and deleted_at is null
        returning *`,
-      [sessionId, this.tenantId, patch.model ?? null, patch.title ?? null, patch.activeAgentId ?? null],
+      [
+        sessionId,
+        this.tenantId,
+        patch.model !== undefined,
+        patch.model ?? null,
+        patch.modelConnectionId !== undefined,
+        patch.modelConnectionId ?? null,
+        patch.title !== undefined,
+        patch.title ?? null,
+        patch.titleManual !== undefined,
+        patch.titleManual ?? false,
+        patch.activeAgentId ?? null,
+        patch.archivedAt !== undefined,
+        patch.archivedAt ?? null,
+        patch.draftId !== undefined,
+        patch.draftId ?? null,
+        patch.draftRevision !== undefined,
+        patch.draftRevision ?? null,
+        patch.draftConfigHash !== undefined,
+        patch.draftConfigHash ?? null,
+      ],
     );
   }
 
@@ -227,11 +324,14 @@ export class PgSessionTranscriptStore {
       messageId: string;
       content: string;
       agentId?: string;
+      /** Hidden prompts stay in context but are not part of the visible transcript. */
+      uiVisible?: boolean;
     },
   ): Promise<{ sequence: number }> {
     const head = await client.query<{ head_sequence: string }>(
-      `update sessions set head_sequence = head_sequence + 1, updated_at = now()
-       where session_id = $1 and tenant_id = $2
+      `update sessions set head_sequence = head_sequence + 1, updated_at = now(),
+         last_activity_at = now()
+       where session_id = $1 and tenant_id = $2 and deleted_at is null
        returning head_sequence`,
       [params.sessionId, this.tenantId],
     );
@@ -241,7 +341,7 @@ export class PgSessionTranscriptStore {
       `insert into session_transcript(
          session_id, sequence, message_id, run_id, agent_id, role, payload,
          ui_visible, include_in_context
-       ) values ($1, $2, $3, $4, $5, 'user', $6::jsonb, true, true)
+       ) values ($1, $2, $3, $4, $5, 'user', $6::jsonb, $7, true)
        on conflict (session_id, message_id) do nothing`,
       [
         params.sessionId,
@@ -250,6 +350,7 @@ export class PgSessionTranscriptStore {
         params.runId,
         params.agentId ?? null,
         JSON.stringify({ id: params.messageId, role: "user", content: params.content }),
+        params.uiVisible !== false,
       ],
     );
     return { sequence };
@@ -385,6 +486,12 @@ export class PgSessionTranscriptStore {
        order by sequence asc`,
       [sessionId, after, upToSequence],
     );
+    const omitted = await this.db.one<{ count: number }>(
+      `select count(*)::int as count from session_transcript
+       where session_id = $1 and ui_visible = true
+         and (sequence <= $2 or include_in_context = false)`,
+      [sessionId, after],
+    );
     let messages = rows.map((row) => structuredClone(row.payload));
     if (
       options.activeAgentId &&
@@ -412,6 +519,8 @@ export class PgSessionTranscriptStore {
     return {
       session,
       messages,
+      ...(after > 0 ? { omittedBeforeSequence: after } : {}),
+      ...(Number(omitted?.count ?? 0) > 0 ? { omittedMessages: Number(omitted!.count) } : {}),
       ...(compaction ? { compaction } : {}),
       loadedTools: Array.isArray(session.loaded_tools) ? session.loaded_tools : [],
       approvalDecisions:
@@ -424,7 +533,7 @@ export class PgSessionTranscriptStore {
 
   async listUiMessages(
     sessionId: string,
-    options: { limit?: number; before?: number } = {},
+    options: { limit?: number; before?: number; after?: number } = {},
   ): Promise<SessionMessage[]> {
     const limit = Math.min(Math.max(options.limit ?? 100, 1), 500);
     const rows = await this.db.query<{
@@ -432,12 +541,22 @@ export class PgSessionTranscriptStore {
       payload: Message;
       created_at: Date;
       metadata: Record<string, unknown>;
+      run_id: string | null;
+      run_deployment_id: string | null;
+      run_agent_version: number | null;
+      run_version_source: "pinned" | "active" | "draft" | null;
     }>(
-      `select sequence, payload, created_at, metadata from session_transcript
-       where session_id = $1 and ui_visible = true
-         and ($2::bigint is null or sequence < $2)
-       order by sequence desc limit $3`,
-      [sessionId, options.before ?? null, limit],
+      `select t.sequence, t.payload, t.created_at, t.metadata, t.run_id,
+              r.deployment_id as run_deployment_id,
+              r.agent_version as run_agent_version,
+              r.version_source as run_version_source
+       from session_transcript t
+       left join runs r on r.id = t.run_id
+       where t.session_id = $1 and t.ui_visible = true
+         and ($2::bigint is null or t.sequence < $2)
+         and ($4::bigint is null or t.sequence > $4)
+       order by t.sequence desc limit $3`,
+      [sessionId, options.before ?? null, limit, options.after ?? null],
     );
     return rows
       .reverse()
@@ -451,6 +570,12 @@ export class PgSessionTranscriptStore {
         sequence: numberValue(row.sequence),
         createdAt: row.created_at.toISOString(),
         metadata: row.metadata,
+        runId: row.run_id ?? null,
+        deploymentId: row.run_deployment_id ?? null,
+        version: row.run_agent_version === null || row.run_agent_version === undefined
+          ? null
+          : Number(row.run_agent_version),
+        versionSource: row.run_version_source ?? null,
       }));
   }
 
@@ -517,7 +642,8 @@ export class PgSessionTranscriptStore {
     }
 
     await client.query(
-      `update sessions set head_sequence = $2, updated_at = now()
+      `update sessions set head_sequence = $2, updated_at = now(),
+         last_activity_at = now()
        where session_id = $1 and tenant_id = $3`,
       [params.sessionId, sequence, this.tenantId],
     );

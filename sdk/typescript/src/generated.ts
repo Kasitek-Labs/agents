@@ -63,26 +63,6 @@ export const openapiOperations = [
   },
   {
     "method": "GET",
-    "path": "/v1/eval/v1/capabilities",
-    "description": null
-  },
-  {
-    "method": "GET",
-    "path": "/v1/eval/v1/scopes/{scopeId}/state",
-    "description": null
-  },
-  {
-    "method": "POST",
-    "path": "/v1/eval/v1/scopes/{scopeId}/seed",
-    "description": null
-  },
-  {
-    "method": "POST",
-    "path": "/v1/eval/v1/scopes/{scopeId}/reset",
-    "description": null
-  },
-  {
-    "method": "GET",
     "path": "/v1/runs/{id}/trajectory",
     "description": null
   },
@@ -113,6 +93,11 @@ export const openapiOperations = [
   },
   {
     "method": "PATCH",
+    "path": "/v1/sessions/{id}",
+    "description": null
+  },
+  {
+    "method": "DELETE",
     "path": "/v1/sessions/{id}",
     "description": null
   },
@@ -739,7 +724,7 @@ export const openapiOperations = [
   {
     "method": "GET",
     "path": "/v1/sessions/{id}/events/stream",
-    "description": null
+    "description": "Resumes from Last-Event-ID or ?after=. An out-of-range cursor reconciles a committed transcript snapshot before streaming live events. Authorization and ownership are revalidated while the stream is open."
   },
   {
     "method": "GET",
@@ -2230,6 +2215,91 @@ export const openapiOperations = [
     "method": "GET",
     "path": "/v1/provider-connections/{id}/models",
     "description": "Cached by tenant, connection, configuration and credential version. Supports refresh=true and bounded limit/cursor pagination. Manual model IDs remain valid when discovery is unsupported."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/sessions/{id}/retry",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/sessions/{id}/continue",
+    "description": "Only valid when the latest visible assistant message was persisted with finishReason=max_tokens and truncated=true. The continuation prompt is kept in model context but is not shown in the visible transcript."
+  },
+  {
+    "method": "POST",
+    "path": "/v1/sessions/{id}/stop",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/sessions/{id}/archive",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/sessions/{id}/restore",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/eval/v1/capabilities",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/eval/v1/scopes/{scopeId}/state",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/eval/v1/scopes/{scopeId}/seed",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/eval/v1/scopes/{scopeId}/reset",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/pairing/requests",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/pairing",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/pairing/{pairingId}/revoke",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/pairing/key/rotate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/pairing/inspect",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/pairing/complete",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/pairing/revoke",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/tools/builtin",
+    "description": null
   }
 ] as const;
 

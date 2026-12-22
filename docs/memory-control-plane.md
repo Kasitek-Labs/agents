@@ -98,3 +98,15 @@ The Memory section's **Explorer** tab lists records for an explicitly entered su
 Roles with only `memory:read` can use the Explorer (entering the store id supplied by their administrator) but no configuration or write controls. Roles with `memory:manage` but not record grants see configuration only.
 
 For a product host, [`examples/memory-host`](../examples/memory-host/README.md) demonstrates optional controls with only `@kasitek/agents-client`: the host backend resolves its own workspace session and subject, checks its own permission, and forwards list/recall/correct/forget/session requests to Agents. It has no Memory import, database driver, store credential or recall loop. The sample's workspace switch clears displayed results before loading the new subject; a denied workspace receives 403 with no data; session creation forwards `memoryTemporary: true`.
+
+
+## Persistent chat memory experiments (opt-in)
+
+Cross-chat recall is independent of transcript persistence and remains opt-in. A chat transcript is saved even when memory is disabled; a bound agent recalls only through its configured `memoryBindingId` and explicit memory subject. Draft chats strip managed-memory bindings and never write production memory. Explicit writes/corrections/forgetting use the record API/SDK above and are visible in redacted activity.
+
+Paired experiment (isolated test stores only):
+
+1. Register a separate test store, category and scoped binding; bind a test agent version to it. Keep an unbound agent (memory off) as the control.
+2. In chat A on the bound agent with subject `customer:c1`, save the synthetic fact via `POST /v1/memory/records` (explicit write, not automatic final-output memory). Verify the next turn/model call contains the managed-memory block. Restart the server and verify chat A still recalls it from the store while chat A transcript remains intact.
+3. In chat B on the memory-off control with the same synthetic prompt, verify no `<managed_memory>` block and no recall. Then explicitly bind the scoped memory configuration, save the fact for that subject, and verify chat B now recalls it intentionally.
+4. Verify another user cannot open chat A (owner isolation) and another memory subject/store cannot read the synthetic fact. Verify `DELETE /v1/memory/records/{id}` (with `If-Match` and `Idempotency-Key`) removes future recall immediately while deletion cleanup may remain pending; activity shows redacted operations without values. Existing `test/memory-runtime-integration.test.ts` covers recall, correction, subject isolation, temporary sessions, memory-off/unbound agents and explicit required-binding failure; `test/persistent-chat-memory-experiment.test.ts` covers the paired persistent-chat experiment, and chat tests cover memory-off persistent chats and Draft binding stripping.

@@ -315,7 +315,7 @@ describe("agent-centric workspace lifecycle (issue #125)", () => {
     ]);
     expect(liveV1Detail.history.map((entry) => entry.action)).toEqual(["activated"]);
 
-    const firstSession = await growth.createAgentSession(campaign.id, { title: "Campaign live chat" });
+    const firstSession = await growth.createAgentSession(campaign.id, { title: "Campaign live chat", pinned: true });
     expect(firstSession.deploymentId).toBe(deployedV1.deploymentId);
     const firstRunVersion = await sendAndVersion(growth, firstSession.id, "hello campaign");
     expect(firstRunVersion).toBe(deployedV1.versionId);
@@ -419,9 +419,9 @@ describe("agent-centric workspace lifecycle (issue #125)", () => {
     ]);
     expect(liveV2Detail.history.map((entry) => entry.action)).toEqual(["promoted", "activated"]);
 
-    // Existing conversations stay pinned to v1; new ones use v2.
+    // Explicitly pinned conversations stay pinned to v1; new ones use v2.
     expect(await sendAndVersion(growth, firstSession.id, "pinned to v1")).toBe(deployedV1.versionId);
-    const thirdSession = await growth.createAgentSession(campaign.id, { title: "v2 chat" });
+    const thirdSession = await growth.createAgentSession(campaign.id, { title: "v2 chat", pinned: true });
     expect(thirdSession.deploymentId).toBe(deployedV2.deploymentId);
     expect(await sendAndVersion(growth, thirdSession.id, "now v2")).toBe(deployedV2.versionId);
 

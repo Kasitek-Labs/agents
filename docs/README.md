@@ -13,6 +13,8 @@ Start with system context and component architecture, then the execution flow an
 - [Concepts and public contracts](architecture/concepts.md)
 - [Data ownership](architecture/data-ownership.md)
 - [Security and trust boundaries](architecture/security.md)
+- [Persistent agent chat](architecture/persistent-chat.md)
+- [Persistent chat rollout and rollback](operations/persistent-chat-rollout.md)
 
 ## Execution
 
@@ -24,7 +26,8 @@ Start with system context and component architecture, then the execution flow an
 ## Integration
 
 - [Model provider connections and agent bindings](providers.md)
-- [KasiTek Auto (Free) managed inference opt-in](operations/managed-inference.md)
+- [Nexus Default managed inference opt-in](operations/managed-inference.md)
+- [Secure Nexus server pairing](operations/secure-pairing.md)
 - [Application integration](integration/application-integration.md)
 - [Portable integration packages](integration/integration-packages.md)
 - [Protocol adapters](protocol-adapters.md)
@@ -37,6 +40,7 @@ Start with system context and component architecture, then the execution flow an
 - [Headless management parity matrix](verification/headless-parity.md)
 - [UI and SDK parity matrix](verification/ui-parity.md)
 - [Clean-install reference scenario](verification/clean-install.md)
+- [Persistent chat verification](verification/persistent-chat.md)
 - [UI and package retirement](verification/ui-retirement.md)
 
 ## Decisions

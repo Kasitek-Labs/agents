@@ -23,6 +23,7 @@ const API_KEY_B = "managed-key-b";
 const SECRETS_KEY = "managed-inference-test-secrets-key-32ch";
 const GRANT_TOKEN = "ksi_test_grant_sentinel_should_stay_secret";
 const ACTUAL_MODEL = "meta-llama/actual-served-free-model";
+const FREE_MODEL = "meta-llama/llama-3.3-70b-instruct:free";
 
 let db: Database;
 let app: FastifyInstance | null = null;
@@ -72,7 +73,20 @@ async function startMockCloud(): Promise<MockCloud> {
       response.end(JSON.stringify({ error: { code: "INVALID_GRANT", message: "invalid grant" } }));
       return;
     }
-    if (body.model !== MANAGED_INFERENCE_MODEL) {
+    if (request.method === "GET" && (request.url ?? "").split("?")[0] === "/v1/inference/models") {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(
+        JSON.stringify({
+          defaultModel: MANAGED_INFERENCE_MODEL,
+          models: [
+            { id: MANAGED_INFERENCE_MODEL, name: "Free Models Router", free: true, contextLength: 200_000 },
+            { id: FREE_MODEL, name: "Meta: Llama 3.3 70B Instruct (free)", free: true, contextLength: 131_072 },
+          ],
+        }),
+      );
+      return;
+    }
+    if (body.model !== MANAGED_INFERENCE_MODEL && body.model !== FREE_MODEL) {
       response.writeHead(400, { "content-type": "application/json" });
       response.end(JSON.stringify({ error: { code: "MODEL_NOT_ALLOWED", message: "model not allowed" } }));
       return;
@@ -267,7 +281,7 @@ describe("managed inference provider opt-in and isolation", () => {
       const managedPreset = catalog.presets.find((preset) => preset.id === MANAGED_INFERENCE_PRESET_ID);
       expect(managedPreset).toMatchObject({
         managedInference: true,
-        displayName: "KasiTek Auto (Free)",
+        displayName: "Nexus Default",
         protocol: "openai-chat",
         apiKeyOptional: false,
       });
@@ -280,7 +294,7 @@ describe("managed inference provider opt-in and isolation", () => {
 
       const missingConfig = await api("POST", "/v1/provider-connections", {
         body: {
-          name: "KasiTek Auto (Free)",
+          name: "Nexus Default",
           presetId: MANAGED_INFERENCE_PRESET_ID,
           baseUrl: cloud.baseUrl,
           apiKey: GRANT_TOKEN,
@@ -330,7 +344,7 @@ describe("managed inference provider opt-in and isolation", () => {
 
       const created = await api("POST", "/v1/provider-connections", {
         body: {
-          name: "KasiTek Auto (Free)",
+          name: "Nexus Default",
           presetId: MANAGED_INFERENCE_PRESET_ID,
           apiKey: GRANT_TOKEN,
           model: MANAGED_INFERENCE_MODEL,
@@ -358,20 +372,31 @@ describe("managed inference provider opt-in and isolation", () => {
       const models = await api("GET", `/v1/provider-connections/${connection.id}/models`);
       expect(models.status).toBe(200);
       expect(models.json.models).toEqual([
-        expect.objectContaining({ id: MANAGED_INFERENCE_MODEL, free: true }),
+        expect.objectContaining({ id: MANAGED_INFERENCE_MODEL, free: true, contextLength: 200_000 }),
+        expect.objectContaining({ id: FREE_MODEL, free: true, contextLength: 131_072 }),
       ]);
+      expect(models.json.manualModelEntry).toBe(false);
       expect(JSON.stringify(models.json)).not.toContain(GRANT_TOKEN);
 
       const test = await api("POST", `/v1/provider-connections/${connection.id}/test`, { body: {} });
       expect(test.status).toBe(200);
-      expect(test.json).toMatchObject({ ok: true, models: 1, inferenceProbe: "not_run" });
-      expect(cloud.calls).toHaveLength(0);
+      expect(test.json).toMatchObject({ ok: true, models: 2, inferenceProbe: "not_run" });
+      expect(cloud.calls.map((entry) => `${entry.method} ${entry.path}`)).toEqual([
+        "GET /v1/inference/models",
+        "GET /v1/inference/models",
+      ]);
 
       const wrongDefaultModel = await api("PUT", "/v1/provider-connections/default", {
         body: { connectionId: connection.id, model: "openrouter/auto" },
       });
       expect(wrongDefaultModel.status).toBe(400);
       expect(wrongDefaultModel.json.error.code).toBe("MODEL_NOT_ALLOWED");
+
+      const freeDefaultModel = await api("PUT", "/v1/provider-connections/default", {
+        body: { connectionId: connection.id, model: FREE_MODEL },
+      });
+      expect(freeDefaultModel.status).toBe(200);
+      expect(freeDefaultModel.json.default.model).toBe(FREE_MODEL);
 
       const list = await api("GET", "/v1/provider-connections");
       const detail = await api("GET", `/v1/provider-connections/${connection.id}`);
@@ -441,7 +466,7 @@ describe("managed inference provider opt-in and isolation", () => {
 
       const rejectedDefault = await api("POST", "/v1/provider-connections", {
         body: {
-          name: "KasiTek Auto (Free)",
+          name: "Nexus Default",
           presetId: MANAGED_INFERENCE_PRESET_ID,
           apiKey: GRANT_TOKEN,
           model: MANAGED_INFERENCE_MODEL,
@@ -453,7 +478,7 @@ describe("managed inference provider opt-in and isolation", () => {
 
       const added = await api("POST", "/v1/provider-connections", {
         body: {
-          name: "KasiTek Auto (Free)",
+          name: "Nexus Default",
           presetId: MANAGED_INFERENCE_PRESET_ID,
           apiKey: GRANT_TOKEN,
           model: MANAGED_INFERENCE_MODEL,
@@ -496,11 +521,11 @@ describe("managed inference provider opt-in and isolation", () => {
       expect(cloud.calls).toHaveLength(1);
       expect(byokCalls).toEqual(["byok-model"]);
 
-      // A brand-new workspace can use KasiTek Auto as the working default without BYOK.
+      // A brand-new workspace can use Nexus Default as the working default without BYOK.
       const fresh = await api("POST", "/v1/provider-connections", {
         key: API_KEY_B,
         body: {
-          name: "KasiTek Auto (Free)",
+          name: "Nexus Default",
           presetId: MANAGED_INFERENCE_PRESET_ID,
           apiKey: GRANT_TOKEN,
           model: MANAGED_INFERENCE_MODEL,
@@ -546,7 +571,7 @@ describe("managed inference provider opt-in and isolation", () => {
       await buildTestApp(config);
       const created = await api("POST", "/v1/provider-connections", {
         body: {
-          name: "KasiTek Auto (Free)",
+          name: "Nexus Default",
           presetId: MANAGED_INFERENCE_PRESET_ID,
           apiKey: GRANT_TOKEN,
           model: MANAGED_INFERENCE_MODEL,
@@ -597,6 +622,21 @@ describe("managed inference provider opt-in and isolation", () => {
       expect(call.body.model).toBe(MANAGED_INFERENCE_MODEL);
       expect(call.body.stream).toBe(true);
       expect(Array.isArray(call.body.tools)).toBe(true);
+
+      // Explicit free models are forwarded to hosted inference.
+      cloud.setMode("json");
+      const freeAdapter = await factory(
+        { instructions: "Use tools.", model: { model: FREE_MODEL, connectionId } },
+        "tenant-managed-a",
+      );
+      const freeResult = await freeAdapter.generate({
+        model: FREE_MODEL,
+        systemInstructions: "Use tools.",
+        messages: [{ role: "user", content: "Hello free model" }],
+        tools: [],
+      });
+      expect(freeResult.content).toBe("managed-ok");
+      expect(cloud.calls.at(-1)?.body.model).toBe(FREE_MODEL);
 
       // Upstream errors surface safely without echoing the grant.
       cloud.setMode("error429");
@@ -659,7 +699,7 @@ describe("managed inference provider opt-in and isolation", () => {
       await buildTestApp(config);
       const created = await api("POST", "/v1/provider-connections", {
         body: {
-          name: "KasiTek Auto (Free)",
+          name: "Nexus Default",
           presetId: MANAGED_INFERENCE_PRESET_ID,
           apiKey: GRANT_TOKEN,
           model: MANAGED_INFERENCE_MODEL,
@@ -683,6 +723,13 @@ describe("managed inference provider opt-in and isolation", () => {
       });
       expect(ok.ready).toBe(true);
       expect(ok.bindings.providerConfigured).toBe(true);
+
+      const freeModel = await preflightAgentDefinition(db, config, {
+        definition: definition({ model: FREE_MODEL, connectionId }),
+        scope,
+        principalGrants: ["*"],
+      });
+      expect(freeModel.ready).toBe(true);
 
       const wrongModel = await preflightAgentDefinition(db, config, {
         definition: definition({ model: "openrouter/auto", connectionId }),

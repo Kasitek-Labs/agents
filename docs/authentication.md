@@ -1,4 +1,15 @@
-> **Headless server:** The bundled management console has been retired and its screens now live in the hosted Nexus frontend. The `/ui` cookie-session, password and OAuth protocol endpoints documented here remain for existing local browser clients and the OAuth bridge; hosted Nexus connects to this server with a scoped Bearer credential. See [UI retirement](verification/ui-retirement.md).
+> **Headless server:** The bundled management console has been retired and its screens now live in the hosted Nexus frontend. The `/ui` cookie-session, password and OAuth protocol endpoints documented here remain for existing local browser clients and the OAuth bridge; hosted Nexus connects through secure pairing and short-lived DPoP-bound delegated tokens, not a static API key. See [Secure server pairing](operations/secure-pairing.md) and [UI retirement](verification/ui-retirement.md).
+
+## Hosted Nexus pairing
+
+Hosted Nexus does not receive a permanent Agent Server API key. An administrator creates a
+single-use pairing code with `pnpm pairing create` bound to the exact Cloud issuer,
+workspace, server origin and local permission ceiling. Direct local/private connections
+use browser-held non-extractable DPoP keys and per-request proofs; remote HTTPS connections
+use Cloud gateway per-user delegated tokens. Each Cloud user maps to an individual
+non-admin local principal with grants capped by the pairing ceiling. Standalone SDK
+`Authorization: Bearer <api-key>` authentication and local `/ui` sessions are unchanged.
+See [Secure server pairing](operations/secure-pairing.md) for configuration and verification.
 
 # Accounts and registration
 

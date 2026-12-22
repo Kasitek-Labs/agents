@@ -586,13 +586,6 @@ function transcriptText(value: unknown): string {
   }
 }
 
-function fallbackSessionTitle(text: string): string {
-  const cleaned = text.replace(/\s+/g, " ").trim();
-  if (!cleaned) return "New chat";
-  const words = cleaned.split(" ").slice(0, 6).join(" ");
-  return words.length > 60 ? `${words.slice(0, 57)}...` : words;
-}
-
 function normalizeSessionTitle(text: string): string {
   const cleaned = text
     .replace(/^```[\w-]*\s*/i, "")
@@ -604,6 +597,33 @@ function normalizeSessionTitle(text: string): string {
     .trim();
   if (!cleaned) return "";
   return cleaned.length > 60 ? `${cleaned.slice(0, 57)}...` : cleaned;
+}
+
+const TITLE_GREETING_TOKENS = new Set([
+  "hi", "hello", "hey", "hiya", "yo", "sup", "wassup", "greetings",
+  "good", "morning", "afternoon", "evening", "night",
+  "how", "are", "you", "doing", "is", "it", "going",
+  "whats", "what", "up",
+  "thanks", "thank", "thx", "much", "so", "very",
+  "ok", "okay", "yes", "yeah", "yep", "no", "nope", "sure",
+  "cool", "great", "nice", "test", "testing",
+  "there", "everyone", "team", "all", "assistant", "bot", "friend",
+  "to", "see", "meet", "again",
+]);
+
+/** A greeting/acknowledgement-only first turn should not lock in a permanent chat title. */
+function isGreetingOnlyTitlePrompt(text: string): boolean {
+  const tokens = text
+    .toLowerCase()
+    .replace(/[’']/g, "")
+    .replace(/[^a-z0-9\s]+/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+  return (
+    tokens.length > 0 &&
+    tokens.length <= 5 &&
+    tokens.every((token) => TITLE_GREETING_TOKENS.has(token))
+  );
 }
 
 function isWorkerCrashError(error: unknown): boolean {
@@ -1290,15 +1310,22 @@ export class LocalRunExecutor implements RunExecutor {
       if (resolvedBinding?.model) {
         tracker?.setRootAttribute("gen_ai.request.model", String(resolvedBinding.model));
       }
-      enqueueEvent("provider.resolved", {
-        type: "provider.resolved",
-        runId: run.id,
+      const resolvedProvider = {
         connectionId: resolvedBinding?.connectionId ?? version.config.model.connectionId ?? null,
         presetId: resolvedBinding?.presetId ?? null,
         protocol: resolvedBinding?.protocol ?? null,
         model: resolvedBinding?.model ?? version.config.model.model,
         credentialVersion: resolvedBinding?.credentialVersion ?? null,
+      };
+      enqueueEvent("provider.resolved", {
+        type: "provider.resolved",
+        runId: run.id,
+        ...resolvedProvider,
       });
+      await db.query(
+        `update runs set resolved_model = $2, provider = $3::jsonb where id = $1`,
+        [run.id, String(resolvedProvider.model ?? version.config.model.model), JSON.stringify(resolvedProvider)],
+      ).catch(() => undefined);
       if (model instanceof ResilientModelProvider) {
         model.setBudgetGuard(async () => {
           const row = await db.one<{ state: { counters?: Record<string, number> } | null }>(
@@ -1640,6 +1667,16 @@ export class LocalRunExecutor implements RunExecutor {
           model: servedModel,
           actualModel: servedModel,
         });
+        await db.query(
+          `update runs set resolved_model = $2,
+             provider = coalesce(provider, '{}'::jsonb) || $3::jsonb
+           where id = $1`,
+          [
+            run.id,
+            servedModel,
+            JSON.stringify({ requestedModel, actualModel: servedModel, model: servedModel }),
+          ],
+        ).catch(() => undefined);
       }
       // Flush asynchronous event/status projections before writing the
       // terminal or waiting status. Otherwise a slow `run.started` projection
@@ -1726,6 +1763,7 @@ export class LocalRunExecutor implements RunExecutor {
       await Promise.allSettled(toolClosers.map((close) => close()));
       await eventWriteChain.catch(() => undefined);
       await Promise.allSettled(pendingEvents);
+      await this.cleanupDraftChatSandbox(run);
       options.signal?.removeEventListener("abort", onExternalAbort);
       if (tracker) {
         tracker.finishRoot({
@@ -1841,15 +1879,22 @@ export class LocalRunExecutor implements RunExecutor {
         : null;
       const model = this.meterModel(await this.options.modelFactory(version.config, run.tenant_id), run.tenant_id);
       const resumeBinding = (model as { providerBinding?: Record<string, unknown> }).providerBinding;
-      await this.appendEvent(run, "provider.resolved", {
-        type: "provider.resolved",
-        runId: run.id,
+      const resumeResolvedProvider = {
         connectionId: resumeBinding?.connectionId ?? version.config.model.connectionId ?? null,
         presetId: resumeBinding?.presetId ?? null,
         protocol: resumeBinding?.protocol ?? null,
         model: resumeBinding?.model ?? version.config.model.model,
         credentialVersion: resumeBinding?.credentialVersion ?? null,
+      };
+      await this.appendEvent(run, "provider.resolved", {
+        type: "provider.resolved",
+        runId: run.id,
+        ...resumeResolvedProvider,
       });
+      await db.query(
+        `update runs set resolved_model = $2, provider = $3::jsonb where id = $1`,
+        [run.id, String(resumeResolvedProvider.model ?? version.config.model.model), JSON.stringify(resumeResolvedProvider)],
+      ).catch(() => undefined);
       const resumeKnowledge: AgentKnowledgeResolution = resumeIsolated
         ? {}
         : await this.knowledgeFor(
@@ -2068,32 +2113,64 @@ export class LocalRunExecutor implements RunExecutor {
     if (!this.options.generateSessionTitles || !run.session_id) return;
     if (outcome.status !== "Completed" && outcome.status !== "Handoff") return;
     const { db } = this.options;
-    const session = await db.one<{ title: string | null; kind: string }>(
-      `select title, kind from sessions where session_id = $1 and tenant_id = $2`,
+    const session = await db.one<{
+      title: string | null;
+      kind: string;
+      title_manual: boolean;
+      auto_title_at: Date | null;
+      deleted_at: Date | null;
+    }>(
+      `select title, kind, title_manual, auto_title_at, deleted_at
+       from sessions where session_id = $1 and tenant_id = $2`,
       [run.session_id, run.tenant_id],
     );
-    if (!session || session.title || (session.kind !== "root" && session.kind !== "fork")) return;
-    const firstUser = await db.one<{ payload: { content?: unknown } }>(
-      `select payload from session_transcript
-       where session_id = $1 and role = 'user' order by sequence asc limit 1`,
+    if (
+      !session ||
+      session.deleted_at ||
+      session.title_manual ||
+      session.auto_title_at ||
+      (session.kind !== "root" && session.kind !== "fork")
+    ) return;
+    const recentUsers = await db.query<{
+      payload: { content?: unknown };
+      sequence: string | number;
+    }>(
+      `select payload, sequence from session_transcript
+       where session_id = $1 and role = 'user'
+       order by sequence desc limit 20`,
       [run.session_id],
     );
-    const assistant = await db.one<{ payload: { content?: unknown } }>(
-      `select payload from session_transcript
-       where session_id = $1 and role = 'assistant' order by sequence desc limit 1`,
-      [run.session_id],
-    );
-    const userText = transcriptText(firstUser?.payload.content);
+    let candidate: { text: string; sequence: string | number } | undefined;
+    for (const row of recentUsers) {
+      const text = transcriptText(row.payload.content).trim();
+      if (!text || isGreetingOnlyTitlePrompt(text)) continue;
+      candidate = { text, sequence: row.sequence };
+      break;
+    }
+    // Greeting-only exchanges stay pending: the next meaningful turn retries.
+    if (!candidate) return;
+    const assistant =
+      (await db.one<{ payload: { content?: unknown } }>(
+        `select payload from session_transcript
+         where session_id = $1 and role = 'assistant' and sequence > $2
+         order by sequence asc limit 1`,
+        [run.session_id, candidate.sequence],
+      )) ??
+      (await db.one<{ payload: { content?: unknown } }>(
+        `select payload from session_transcript
+         where session_id = $1 and role = 'assistant'
+         order by sequence desc limit 1`,
+        [run.session_id],
+      ));
+    const userText = candidate.text;
     const assistantText = transcriptText(assistant?.payload.content);
-    if (!userText) return;
-    const fallback = fallbackSessionTitle(userText);
-    let title: string;
+    let title: string | null;
     try {
       const model = this.meterModel(await this.options.modelFactory(config, run.tenant_id), run.tenant_id);
       const controller = new AbortController();
       const timer = setTimeout(
         () => controller.abort(new Error("title generation timeout")),
-        8000,
+        15000,
       );
       try {
         const response = await model.generate(
@@ -2106,7 +2183,7 @@ export class LocalRunExecutor implements RunExecutor {
               {
                 role: "user",
                 content:
-                  `First user message:\n${userText.slice(0, 2000)}\n\n` +
+                  `User message:\n${userText.slice(0, 2000)}\n\n` +
                   `Assistant reply:\n${assistantText.slice(0, 2000)}`,
               },
             ],
@@ -2116,18 +2193,56 @@ export class LocalRunExecutor implements RunExecutor {
           },
           { signal: controller.signal },
         );
-        title = normalizeSessionTitle(response.content) || fallback;
+        title = normalizeSessionTitle(response.content) || null;
       } finally {
         clearTimeout(timer);
       }
     } catch {
-      title = fallback;
+      title = null;
     }
+    // Failures/timeouts keep auto_title_at null so a later completed turn retries;
+    // the short first-message title remains visible meanwhile.
+    if (!title) return;
     await db.query(
-      `update sessions set title = $2, updated_at = now()
-       where session_id = $1 and tenant_id = $3 and (title is null or title = '')`,
+      `update sessions set title = $2, auto_title_at = now(), updated_at = now()
+       where session_id = $1 and tenant_id = $3
+         and title_manual = false and auto_title_at is null and deleted_at is null`,
       [run.session_id, title, run.tenant_id],
     );
+  }
+
+  /**
+   * Durable Draft chats own the conversation row and transcript, while the
+   * ephemeral deployment used for a turn is sandbox state. Clean up only the
+   * sandbox deployment after the visible result is committed; never delete the
+   * chat session or its transcript.
+   */
+  private async cleanupDraftChatSandbox(run: RunRow): Promise<void> {
+    if (!run.session_id || run.input?.durableDraftChat !== true) return;
+    const { db } = this.options;
+    try {
+      const current = await db.one<{ status: string }>(
+        `select status from runs where id = $1`,
+        [run.id],
+      );
+      if (current && ["accepted", "queued", "running", "waiting", "retrying", "paused"].includes(current.status)) {
+        return;
+      }
+      const deploymentId =
+        typeof run.input?.ephemeralDeploymentId === "string"
+          ? run.input.ephemeralDeploymentId
+          : (await db.one<{ ephemeral_deployment_id: string | null }>(
+              `select ephemeral_deployment_id from runs where id = $1`,
+              [run.id],
+            ))?.ephemeral_deployment_id;
+      if (!deploymentId) return;
+      await db.query(
+        `delete from deployments where id = $1 and tenant_id = $2`,
+        [deploymentId, run.tenant_id],
+      );
+    } catch {
+      // Sandbox cleanup is best-effort; never hide the completed chat result.
+    }
   }
 
   private async commitTranscript(
@@ -2137,7 +2252,7 @@ export class LocalRunExecutor implements RunExecutor {
   ): Promise<void> {
     if (!run.session_id) return;
     const session = await store.getSession(run.session_id);
-    if (!session) return;
+    if (!session || session.deleted_at) return;
     const { db } = this.options;
     await db.tx(async (client) => {
       // Lock the run row and re-read its terminal status. A client cancel can
@@ -2157,12 +2272,22 @@ export class LocalRunExecutor implements RunExecutor {
       if (outcome.status !== "Completed" && outcome.status !== "Handoff") return;
 
       const sources = collectWebSources(outcome.state.messages);
+      const finishReason = outcome.status === "Completed" ? outcome.finishReason : undefined;
+      // A provider length stop is persisted on the final assistant message so
+      // clients can offer a manual continuation after reload. The metadata is
+      // only consumed when that message has visible text and no pending tool
+      // calls (see commitMessages), which keeps it to genuine resumable text.
+      const finalAssistantMetadata = {
+        ...(sources.length > 0 ? { sources } : {}),
+        ...(finishReason ? { finishReason } : {}),
+        ...(finishReason === "max_tokens" ? { truncated: true, resumable: true } : {}),
+      };
       const committed = await store.commitMessages(client, {
         sessionId: run.session_id!,
         runId: run.id,
         agentId: run.agent_id,
         messages: outcome.state.messages,
-        ...(sources.length > 0 ? { finalAssistantMetadata: { sources } } : {}),
+        ...(Object.keys(finalAssistantMetadata).length > 0 ? { finalAssistantMetadata } : {}),
       });
 
       const previousCompaction = session.compaction ?? undefined;

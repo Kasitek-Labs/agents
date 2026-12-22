@@ -322,4 +322,24 @@ describe("AGT-21 preflight resolver", () => {
     );
     expect(result.body.plan.blockers.map((b: any) => b.code)).not.toContain("CONNECTION_NOT_FOUND");
   });
+
+  it("accepts utility built-ins without requiring web search configuration", async () => {
+    const def = definition({
+      declaredPermissions: [],
+      config: {
+        builtinTools: ["current_time", "calculate", "json_extract"],
+        tools: undefined,
+        toolRefs: undefined,
+        knowledgeBaseIds: undefined,
+        delegates: undefined,
+        handoffs: undefined,
+      },
+    });
+    const result = await preflight(def);
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    expect(result.body.plan.blockers).toEqual([]);
+    expect(result.body.plan.ready).toBe(true);
+    expect(result.body.plan.bindings.webSearchEnabled).toBe(false);
+    expect(result.body.plan.requiredCapabilities).not.toContain("web-search");
+  });
 });

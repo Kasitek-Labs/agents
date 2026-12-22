@@ -383,10 +383,53 @@ export interface Session {
   id: string;
   sessionId?: string;
   activeAgentId?: string;
-  deploymentId?: string;
+  deploymentId?: string | null;
+  mode?: "live" | "draft";
   model?: string | null;
+  modelConnectionId?: string | null;
   title?: string | null;
+  titleManual?: boolean;
+  archivedAt?: string | null;
+  deletedAt?: string | null;
+  revision?: number;
+  draftId?: string | null;
+  draftRevision?: number | null;
+  draftConfigHash?: string | null;
+  lastActivityAt?: string | null;
+  runState?: string | null;
+  latestRunStatus?: string | null;
+  preview?: string | null;
+  messageCount?: number;
   [key: string]: unknown;
+}
+
+export interface ChatModelSelection {
+  connectionId?: string | null;
+  model: string;
+}
+
+export interface ChatTurn {
+  id?: string;
+  sessionId: string;
+  runId?: string;
+  status: string;
+  runStatus?: string;
+  attempt?: number;
+  idempotent?: boolean;
+  model?: string | null;
+  draftRevision?: number | null;
+  draftConfigHash?: string | null;
+  [key: string]: unknown;
+}
+
+export interface ChatDetail {
+  session: Session;
+  sessionId?: string;
+  messages: Message[];
+  latestRun?: Record<string, unknown> | null;
+  context?: Record<string, unknown>;
+  hasMore?: boolean;
+  nextCursor?: string;
 }
 
 export interface Message {
@@ -2633,7 +2676,12 @@ export class AgentServerClient {
 
   testAgentDraft(
     id: string,
-    input: { mode?: "fixture" | "live"; content?: string; live?: boolean } = {},
+    input: {
+      mode?: "fixture" | "live";
+      content?: string;
+      live?: boolean;
+      model?: { connectionId: string; model: string };
+    } = {},
   ) {
     return this.request<{ testRun: AgentDraftTestRun }>(
       "POST",
@@ -4279,99 +4327,311 @@ export class AgentServerClient {
   async createSession(
     deploymentId: string,
     options: {
-      model?: string;
+      model?: string | ChatModelSelection;
       title?: string;
+      message?: string;
+      content?: string;
+      clientRequestId?: string;
       memorySubject?: { type: string; id: string };
       memoryTemporary?: boolean;
     } & ScopeOptions = {},
   ) {
-    return this.request<Session & { sessionId: string }>(
+    return this.request<Session & ChatTurn & { sessionId: string }>(
       "POST",
       "/v1/sessions",
       {
         deploymentId,
         ...(options.model ? { model: options.model } : {}),
         ...(options.title ? { title: options.title } : {}),
+        ...(options.message !== undefined ? { message: options.message } : {}),
+        ...(options.content !== undefined ? { content: options.content } : {}),
+        ...(options.clientRequestId ? { clientRequestId: options.clientRequestId } : {}),
         ...(options.memorySubject ? { memorySubject: options.memorySubject } : {}),
         ...(options.memoryTemporary ? { memoryTemporary: true } : {}),
       },
-      { headers: this.scopeHeaders(options) },
+      {
+        headers: this.scopeHeaders(options),
+        ...(options.clientRequestId ? { idempotencyKey: options.clientRequestId } : {}),
+      },
     );
   }
 
   async createAgentSession(
     agentId: string,
     options: {
-      model?: string;
+      model?: string | ChatModelSelection;
       title?: string;
+      pinned?: boolean;
+      message?: string;
+      content?: string;
+      clientRequestId?: string;
+      mode?: "live" | "draft";
+      draftId?: string;
+      testMode?: "fixture" | "live";
+      live?: boolean;
       memorySubject?: { type: string; id: string };
       memoryTemporary?: boolean;
     } & ScopeOptions = {},
   ) {
-    return this.request<Session & { sessionId: string }>(
+    return this.request<Session & ChatTurn & { sessionId: string }>(
       "POST",
       "/v1/sessions",
       {
         agentId,
+        ...(options.pinned !== undefined ? { pinned: options.pinned } : {}),
+        ...(options.mode ? { mode: options.mode } : {}),
+        ...(options.draftId ? { draftId: options.draftId } : {}),
+        ...(options.testMode ? { testMode: options.testMode } : {}),
+        ...(options.live ? { live: true } : {}),
         ...(options.model ? { model: options.model } : {}),
         ...(options.title ? { title: options.title } : {}),
+        ...(options.message !== undefined ? { message: options.message } : {}),
+        ...(options.content !== undefined ? { content: options.content } : {}),
+        ...(options.clientRequestId ? { clientRequestId: options.clientRequestId } : {}),
         ...(options.memorySubject ? { memorySubject: options.memorySubject } : {}),
         ...(options.memoryTemporary ? { memoryTemporary: true } : {}),
       },
-      { headers: this.scopeHeaders(options) },
+      {
+        headers: this.scopeHeaders(options),
+        ...(options.clientRequestId ? { idempotencyKey: options.clientRequestId } : {}),
+      },
+    );
+  }
+
+  /** Create a Live or Draft chat, optionally sending the first turn atomically. */
+  async createChat(input: {
+    agentId?: string;
+    deploymentId?: string;
+    draftId?: string;
+    mode?: "live" | "draft";
+    title?: string | null;
+    model?: string | ChatModelSelection | null;
+    message?: string;
+    content?: string;
+    clientRequestId?: string;
+    memorySubject?: { type: string; id: string };
+    memoryTemporary?: boolean;
+    testMode?: "fixture" | "live";
+    live?: boolean;
+  } & ScopeOptions = {}) {
+    const { projectId, environmentId, workspaceTenantId, ...rest } = input;
+    return this.request<Session & ChatTurn>(
+      "POST",
+      "/v1/sessions",
+      {
+        ...(rest.agentId ? { agentId: rest.agentId } : {}),
+        ...(rest.deploymentId ? { deploymentId: rest.deploymentId } : {}),
+        ...(rest.draftId ? { draftId: rest.draftId } : {}),
+        ...(rest.mode ? { mode: rest.mode } : {}),
+        ...(rest.title !== undefined ? { title: rest.title } : {}),
+        ...(rest.model !== undefined ? { model: rest.model } : {}),
+        ...(rest.message !== undefined ? { message: rest.message } : {}),
+        ...(rest.content !== undefined ? { content: rest.content } : {}),
+        ...(rest.clientRequestId ? { clientRequestId: rest.clientRequestId } : {}),
+        ...(rest.testMode ? { testMode: rest.testMode } : {}),
+        ...(rest.live ? { live: true } : {}),
+        ...(rest.memorySubject ? { memorySubject: rest.memorySubject } : {}),
+        ...(rest.memoryTemporary ? { memoryTemporary: true } : {}),
+      },
+      {
+        headers: this.scopeHeaders({ projectId, environmentId, workspaceTenantId }),
+        ...(rest.clientRequestId ? { idempotencyKey: rest.clientRequestId } : {}),
+      },
     );
   }
 
   async listSessions(
-    options: { limit?: number; agentId?: string; includeChildren?: boolean } & ScopeOptions = {},
+    options: {
+      limit?: number;
+      cursor?: string;
+      agentId?: string;
+      mode?: "live" | "draft";
+      archived?: "false" | "true" | "only" | "all";
+      includeArchived?: boolean;
+      includeChildren?: boolean;
+      q?: string;
+      search?: string;
+    } & ScopeOptions = {},
   ) {
     const query = new URLSearchParams();
-    if (options.limit) query.set("limit", String(options.limit));
-    if (options.agentId) query.set("agentId", options.agentId);
-    if (options.includeChildren) query.set("includeChildren", "true");
+    for (const [key, value] of Object.entries(options)) {
+      if (key === "projectId" || key === "environmentId" || key === "workspaceTenantId") continue;
+      if (value !== undefined && value !== false && value !== "") query.set(key, String(value));
+    }
     const suffix = query.size ? `?${query}` : "";
-    const payload = await this.request<{ sessions: Session[] }>(
+    const payload = await this.request<{ sessions: Session[]; nextCursor?: string | null }>(
       "GET",
       `/v1/sessions${suffix}`,
       undefined,
       { headers: this.scopeHeaders(options) },
     );
-    return { sessions: payload.sessions };
+    return { sessions: payload.sessions, ...(payload.nextCursor ? { nextCursor: payload.nextCursor } : {}) };
   }
 
-  getSession(id: string, options: { limit?: number; before?: string } = {}) {
+  listChats(options: {
+    limit?: number;
+    cursor?: string;
+    agentId?: string;
+    mode?: "live" | "draft";
+    archived?: "false" | "true" | "only" | "all";
+    q?: string;
+    search?: string;
+  } & ScopeOptions = {}) {
+    return this.listSessions(options);
+  }
+
+  searchChats(q: string, options: { limit?: number; cursor?: string; agentId?: string; mode?: "live" | "draft" } & ScopeOptions = {}) {
+    return this.listSessions({ ...options, q });
+  }
+
+  getSession(id: string, options: { limit?: number; before?: string; after?: string } = {}) {
     const query = new URLSearchParams();
     if (options.limit) query.set("limit", String(options.limit));
     if (options.before) query.set("before", options.before);
+    if (options.after) query.set("after", options.after);
     const suffix = query.size ? `?${query}` : "";
-    return this.request<{ session: Session; messages: Message[] }>(
+    return this.request<ChatDetail>(
       "GET",
       `/v1/sessions/${encodeURIComponent(id)}${suffix}`,
     );
   }
 
-  updateSession(id: string, patch: { model?: string | null; title?: string | null }) {
-    return this.request<{ session: Session }>("PATCH", `/v1/sessions/${encodeURIComponent(id)}`, patch);
+  getChat(id: string, options: { limit?: number; before?: string; after?: string } = {}) {
+    return this.getSession(id, options);
   }
 
-  sendSessionMessage(id: string, content: string, options: { idempotencyKey?: string; model?: string } = {}) {
-    return this.request<{ runId: string; status?: string; runStatus?: string }>(
+  updateSession(
+    id: string,
+    patch: {
+      model?: string | ChatModelSelection | null;
+      title?: string | null;
+      archived?: boolean;
+      expectedRevision?: number;
+    },
+    options: { ifMatch?: number } = {},
+  ) {
+    return this.request<{ session: Session; revision?: number }>(
+      "PATCH",
+      `/v1/sessions/${encodeURIComponent(id)}`,
+      patch,
+      options.ifMatch !== undefined
+        ? { headers: { "if-match": String(options.ifMatch) } }
+        : {},
+    );
+  }
+
+  updateChat(
+    id: string,
+    patch: {
+      model?: string | ChatModelSelection | null;
+      title?: string | null;
+      archived?: boolean;
+      expectedRevision?: number;
+    },
+    options: { ifMatch?: number } = {},
+  ) {
+    return this.updateSession(id, patch, options);
+  }
+
+  archiveChat(id: string) {
+    return this.request<{ session: Session; archived: boolean }>(
+      "POST",
+      `/v1/sessions/${encodeURIComponent(id)}/archive`,
+      {},
+    );
+  }
+
+  restoreChat(id: string) {
+    return this.request<{ session: Session; archived: boolean }>(
+      "POST",
+      `/v1/sessions/${encodeURIComponent(id)}/restore`,
+      {},
+    );
+  }
+
+  deleteChat(id: string) {
+    return this.request<{ deleted: boolean; sessionId: string; cancelledRuns?: number }>(
+      "DELETE",
+      `/v1/sessions/${encodeURIComponent(id)}`,
+    );
+  }
+
+  sendSessionMessage(
+    id: string,
+    content: string,
+    options: {
+      idempotencyKey?: string;
+      clientRequestId?: string;
+      model?: string | ChatModelSelection;
+    } = {},
+  ) {
+    return this.request<ChatTurn>(
       "POST",
       `/v1/sessions/${encodeURIComponent(id)}/messages`,
       {
         content,
         ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+        ...(options.clientRequestId ? { clientRequestId: options.clientRequestId } : {}),
+        ...(options.model ? { model: options.model } : {}),
+      },
+      {
+        ...(options.clientRequestId ? { idempotencyKey: options.clientRequestId } : {}),
+      },
+    );
+  }
+
+  sendChatMessage(
+    id: string,
+    content: string,
+    options: {
+      idempotencyKey?: string;
+      clientRequestId?: string;
+      model?: string | ChatModelSelection;
+    } = {},
+  ) {
+    return this.sendSessionMessage(id, content, options);
+  }
+
+  retryChat(
+    id: string,
+    options: { runId?: string; clientRequestId?: string; model?: string | ChatModelSelection } = {},
+  ) {
+    return this.request<ChatTurn>(
+      "POST",
+      `/v1/sessions/${encodeURIComponent(id)}/retry`,
+      {
+        ...(options.runId ? { runId: options.runId } : {}),
+        ...(options.clientRequestId ? { clientRequestId: options.clientRequestId } : {}),
         ...(options.model ? { model: options.model } : {}),
       },
     );
   }
 
-  getSessionTranscript(id: string, options: { limit?: number; before?: string } = {}) {
+  continueChat(id: string, options: { clientRequestId?: string } = {}) {
+    return this.request<ChatTurn>(
+      "POST",
+      `/v1/sessions/${encodeURIComponent(id)}/continue`,
+      {
+        ...(options.clientRequestId ? { clientRequestId: options.clientRequestId } : {}),
+      },
+    );
+  }
+
+  stopChat(id: string, reason?: string) {
+    return this.request<{ sessionId: string; stopped: boolean; runId: string | null; status?: string }>(
+      "POST",
+      `/v1/sessions/${encodeURIComponent(id)}/stop`,
+      { ...(reason ? { reason } : {}) },
+    );
+  }
+
+  getSessionTranscript(id: string, options: { limit?: number; before?: string; after?: string } = {}) {
     const query = new URLSearchParams();
     if (options.limit) query.set("limit", String(options.limit));
     if (options.before) query.set("before", options.before);
+    if (options.after) query.set("after", options.after);
     const suffix = query.size ? `?${query}` : "";
-    return this.request<{ sessionId: string; messages: Array<Record<string, unknown>> }>(
+    return this.request<{ sessionId: string; messages: Array<Record<string, unknown>>; nextCursor?: string }>(
       "GET",
       `/v1/sessions/${encodeURIComponent(id)}/transcript${suffix}`,
     );
@@ -4385,11 +4645,15 @@ export class AgentServerClient {
   }
 
   forkSession(id: string, atSequence?: number, title?: string) {
-    return this.request<{ sessionId: string; sourceSessionId: string; atSequence: number }>(
+    return this.request<{ sessionId: string; sourceSessionId: string; atSequence: number; title?: string | null }>(
       "POST",
       `/v1/sessions/${encodeURIComponent(id)}/fork`,
       { ...(atSequence !== undefined ? { atSequence } : {}), ...(title ? { title } : {}) },
     );
+  }
+
+  async *streamChatEvents(id: string, options: StreamOptions = {}): AsyncGenerator<RunEvent> {
+    yield* this.streamSessionEvents(id, options);
   }
 
   rememberMemoryRecord(input: Record<string, unknown>, options: ScopeOptions & RequestOptions = {}) {

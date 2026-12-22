@@ -6,6 +6,22 @@ A client or host application authenticates as a service principal or delegates a
 
 Separate public API access from internal worker and engine networks. Authenticate service-to-service calls and enforce authorization at capability boundaries. Implemented safeguards include signed webhooks with replay protection and key rotation, event access control, and secret redaction; use scoped credentials for independent storage owners.
 
+## Pairing trust boundary
+
+Nexus Cloud pairing is a separate delegated-authentication path from standalone SDK API
+keys. An Agent Server administrator approves a single-use, <= 5 minute code bound to the
+exact Cloud issuer, Cloud workspace, server origin, product `nexus` and local permission
+ceiling. The Agent Server signs a persistent ES256 identity assertion and verifies
+Cloud-signed grants and delegated access tokens with pinned Cloud JWKS (refreshed on an
+unknown key id). Direct browser tokens are DPoP sender-constrained (RFC 9449) with a
+non-extractable browser key, per-request `ath`/`htm`/`htu`/`iat`/`jti` proofs and a
+persisted `jti` replay defense. Gateway requests use per-user short-lived delegated
+tokens, never a stored shared server key. Paired users map to individual non-admin local
+principals with grants intersected with the local ceiling; admin management routes are
+denied to them and SSE protocol streams re-check revocation/expiry. See
+[Secure server pairing](../operations/secure-pairing.md) for the protocol, migration
+`0069_nexus_pairing`, configuration and verification.
+
 Test cross-tenant runs and queries, unauthorized tools, forged webhook requests, revoked grants, prompt injection and malicious documents. Document remaining assumptions, particularly sandboxing and provider trust.
 
 ## Diagram

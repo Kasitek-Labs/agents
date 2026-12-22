@@ -7,6 +7,19 @@ import type { Database } from "../../../packages/db/src/db.js";
 import type { ServerConfig } from "../../../packages/core/src/config.js";
 import { authenticate, hashApiKey, type AuthContext } from "../../../packages/core/src/auth.js";
 import {
+  PairingError,
+  assertPairedRoutePermission,
+  authenticatePairedRequest,
+  completePairing,
+  createPairingRequest,
+  inspectPairingCode,
+  listPairings,
+  pairedReauthorize,
+  revokePairingByAdmin,
+  revokePairingWithCloudGrant,
+  rotateServerIdentityKey,
+} from "../../../packages/core/src/nexus-pairing.js";
+import {
   evaluateEffectiveAccess,
   grantsSatisfy,
   intersectAccessGrants,
@@ -409,7 +422,17 @@ import {
 import { buildAgentDefinition, createSessionPort, type ModelFactory , createDeterministicModelFactory } from "../../../packages/core/src/runtime.js";
 import { PgAgentSessionStore } from "../../../packages/core/src/session-store.js";
 import { PgSessionTranscriptStore } from "../../../packages/core/src/session-transcript.js";
+import {
+  ACTIVE_RUN_STATUSES,
+  chatOwnerForAuth,
+  decodeChatCursor,
+  encodeChatCursor,
+  isActiveRunStatus,
+  normalizeChatModelInput,
+  shortChatTitle,
+} from "../../../packages/core/src/chat.js";
 import { WebSearchService } from "../../../packages/core/src/web-search/service.js";
+import { builtinToolCatalogue } from "../../../packages/core/src/builtin-tools.js";
 import {
   ApprovalPolicyValidationError,
   approvalScopeKeyForPending,
@@ -533,6 +556,8 @@ export interface AppDependencies {
   evaluationMockModelFactory?: ModelFactory;
   /** Optional mailer override (tests or custom transports). Defaults to SMTP_URL or RESEND_API_KEY. */
   mailer?: Mailer;
+  /** Optional fetch implementation for Cloud JWKS verification in isolated tests. */
+  pairingFetch?: typeof fetch;
   /** Optional anonymous product telemetry client override. */
   productTelemetry?: ProductTelemetryClient;
 }
@@ -577,7 +602,9 @@ const sessionPolicySchema = z.object({
 const agentConfigSchema = z.object({
   instructions: z.string().min(1),
   tuning: z.string().optional(),
-  builtinTools: z.array(z.enum(["system_health", "web_search", "web_fetch"])).optional(),
+  builtinTools: z
+    .array(z.enum(["system_health", "web_search", "web_fetch", "current_time", "calculate", "json_extract"]))
+    .optional(),
   webSearchProvider: z.enum(["tavily", "brave", "exa"]).optional(),
   model: z.object({ model: z.string().min(1) }).passthrough(),
   sessionPolicy: sessionPolicySchema,
@@ -660,11 +687,16 @@ async function validateAgentModelBinding(
       throw new ApiHttpError(
         400,
         "MODEL_NOT_ALLOWED",
-        `KasiTek Auto only serves ${MANAGED_INFERENCE_MODEL}; paid model overrides are not accepted.`,
+        "Nexus Default only serves free OpenRouter models; paid model overrides are not accepted.",
         {
           fieldPath: "config.model.model",
           retryable: false,
-          details: { connectionId, presetId: connection.preset_id, allowedModel: MANAGED_INFERENCE_MODEL },
+          details: {
+            connectionId,
+            presetId: connection.preset_id,
+            allowedModel: MANAGED_INFERENCE_MODEL,
+            freeModelsOnly: true,
+          },
         },
       );
     }
@@ -706,6 +738,37 @@ async function validateAgentModelBinding(
     }
   }
   return changed ? { ...config, model } : config;
+}
+
+/**
+ * Validate a per-session Live model override against the deployment's pinned
+ * revision. Bound connections keep their exact connection ID, remain active
+ * and tenant-scoped, and managed inference stays free-model only. Legacy
+ * unbound deployments keep the existing compatibility path.
+ */
+async function validateDeploymentModelOverride(
+  exec: Executor,
+  tenantId: string,
+  deploymentId: string,
+  modelName: string | null | undefined,
+): Promise<void> {
+  if (!modelName) return;
+  const deployment = await exec.one<{ config: AgentVersionConfig }>(
+    `select av.config
+     from deployments d
+     join agent_versions av on av.id = d.version_id
+     where d.id = $1 and d.tenant_id = $2`,
+    [deploymentId, tenantId],
+  );
+  const config = deployment?.config;
+  const connectionId = typeof config?.model?.connectionId === "string" ? config.model.connectionId.trim() : "";
+  if (!config || !connectionId) return;
+  await validateAgentModelBinding(
+    exec,
+    tenantId,
+    { ...config, model: { ...config.model, model: modelName } },
+    { requireActive: true },
+  );
 }
 
 function applyUiSecurityHeaders(reply: FastifyReply): void {
@@ -950,13 +1013,36 @@ async function embeddedRequestDenial(
   return null;
 }
 
-async function requireAuth(request: FastifyRequest, reply: FastifyReply): Promise<void> {
-  const auth = await authenticate((request.server as unknown as { db: Database }).db, request.headers.authorization);
+async function requireAuth(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  config?: ServerConfig,
+  pairingFetch?: typeof fetch,
+): Promise<void> {
+  const server = request.server as unknown as { db: Database };
+  const dpopHeader = request.headers.dpop;
+  const dpop = Array.isArray(dpopHeader) ? dpopHeader[0] : dpopHeader;
+  const pathname = request.url.split("?")[0] ?? request.url;
+  const paired = config
+    ? await authenticatePairedRequest(server.db, config, {
+        authorization: request.headers.authorization,
+        dpop,
+        method: request.method,
+        path: pathname,
+        ...(pairingFetch ? { fetchImpl: pairingFetch } : {}),
+      })
+    : null;
+  const auth =
+    paired ??
+    (await authenticate(server.db, request.headers.authorization));
   if (!auth) {
     reply.code(401).send({ error: { code: "UNAUTHORIZED", message: "A valid bearer API key is required", requestId: request.id } });
     return;
   }
   request.auth = auth;
+  if (auth.paired) {
+    assertPairedRoutePermission(auth, request.method, request.routeOptions.url ?? pathname);
+  }
   if (auth.embedded) {
     const denial = await embeddedRequestDenial(request, auth);
     if (denial) {
@@ -1128,7 +1214,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         reply.header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD");
         reply.header(
           "access-control-allow-headers",
-          "authorization, content-type, accept, x-project-id, x-environment-id, x-workspace-tenant-id, if-match, idempotency-key, last-event-id, x-csrf-token, x-requested-with",
+          "authorization, dpop, content-type, accept, x-project-id, x-environment-id, x-workspace-tenant-id, if-match, idempotency-key, last-event-id, x-csrf-token, x-requested-with",
         );
         reply.header("access-control-max-age", "600");
         reply.code(204).send();
@@ -1165,6 +1251,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof ApiHttpError) {
       reply.code(error.statusCode).send(apiErrorResponse(reply, error));
+      return;
+    }
+    if (error instanceof PairingError) {
+      reply.code(error.statusCode).send({
+        error: { code: error.code, message: error.message, requestId: request.id },
+      });
       return;
     }
     if (error instanceof ProviderError) {
@@ -1390,6 +1482,190 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       },
     );
   };
+  const isoOrNullValue = (value: unknown): string | null =>
+    value instanceof Date ? value.toISOString() : typeof value === "string" ? value : value ? String(value) : null;
+
+  const serializeChatSession = (
+    row: Record<string, any>,
+    extras: Record<string, unknown> = {},
+  ): Record<string, unknown> => ({
+    ...row,
+    id: row.id ?? row.session_id,
+    sessionId: row.session_id,
+    agentId: row.active_agent_id ?? row.agent_id ?? null,
+    activeAgentId: row.active_agent_id ?? row.agent_id ?? null,
+    kind: row.kind ?? null,
+    visibility: row.visibility ?? null,
+    deploymentId: row.deployment_id ?? null,
+    projectId: row.project_id ?? null,
+    environmentId: row.environment_id ?? null,
+    mode: row.mode ?? "live",
+    title: row.title ?? null,
+    titleManual: row.title_manual === true,
+    titlePending:
+      deps.generateSessionTitles === true &&
+      (row.kind === "root" || row.kind === "fork") &&
+      row.title_manual !== true &&
+      !row.auto_title_at &&
+      !row.deleted_at,
+    archivedAt: isoOrNullValue(row.archived_at),
+    deletedAt: isoOrNullValue(row.deleted_at),
+    revision: Number(row.revision ?? 1),
+    lastActivityAt: isoOrNullValue(row.last_activity_at ?? row.updated_at),
+    createdAt: isoOrNullValue(row.created_at),
+    updatedAt: isoOrNullValue(row.updated_at),
+    ownerKind: row.owner_kind ?? null,
+    origin: row.origin ?? "api",
+    draftId: row.draft_id ?? null,
+    draftRevision: row.draft_revision ?? null,
+    draftConfigHash: row.draft_config_hash ?? null,
+    deploymentPinned: row.deployment_pinned === true,
+    model: row.model ?? null,
+    modelConnectionId: row.model_connection_id ?? null,
+    runState: row.latest_run_status ?? row.run_state ?? null,
+    latestRunStatus: row.latest_run_status ?? row.run_state ?? null,
+    ...extras,
+  });
+
+  /**
+   * Chat header/version metadata. An unpinned Live chat reports the active
+   * pointer target as the version its next message will use; a pinned chat
+   * reports its fixed deployment. Draft chats report no deployment.
+   */
+  const chatDeploymentExtras = (row: Record<string, any>): Record<string, unknown> => {
+    if ((row.mode ?? "live") === "draft") {
+      return {
+        deploymentPinned: false,
+        deploymentVersion: null,
+        activeDeploymentId: null,
+        activeVersion: null,
+        effectiveDeploymentId: null,
+        effectiveVersion: null,
+        versionSource: "draft",
+      };
+    }
+    const pinned = row.deployment_pinned === true;
+    const sessionDeploymentId = row.session_deployment_id ?? row.deployment_id ?? null;
+    const sessionVersion = row.session_deployment_version ?? null;
+    const activeDeploymentId = row.active_deployment_id ?? null;
+    const activeVersion = row.active_deployment_version ?? null;
+    const effectiveDeploymentId = pinned
+      ? sessionDeploymentId
+      : activeDeploymentId ?? sessionDeploymentId;
+    const effectiveVersion = pinned ? sessionVersion : activeVersion ?? sessionVersion;
+    return {
+      deploymentPinned: pinned,
+      deploymentVersion:
+        sessionVersion === null || sessionVersion === undefined ? null : Number(sessionVersion),
+      activeDeploymentId,
+      activeVersion: activeVersion === null || activeVersion === undefined ? null : Number(activeVersion),
+      effectiveDeploymentId,
+      effectiveVersion:
+        effectiveVersion === null || effectiveVersion === undefined ? null : Number(effectiveVersion),
+      versionSource: pinned ? "pinned" : activeDeploymentId || sessionDeploymentId ? "active" : "pinned",
+    };
+  };
+
+  /**
+   * Resolve a session for a verified chat owner. Root/fork sessions require a
+   * matching stable owner; child/internal sessions inherit the owner of their
+   * root. Missing, deleted and foreign sessions are indistinguishable (404).
+   */
+  const resolveOwnedSessionRow = async (
+    auth: Pick<AuthContext, "tenantId" | "principalId"> & Partial<Pick<AuthContext, "embedded" | "paired" | "role">>,
+    sessionId: string,
+    options: { allowDeleted?: boolean; allowAdminRead?: boolean } = {},
+  ): Promise<Record<string, any> | undefined> => {
+    const adminRead = options.allowAdminRead === true && auth.role === "admin";
+    const owner = chatOwnerForAuth(auth);
+    const row = await deps.db.one<Record<string, any>>(
+      `select s.* from sessions s
+       where s.session_id = $1 and s.tenant_id = $2
+         and ($3::boolean or s.deleted_at is null)`,
+      [sessionId, auth.tenantId, options.allowDeleted === true],
+    );
+    if (!row) return undefined;
+    const embeddedDeploymentMatch = (candidate: Record<string, any>): boolean =>
+      Boolean(
+        auth.embedded &&
+          candidate.origin !== "embedded" &&
+          candidate.deployment_id === auth.embedded.deploymentId &&
+          candidate.active_agent_id === auth.embedded.agentId,
+      );
+    if (row.kind === "root" || row.kind === "fork") {
+      if (
+        !adminRead &&
+        row.owner_principal_id !== owner.ownerPrincipalId &&
+        !embeddedDeploymentMatch(row)
+      ) return undefined;
+      return row;
+    }
+    const rootId = row.root_session_id ?? row.parent_session_id ?? row.session_id;
+    const root = await deps.db.one<Record<string, any>>(
+      `select * from sessions
+       where session_id = $1 and tenant_id = $2
+         and ($3::boolean or deleted_at is null)`,
+      [rootId, auth.tenantId, options.allowDeleted === true],
+    );
+    if (
+      !root ||
+      (!adminRead &&
+        root.owner_principal_id !== owner.ownerPrincipalId &&
+        !embeddedDeploymentMatch(root))
+    ) return undefined;
+    return { ...row, root_row: root, owner_principal_id: root.owner_principal_id };
+  };
+
+  const resolveOwnedRun = async (
+    auth: Pick<AuthContext, "tenantId" | "principalId" | "role" | "embedded" | "paired">,
+    runId: string,
+    options: { allowAdminRead?: boolean } = {},
+  ): Promise<{ run: RunRow; session: Record<string, any> } | undefined> => {
+    const run = await deps.db.one<RunRow>(
+      `select * from runs where id = $1 and tenant_id = $2`,
+      [runId, auth.tenantId],
+    );
+    if (!run) return undefined;
+    const session = await resolveOwnedSessionRow(auth, run.session_id, {
+      allowAdminRead: options.allowAdminRead === true,
+    });
+    if (!session) return undefined;
+    return { run, session };
+  };
+
+  /**
+   * Activity and legacy UI streams allow filtering by an unknown runId (they
+   * return an empty stream/list for historical clients), but must hide runs
+   * that exist and belong to another owner or a deleted chat.
+   */
+  const activityRunDenied = async (
+    auth: Pick<AuthContext, "tenantId" | "principalId" | "role" | "embedded" | "paired">,
+    runId: string,
+  ): Promise<boolean> => {
+    const run = await deps.db.one<{ session_id: string }>(
+      `select session_id from runs where id = $1 and tenant_id = $2`,
+      [runId, auth.tenantId],
+    );
+    if (!run) return false;
+    return !(await resolveOwnedSessionRow(auth, run.session_id));
+  };
+
+  const ownedSessionTreeIdsSql = (tenantParam: number, ownerParam: number): string =>
+    `select owned_root.session_id from sessions owned_root
+       where owned_root.tenant_id = $${tenantParam}
+         and owned_root.owner_principal_id = $${ownerParam}
+         and owned_root.deleted_at is null
+         and owned_root.kind in ('root', 'fork')
+     union
+     select owned_child.session_id from sessions owned_child
+       join sessions owned_parent
+         on owned_parent.session_id = coalesce(owned_child.root_session_id, owned_child.parent_session_id)
+        and owned_parent.tenant_id = owned_child.tenant_id
+       where owned_child.tenant_id = $${tenantParam}
+         and owned_parent.owner_principal_id = $${ownerParam}
+         and owned_child.deleted_at is null
+         and owned_parent.deleted_at is null`;
+
   const scopedCursorBinding = (
     auth: { tenantId: string; principalId: string },
     environmentId: string | null,
@@ -1452,7 +1728,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   const uiSecureCookies = deps.config.ui?.secureCookies ?? false;
   const resolveUiOrBearerAuth = async (
     request: FastifyRequest,
-  ): Promise<{ tenantId: string; principalId: string; role: "admin" | "user"; grants: readonly string[] } | null> => {
+  ): Promise<AuthContext | null> => {
     const token = parseCookies(request.headers.cookie)[sessionCookieName()];
     const session = token ? await uiSessions.verify(token) : undefined;
     if (session) {
@@ -1463,9 +1739,22 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         grants: session.grants,
       };
     }
+    const dpopHeader = request.headers.dpop;
+    const pathname = request.url.split("?")[0] ?? request.url;
+    const paired = await authenticatePairedRequest(deps.db, deps.config, {
+      authorization: request.headers.authorization,
+      dpop: Array.isArray(dpopHeader) ? dpopHeader[0] : dpopHeader,
+      method: request.method,
+      path: pathname,
+      ...(deps.pairingFetch ? { fetchImpl: deps.pairingFetch } : {}),
+    });
+    if (paired) {
+      assertPairedRoutePermission(paired, request.method, request.routeOptions.url ?? pathname);
+      return paired;
+    }
     const auth = await authenticate(deps.db, request.headers.authorization);
     if (!auth) return null;
-    return { tenantId: auth.tenantId, principalId: auth.principalId, role: auth.role, grants: auth.grants };
+    return auth;
   };
   const sessionPayload = (
     session: { csrfToken: string; expiresAt: Date },
@@ -1477,6 +1766,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     principalId: auth.principalId,
     role: auth.role,
     grants: auth.grants ?? [],
+    capabilities: {
+      manageProviders: canManageProviders(auth),
+      manageWebSearch: canManageWebSearch(auth),
+    },
     hasPasswordAccount: Boolean(account),
     ...(account ? { email: account.email, displayName: account.display_name } : {}),
     csrfToken: session.csrfToken,
@@ -2039,6 +2332,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       sessionId?: string;
       includeInternal?: string;
     };
+    if (query.sessionId && !(await resolveOwnedSessionRow(auth, query.sessionId))) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "session not found" } };
+    }
+    if (query.runId && (await activityRunDenied(auth, query.runId))) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "run not found" } };
+    }
     return streamActivityEvents(
       request,
       reply,
@@ -2047,10 +2348,19 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       {
         ...(query.runId ? { runId: query.runId } : {}),
         ...(query.sessionId ? { sessionId: query.sessionId } : {}),
+        ownerPrincipalId: chatOwnerForAuth(auth).ownerPrincipalId,
         includeInternal: auth.role === "admin" && query.includeInternal === "true",
       },
       metrics,
       sseCorsHeaders(request),
+      {
+        reauthorize: async () => {
+          if (auth.paired && !(await pairedReauthorize(deps.db, auth as AuthContext))) return false;
+          if (query.sessionId && !(await resolveOwnedSessionRow(auth, query.sessionId))) return false;
+          if (query.runId && (await activityRunDenied(auth, query.runId))) return false;
+          return true;
+        },
+      },
     );
   });
 
@@ -2065,6 +2375,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(400);
       return { error: { code: "INVALID_RUN", message: "runId is required" } };
     }
+    if (await activityRunDenied(auth, query.runId)) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "run not found" } };
+    }
     return streamEvents(
       request,
       reply,
@@ -2073,7 +2387,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       "run_id",
       query.runId,
       metrics,
-      undefined,
+      {
+        reauthorize: async () => {
+          if (auth.paired && !(await pairedReauthorize(deps.db, auth as AuthContext))) return false;
+          return !(await activityRunDenied(auth, query.runId!));
+        },
+      },
       sseCorsHeaders(request),
     );
   });
@@ -2121,8 +2440,26 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       clearInterval(heartbeat);
       reply.raw.end();
     };
+    const reauthorize = async () => {
+      if (!auth.paired) return true;
+      if (!(await pairedReauthorize(deps.db, auth as AuthContext))) return false;
+      const currentRun = await deps.db.one<{ id: string }>(
+        `select id from evaluation_runs where id = $1 and tenant_id = $2`,
+        [id, auth.tenantId],
+      );
+      return Boolean(currentRun);
+    };
     const send = async () => {
       if (closed) return;
+      if (!(await reauthorize())) {
+        closed = true;
+        metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
+        clearInterval(timer);
+        clearInterval(heartbeat);
+        reply.raw.write(`event: closed\ndata: ${JSON.stringify({ reason: "authorization_lost" })}\n\n`);
+        reply.raw.end();
+        return;
+      }
       const events = await deps.db.query<{ id: string; type: string; data: unknown; created_at: Date }>(
         `select id, type, data, created_at from evaluation_run_events
          where tenant_id = $1 and run_id = $2 and id > $3 order by id asc limit 100`,
@@ -2152,11 +2489,27 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       "runs:read",
       requestedScope(request),
     );
+    try {
+      await assertTimelineRunOwned(auth as AuthContext, id);
+    } catch {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "run not found" } };
+    }
     return streamRunTimelineSse(request, reply, scope, {
       principalId: auth.principalId,
       role: auth.role,
       grants: auth.grants,
-    }, id);
+    }, id, {
+      reauthorize: async () => {
+        if (auth.paired && !(await pairedReauthorize(deps.db, auth as AuthContext))) return false;
+        try {
+          await assertTimelineRunOwned(auth as AuthContext, id);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+    });
   });
 
   app.delete("/ui/session", async (request, reply) => {
@@ -2248,10 +2601,103 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   registerEvaluationTestScopeRoutes(app, deps.db, deps.config);
 
+  const pairingLimiter = new FixedWindowRateLimiter();
+  const pairingRateLimited = (request: FastifyRequest, key: string): boolean => {
+    const result = pairingLimiter.check(`nexus-pairing:${key}:${request.ip}`, 60, 60_000);
+    if (result.allowed) return false;
+    throw new PairingError(429, "RATE_LIMITED", "Too many pairing attempts");
+  };
+
+  app.post("/v1/pairing/requests", async (request, reply) => {
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const created = await createPairingRequest(
+      deps.db,
+      deps.config,
+      {
+        cloudIssuer: body.cloudIssuer,
+        cloudWorkspaceId: body.cloudWorkspaceId,
+        serverUrl: body.serverUrl,
+        product: body.product,
+        permissions: body.permissions,
+        ttlSeconds: body.ttlSeconds,
+      },
+      { tenantId: auth.tenantId, principalId: auth.principalId },
+    );
+    reply.code(201);
+    return created;
+  });
+
+  app.get("/v1/pairing", async (request) => {
+    const auth = request.auth!;
+    requireAdmin(auth);
+    return { pairings: await listPairings(deps.db, auth.tenantId) };
+  });
+
+  app.post("/v1/pairing/:pairingId/revoke", async (request) => {
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const { pairingId } = request.params as { pairingId: string };
+    return revokePairingByAdmin(deps.db, pairingId, {
+      tenantId: auth.tenantId,
+      principalId: auth.principalId,
+    });
+  });
+
+  app.post("/v1/pairing/key/rotate", async (request) => {
+    const auth = request.auth!;
+    requireAdmin(auth);
+    return rotateServerIdentityKey(deps.db, deps.config, {
+      tenantId: auth.tenantId,
+      principalId: auth.principalId,
+    });
+  });
+
+  app.post("/v1/pairing/inspect", async (request) => {
+    pairingRateLimited(request, "inspect");
+    const body = (request.body ?? {}) as { code?: unknown };
+    return inspectPairingCode(deps.db, deps.config, body.code);
+  });
+
+  app.post("/v1/pairing/complete", async (request) => {
+    pairingRateLimited(request, "complete");
+    const body = (request.body ?? {}) as { code?: unknown };
+    const dpopHeader = request.headers.dpop;
+    return completePairing(deps.db, deps.config, {
+      code: body.code,
+      authorization: request.headers.authorization,
+      dpop: Array.isArray(dpopHeader) ? dpopHeader[0] : dpopHeader,
+      method: request.method,
+      path: request.url.split("?")[0] ?? request.url,
+      ...(deps.pairingFetch ? { fetchImpl: deps.pairingFetch } : {}),
+    });
+  });
+
+  app.post("/v1/pairing/revoke", async (request) => {
+    pairingRateLimited(request, "revoke");
+    const dpopHeader = request.headers.dpop;
+    return revokePairingWithCloudGrant(deps.db, deps.config, {
+      authorization: request.headers.authorization,
+      dpop: Array.isArray(dpopHeader) ? dpopHeader[0] : dpopHeader,
+      method: request.method,
+      path: request.url.split("?")[0] ?? request.url,
+      ...(deps.pairingFetch ? { fetchImpl: deps.pairingFetch } : {}),
+    });
+  });
+
   app.addHook("preHandler", async (request, reply) => {
     if (request.method === "GET" && (request.url === "/v1/telemetry" || request.url.startsWith("/v1/telemetry?"))) return;
     if (request.url.startsWith("/v1/mcp/oauth/callback")) return;
     if (request.url.startsWith("/v1/client-portal/")) return;
+    const pairingPath = request.url.split("?")[0] ?? request.url;
+    if (
+      pairingPath === "/v1/pairing/inspect" ||
+      pairingPath === "/v1/pairing/complete" ||
+      pairingPath === "/v1/pairing/revoke"
+    ) {
+      return;
+    }
     // Federated login code exchange is the unauthenticated login step; all
     // other enterprise identity routes require a principal API key.
     if (/^\/v1\/enterprise\/identity-providers\/[^/]+\/exchange(?:\?|$)/.test(request.url)) return;
@@ -2260,7 +2706,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (request.url.startsWith("/v1/connector/")) return;
     if (!request.url.startsWith("/v1/")) return;
     if (request.method === "OPTIONS") return;
-    await requireAuth(request, reply);
+    await requireAuth(request, reply, deps.config, deps.pairingFetch);
     if (!request.auth) return;
     const authorization = request.headers.authorization;
     if (authorization?.startsWith("Bearer ")) {
@@ -2299,6 +2745,21 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
   });
 
+  function canManageProviders(auth: {
+    role: string;
+    grants?: readonly string[];
+    restrictedProjectId?: string | null;
+  }): boolean {
+    return !auth.restrictedProjectId && (auth.role === "admin" || grantsSatisfy(auth.grants, ["providers:manage"]));
+  }
+  function canManageWebSearch(auth: {
+    role: string;
+    grants?: readonly string[];
+    restrictedProjectId?: string | null;
+  }): boolean {
+    return !auth.restrictedProjectId && (auth.role === "admin" || grantsSatisfy(auth.grants, ["web_search:manage"]));
+  }
+
   app.get("/v1/auth/me", async (request) => {
     const auth = request.auth!;
     const defaultScope = await resolveScope(deps.db, auth, "projects:read");
@@ -2307,6 +2768,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       principalId: auth.principalId,
       role: auth.role,
       grants: auth.grants,
+      capabilities: {
+        manageProviders: canManageProviders(auth),
+        manageWebSearch: canManageWebSearch(auth),
+      },
       serverVersion: deps.config.serverVersion ?? process.env.npm_package_version ?? "0.0.0",
       defaultScope: {
         projectId: defaultScope.projectId,
@@ -2353,7 +2818,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       providerConnections: {
         version: PROVIDER_CONNECTION_API_VERSION,
         supported: true,
-        canManage: auth.role === "admin",
+        canManage: canManageProviders(auth),
         localEndpointsApproved: resolveProviderEndpointPolicy(deps.config).allowLocalEndpoints,
         defaultBinding: true,
         authorModelSelection: true,
@@ -2362,6 +2827,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           presetId: MANAGED_INFERENCE_PRESET_ID,
           model: MANAGED_INFERENCE_MODEL,
         },
+      },
+      webSearch: {
+        canManage: canManageWebSearch(auth),
       },
       execution: {
         mode: deps.config.executionMode,
@@ -5472,10 +5940,29 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     let scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
     const correlation = requestCorrelation(request);
     const { id } = request.params as { id: string };
-    const body = (request.body ?? {}) as { mode?: unknown; content?: unknown; live?: unknown };
+    const body = (request.body ?? {}) as { mode?: unknown; content?: unknown; live?: unknown; model?: unknown };
     const mode = body.mode === "live" ? "live" : body.mode === undefined || body.mode === "fixture" ? "fixture" : null;
     if (!mode) {
       throw new ApiHttpError(400, "INVALID_DRAFT_TEST", 'mode must be "fixture" or "live"', { fieldPath: "mode", retryable: false });
+    }
+    let modelOverride: { connectionId: string; model: string } | null = null;
+    if (body.model !== undefined && body.model !== null) {
+      if (typeof body.model !== "object" || Array.isArray(body.model)) {
+        throw new ApiHttpError(400, "INVALID_DRAFT_TEST", "model override must contain connectionId and model", {
+          fieldPath: "model",
+          retryable: false,
+        });
+      }
+      const raw = body.model as Record<string, unknown>;
+      const connectionId = typeof raw.connectionId === "string" ? raw.connectionId.trim() : "";
+      const modelName = typeof raw.model === "string" ? raw.model.trim() : "";
+      if (!connectionId || !modelName || connectionId.length > 200 || modelName.length > 200) {
+        throw new ApiHttpError(400, "INVALID_DRAFT_TEST", "model override requires a connectionId and model", {
+          fieldPath: "model",
+          retryable: false,
+        });
+      }
+      modelOverride = { connectionId, model: modelName };
     }
     const content = typeof body.content === "string" && body.content.trim() ? body.content.trim() : "Hello";
     if (mode === "live" && body.live !== true) {
@@ -5535,6 +6022,23 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     // no real backend effect can occur; live mode binds the real tools and
     // is grant-gated above.
     let executionConfig: AgentVersionConfig = structuredClone(draftConfig);
+    if (modelOverride) {
+      const overriddenModel: AgentVersionConfig["model"] = {
+        ...executionConfig.model,
+        connectionId: modelOverride.connectionId,
+        model: modelOverride.model,
+      };
+      delete overriddenModel.contextWindow;
+      delete overriddenModel.maxOutputTokens;
+      delete overriddenModel.capabilities;
+      const validated = await validateAgentModelBinding(
+        executorFor(deps.db),
+        scope.tenantId,
+        { ...executionConfig, model: overriddenModel },
+        { requireActive: true },
+      );
+      executionConfig = structuredClone(validated);
+    }
     const sideEffects: Array<{ tool: string; mode: string }> = [];
     if (mode === "fixture") {
       const stubFor = (tool: Record<string, unknown>) => ({
@@ -5592,6 +6096,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     let resultDigest: string | null;
     let insertedTestRun: Record<string, unknown> | undefined;
     let resolvedProvider: Record<string, unknown> | null = null;
+    let testRunError: { code?: string; message?: string } | null;
     try {
       await deps.db.tx(async (client) => {
         await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [`agent-draft-test:${agentId}`]);
@@ -5690,12 +6195,35 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       if (deps.config.executionMode === "inline") {
         await executor.executeRun(runId);
       }
-      const runRow = await deps.db.one<{ status: string; output: Record<string, unknown> | null }>(
-        `select status, output from runs where id = $1`,
+      const runRow = await deps.db.one<{
+        status: string;
+        output: Record<string, unknown> | null;
+        error: Record<string, unknown> | null;
+      }>(
+        `select status, output, error from runs where id = $1`,
         [runId],
       );
       finalStatus = runRow?.status ?? "recorded";
       const rawOutput = runRow?.output ?? {};
+      const rawRunError =
+        runRow?.error && typeof runRow.error === "object" && !Array.isArray(runRow.error)
+          ? runRow.error
+          : null;
+      const runErrorCode =
+        typeof rawRunError?.code === "string" && rawRunError.code.trim()
+          ? rawRunError.code.trim()
+          : null;
+      const runErrorMessage =
+        typeof rawRunError?.message === "string" && rawRunError.message.trim()
+          ? redactSecrets(rawRunError.message).slice(0, 500)
+          : null;
+      testRunError =
+        runErrorCode || runErrorMessage
+          ? {
+              ...(runErrorCode ? { code: runErrorCode } : {}),
+              ...(runErrorMessage ? { message: runErrorMessage } : {}),
+            }
+          : null;
       const candidateText =
         typeof rawOutput.output === "string"
           ? rawOutput.output
@@ -5782,11 +6310,13 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       mode,
       status: finalStatus,
       configHash: String(draft.config_hash),
+      ...(modelOverride ? { modelOverride } : {}),
     });
     reply.code(201);
     return {
       testRun: {
         ...serializeDraftTestRun(insertedTestRun!),
+        ...(testRunError ? { error: testRunError } : {}),
         ...(resolvedProvider ? { provider: resolvedProvider } : {}),
       },
     };
@@ -10442,6 +10972,17 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     grants: auth.grants ?? [],
   });
 
+  const assertTimelineRunOwned = async (auth: AuthContext, runId: string): Promise<void> => {
+    const runRow = await deps.db.one<{ id: string }>(
+      `select id from runs where id = $1 and tenant_id = $2`,
+      [runId, auth.tenantId],
+    );
+    if (!runRow) return;
+    if (!(await resolveOwnedRun(auth, runId, { allowAdminRead: true }))) {
+      throw new ApiHttpError(404, "NOT_FOUND", "run not found", { retryable: false });
+    }
+  };
+
   const timelineError = (error: unknown): never => {
     if (error instanceof TimelineNotFoundError) {
       throw new ApiHttpError(404, "NOT_FOUND", error.message, { retryable: false });
@@ -10455,6 +10996,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     scope: Awaited<ReturnType<typeof resolveScope>>,
     viewer: ReturnType<typeof timelineViewerOf>,
     id: string,
+    options: { reauthorize?: () => Promise<boolean> } = {},
   ) => {
     let initial: Record<string, unknown>;
     try {
@@ -10504,6 +11046,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     };
     const send = async () => {
       if (closed) return;
+      if (options.reauthorize && !(await options.reauthorize())) {
+        close();
+        return;
+      }
       try {
         const timeline = await buildRunTimeline(deps.db, timelineScopeOf(scope), viewer, id);
         const entries = (Array.isArray(timeline.entries) ? timeline.entries : []) as TimelineEntry[];
@@ -10529,6 +11075,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         retryable: false,
       });
     }
+    const matchingRuns = await deps.db.query<{ id: string }>(
+      `select id from runs where tenant_id = $1 and request_id = $2`,
+      [auth.tenantId, requestId],
+    );
+    for (const run of matchingRuns) await assertTimelineRunOwned(auth, run.id);
     return lookupRunTimeline(deps.db, timelineScopeOf(scope), requestId);
   });
 
@@ -10537,6 +11088,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
     const { id } = request.params as { id: string };
     try {
+      await assertTimelineRunOwned(auth, id);
       const timeline = await buildRunTimeline(
         deps.db,
         timelineScopeOf(scope),
@@ -10554,6 +11106,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
     const { id } = request.params as { id: string };
     try {
+      await assertTimelineRunOwned(auth, id);
       const exported = await exportRunTimeline(
         deps.db,
         timelineScopeOf(scope),
@@ -10574,7 +11127,22 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
     const { id } = request.params as { id: string };
-    return streamRunTimelineSse(request, reply, scope, timelineViewerOf(auth), id);
+    try {
+      await assertTimelineRunOwned(auth, id);
+    } catch (error) {
+      return timelineError(error);
+    }
+    return streamRunTimelineSse(request, reply, scope, timelineViewerOf(auth), id, {
+      reauthorize: async () => {
+        if (auth.paired && !(await pairedReauthorize(deps.db, auth))) return false;
+        try {
+          await assertTimelineRunOwned(auth, id);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+    });
   });
 
   app.post("/v1/agents/:id/activate", async (request, reply) => {
@@ -13349,6 +13917,29 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     };
   });
 
+  app.get("/v1/tools/builtin", async (request) => {
+    const tenantId = request.auth?.tenantId;
+    const row = tenantId
+      ? await deps.db.one<{ enabled: boolean }>(
+          `select enabled from web_search_settings where tenant_id = $1`,
+          [tenantId],
+        )
+      : undefined;
+    const webSearchEnabled = row?.enabled === true;
+    return {
+      tools: builtinToolCatalogue().map((entry) =>
+        entry.id === "web_search" || entry.id === "web_fetch"
+          ? {
+              ...entry,
+              configured: webSearchEnabled,
+              requiresSetup: true,
+              setupNote: "Configure a web search provider under Providers → Web search.",
+            }
+          : { ...entry, configured: true, requiresSetup: false },
+      ),
+    };
+  });
+
   app.get("/v1/tools/:id", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "tools:read", requestedScope(request));
@@ -14523,8 +15114,143 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     };
   });
 
+  const activeChatRuns = async (
+    tenantId: string,
+    sessionId: string,
+    excludeRunId?: string | null,
+  ): Promise<Array<{ id: string; status: string }>> =>
+    deps.db.query<{ id: string; status: string }>(
+      `select id, status from runs
+       where tenant_id = $1 and session_id = $2
+         and status = any($3::text[])
+         and ($4::text is null or id <> $4)
+       order by created_at asc, id asc`,
+      [tenantId, sessionId, [...ACTIVE_RUN_STATUSES], excludeRunId ?? null],
+    );
+
+  const resolveChatAccess = async (
+    auth: AuthContext,
+    sessionId: string,
+    mode: "read" | "write",
+    permission: string,
+    requested: ReturnType<typeof requestedScope>,
+    options: { includeDeleted?: boolean } = {},
+  ): Promise<{ row: Record<string, any>; scope: ResolvedScope } | undefined> => {
+    const owned = await resolveOwnedSessionRow(auth, sessionId, {
+      allowDeleted: options.includeDeleted,
+      allowAdminRead: mode === "read" && auth.role === "admin",
+    });
+    if (!owned) return undefined;
+    const scope = await sessionScopeForAuth(auth, sessionId, mode, permission, requested);
+    const scopeRow = owned.root_row ?? owned;
+    if (!resourceInScope(scopeRow, scope)) {
+      throw new ApiHttpError(404, "NOT_FOUND", "session not found", { retryable: false });
+    }
+    return { row: owned, scope };
+  };
+
+  const requireDraftTestPermission = (auth: AuthContext, scope: ResolvedScope): void => {
+    const perms = workspacePermissions(
+      auth,
+      scope.via === "operator-grant"
+        ? { via: "operator-grant", grantPermissions: scope.grantPermissions }
+        : {},
+    );
+    if (!perms.test) {
+      throw new ApiHttpError(403, "FORBIDDEN", "agents:test (or legacy agents:write) grant is required to test drafts", {
+        retryable: false,
+      });
+    }
+  };
+
+  const chatClientRequestKey = (
+    body: Record<string, unknown>,
+    request: FastifyRequest,
+  ): string | undefined => {
+    // Keep the legacy body idempotencyKey contract separate: it returns the
+    // original run regardless of a retry's content. clientRequestId (or the
+    // header used by the SDK) is the content-sensitive chat request receipt.
+    const rawBody = body.clientRequestId ?? body.requestId;
+    const rawHeader = request.headers["idempotency-key"];
+    const value =
+      typeof rawBody === "string" && rawBody.trim()
+        ? rawBody.trim()
+        : typeof rawHeader === "string" && rawHeader.trim()
+          ? rawHeader.trim()
+          : Array.isArray(rawHeader) && rawHeader[0]?.trim()
+            ? rawHeader[0].trim()
+            : undefined;
+    if (!value) return undefined;
+    if (value.length > 200) {
+      throw new ApiHttpError(400, "INVALID_CLIENT_REQUEST_ID", "clientRequestId must be 1-200 characters", {
+        fieldPath: "clientRequestId",
+        retryable: false,
+      });
+    }
+    return value;
+  };
+
+  const chatRequestHash = (
+    operation: string,
+    payload: Record<string, unknown>,
+  ): string => sha256Json({ operation, payload });
+
+  const findChatRequest = async (
+    tenantId: string,
+    ownerPrincipalId: string,
+    clientRequestId: string,
+  ) =>
+    deps.db.one<{
+      request_hash: string;
+      session_id: string;
+      run_id: string | null;
+    }>(
+      `select request_hash, session_id, run_id from chat_requests
+       where tenant_id = $1 and owner_principal_id = $2 and client_request_id = $3`,
+      [tenantId, ownerPrincipalId, clientRequestId],
+    );
+
+  const chatTurnResponse = async (
+    tenantId: string,
+    sessionId: string,
+    runId: string | null,
+    extras: Record<string, unknown> = {},
+  ): Promise<Record<string, unknown>> => {
+    const run = runId
+      ? await deps.db.one<RunRow>(`select * from runs where id = $1 and tenant_id = $2`, [runId, tenantId])
+      : undefined;
+    return {
+      sessionId,
+      id: sessionId,
+      ...(runId ? { runId } : {}),
+      status: run?.status ?? extras.status ?? "accepted",
+      runStatus: run?.status ?? extras.status ?? "accepted",
+      ...(run ? { attempt: Number((run as unknown as { attempt?: number }).attempt ?? 1) } : {}),
+      ...(run
+        ? {
+            deploymentId: run.deployment_id ?? null,
+            version: run.agent_version ?? null,
+            versionSource: run.version_source ?? null,
+          }
+        : {}),
+      ...extras,
+    };
+  };
+
   app.post("/v1/sessions/:id/sessions", async (request, reply) => {
     const auth = request.auth!;
+    const { id: parentId } = request.params as { id: string };
+    const parentAccess = await resolveChatAccess(
+      auth,
+      parentId,
+      "write",
+      "sessions:write",
+      requestedScope(request),
+    );
+    if (!parentAccess) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "session not found" } };
+    }
     await assertBudgetAvailable({ tenantId: auth.tenantId });
     try {
       await checkQuota(deps.db, auth.tenantId, "sessions");
@@ -14532,7 +15258,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       if (error instanceof QuotaExceededError) return quotaRejected(reply, error);
       throw error;
     }
-    const { id } = request.params as { id: string };
+    const id = parentId;
     const body = request.body as { agentId?: string; message?: string };
     if (!body?.agentId || !body.message?.trim()) {
       reply.code(400);
@@ -14684,30 +15410,732 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { sessionId: handle.descriptor.sessionId, status: handle.descriptor.status };
   });
 
+  interface ChatTurnInput {
+    auth: AuthContext;
+    scope: ResolvedScope;
+    session: Record<string, any>;
+    body: Record<string, any>;
+    request: FastifyRequest;
+    clientRequestId?: string;
+    modelInput?: { model: string; connectionId?: string | null } | null;
+    retryOf?: RunRow;
+    reusePrompt?: { messageId: string; sequence: number; content: string };
+    /** Keep the prompt in context but out of the visible transcript. */
+    hiddenPrompt?: boolean;
+    testMode?: "fixture" | "live";
+    operation?: "session.create" | "session.message" | "session.retry" | "session.continue";
+    hashSessionId?: string | null;
+    reply?: FastifyReply;
+  }
+
+  const prepareDraftExecution = async (
+    scope: ResolvedScope,
+    auth: AuthContext,
+    session: Record<string, any>,
+    body: Record<string, any>,
+    modelInput: { model: string; connectionId?: string | null } | null | undefined,
+  ): Promise<{
+    draft: Record<string, any>;
+    executionConfig: AgentVersionConfig;
+    draftRevision: number;
+    draftConfigHash: string;
+    mode: "fixture" | "live";
+  }> => {
+    const requestedTestMode =
+      body.testMode === "live" || body.mode === "live-test" ? "live" : "fixture";
+    if (body.testMode === "live" || body.testMode === "fixture" || body.mode === "live-test" || body.mode === "fixture-test") {
+      if (requestedTestMode === "live") {
+        if (body.live !== true) {
+          throw new ApiHttpError(403, "LIVE_TEST_CONFIRMATION_REQUIRED", "live draft tests require explicit confirmation (live: true)", {
+            retryable: false,
+          });
+        }
+        if (!grantsSatisfy(auth.grants, ["agents:live-test"])) {
+          throw new ApiHttpError(403, "LIVE_TEST_NOT_AUTHORIZED", "caller does not hold the agents:live-test grant required for live draft tests", {
+            retryable: false,
+          });
+        }
+      }
+    }
+    const mode = requestedTestMode;
+    const draft = await deps.db.one<Record<string, any>>(
+      `select * from agent_drafts
+       where tenant_id = $1 and agent_id = $2 and archived_at is null
+         and ($3::text is null or project_id = $3)
+         and ($4::text is null or environment_id = $4)
+       order by updated_at desc, revision desc, id desc limit 1`,
+      [scope.tenantId, session.active_agent_id, scope.projectId, scope.environmentId],
+    );
+    if (!draft) {
+      throw new ApiHttpError(409, "NO_ACTIVE_DRAFT", "This agent has no editable draft to test.", {
+        retryable: false,
+      });
+    }
+    const draftConfig = draft.config as AgentVersionConfig;
+    let executionConfig: AgentVersionConfig = structuredClone(draftConfig);
+    if (modelInput?.model) {
+      const overriddenModel: AgentVersionConfig["model"] = {
+        ...executionConfig.model,
+        ...(modelInput.connectionId ? { connectionId: modelInput.connectionId } : {}),
+        model: modelInput.model,
+      };
+      delete overriddenModel.contextWindow;
+      delete overriddenModel.maxOutputTokens;
+      delete overriddenModel.capabilities;
+      const validated = await validateAgentModelBinding(
+        executorFor(deps.db),
+        scope.tenantId,
+        { ...executionConfig, model: overriddenModel },
+        { requireActive: true },
+      );
+      executionConfig = structuredClone(validated);
+    }
+    // Drafts never write to production memory.
+    delete (executionConfig as unknown as Record<string, unknown>).memoryBindingId;
+    if (mode === "fixture") {
+      const stubs: Array<Record<string, unknown>> = (draftConfig.tools ?? []).map((tool) => ({
+        name: String(tool.name),
+        description: typeof tool.description === "string" ? tool.description : String(tool.name),
+        kind: "echo" as const,
+        inputSchema: (tool.inputSchema as never) ?? { type: "object", properties: {} },
+      }));
+      for (const toolId of draftConfig.toolIds ?? []) {
+        const row = await deps.db.one<{ name: string }>(
+          `select name from tools where id = $1 and tenant_id = $2`,
+          [toolId, scope.tenantId],
+        );
+        if (!row) {
+          throw new ApiHttpError(400, "INVALID_DRAFT_TEST", `bound tool ${toolId} was not found for fixture testing`, {
+            fieldPath: "config.toolIds",
+            retryable: false,
+          });
+        }
+        stubs.push({ name: row.name, description: row.name, kind: "echo", inputSchema: { type: "object", properties: {} } });
+      }
+      executionConfig = {
+        ...executionConfig,
+        tools: stubs as unknown as AgentVersionConfig["tools"],
+        toolIds: [],
+        delegates: [],
+        handoffs: [],
+      };
+    }
+    return {
+      draft,
+      executionConfig,
+      draftRevision: Number(draft.revision),
+      draftConfigHash: String(draft.config_hash),
+      mode,
+    };
+  };
+
+  interface ResolvedChatDeployment {
+    id: string;
+    version_id: string;
+    version: number;
+    paused: boolean;
+    config: AgentVersionConfig;
+    source: "pinned" | "active";
+  }
+
+  const loadScopedChatDeployment = async (
+    scope: ResolvedScope,
+    agentId: string,
+    deploymentId: string,
+  ): Promise<ResolvedChatDeployment | undefined> => {
+    const row = await deps.db.one<{
+      id: string;
+      version_id: string;
+      paused: boolean;
+      version: number;
+      config: AgentVersionConfig;
+    }>(
+      `select d.id, d.version_id, d.paused, av.version, av.config
+       from deployments d
+       join agent_versions av on av.id = d.version_id
+       where d.id = $1 and d.agent_id = $2
+         and ${scopeFilterSql(scope, "d", {
+           tenant: 3,
+           project: 4,
+           environment: 5,
+           legacyDefault: 6,
+         })}`,
+      [
+        deploymentId,
+        agentId,
+        scope.tenantId,
+        scope.projectId,
+        scope.environmentId,
+        legacyDefaultAllowed(scope),
+      ],
+    );
+    return row
+      ? { ...row, paused: row.paused === true, version: Number(row.version), source: "active" }
+      : undefined;
+  };
+
+  /**
+   * Live chats follow the environment pointer on every new turn. Explicitly
+   * pinned chats keep their starting deployment. Legacy agents without a
+   * pointer fall back to their previous deployment (or latest deployment).
+   */
+  const resolveChatDeployment = async (
+    scope: ResolvedScope,
+    agentId: string,
+    session: Record<string, any>,
+  ): Promise<ResolvedChatDeployment> => {
+    const pinned = session.deployment_pinned === true;
+    if (pinned) {
+      if (!session.deployment_id) {
+        throw new ApiHttpError(409, "NO_DEPLOYMENT", "This chat has no pinned deployment.", { retryable: false });
+      }
+      const pinnedDeployment = await deps.db.one<{ agent_id: string }>(
+        `select agent_id from deployments where id = $1 and tenant_id = $2`,
+        [String(session.deployment_id), scope.tenantId],
+      );
+      if (!pinnedDeployment) {
+        throw new ApiHttpError(
+          409,
+          "DEPLOYMENT_UNAVAILABLE",
+          "This chat is pinned to a deployment that is no longer available. Start a new chat or use an unpinned chat.",
+          { retryable: false },
+        );
+      }
+      if (pinnedDeployment.agent_id === agentId) {
+        const deployment = await loadScopedChatDeployment(scope, agentId, String(session.deployment_id));
+        if (!deployment) {
+          throw new ApiHttpError(
+            409,
+            "DEPLOYMENT_UNAVAILABLE",
+            "This chat is pinned to a deployment that is no longer available. Start a new chat or use an unpinned chat.",
+            { retryable: false },
+          );
+        }
+        return { ...deployment, source: "pinned" };
+      }
+      // A handoff moved the chat to another agent. That agent's active
+      // deployment applies from the next turn onward.
+    }
+    const pointer = await deps.db.one<{ deployment_id: string }>(
+      `select deployment_id from environment_pointers
+       where tenant_id = $1 and agent_id = $2
+         and coalesce(project_id, '') = $3
+         and coalesce(environment_id, '') = $4`,
+      [scope.tenantId, agentId, scope.projectId ?? "", scope.environmentId ?? ""],
+    );
+    if (pointer) {
+      const deployment = await loadScopedChatDeployment(scope, agentId, pointer.deployment_id);
+      if (!deployment) {
+        throw new ApiHttpError(
+          409,
+          "DEPLOYMENT_UNAVAILABLE",
+          "The active deployment for this agent is no longer available.",
+          { retryable: false },
+        );
+      }
+      return { ...deployment, source: "active" };
+    }
+    // Legacy compatibility: agents deployed before environment pointers keep
+    // using their most recent deployment instead of failing new turns.
+    if (session.deployment_id) {
+      const deployment = await loadScopedChatDeployment(scope, agentId, String(session.deployment_id));
+      if (deployment) return { ...deployment, source: "active" };
+    }
+    const latest = await deps.db.one<{
+      id: string;
+      version_id: string;
+      paused: boolean;
+      version: number;
+      config: AgentVersionConfig;
+    }>(
+      `select d.id, d.version_id, d.paused, av.version, av.config
+       from deployments d
+       join agent_versions av on av.id = d.version_id
+       where d.agent_id = $1
+         and ${scopeFilterSql(scope, "d", {
+           tenant: 2,
+           project: 3,
+           environment: 4,
+           legacyDefault: 5,
+         })}
+       order by d.created_at desc limit 1`,
+      [
+        agentId,
+        scope.tenantId,
+        scope.projectId,
+        scope.environmentId,
+        legacyDefaultAllowed(scope),
+      ],
+    );
+    if (!latest) {
+      throw new ApiHttpError(409, "NO_DEPLOYMENT", `No deployment for active agent ${agentId}`, { retryable: false });
+    }
+    return { ...latest, paused: latest.paused === true, version: Number(latest.version), source: "active" };
+  };
+
+  const submitChatTurn = async (input: ChatTurnInput): Promise<Record<string, any>> => {
+    const { auth, scope, session, body, request } = input;
+    const content = typeof body.content === "string" ? body.content.trim() : "";
+    if (!content) {
+      throw new ApiHttpError(400, "INVALID_MESSAGE", "content is required", { retryable: false });
+    }
+    const owner = chatOwnerForAuth(auth);
+    const sessionId = String(session.session_id);
+    const mode: "live" | "draft" = session.mode === "draft" ? "draft" : "live";
+    if (mode === "draft") {
+      requireDraftTestPermission(auth, scope);
+    }
+    let modelInput: { model: string; connectionId?: string | null } | null | undefined = input.modelInput;
+    if (modelInput === undefined && body.model !== undefined) {
+      const normalized = normalizeChatModelInput(body.model);
+      if (normalized === "invalid") {
+        throw new ApiHttpError(400, "INVALID_MODEL", "model must be a non-empty string or { connectionId, model }", {
+          fieldPath: "model",
+          retryable: false,
+        });
+      }
+      modelInput = normalized ?? null;
+    }
+    if (modelInput === null) modelInput = undefined;
+    let effectiveModel = modelInput?.model ?? session.model ?? undefined;
+    let effectiveConnectionId =
+      modelInput?.connectionId !== undefined ? modelInput.connectionId : session.model_connection_id ?? null;
+    let clearedModelOverride = false;
+
+    await assertBudgetAvailable(scope);
+    try {
+      await checkQuota(deps.db, scope.tenantId, "runs");
+    } catch (error) {
+      if (error instanceof QuotaExceededError && input.reply) return quotaRejected(input.reply, error) as Record<string, any>;
+      throw error;
+    }
+
+    // Target/version resolution happens before the transaction so validation
+    // failures never leave half-created turns.
+    let resolvedDeployment: Awaited<ReturnType<typeof resolveChatDeployment>> | undefined;
+    let draftPrepared: Awaited<ReturnType<typeof prepareDraftExecution>> | undefined;
+    let pinnedVersionId: string | undefined;
+    let runDeploymentId: string | undefined;
+    let runAgentVersion: number | undefined;
+    let runVersionSource: "pinned" | "active" | "draft" | undefined;
+    if (mode === "live") {
+      resolvedDeployment = await resolveChatDeployment(scope, session.active_agent_id, session);
+      const expectedConnection =
+        typeof resolvedDeployment.config?.model?.connectionId === "string"
+          ? resolvedDeployment.config.model.connectionId.trim()
+          : "";
+      if (modelInput?.model) {
+        if (expectedConnection && modelInput.connectionId && modelInput.connectionId !== expectedConnection) {
+          throw new ApiHttpError(409, "MODEL_CONNECTION_NOT_ALLOWED", "The selected model does not belong to the deployed provider connection.", {
+            fieldPath: "model",
+            retryable: false,
+          });
+        }
+        await validateDeploymentModelOverride(
+          executorFor(deps.db),
+          scope.tenantId,
+          resolvedDeployment.id,
+          modelInput.model,
+        );
+      } else if (session.model) {
+        // A chat-level model override only survives a deployment change when
+        // it belongs to the new deployment's provider connection. Otherwise
+        // the deployed model wins for this turn.
+        const sessionConnection =
+          typeof session.model_connection_id === "string" ? session.model_connection_id.trim() : "";
+        if (expectedConnection && sessionConnection !== expectedConnection) {
+          clearedModelOverride = true;
+          effectiveModel =
+            typeof resolvedDeployment.config?.model?.model === "string"
+              ? resolvedDeployment.config.model.model
+              : undefined;
+          effectiveConnectionId = expectedConnection;
+        }
+      }
+      pinnedVersionId = resolvedDeployment.version_id;
+      runDeploymentId = resolvedDeployment.id;
+      runAgentVersion = resolvedDeployment.version;
+      runVersionSource = resolvedDeployment.source;
+    } else {
+      draftPrepared = await prepareDraftExecution(scope, auth, session, body, modelInput);
+    }
+
+    const runId = randomUUID();
+    const clientRequestId = input.clientRequestId;
+    const requestHash = clientRequestId
+      ? chatRequestHash(input.operation ?? (input.retryOf ? "session.retry" : "session.message"), {
+          sessionId: input.hashSessionId !== undefined ? input.hashSessionId : sessionId,
+          content,
+          model: modelInput ?? null,
+          mode,
+          retryOfRunId: input.retryOf?.id ?? null,
+        })
+      : null;
+
+    if (clientRequestId) {
+      const existing = await findChatRequest(scope.tenantId, owner.ownerPrincipalId, clientRequestId);
+      if (existing) {
+        if (existing.request_hash !== requestHash) {
+          throw new ApiHttpError(409, "IDEMPOTENCY_CONFLICT", "clientRequestId was already used with a different request payload", {
+            fieldPath: "clientRequestId",
+            retryable: false,
+          });
+        }
+        return chatTurnResponse(scope.tenantId, existing.session_id, existing.run_id, {
+          idempotent: true,
+          model: effectiveModel ?? null,
+        });
+      }
+    }
+    if (body.idempotencyKey && typeof body.idempotencyKey === "string") {
+      const existing = await deps.db.one<{ run_id: string }>(
+        `select run_id from run_idempotency where tenant_id = $1 and scope = $2 and key = $3`,
+        [scope.tenantId, `session:${sessionId}`, body.idempotencyKey],
+      );
+      if (existing) {
+        return chatTurnResponse(scope.tenantId, sessionId, existing.run_id, {
+          idempotent: true,
+          model: effectiveModel ?? null,
+        });
+      }
+    }
+
+    let ephemeralVersionId: string | undefined;
+    let ephemeralDeploymentId: string | undefined;
+    let promptSequence: number | undefined;
+    let promptMessageId: string | undefined;
+    let actualRunId: string = runId;
+    const correlation = requestCorrelation(request);
+    try {
+      await deps.db.tx(async (client) => {
+        await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [`chat-session:${scope.tenantId}:${sessionId}`]);
+        if (clientRequestId) {
+          await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [
+            `chat-request:${scope.tenantId}:${owner.ownerPrincipalId}:${clientRequestId}`,
+          ]);
+          const existing = await client.query<{ request_hash: string; session_id: string; run_id: string | null }>(
+            `select request_hash, session_id, run_id from chat_requests
+             where tenant_id = $1 and owner_principal_id = $2 and client_request_id = $3`,
+            [scope.tenantId, owner.ownerPrincipalId, clientRequestId],
+          );
+          if (existing.rows[0]) {
+            if (existing.rows[0].request_hash !== requestHash) {
+              throw new ApiHttpError(409, "IDEMPOTENCY_CONFLICT", "clientRequestId was already used with a different request payload", {
+                fieldPath: "clientRequestId",
+                retryable: false,
+              });
+            }
+            actualRunId = existing.rows[0].run_id ?? runId;
+            return;
+          }
+        }
+        const active = await client.query<{ id: string; status: string }>(
+          `select id, status from runs
+           where tenant_id = $1 and session_id = $2 and status = any($3::text[])
+             and ($4::text is null or id <> $4)
+           order by created_at asc, id asc limit 1`,
+          [scope.tenantId, sessionId, [...ACTIVE_RUN_STATUSES], input.retryOf?.id ?? null],
+        );
+        if (active.rows[0]) {
+          throw new ApiHttpError(
+            409,
+            "CHAT_BUSY",
+            "This chat already has an active run. Wait for it to finish or stop it before sending another message.",
+            {
+              retryable: true,
+              details: { activeRunId: active.rows[0].id, status: active.rows[0].status, sessionId },
+            },
+          );
+        }
+        // Keep the chat's origin deployment in step with the pointer for
+        // unpinned Live chats. In-flight runs are blocked above and carry their
+        // own run.deployment_id, so this only affects future turns.
+        if (mode === "live" && resolvedDeployment && session.deployment_pinned !== true) {
+          if (String(session.deployment_id ?? "") !== resolvedDeployment.id) {
+            await client.query(
+              `update sessions set deployment_id = $3, updated_at = now()
+               where session_id = $1 and tenant_id = $2`,
+              [sessionId, scope.tenantId, resolvedDeployment.id],
+            );
+          }
+        }
+        if (clearedModelOverride) {
+          await client.query(
+            `update sessions set model = null, model_connection_id = null, updated_at = now()
+             where session_id = $1 and tenant_id = $2`,
+            [sessionId, scope.tenantId],
+          );
+        }
+        let versionId = pinnedVersionId;
+        if (mode === "draft" && draftPrepared) {
+          const minRow = await client.query<{ min_version: number }>(
+            `select coalesce(min(version), 0) as min_version from agent_versions where agent_id = $1`,
+            [session.active_agent_id],
+          );
+          const minVersion = Number(minRow.rows[0]?.min_version ?? 0);
+          const ephemeralVersion = minVersion < 0 ? minVersion - 1 : -1;
+          ephemeralVersionId = randomUUID();
+          ephemeralDeploymentId = randomUUID();
+          await client.query(
+            `insert into agent_versions(id, agent_id, version, config, config_hash, published)
+             values ($1, $2, $3, $4::jsonb, $5, false)`,
+            [
+              ephemeralVersionId,
+              session.active_agent_id,
+              ephemeralVersion,
+              JSON.stringify(draftPrepared.executionConfig),
+              hashConfig(draftPrepared.executionConfig),
+            ],
+          );
+          if (draftPrepared.mode === "live") {
+            const { bindToolsWithClient, bindInlineToolsWithClient } = await import("../../../packages/core/src/app-bind.js");
+            await bindToolsWithClient(client, scope.tenantId, ephemeralVersionId, draftPrepared.executionConfig);
+            await bindInlineToolsWithClient(client, scope.tenantId, ephemeralVersionId, draftPrepared.executionConfig);
+          } else {
+            const { bindInlineToolsWithClient } = await import("../../../packages/core/src/app-bind.js");
+            await bindInlineToolsWithClient(client, scope.tenantId, ephemeralVersionId, draftPrepared.executionConfig);
+          }
+          await client.query(
+            `insert into deployments(id, tenant_id, agent_id, version_id, name, project_id, environment_id)
+             values ($1, $2, $3, $4, $5, $6, $7)`,
+            [
+              ephemeralDeploymentId,
+              scope.tenantId,
+              session.active_agent_id,
+              ephemeralVersionId,
+              `draft-chat-${runId.slice(0, 8)}`,
+              scope.projectId,
+              scope.environmentId,
+            ],
+          );
+          await client.query(
+            `insert into ownership_links(
+               resource_type, resource_id, owning_tenant_id, project_id, environment_id,
+               created_by_tenant_id, created_by_principal_id
+             ) values ('deployment', $1, $2, $3, $4, $5, $6)
+             on conflict (resource_type, resource_id) do nothing`,
+            [ephemeralDeploymentId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
+          );
+          versionId = ephemeralVersionId;
+          runDeploymentId = ephemeralDeploymentId;
+          runAgentVersion = ephemeralVersion;
+          runVersionSource = "draft";
+        }
+        if (!versionId) throw new ApiHttpError(409, "NO_DEPLOYMENT", "No agent version available for this chat.", { retryable: false });
+        const runModel = effectiveModel ?? null;
+        const priorPromptRunId = input.retryOf?.id ?? null;
+        const attempt = input.retryOf ? Number(input.retryOf.attempt ?? 1) + 1 : 1;
+        await client.query(
+          `insert into runs(
+             id, tenant_id, principal_id, session_id,
+             agent_id, agent_version_id, status, input, idempotency_key,
+             project_id, environment_id, request_id, trace_id,
+             client_request_id, attempt, retry_of_run_id,
+             draft_id, draft_revision, config_hash, mode, ephemeral_deployment_id,
+             deployment_id, agent_version, version_source
+           )
+           values ($1, $2, $3, $4, $5, $6, 'accepted', $7::jsonb, $8, $9, $10, $11, $12,
+                   $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)`,
+          [
+            runId,
+            scope.tenantId,
+            auth.principalId,
+            sessionId,
+            session.active_agent_id,
+            versionId,
+            JSON.stringify({
+              prompt: content,
+              ...(runModel ? { model: runModel } : {}),
+              ...(effectiveConnectionId ? { modelConnectionId: effectiveConnectionId } : {}),
+              ...(typeof request.headers.traceparent === "string" ? { traceparent: request.headers.traceparent } : {}),
+              ...(mode === "draft" && draftPrepared
+                ? {
+                    draftId: draftPrepared.draft.id,
+                    draftRevision: draftPrepared.draftRevision,
+                    draftConfigHash: draftPrepared.draftConfigHash,
+                    draftTestMode: draftPrepared.mode,
+                    durableDraftChat: true,
+                    ephemeralDeploymentId,
+                  }
+                : {}),
+              ...(input.retryOf ? { retryOfRunId: input.retryOf.id } : {}),
+              ...(input.hiddenPrompt ? { hiddenPrompt: true, continuation: true } : {}),
+            }),
+            body.idempotencyKey && typeof body.idempotencyKey === "string" ? body.idempotencyKey : null,
+            scope.projectId,
+            scope.environmentId,
+            correlation.requestId,
+            correlation.traceId,
+            clientRequestId ?? null,
+            attempt,
+            priorPromptRunId,
+            draftPrepared?.draft.id ?? null,
+            draftPrepared?.draftRevision ?? null,
+            draftPrepared?.draftConfigHash ?? null,
+            mode,
+            ephemeralDeploymentId ?? null,
+            runDeploymentId ?? null,
+            runAgentVersion ?? null,
+            runVersionSource ?? null,
+          ],
+        );
+        const transcriptStore = new PgSessionTranscriptStore(deps.db, scope.tenantId);
+        const promptRunId = input.retryOf?.id ?? runId;
+        if (input.reusePrompt) {
+          await client.query(
+            `update session_transcript
+             set run_id = $3, include_in_context = true, ui_visible = true
+             where session_id = $1 and message_id = $2`,
+            [sessionId, input.reusePrompt.messageId, runId],
+          );
+          promptSequence = input.reusePrompt.sequence;
+          promptMessageId = input.reusePrompt.messageId;
+        } else {
+          promptMessageId = `message:${runId}:user`;
+          const prompt = await transcriptStore.appendUserPrompt(client, {
+            sessionId,
+            runId,
+            messageId: promptMessageId,
+            content,
+            agentId: session.active_agent_id,
+            ...(input.hiddenPrompt ? { uiVisible: false } : {}),
+          });
+          promptSequence = prompt.sequence;
+        }
+        await client.query(`update runs set base_sequence = $2 where id = $1`, [runId, promptSequence]);
+        await client.query(`insert into outbox_jobs(tenant_id, run_id) values ($1, $2)`, [scope.tenantId, runId]);
+        if (deps.config.executionMode === "queue" || deps.config.executionMode === "engine") {
+          await client.query(`update runs set status = 'queued', updated_at = now() where id = $1`, [runId]);
+        }
+        if (body.idempotencyKey && typeof body.idempotencyKey === "string") {
+          await client.query(
+            `insert into run_idempotency(tenant_id, scope, key, run_id) values ($1, $2, $3, $4)`,
+            [scope.tenantId, `session:${sessionId}`, body.idempotencyKey, runId],
+          );
+        }
+        if (clientRequestId && requestHash) {
+          await client.query(
+            `insert into chat_requests(tenant_id, owner_principal_id, client_request_id, request_hash, session_id, run_id)
+             values ($1, $2, $3, $4, $5, $6)`,
+            [scope.tenantId, owner.ownerPrincipalId, clientRequestId, requestHash, sessionId, runId],
+          );
+        }
+        await client.query(
+          `update sessions set
+             model = case when $3::boolean then $4 else model end,
+             model_connection_id = case when $5::boolean then $6 else model_connection_id end,
+             title = case when title_manual = false then coalesce(nullif(title, ''), $2) else title end,
+             draft_id = coalesce($7, draft_id),
+             draft_revision = coalesce($8, draft_revision),
+             draft_config_hash = coalesce($9, draft_config_hash),
+             revision = revision + 1,
+             updated_at = now(), last_activity_at = now()
+           where session_id = $1 and tenant_id = $10 and deleted_at is null`,
+          [
+            sessionId,
+            shortChatTitle(content),
+            modelInput?.model !== undefined,
+            modelInput?.model ?? null,
+            modelInput?.connectionId !== undefined,
+            modelInput?.connectionId ?? null,
+            draftPrepared?.draft.id ?? null,
+            draftPrepared?.draftRevision ?? null,
+            draftPrepared?.draftConfigHash ?? null,
+            scope.tenantId,
+          ],
+        );
+      });
+    } catch (error) {
+      if (error instanceof ApiHttpError) throw error;
+      throw error;
+    }
+
+    if (actualRunId !== runId) {
+      return chatTurnResponse(scope.tenantId, sessionId, actualRunId, {
+        idempotent: true,
+        model: effectiveModel ?? null,
+      });
+    }
+    if (deps.config.executionMode === "inline") {
+      await executor.executeRun(runId);
+    }
+    await auditScoped(deps.db, auth, scope, "run.submit", "run", runId, {
+      sessionId,
+      ...(mode === "draft" ? { mode: "draft" } : {}),
+    });
+    request.log.info({ runId, sessionId, agentId: session.active_agent_id }, "run.accepted");
+    const run = await deps.db.one<RunRow>(`select * from runs where id = $1`, [runId]);
+    return chatTurnResponse(scope.tenantId, sessionId, runId, {
+      model: effectiveModel ?? null,
+      ...(draftPrepared
+        ? { draftRevision: draftPrepared.draftRevision, draftConfigHash: draftPrepared.draftConfigHash }
+        : {}),
+      ...(run ? { status: deps.config.executionMode === "inline" ? run.status : "accepted" } : {}),
+    });
+  };
+
   app.post("/v1/sessions", async (request, reply) => {
     const auth = request.auth!;
     let scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
-    const body = request.body as {
-      deploymentId?: string;
-      agentId?: string;
-      model?: string | null;
-      title?: string | null;
-      memorySubject?: { type?: unknown; id?: unknown } | null;
-      memoryTemporary?: unknown;
-    };
-    if (!body?.deploymentId && !body?.agentId) {
+    const body = (request.body ?? {}) as Record<string, any>;
+    const mode: "live" | "draft" = body.mode === "draft" ? "draft" : "live";
+    if (body.pinned !== undefined && typeof body.pinned !== "boolean") {
+      reply.code(400);
+      return { error: { code: "INVALID_PIN", message: "pinned must be a boolean" } };
+    }
+    // Explicit deployment binding and embedded hosts pin the chat for
+    // tests/evaluation or host isolation. Ordinary Live chats follow the
+    // environment pointer on each turn.
+    const deploymentPinned =
+      mode === "live" && (Boolean(body.deploymentId) || body.pinned === true || Boolean(auth.embedded));
+    const requestedTitle = typeof body.title === "string" && body.title.trim() ? body.title.trim() : null;
+    if (body.title !== undefined && body.title !== null && typeof body.title !== "string") {
+      reply.code(400);
+      return { error: { code: "INVALID_TITLE", message: "title must be a string" } };
+    }
+    const normalizedModel = body.model !== undefined ? normalizeChatModelInput(body.model) : undefined;
+    if (normalizedModel === "invalid") {
+      reply.code(400);
+      return { error: { code: "INVALID_MODEL", message: "model must be a non-empty string or { connectionId, model }" } };
+    }
+    const modelSelection = normalizedModel ?? null;
+    let agentId: string | undefined = typeof body.agentId === "string" && body.agentId ? body.agentId : undefined;
+    let draftRow: Record<string, any> | undefined;
+    if (mode === "draft") {
+      const draftId = typeof body.draftId === "string" && body.draftId ? body.draftId : null;
+      if (draftId) {
+        draftRow = await deps.db.one<Record<string, any>>(
+          `select * from agent_drafts where id = $1 and tenant_id = $2 and archived_at is null`,
+          [draftId, scope.tenantId],
+        );
+        if (!draftRow) {
+          throw new ApiHttpError(404, "NOT_FOUND", "agent draft not found", { retryable: false });
+        }
+        if (agentId && agentId !== draftRow.agent_id) {
+          throw new ApiHttpError(400, "INVALID_SESSION", "agentId does not match the selected draft", { retryable: false });
+        }
+        agentId = String(draftRow.agent_id);
+      }
+      if (!agentId) {
+        reply.code(400);
+        return { error: { code: "INVALID_SESSION", message: "agentId or draftId is required for a draft chat" } };
+      }
+      if (!draftRow) {
+        draftRow = await deps.db.one<Record<string, any>>(
+          `select * from agent_drafts
+           where tenant_id = $1 and agent_id = $2 and archived_at is null
+           order by updated_at desc, revision desc, id desc limit 1`,
+          [scope.tenantId, agentId],
+        );
+      }
+      if (!draftRow) {
+        throw new ApiHttpError(409, "NO_ACTIVE_DRAFT", "This agent has no editable draft to test.", { retryable: false });
+      }
+    } else if (!body.deploymentId && !agentId) {
       reply.code(400);
       return {
         error: { code: "INVALID_SESSION", message: "deploymentId or agentId is required" },
       };
-    }
-    if (body.model !== undefined && body.model !== null && !normalizeModel(body.model)) {
-      reply.code(400);
-      return { error: { code: "INVALID_MODEL", message: "model must be a non-empty string" } };
-    }
-    if (body.title !== undefined && body.title !== null && typeof body.title !== "string") {
-      reply.code(400);
-      return { error: { code: "INVALID_TITLE", message: "title must be a string" } };
     }
     let memorySubject: { type: string; id: string } | undefined;
     if (body.memorySubject !== undefined && body.memorySubject !== null) {
@@ -14738,16 +16166,39 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         error: { code: "INVALID_MEMORY_TEMPORARY", message: "memoryTemporary must be a boolean" },
       };
     }
-    const agentBase = body.deploymentId
+    if (mode === "draft") {
+      requireDraftTestPermission(auth, scope);
+      const draftAgent = await deps.db.one<WorkspaceAgentBaseRow>(
+        `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+                created_via, created_at, updated_at
+         from agents where id = $1 and tenant_id = $2`,
+        [agentId, scope.tenantId],
+      );
+      if (!draftAgent) {
+        throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
+      }
+      if (draftAgent.lifecycle_mode) {
+        const resolved = await resolveWorkspaceAgentScope(auth, draftAgent);
+        if (!resolved.permissions.test) {
+          throw new ApiHttpError(403, "FORBIDDEN", "agents:test (or legacy agents:write) grant is required to test drafts", {
+            retryable: false,
+          });
+        }
+        scope = resolved.scope;
+      } else if (!resourceInScope(draftAgent, scope)) {
+        throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
+      }
+    }
+    const agentBase = body.deploymentId || mode === "draft"
       ? undefined
       : await deps.db.one<WorkspaceAgentBaseRow>(
           `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
                   created_via, created_at, updated_at
            from agents where id = $1`,
-          [body.agentId],
+          [agentId],
         );
     let lifecycleAgent: WorkspaceAgentBaseRow | undefined;
-    if (body.deploymentId) {
+    if (mode === "live" && body.deploymentId) {
       const deploymentAgent = await deps.db.one<{ deployment_id: string; agent_id: string } & WorkspaceAgentBaseRow>(
         `select d.id as deployment_id, a.id, a.tenant_id, a.name, a.project_id, a.environment_id,
                 a.lifecycle_mode, a.created_via, a.created_at, a.updated_at
@@ -14765,7 +16216,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           scope = resolved.scope;
         }
       }
-    } else if (agentBase?.lifecycle_mode) {
+    } else if (mode === "live" && agentBase?.lifecycle_mode) {
       lifecycleAgent = agentBase;
       const resolved = await resolveWorkspaceAgentScope(auth, agentBase);
       const embeddedOwn = Boolean(auth.embedded && auth.embedded.agentId === agentBase.id);
@@ -14787,108 +16238,155 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       });
     const deploymentScopeParams = [scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)];
     let deployment: { id: string; agent_id: string } | undefined;
-    if (body.deploymentId) {
-      deployment = lifecycleAgent
-        ? { id: body.deploymentId, agent_id: lifecycleAgent.id }
-        : await deps.db.one<{ id: string; agent_id: string }>(
-            `select d.id, d.agent_id from deployments d
-             where d.id = $1 and ${scopeSql("d", 2)}`,
-            [body.deploymentId, ...deploymentScopeParams],
-          );
-    } else if (lifecycleAgent) {
-      // New contract: ordinary invocation resolves only the agent's Live
-      // pointer. Never create a deployment, session or job from a draft.
-      const pointer = await deps.db.one<{
-        deployment_id: string;
-        deployment_agent_id: string;
-      }>(
-        `select ep.deployment_id, d.agent_id as deployment_agent_id
-         from environment_pointers ep
-         join deployments d on d.id = ep.deployment_id and d.tenant_id = ep.tenant_id
-         where ep.tenant_id = $1 and ep.agent_id = $2
-         order by ep.updated_at desc, ep.revision desc limit 1`,
-        [lifecycleAgent.tenant_id, lifecycleAgent.id],
-      );
-      if (!pointer) {
-        reply.code(409);
-        return {
-          error: {
-            code: "AGENT_NOT_DEPLOYED",
-            message: "This agent has no Live version. Deploy changes before starting a conversation.",
-            requestId: request.id,
-          },
-        };
+    if (mode === "live") {
+      if (body.deploymentId) {
+        deployment = lifecycleAgent
+          ? { id: body.deploymentId, agent_id: lifecycleAgent.id }
+          : await deps.db.one<{ id: string; agent_id: string }>(
+              `select d.id, d.agent_id from deployments d
+               where d.id = $1 and ${scopeSql("d", 2)}`,
+              [body.deploymentId, ...deploymentScopeParams],
+            );
+      } else if (lifecycleAgent) {
+        // New contract: ordinary invocation resolves only the agent's Live
+        // pointer. Never create a deployment, session or job from a draft.
+        const pointer = await deps.db.one<{
+          deployment_id: string;
+          deployment_agent_id: string;
+        }>(
+          `select ep.deployment_id, d.agent_id as deployment_agent_id
+           from environment_pointers ep
+           join deployments d on d.id = ep.deployment_id and d.tenant_id = ep.tenant_id
+           where ep.tenant_id = $1 and ep.agent_id = $2
+           order by ep.updated_at desc, ep.revision desc limit 1`,
+          [lifecycleAgent.tenant_id, lifecycleAgent.id],
+        );
+        if (!pointer) {
+          reply.code(409);
+          return {
+            error: {
+              code: "AGENT_NOT_DEPLOYED",
+              message: "This agent has no Live version. Deploy changes before starting a conversation.",
+              requestId: request.id,
+            },
+          };
+        }
+        if (pointer.deployment_agent_id !== lifecycleAgent.id) {
+          reply.code(409);
+          return {
+            error: {
+              code: "AGENT_NOT_DEPLOYED",
+              message: "This agent has no valid Live deployment.",
+              requestId: request.id,
+            },
+          };
+        }
+        deployment = { id: pointer.deployment_id, agent_id: lifecycleAgent.id };
+      } else {
+        deployment = await deps.db.one<{ id: string; agent_id: string }>(
+          `select d.id, d.agent_id from deployments d
+           where d.agent_id = $1 and ${scopeSql("d", 2)}
+           order by d.created_at desc limit 1`,
+          [agentId, ...deploymentScopeParams],
+        );
       }
-      if (pointer.deployment_agent_id !== lifecycleAgent.id) {
-        reply.code(409);
-        return {
-          error: {
-            code: "AGENT_NOT_DEPLOYED",
-            message: "This agent has no valid Live deployment.",
-            requestId: request.id,
-          },
-        };
+      // Legacy bounded compatibility path: environment pointer wins, then a
+      // recent explicit deployment or implicit latest-version deployment.
+      if (!body.deploymentId && agentId && !lifecycleAgent) {
+        const pointer = await deps.db.one<{ deployment_id: string }>(
+          `select deployment_id from environment_pointers
+           where tenant_id = $1 and agent_id = $2 and coalesce(project_id, '') = $3 and coalesce(environment_id, '') = $4`,
+          [scope.tenantId, agentId, scope.projectId ?? "", scope.environmentId ?? ""],
+        );
+        if (pointer) deployment = { id: pointer.deployment_id, agent_id: agentId };
       }
-      deployment = { id: pointer.deployment_id, agent_id: lifecycleAgent.id };
-    } else {
-      deployment = await deps.db.one<{ id: string; agent_id: string }>(
-        `select d.id, d.agent_id from deployments d
-         where d.agent_id = $1 and ${scopeSql("d", 2)}
-         order by d.created_at desc limit 1`,
-        [body.agentId, ...deploymentScopeParams],
-      );
+      if (!deployment && agentId && !lifecycleAgent) {
+        const version = await deps.db.one<{ id: string; agent_id: string }>(
+          `select av.id, av.agent_id from agent_versions av
+           join agents a on a.id = av.agent_id
+           where av.agent_id = $1 and ${scopeSql("a", 2)}
+           order by av.version desc limit 1`,
+          [agentId, ...deploymentScopeParams],
+        );
+        if (version) {
+          const deploymentId = randomUUID();
+          await deps.db.tx(async (client) => {
+            await client.query(
+              `insert into deployments(id, tenant_id, agent_id, version_id, name, project_id, environment_id)
+               values ($1, $2, $3, $4, 'default', $5, $6)`,
+              [deploymentId, scope.tenantId, version.agent_id, version.id, scope.projectId, scope.environmentId],
+            );
+            await client.query(
+              `insert into ownership_links(
+                 resource_type, resource_id, owning_tenant_id, project_id, environment_id,
+                 created_by_tenant_id, created_by_principal_id
+               ) values ('deployment', $1, $2, $3, $4, $5, $6)`,
+              [deploymentId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
+            );
+          });
+          deployment = { id: deploymentId, agent_id: version.agent_id };
+        }
+      }
+      if (!deployment) {
+        reply.code(404);
+        return { error: { code: "NOT_FOUND", message: "deployment not found" } };
+      }
+      if (modelSelection?.model) {
+        await validateDeploymentModelOverride(executorFor(deps.db), scope.tenantId, deployment.id, modelSelection.model);
+      }
     }
-    // Legacy bounded compatibility path: environment pointer wins, then a
-    // recent explicit deployment or implicit latest-version deployment.
-    if (!body.deploymentId && body.agentId && !lifecycleAgent) {
-      const pointer = await deps.db.one<{ deployment_id: string }>(
-        `select deployment_id from environment_pointers
-         where tenant_id = $1 and agent_id = $2 and coalesce(project_id, '') = $3 and coalesce(environment_id, '') = $4`,
-        [scope.tenantId, body.agentId, scope.projectId ?? "", scope.environmentId ?? ""],
-      );
-      if (pointer) deployment = { id: pointer.deployment_id, agent_id: body.agentId };
+
+    const owner = chatOwnerForAuth(auth);
+    const clientRequestId = chatClientRequestKey(body, request);
+    const firstMessageRaw = typeof body.message === "string" ? body.message : typeof body.content === "string" ? body.content : undefined;
+    const firstMessage = firstMessageRaw?.trim();
+    if (firstMessageRaw !== undefined && !firstMessage) {
+      reply.code(400);
+      return { error: { code: "INVALID_MESSAGE", message: "content is required" } };
     }
-    if (!deployment && body.agentId && !lifecycleAgent) {
-      const version = await deps.db.one<{ id: string; agent_id: string }>(
-        `select av.id, av.agent_id from agent_versions av
-         join agents a on a.id = av.agent_id
-         where av.agent_id = $1 and ${scopeSql("a", 2)}
-         order by av.version desc limit 1`,
-        [body.agentId, ...deploymentScopeParams],
-      );
-      if (version) {
-        const deploymentId = randomUUID();
-        await deps.db.tx(async (client) => {
-          await client.query(
-            `insert into deployments(id, tenant_id, agent_id, version_id, name, project_id, environment_id)
-             values ($1, $2, $3, $4, 'default', $5, $6)`,
-            [deploymentId, scope.tenantId, version.agent_id, version.id, scope.projectId, scope.environmentId],
-          );
-          await client.query(
-            `insert into ownership_links(
-               resource_type, resource_id, owning_tenant_id, project_id, environment_id,
-               created_by_tenant_id, created_by_principal_id
-             ) values ('deployment', $1, $2, $3, $4, $5, $6)`,
-            [deploymentId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
-          );
+    if (clientRequestId && firstMessage) {
+      const existing = await findChatRequest(scope.tenantId, owner.ownerPrincipalId, clientRequestId);
+      if (existing) {
+        const expectedHash = chatRequestHash("session.create", {
+          sessionId: null,
+          content: firstMessage,
+          model: modelSelection,
+          mode,
+          retryOfRunId: null,
         });
-        deployment = { id: deploymentId, agent_id: version.agent_id };
+        if (existing.request_hash !== expectedHash) {
+          throw new ApiHttpError(409, "IDEMPOTENCY_CONFLICT", "clientRequestId was already used with a different request payload", {
+            fieldPath: "clientRequestId",
+            retryable: false,
+          });
+        }
+        const existingSession = await deps.db.one<Record<string, any>>(
+          `select * from sessions where session_id = $1 and tenant_id = $2`,
+          [existing.session_id, scope.tenantId],
+        );
+        const turn = await chatTurnResponse(scope.tenantId, existing.session_id, existing.run_id, { idempotent: true });
+        return existingSession ? { ...serializeChatSession(existingSession), ...turn } : turn;
       }
-    }
-    if (!deployment) {
-      reply.code(404);
-      return { error: { code: "NOT_FOUND", message: "deployment not found" } };
     }
     const sessionId = randomUUID();
-    const model = normalizeModel(body.model);
     const session = await new PgSessionTranscriptStore(deps.db, scope.tenantId).createRootSession({
       sessionId,
-      deploymentId: deployment.id,
-      activeAgentId: deployment.agent_id,
-      model: model ?? null,
-      title: body.title ?? null,
+      deploymentId: mode === "live" ? deployment!.id : null,
+      activeAgentId: mode === "live" ? deployment!.agent_id : agentId!,
+      model: modelSelection?.model ?? null,
+      modelConnectionId: modelSelection?.connectionId ?? null,
+      title: requestedTitle,
+      titleManual: Boolean(requestedTitle),
+      mode,
+      ownerPrincipalId: owner.ownerPrincipalId,
+      ownerKind: owner.ownerKind,
+      origin: owner.origin,
       projectId: scope.projectId,
       environmentId: scope.environmentId,
+      draftId: draftRow?.id ?? null,
+      draftRevision: draftRow ? Number(draftRow.revision) : null,
+      draftConfigHash: draftRow ? String(draftRow.config_hash) : null,
+      deploymentPinned,
       ...(memorySubject ? { memorySubject } : {}),
       ...(body.memoryTemporary === true ? { memoryTemporary: true } : {}),
     });
@@ -14901,23 +16399,59 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       [sessionId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
     );
     await auditScoped(deps.db, auth, scope, "session.create", "session", sessionId, {
-      deploymentId: deployment.id,
-      agentId: deployment.agent_id,
+      deploymentId: deployment?.id ?? null,
+      agentId: session.active_agent_id,
+      mode,
     });
-    return {
-      id: sessionId,
-      sessionId,
+    const baseResponse = () => ({
+      ...serializeChatSession(session),
       kind: session.kind,
       visibility: session.visibility,
-      activeAgentId: deployment.agent_id,
-      deploymentId: deployment.id,
-      model: model ?? null,
-      title: body.title ?? null,
+      activeAgentId: session.active_agent_id,
+      deploymentId: deployment?.id ?? null,
+      deploymentPinned,
+      model: modelSelection?.model ?? null,
+      title: session.title ?? null,
       projectId: scope.projectId,
       environmentId: scope.environmentId,
       ...(memorySubject ? { memorySubject } : {}),
       ...(body.memoryTemporary === true ? { memoryTemporary: true } : {}),
-    };
+    });
+    if (!firstMessage) {
+      return baseResponse();
+    }
+    try {
+      const turn = await submitChatTurn({
+        auth,
+        scope,
+        session,
+        body: { ...body, content: firstMessage },
+        request,
+        clientRequestId,
+        modelInput: modelSelection,
+        operation: "session.create",
+        hashSessionId: null,
+        reply,
+      });
+      const refreshed = await deps.db.one<Record<string, any>>(
+        `select * from sessions where session_id = $1 and tenant_id = $2`,
+        [sessionId, scope.tenantId],
+      );
+      return {
+        ...(refreshed ? serializeChatSession(refreshed) : baseResponse()),
+        ...turn,
+        ...(refreshed ? { title: refreshed.title ?? null, revision: Number(refreshed.revision), mode: refreshed.mode } : {}),
+      };
+    } catch (error) {
+      const createdRun = await deps.db.one<{ id: string }>(
+        `select id from runs where session_id = $1 and tenant_id = $2 limit 1`,
+        [sessionId, scope.tenantId],
+      );
+      if (!createdRun) {
+        await deps.db.query(`delete from sessions where session_id = $1 and tenant_id = $2`, [sessionId, scope.tenantId]).catch(() => undefined);
+      }
+      throw error;
+    }
   });
 
   async function sessionScopeForAuth(
@@ -14928,31 +16462,56 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     requested: ReturnType<typeof requestedScope>,
   ): Promise<ResolvedScope> {
     if (sessionId) {
-      const row = await deps.db.one<WorkspaceAgentBaseRow & { session_tenant_id: string }>(
+      const owned = await resolveOwnedSessionRow(auth, sessionId, {
+        allowAdminRead: mode === "read" && auth.role === "admin",
+      });
+      if (!owned) {
+        throw new ApiHttpError(404, "NOT_FOUND", "session not found", { retryable: false });
+      }
+      const effective = owned.root_row ?? owned;
+      const row = await deps.db.one<WorkspaceAgentBaseRow>(
         `select a.id, a.tenant_id, a.name, a.project_id, a.environment_id, a.lifecycle_mode,
-                a.created_via, a.created_at, a.updated_at, s.tenant_id as session_tenant_id
-         from sessions s
-         join agents a on a.id = s.active_agent_id and a.tenant_id = s.tenant_id
-         where s.session_id = $1`,
-        [sessionId],
+                a.created_via, a.created_at, a.updated_at
+         from agents a
+         where a.id = $1 and a.tenant_id = $2`,
+        [effective.active_agent_id, auth.tenantId],
       );
-      if (row?.lifecycle_mode) {
+      if (!row) {
+        // Agent lookup failure denies new work. Owners of the chat still keep
+        // read access to a historical transcript after the agent is removed.
+        if (mode === "write") {
+          throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
+        }
+        return resolveScope(deps.db, auth, "runs:read", requested);
+      }
+      if (row.lifecycle_mode) {
         const resolved = await resolveWorkspaceAgentScope(auth, row);
         const embeddedOwn = Boolean(auth.embedded && auth.embedded.agentId === row.id);
         const allowed = embeddedOwn || resolved.permissions.invoke || (mode === "read" && resolved.permissions.read);
         if (!allowed) workspaceActionDenied(mode === "read" ? "read" : "invoke");
         return resolved.scope;
       }
+      const scope = await resolveScope(deps.db, auth, permission, requested);
+      if (effective.mode === "draft" && mode === "write") {
+        requireDraftTestPermission(auth, scope);
+      }
+      return scope;
     }
     return resolveScope(deps.db, auth, permission, requested);
   }
 
-  app.get("/v1/sessions", async (request) => {
+  app.get("/v1/sessions", async (request, reply) => {
     const auth = request.auth!;
     const query = request.query as {
       limit?: string;
+      cursor?: string;
       agentId?: string;
+      mode?: string;
+      archived?: string;
+      includeArchived?: string;
       includeChildren?: string;
+      q?: string;
+      search?: string;
     };
     let scope: ResolvedScope | undefined;
     if (query.agentId) {
@@ -14969,24 +16528,63 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       }
     }
     scope ??= await resolveScope(deps.db, auth, "runs:read", requestedScope(request));
-    const limit = Math.min(Math.max(Number(query.limit ?? 50), 1), 200);
+    if (query.mode !== undefined && query.mode !== "live" && query.mode !== "draft") {
+      reply.code(400);
+      return { error: { code: "INVALID_MODE", message: 'mode must be "live" or "draft"' } };
+    }
+    const limit = Math.min(Math.max(Number(query.limit ?? 50) || 50, 1), 200);
     const includeChildren = query.includeChildren === "true";
-    const sessions = await deps.db.query(
-      `select s.session_id as id, s.session_id, s.kind, s.visibility,
-              s.parent_session_id, s.root_session_id, s.deployment_id,
-              s.active_agent_id, s.parent_agent_id, s.model, s.title,
-              s.head_sequence, s.created_at, s.updated_at, s.project_id, s.environment_id,
-              a.name as agent_name,
+    const owner = chatOwnerForAuth(auth);
+    const archivedMode =
+      query.archived === "true" || query.archived === "only"
+        ? "only"
+        : query.archived === "all" || query.includeArchived === "true"
+          ? "all"
+          : "active";
+    const searchText = (query.q ?? query.search ?? "").trim().slice(0, 200);
+    let cursorAt: string | null = null;
+    let cursorId: string | null = null;
+    if (query.cursor) {
+      const decoded = decodeChatCursor(query.cursor);
+      if (!decoded) {
+        reply.code(400);
+        return { error: { code: "INVALID_CURSOR", message: "cursor is invalid", retryable: false } };
+      }
+      cursorAt = decoded.activityAt;
+      cursorId = decoded.id;
+    }
+    const rows = await deps.db.query<Record<string, any>>(
+      `select s.*, s.session_id as id, a.name as agent_name,
+              latest_run.id as latest_run_id,
+              latest_run.status as latest_run_status,
+              latest_run.error as latest_run_error,
+              latest_run.resolved_model as resolved_model,
+              latest_run.provider as provider,
+              sd.id as session_deployment_id,
+              sdv.version as session_deployment_version,
+              active_ep.deployment_id as active_deployment_id,
+              adv.version as active_deployment_version,
               last.payload->>'content' as last_message,
               last.created_at as last_message_at,
               first.payload->>'content' as first_message,
-              (select status from runs latest_run
-                 where latest_run.session_id = s.session_id
-                 order by latest_run.created_at desc limit 1) as latest_run_status,
               (select count(*) from session_transcript msg
                  where msg.session_id = s.session_id and msg.ui_visible = true)::int as message_count
        from sessions s
-       join agents a on a.id = s.active_agent_id
+       left join agents a on a.id = s.active_agent_id
+       left join deployments sd on sd.id = s.deployment_id
+       left join agent_versions sdv on sdv.id = sd.version_id
+       left join lateral (
+         select ep.deployment_id from environment_pointers ep
+         where ep.tenant_id = s.tenant_id
+           and ep.agent_id = s.active_agent_id
+           and coalesce(ep.project_id, '') = coalesce(s.project_id, '')
+           and coalesce(ep.environment_id, '') = coalesce(s.environment_id, '')
+         limit 1
+       ) active_ep on true
+       left join deployments ad on ad.id = active_ep.deployment_id
+         and ad.agent_id = s.active_agent_id
+         and ad.tenant_id = s.tenant_id
+       left join agent_versions adv on adv.id = ad.version_id
        left join lateral (
          select payload, created_at from session_transcript
          where session_id = s.session_id and ui_visible = true
@@ -14997,145 +16595,494 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
          where session_id = s.session_id and ui_visible = true and role = 'user'
          order by sequence asc limit 1
        ) first on true
+       left join lateral (
+         select id, status, error, resolved_model, provider
+         from runs where session_id = s.session_id and tenant_id = s.tenant_id
+         order by created_at desc, id desc limit 1
+       ) latest_run on true
        where ${scopeFilterSql(scope, "s", { tenant: 1, project: 2, environment: 3, legacyDefault: 4 })}
-         and ($5::text is null or s.active_agent_id = $5)
+         and s.owner_principal_id = $5
+         and s.deleted_at is null
+         and s.origin <> 'embedded'
+         and ($6::text is null or s.active_agent_id = $6)
+         and ($7::text is null or s.mode = $7)
          and (
-           ($6::boolean and s.visibility in ('user', 'internal'))
-           or (not $6::boolean and s.visibility = 'user' and s.kind in ('root', 'fork'))
+           ($8::boolean and s.visibility in ('user', 'internal'))
+           or (not $8::boolean and s.visibility = 'user' and s.kind in ('root', 'fork'))
          )
-       order by coalesce(last.created_at, s.updated_at) desc
-       limit $7`,
+         and (
+           $9 = 'all'
+           or ($9 = 'active' and s.archived_at is null)
+           or ($9 = 'only' and s.archived_at is not null)
+         )
+         and (
+           $10::text = ''
+           or position(lower($10) in lower(coalesce(s.title, ''))) > 0
+           or exists (
+             select 1 from session_transcript search_msg
+             where search_msg.session_id = s.session_id
+               and search_msg.ui_visible = true
+               and position(lower($10) in lower(coalesce(search_msg.payload->>'content', ''))) > 0
+           )
+         )
+         and (
+           $11::timestamptz is null
+           or (coalesce(s.last_activity_at, s.updated_at), s.session_id) < ($11::timestamptz, $12)
+         )
+       order by coalesce(s.last_activity_at, s.updated_at) desc, s.session_id desc
+       limit $13`,
       [
         scope.tenantId,
         scope.projectId,
         scope.environmentId,
         legacyDefaultAllowed(scope),
+        owner.ownerPrincipalId,
         query.agentId ?? null,
+        query.mode ?? null,
         includeChildren,
-        limit,
+        archivedMode,
+        searchText,
+        cursorAt,
+        cursorId,
+        limit + 1,
       ],
     );
-    return { sessions };
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page[page.length - 1];
+    const nextCursor =
+      hasMore && last
+        ? encodeChatCursor({
+            activityAt: isoOrNullValue(last.last_activity_at ?? last.updated_at) ?? new Date().toISOString(),
+            id: String(last.session_id),
+          })
+        : null;
+    return {
+      sessions: page.map((row) =>
+        serializeChatSession(row, {
+          preview: row.last_message ?? row.first_message ?? null,
+          lastMessage: row.last_message ?? null,
+          lastMessageAt: isoOrNullValue(row.last_message_at),
+          firstMessage: row.first_message ?? null,
+          messageCount: Number(row.message_count ?? 0),
+          agentName: row.agent_name ?? null,
+          resolvedModel: row.resolved_model ?? null,
+          latestRunProvider: row.provider ?? null,
+          ...chatDeploymentExtras(row),
+        }),
+      ),
+      ...(nextCursor ? { nextCursor } : {}),
+    };
   });
 
   app.get("/v1/sessions/:id", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
-    const scope = await sessionScopeForAuth(auth, id, "read", "runs:read", requestedScope(request));
-    annotateRequest(request, "sessionId", id);
-    const row = await deps.db.one<
-      Record<string, unknown> & {
-        session_id: string;
-        descriptor: AgentSessionDescriptor;
-        kind: string;
-      }
-    >(
-      `select s.*, s.session_id as id, a.name as agent_name
-       from sessions s
-       left join agents a on a.id = s.active_agent_id
-       where s.session_id = $1
-         and ${scopeFilterSql(scope, "s", { tenant: 2, project: 3, environment: 4, legacyDefault: 5 })}`,
-      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
-    );
-    if (!row) {
+    const access = await resolveChatAccess(auth, id, "read", "runs:read", requestedScope(request));
+    if (!access) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "session not found" } };
     }
+    const { row, scope } = access;
+    annotateRequest(request, "sessionId", id);
     if (row.kind !== "root" && row.kind !== "fork") {
       const messages = await new PgAgentSessionStore(deps.db, scope.tenantId).listMessages(id);
-      return { session: row.descriptor, sessionId: id, messages };
+      return {
+        session: row.descriptor,
+        chat: serializeChatSession(row),
+        sessionId: id,
+        messages,
+      };
     }
-    const query = request.query as { limit?: string; before?: string };
+    const query = request.query as { limit?: string; before?: string; after?: string };
+    const limit = Math.min(Math.max(Number(query.limit ?? 100) || 100, 1), 500);
     const store = new PgSessionTranscriptStore(deps.db, scope.tenantId);
+    const beforeNumber = query.before !== undefined ? Number(query.before) : undefined;
+    const afterNumber = query.after !== undefined ? Number(query.after) : undefined;
     const messages = await store.listUiMessages(id, {
-      limit: Number(query.limit ?? 100),
-      ...(query.before ? { before: Number(query.before) } : {}),
+      limit,
+      ...(Number.isFinite(beforeNumber) ? { before: beforeNumber } : {}),
+      ...(Number.isFinite(afterNumber) ? { after: afterNumber } : {}),
     });
-    const latestRun = await deps.db.one(
-      `select id, status, error, pending_approvals, created_at, updated_at
+    const earliest = messages[0]?.sequence;
+    const older = earliest !== undefined
+      ? await deps.db.one<{ exists: boolean }>(
+          `select exists(
+             select 1 from session_transcript
+             where session_id = $1 and ui_visible = true and sequence < $2
+           ) as exists`,
+          [id, earliest],
+        )
+      : undefined;
+    const latestRun = await deps.db.one<Record<string, any>>(
+      `select id, status, error, pending_approvals, created_at, updated_at,
+              attempt, retry_of_run_id, resolved_model, provider, mode,
+              draft_id, draft_revision, config_hash, client_request_id, agent_version_id,
+              deployment_id, agent_version, version_source,
+              output->>'finishReason' as finish_reason
        from runs where session_id = $1 and tenant_id = $2
-       order by created_at desc limit 1`,
+       order by created_at desc, id desc limit 1`,
       [id, scope.tenantId],
     );
-    return { session: row, messages, latestRun: latestRun ?? null };
+    const deploymentRow = await deps.db.one<Record<string, any>>(
+      `select s.deployment_id,
+              sd.id as session_deployment_id,
+              sdv.version as session_deployment_version,
+              active_ep.deployment_id as active_deployment_id,
+              adv.version as active_deployment_version
+       from sessions s
+       left join deployments sd on sd.id = s.deployment_id
+       left join agent_versions sdv on sdv.id = sd.version_id
+       left join lateral (
+         select ep.deployment_id from environment_pointers ep
+         where ep.tenant_id = s.tenant_id
+           and ep.agent_id = s.active_agent_id
+           and coalesce(ep.project_id, '') = coalesce(s.project_id, '')
+           and coalesce(ep.environment_id, '') = coalesce(s.environment_id, '')
+         limit 1
+       ) active_ep on true
+       left join deployments ad on ad.id = active_ep.deployment_id
+         and ad.agent_id = s.active_agent_id
+         and ad.tenant_id = s.tenant_id
+       left join agent_versions adv on adv.id = ad.version_id
+       where s.session_id = $1 and s.tenant_id = $2`,
+      [id, scope.tenantId],
+    );
+    const agentRow = row.active_agent_id
+      ? await deps.db.one<{ name: string }>(
+          `select name from agents where id = $1 and tenant_id = $2`,
+          [row.active_agent_id, scope.tenantId],
+        )
+      : undefined;
+    const omitted = await deps.db.one<{ count: number }>(
+      `select count(*)::int as count from session_transcript
+       where session_id = $1 and ui_visible = true
+         and (sequence <= $2 or include_in_context = false)`,
+      [id, Number(row.compaction_sequence ?? 0)],
+    );
+    const context = {
+      headSequence: Number(row.head_sequence ?? 0),
+      compactionSequence: Number(row.compaction_sequence ?? 0),
+      compacted: Number(row.compaction_sequence ?? 0) > 0,
+      omittedMessages: Number(omitted?.count ?? 0),
+      truncated: Number(omitted?.count ?? 0) > 0,
+    };
+    return {
+      session: serializeChatSession(row, {
+        agent_name: agentRow?.name ?? null,
+        agentName: agentRow?.name ?? null,
+        ...chatDeploymentExtras({ ...row, ...(deploymentRow ?? {}) }),
+      }),
+      sessionId: id,
+      messages,
+      latestRun: latestRun ?? null,
+      context,
+      hasMore: Boolean(older?.exists),
+      ...(earliest !== undefined ? { nextCursor: String(earliest) } : {}),
+    };
   });
+
+  const parseExpectedChatRevision = (request: FastifyRequest, body: Record<string, any>): number | undefined => {
+    const header = request.headers["if-match"];
+    let headerValue: number | undefined;
+    if (typeof header === "string" && header.trim()) {
+      const match = /^(?:W\/)?"?(\d+)"?$/.exec(header.trim());
+      if (!match) {
+        throw new ApiHttpError(400, "INVALID_REVISION", "If-Match must be a numeric revision", {
+          fieldPath: "If-Match",
+          retryable: false,
+        });
+      }
+      headerValue = Number(match[1]);
+    }
+    const rawBody = body.expectedRevision ?? body.revision;
+    let bodyValue: number | undefined;
+    if (rawBody !== undefined && rawBody !== null) {
+      if (typeof rawBody !== "number" || !Number.isInteger(rawBody) || rawBody < 1) {
+        throw new ApiHttpError(400, "INVALID_REVISION", "expectedRevision must be a positive integer", {
+          fieldPath: "expectedRevision",
+          retryable: false,
+        });
+      }
+      bodyValue = rawBody;
+    }
+    if (headerValue !== undefined && bodyValue !== undefined && headerValue !== bodyValue) {
+      throw new ApiHttpError(400, "INVALID_REVISION", "If-Match and expectedRevision disagree", { retryable: false });
+    }
+    return headerValue ?? bodyValue;
+  };
 
   app.patch("/v1/sessions/:id", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
-    const scope = await sessionScopeForAuth(auth, id, "write", "sessions:write", requestedScope(request));
-    const body = request.body as { model?: string | null; title?: string | null };
-    if (body.model === undefined && body.title === undefined) {
-      reply.code(400);
-      return { error: { code: "INVALID_SESSION", message: "model or title is required" } };
-    }
-    if (body.model !== undefined && body.model !== null && !normalizeModel(body.model)) {
-      reply.code(400);
-      return { error: { code: "INVALID_MODEL", message: "model must be a non-empty string" } };
-    }
-    if (body.title !== undefined && body.title !== null && typeof body.title !== "string") {
-      reply.code(400);
-      return { error: { code: "INVALID_TITLE", message: "title must be a string" } };
-    }
-    const row = await deps.db.one<{ kind: string }>(
-      `select kind from sessions s
-       where s.session_id = $1 and ${scopeFilterSql(scope, "s", {
-         tenant: 2,
-         project: 3,
-         environment: 4,
-         legacyDefault: 5,
-       })}`,
-      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
-    );
-    if (!row) {
+    const access = await resolveChatAccess(auth, id, "write", "sessions:write", requestedScope(request));
+    if (!access) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "session not found" } };
     }
+    const { row, scope } = access;
     if (row.kind !== "root" && row.kind !== "fork") {
       reply.code(400);
       return { error: { code: "INVALID_SESSION", message: "child sessions are managed by their parent" } };
     }
-    const session = await deps.db.one(
-      `update sessions set
-         model = case when $3::boolean then $2::text else model end,
-         title = case when $5::boolean then $4::text else title end,
-         updated_at = now()
-       where session_id = $1 and tenant_id = $6
+    const body = (request.body ?? {}) as Record<string, any>;
+    const hasModel = body.model !== undefined;
+    const hasTitle = body.title !== undefined;
+    const hasArchived = body.archived !== undefined;
+    if (!hasModel && !hasTitle && !hasArchived) {
+      reply.code(400);
+      return { error: { code: "INVALID_SESSION", message: "model, title or archived is required" } };
+    }
+    if (hasTitle && body.title !== null && typeof body.title !== "string") {
+      reply.code(400);
+      return { error: { code: "INVALID_TITLE", message: "title must be a string" } };
+    }
+    if (hasArchived && typeof body.archived !== "boolean") {
+      reply.code(400);
+      return { error: { code: "INVALID_ARCHIVE", message: "archived must be a boolean" } };
+    }
+    let modelSelection: { model: string; connectionId?: string | null } | null | undefined;
+    if (hasModel) {
+      const normalized = normalizeChatModelInput(body.model);
+      if (normalized === "invalid") {
+        reply.code(400);
+        return { error: { code: "INVALID_MODEL", message: "model must be a non-empty string, null or { connectionId, model }" } };
+      }
+      modelSelection = normalized ?? null;
+    }
+    const expectedRevision = parseExpectedChatRevision(request, body);
+    if (expectedRevision !== undefined && expectedRevision !== Number(row.revision ?? 1)) {
+      throw new ApiHttpError(409, "REVISION_CONFLICT", "This chat was updated from another tab or device.", {
+        retryable: false,
+        details: { currentRevision: Number(row.revision ?? 1) },
+      });
+    }
+    if (modelSelection?.model) {
+      if (row.mode === "live") {
+        const deployment = await resolveChatDeployment(scope, row.active_agent_id, row);
+        const expectedConnection =
+          typeof deployment.config?.model?.connectionId === "string"
+            ? deployment.config.model.connectionId.trim()
+            : "";
+        if (expectedConnection && modelSelection.connectionId && modelSelection.connectionId !== expectedConnection) {
+          throw new ApiHttpError(409, "MODEL_CONNECTION_NOT_ALLOWED", "The selected model does not belong to the deployed provider connection.", {
+            fieldPath: "model",
+            retryable: false,
+          });
+        }
+        await validateDeploymentModelOverride(executorFor(deps.db), scope.tenantId, deployment.id, modelSelection.model);
+      } else if (row.mode === "draft") {
+        const draft = await deps.db.one<{ config: AgentVersionConfig }>(
+          `select config from agent_drafts
+           where tenant_id = $1 and agent_id = $2 and archived_at is null
+           order by updated_at desc, revision desc, id desc limit 1`,
+          [scope.tenantId, row.active_agent_id],
+        );
+        if (draft) {
+          const connectionId = modelSelection.connectionId ?? draft.config.model.connectionId;
+          await validateAgentModelBinding(
+            executorFor(deps.db),
+            scope.tenantId,
+            {
+              ...draft.config,
+              model: {
+                ...draft.config.model,
+                ...(connectionId ? { connectionId } : {}),
+                model: modelSelection.model,
+              },
+            },
+            { requireActive: true },
+          );
+        }
+      }
+    }
+    const updated = await deps.db.tx(async (client) => {
+      const result = await client.query<Record<string, any>>(
+        `update sessions set
+           model = case when $3::boolean then $4 else model end,
+           model_connection_id = case when $5::boolean then $6 else model_connection_id end,
+           title = case when $7::boolean then $8 else title end,
+           title_manual = case when $7::boolean then true else title_manual end,
+           archived_at = case when $9::boolean then (case when $10::boolean then now() else null end) else archived_at end,
+           revision = revision + 1,
+           updated_at = now()
+         where session_id = $1 and tenant_id = $2 and deleted_at is null
+           and ($11::int is null or revision = $11)
+         returning *`,
+        [
+          id,
+          scope.tenantId,
+          hasModel,
+          modelSelection?.model ?? null,
+          hasModel,
+          modelSelection?.connectionId ?? null,
+          hasTitle,
+          typeof body.title === "string" ? body.title.trim() : body.title,
+          hasArchived,
+          body.archived === true,
+          expectedRevision ?? null,
+        ],
+      );
+      if (!result.rows[0] && expectedRevision === undefined) {
+        throw new ApiHttpError(404, "NOT_FOUND", "session not found", { retryable: false });
+      }
+      if (!result.rows[0]) {
+        const current = await client.query<{ revision: number }>(
+          `select revision from sessions where session_id = $1 and tenant_id = $2`,
+          [id, scope.tenantId],
+        );
+        throw new ApiHttpError(409, "REVISION_CONFLICT", "This chat was updated from another tab or device.", {
+          retryable: false,
+          details: { currentRevision: Number(current.rows[0]?.revision ?? 0) },
+        });
+      }
+      return result.rows[0]!;
+    });
+    await auditScoped(deps.db, auth, scope, "session.update", "session", id, {
+      title: hasTitle,
+      model: hasModel,
+      archived: hasArchived ? body.archived : undefined,
+    });
+    return { session: serializeChatSession(updated), revision: Number(updated.revision) };
+  });
+
+  app.post("/v1/sessions/:id/archive", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const access = await resolveChatAccess(auth, id, "write", "sessions:write", requestedScope(request));
+    if (!access) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "session not found" } };
+    }
+    if (access.row.kind !== "root" && access.row.kind !== "fork") {
+      reply.code(400);
+      return { error: { code: "INVALID_SESSION", message: "child sessions are managed by their parent" } };
+    }
+    const updated = await deps.db.one<Record<string, any>>(
+      `update sessions set archived_at = coalesce(archived_at, now()), revision = revision + 1, updated_at = now()
+       where session_id = $1 and tenant_id = $2 and deleted_at is null
        returning *`,
-      [
-        id,
-        normalizeModel(body.model) ?? null,
-        body.model !== undefined,
-        body.title ?? null,
-        body.title !== undefined,
-        scope.tenantId,
-      ],
+      [id, access.scope.tenantId],
     );
-    return { session };
+    if (!updated) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "session not found" } };
+    }
+    await auditScoped(deps.db, auth, access.scope, "session.archive", "session", id, {});
+    return { session: serializeChatSession(updated), archived: true };
+  });
+
+  app.post("/v1/sessions/:id/restore", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const access = await resolveChatAccess(auth, id, "write", "sessions:write", requestedScope(request));
+    if (!access) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "session not found" } };
+    }
+    if (access.row.kind !== "root" && access.row.kind !== "fork") {
+      reply.code(400);
+      return { error: { code: "INVALID_SESSION", message: "child sessions are managed by their parent" } };
+    }
+    const updated = await deps.db.one<Record<string, any>>(
+      `update sessions set archived_at = null, revision = revision + 1, updated_at = now()
+       where session_id = $1 and tenant_id = $2 and deleted_at is null
+       returning *`,
+      [id, access.scope.tenantId],
+    );
+    if (!updated) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "session not found" } };
+    }
+    await auditScoped(deps.db, auth, access.scope, "session.restore", "session", id, {});
+    return { session: serializeChatSession(updated), archived: false };
+  });
+
+  app.delete("/v1/sessions/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const access = await resolveChatAccess(auth, id, "write", "sessions:write", requestedScope(request));
+    if (!access) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "session not found" } };
+    }
+    if (access.row.kind !== "root" && access.row.kind !== "fork") {
+      reply.code(400);
+      return { error: { code: "INVALID_SESSION", message: "child sessions are managed by their parent" } };
+    }
+    const activeRuns = await deps.db.tx(async (client) => {
+      await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [`chat-session:${access.scope.tenantId}:${id}`]);
+      const runs = await client.query<{ id: string; agent_id: string; parent_run_id: string | null }>(
+        `update runs
+         set status = 'cancelled', pending_approvals = '[]'::jsonb, updated_at = now(),
+             error = coalesce(error, $3::jsonb)
+         where tenant_id = $1 and session_id = $2
+           and status = any($4::text[])
+         returning id, agent_id, parent_run_id`,
+        [
+          access.scope.tenantId,
+          id,
+          JSON.stringify({ code: "CHAT_DELETED", message: "Chat was deleted" }),
+          [...ACTIVE_RUN_STATUSES],
+        ],
+      );
+      await client.query(
+        `update approval_requests set status = 'cancelled', updated_at = now()
+         where tenant_id = $1 and run_id in (
+           select id from runs where tenant_id = $1 and session_id = $2
+         ) and status = 'pending'`,
+        [access.scope.tenantId, id],
+      );
+      await client.query(
+        `update outbox_jobs set status = 'cancelled', lease_owner = null, lease_expires_at = null, updated_at = now()
+         where tenant_id = $1 and run_id in (
+           select id from runs where tenant_id = $1 and session_id = $2
+         ) and status in ('pending', 'running')`,
+        [access.scope.tenantId, id],
+      );
+      await client.query(
+        `update sessions set deleted_at = now(), archived_at = coalesce(archived_at, now()),
+           revision = revision + 1, updated_at = now()
+         where session_id = $1 and tenant_id = $2`,
+        [id, access.scope.tenantId],
+      );
+      await client.query(
+        `delete from chat_requests where tenant_id = $1 and session_id = $2`,
+        [access.scope.tenantId, id],
+      );
+      await client.query(
+        `delete from run_idempotency where tenant_id = $1 and scope = $2`,
+        [access.scope.tenantId, `session:${id}`],
+      );
+      return runs.rows;
+    });
+    for (const run of activeRuns) {
+      await executor.cancelRun(run.id, "Chat deleted").catch(() => undefined);
+      if (deps.config.executionMode === "engine") {
+        await createEngineClientForTenant(deps.config, auth.tenantId).cancel(run.id, "Chat deleted").catch(() => undefined);
+      }
+      const fullRun = await deps.db.one<RunRow>(`select * from runs where id = $1`, [run.id]);
+      if (fullRun) await cancelDescendantSessions(deps.db, fullRun, "Chat deleted").catch(() => undefined);
+    }
+    await auditScoped(deps.db, auth, access.scope, "session.delete", "session", id, {
+      cancelledRuns: activeRuns.length,
+    });
+    return { deleted: true, sessionId: id, cancelledRuns: activeRuns.length };
   });
 
   app.get("/v1/sessions/:id/activity", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
-    const scope = await sessionScopeForAuth(auth, id, "read", "runs:read", requestedScope(request));
-    const row = await deps.db.one(
-      `select s.session_id from sessions s
-       where s.session_id = $1 and ${scopeFilterSql(scope, "s", {
-         tenant: 2,
-         project: 3,
-         environment: 4,
-         legacyDefault: 5,
-       })}`,
-      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
-    );
-    if (!row) {
+    const access = await resolveChatAccess(auth, id, "read", "runs:read", requestedScope(request));
+    if (!access) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "session not found" } };
     }
     const query = request.query as { after?: string; limit?: string; includeInternal?: string };
     return {
-      events: await activity.list(scope.tenantId, {
+      events: await activity.list(access.scope.tenantId, {
         sessionId: id,
+        ownerPrincipalId: chatOwnerForAuth(auth).ownerPrincipalId,
         ...(query.after ? { after: query.after } : {}),
         ...(query.limit ? { limit: Number(query.limit) } : {}),
         includeInternal: auth.role === "admin" && query.includeInternal === "true",
@@ -15146,41 +17093,25 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/sessions/:id/messages", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
-    const scope = await sessionScopeForAuth(auth, id, "write", "sessions:write", requestedScope(request));
-    const effectiveAuth = scope.tenantId === auth.tenantId ? auth : { ...auth, tenantId: scope.tenantId };
-    annotateRequest(request, "sessionId", id);
-    const body = request.body as { content?: string; idempotencyKey?: string; model?: string };
-    if (!body?.content?.trim()) {
-      reply.code(400);
-      return { error: { code: "INVALID_MESSAGE", message: "content is required" } };
-    }
-    if (body.model !== undefined && body.model !== null && !normalizeModel(body.model)) {
-      reply.code(400);
-      return { error: { code: "INVALID_MODEL", message: "model must be a non-empty string" } };
-    }
-    const session = await deps.db.one<{
-      session_id: string;
-      kind: string;
-      active_agent_id: string;
-      deployment_id: string;
-      model: string | null;
-    }>(
-      `select s.session_id, s.kind, s.active_agent_id, s.deployment_id, s.model
-       from sessions s
-       where s.session_id = $1 and ${scopeFilterSql(scope, "s", {
-         tenant: 2,
-         project: 3,
-         environment: 4,
-         legacyDefault: 5,
-       })}`,
-      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
-    );
-    if (!session) {
+    const access = await resolveChatAccess(auth, id, "write", "sessions:write", requestedScope(request));
+    if (!access) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "session not found" } };
     }
+    const { row: session, scope } = access;
+    const effectiveAuth = scope.tenantId === auth.tenantId ? auth : { ...auth, tenantId: scope.tenantId };
+    annotateRequest(request, "sessionId", id);
+    const body = (request.body ?? {}) as Record<string, any>;
+    if (typeof body.content !== "string" || !body.content.trim()) {
+      reply.code(400);
+      return { error: { code: "INVALID_MESSAGE", message: "content is required" } };
+    }
     if (session.kind !== "root" && session.kind !== "fork") {
-      const loaded = await sessionHandle({ db: deps.db, config: deps.config, modelFactory: deps.modelFactory, knowledge, webSearch }, effectiveAuth, id);
+      const loaded = await sessionHandle(
+        { db: deps.db, config: deps.config, modelFactory: deps.modelFactory, knowledge, webSearch },
+        effectiveAuth,
+        id,
+      );
       if (!loaded) {
         reply.code(404);
         return { error: { code: "NOT_FOUND", message: "session not found" } };
@@ -15190,140 +17121,238 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       );
       return { sessionId: id, status: loaded.handle.descriptor.status };
     }
-    const runModel = normalizeModel(body.model) ?? session.model ?? undefined;
-    const correlation = requestCorrelation(request);
-    const transcriptStore = new PgSessionTranscriptStore(deps.db, scope.tenantId);
-    const idempotencyScope = `session:${id}`;
-
-    if (body.idempotencyKey) {
-      const existing = await deps.db.one<{ run_id: string }>(
-        `select run_id from run_idempotency where tenant_id = $1 and scope = $2 and key = $3`,
-        [scope.tenantId, idempotencyScope, body.idempotencyKey],
-      );
-      if (existing) return { runId: existing.run_id, idempotent: true };
-    }
-    await assertBudgetAvailable(scope);
-    try {
-      await checkQuota(deps.db, scope.tenantId, "runs");
-    } catch (error) {
-      if (error instanceof QuotaExceededError) return quotaRejected(reply, error);
-      throw error;
-    }
-
-    // AGT-23: sessions stay pinned to their starting deployment; promotion
-    // only affects sessions created afterwards.
-    const pinnedDeployment = session.deployment_id
-      ? await deps.db.one<{ id: string; version_id: string }>(
-          `select d.id, d.version_id from deployments d
-           where d.id = $1 and d.agent_id = $2 and ${scopeFilterSql(scope, "d", {
-             tenant: 3,
-             project: 4,
-             environment: 5,
-             legacyDefault: 6,
-           })}`,
-          [session.deployment_id, session.active_agent_id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
-        )
-      : undefined;
-    const deployment = pinnedDeployment ?? await deps.db.one<{ id: string; version_id: string }>(
-          `select d.id, d.version_id from deployments d
-           where d.agent_id = $1 and ${scopeFilterSql(scope, "d", {
-             tenant: 2,
-             project: 3,
-             environment: 4,
-             legacyDefault: 5,
-           })}
-           order by d.created_at desc limit 1`,
-          [session.active_agent_id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
-        );
-    if (!deployment) {
-      reply.code(409);
-      return { error: { code: "NO_DEPLOYMENT", message: `No deployment for active agent ${session.active_agent_id}` } };
-    }
-
-    const runId = randomUUID();
-    const promptMessageId = `message:${runId}:user`;
-    await deps.db.tx(async (client) => {
-      if (runModel && runModel !== session.model) {
-        await client.query(
-          `update sessions set model = $2, updated_at = now()
-           where session_id = $1 and tenant_id = $3`,
-          [id, runModel, scope.tenantId],
-        );
-      }
-      await client.query(
-        `insert into runs(
-           id, tenant_id, principal_id, session_id,
-           agent_id, agent_version_id, status, input, idempotency_key,
-           project_id, environment_id, request_id, trace_id
-         )
-         values ($1, $2, $3, $4, $5, $6, 'accepted', $7::jsonb, $8, $9, $10, $11, $12)`,
-        [
-          runId,
-          scope.tenantId,
-          auth.principalId,
-          id,
-          session.active_agent_id,
-          deployment.version_id,
-          JSON.stringify({
-            prompt: body.content!.trim(),
-            ...(runModel ? { model: runModel } : {}),
-            ...(typeof request.headers.traceparent === "string"
-              ? { traceparent: request.headers.traceparent }
-              : {}),
-          }),
-          body.idempotencyKey ?? null,
-          scope.projectId,
-          scope.environmentId,
-          correlation.requestId,
-          correlation.traceId,
-        ],
-      );
-      const prompt = await transcriptStore.appendUserPrompt(client, {
-        sessionId: id,
-        runId,
-        messageId: promptMessageId,
-        content: body.content!.trim(),
-        agentId: session.active_agent_id,
-      });
-      await client.query(
-        `update runs set base_sequence = $2 where id = $1`,
-        [runId, prompt.sequence],
-      );
-      await client.query(
-        `insert into outbox_jobs(tenant_id, run_id) values ($1, $2)`,
-        [scope.tenantId, runId],
-      );
-      if (deps.config.executionMode === "queue" || deps.config.executionMode === "engine") {
-        await client.query(
-          `update runs set status = 'queued', updated_at = now() where id = $1`,
-          [runId],
-        );
-      }
-      if (body.idempotencyKey) {
-        await client.query(
-          `insert into run_idempotency(tenant_id, scope, key, run_id) values ($1, $2, $3, $4)`,
-          [scope.tenantId, idempotencyScope, body.idempotencyKey, runId],
-        );
-      }
+    const clientRequestId = chatClientRequestKey(body, request);
+    return submitChatTurn({
+      auth,
+      scope,
+      session,
+      body,
+      request,
+      clientRequestId,
+      operation: "session.message",
+      hashSessionId: id,
+      reply,
     });
+  });
 
-    if (deps.config.executionMode === "inline") {
-      await executor.executeRun(runId);
+  app.post("/v1/sessions/:id/retry", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const access = await resolveChatAccess(auth, id, "write", "sessions:write", requestedScope(request));
+    if (!access) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "session not found" } };
     }
-    await auditScoped(deps.db, auth, scope, "run.submit", "run", runId, { sessionId: id });
-    request.log.info({ runId, sessionId: id, agentId: session.active_agent_id }, "run.accepted");
-    const run = await deps.db.one<RunRow>(`select * from runs where id = $1`, [runId]);
-    return {
-      runId,
-      status: deps.config.executionMode === "inline" ? run?.status ?? "accepted" : "accepted",
-      runStatus: run?.status ?? "accepted",
-      model: runModel ?? null,
-    };
+    const { row: session, scope } = access;
+    if (session.kind !== "root" && session.kind !== "fork") {
+      reply.code(400);
+      return { error: { code: "INVALID_SESSION", message: "child sessions are managed by their parent" } };
+    }
+    const body = (request.body ?? {}) as Record<string, any>;
+    const latestRun = await deps.db.one<RunRow>(
+      `select * from runs where session_id = $1 and tenant_id = $2
+       order by created_at desc, id desc limit 1`,
+      [id, scope.tenantId],
+    );
+    if (!latestRun) {
+      reply.code(400);
+      return { error: { code: "NOTHING_TO_RETRY", message: "This chat has no failed turn to retry" } };
+    }
+    if (isActiveRunStatus(latestRun.status)) {
+      reply.code(409);
+      return {
+        error: {
+          code: "CHAT_BUSY",
+          message: "This chat already has an active run. Wait for it to finish or stop it before retrying.",
+          retryable: true,
+          details: { activeRunId: latestRun.id, status: latestRun.status, sessionId: id },
+        },
+      };
+    }
+    const latestUser = await deps.db.one<{
+      message_id: string;
+      sequence: string | number;
+      content: string;
+    }>(
+      `select message_id, sequence, coalesce(payload->>'content', '') as content
+       from session_transcript
+       where session_id = $1 and role = 'user' and ui_visible = true
+       order by sequence desc limit 1`,
+      [id],
+    );
+    if (!latestUser || !latestUser.content.trim()) {
+      reply.code(400);
+      return { error: { code: "NOTHING_TO_RETRY", message: "This chat has no user message to retry" } };
+    }
+    if (body.runId && typeof body.runId === "string" && body.runId !== latestRun.id) {
+      const requested = await deps.db.one<{ id: string }>(
+        `select id from runs where id = $1 and session_id = $2 and tenant_id = $3`,
+        [body.runId, id, scope.tenantId],
+      );
+      if (!requested) {
+        reply.code(404);
+        return { error: { code: "NOT_FOUND", message: "run not found" } };
+      }
+    }
+    const clientRequestId = chatClientRequestKey(body, request);
+    return submitChatTurn({
+      auth,
+      scope,
+      session,
+      body: { ...body, content: latestUser.content },
+      request,
+      clientRequestId,
+      retryOf: latestRun,
+      reusePrompt: {
+        messageId: latestUser.message_id,
+        sequence: Number(latestUser.sequence),
+        content: latestUser.content,
+      },
+      operation: "session.retry",
+      hashSessionId: id,
+      reply,
+    });
+  });
+
+  app.post("/v1/sessions/:id/continue", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const access = await resolveChatAccess(auth, id, "write", "sessions:write", requestedScope(request));
+    if (!access) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "session not found" } };
+    }
+    const { row: session, scope } = access;
+    if (session.kind !== "root" && session.kind !== "fork") {
+      reply.code(400);
+      return { error: { code: "INVALID_SESSION", message: "child sessions are managed by their parent" } };
+    }
+    const latestRun = await deps.db.one<RunRow>(
+      `select * from runs where session_id = $1 and tenant_id = $2
+       order by created_at desc, id desc limit 1`,
+      [id, scope.tenantId],
+    );
+    if (isActiveRunStatus(latestRun?.status)) {
+      reply.code(409);
+      return {
+        error: {
+          code: "CHAT_BUSY",
+          message: "This chat already has an active run. Wait for it to finish or stop it before continuing.",
+          retryable: true,
+          details: { activeRunId: latestRun?.id, status: latestRun?.status, sessionId: id },
+        },
+      };
+    }
+    const finalAssistant = await deps.db.one<{
+      metadata: Record<string, unknown> | null;
+      message_id: string;
+    }>(
+      `select metadata, message_id from session_transcript
+       where session_id = $1 and run_id = $2 and role = 'assistant' and ui_visible = true
+       order by sequence desc limit 1`,
+      [id, latestRun?.id ?? null],
+    );
+    const metadata = finalAssistant?.metadata ?? {};
+    const finishReason =
+      typeof metadata.finishReason === "string" ? metadata.finishReason : undefined;
+    const resumable =
+      latestRun?.status === "completed" &&
+      metadata.truncated === true &&
+      metadata.resumable === true &&
+      (finishReason === "max_tokens" || finishReason === "length");
+    if (!resumable) {
+      reply.code(409);
+      return {
+        error: {
+          code: "NOTHING_TO_CONTINUE",
+          message: "This chat has no truncated response to continue.",
+          retryable: false,
+        },
+      };
+    }
+    const body = (request.body ?? {}) as Record<string, any>;
+    const clientRequestId = chatClientRequestKey(body, request);
+    return submitChatTurn({
+      auth,
+      scope,
+      session,
+      body: {
+        ...body,
+        content:
+          "Continue the previous response exactly where it stopped. Do not repeat text that was already written.",
+      },
+      request,
+      clientRequestId,
+      hiddenPrompt: true,
+      operation: "session.continue",
+      hashSessionId: id,
+      reply,
+    });
+  });
+
+  app.post("/v1/sessions/:id/stop", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const access = await resolveChatAccess(auth, id, "write", "sessions:write", requestedScope(request));
+    if (!access) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "session not found" } };
+    }
+    const body = (request.body ?? {}) as { reason?: string };
+    const active = await deps.db.one<{ id: string }>(
+      `select id from runs
+       where session_id = $1 and tenant_id = $2 and status = any($3::text[])
+       order by created_at desc, id desc limit 1`,
+      [id, access.scope.tenantId, [...ACTIVE_RUN_STATUSES]],
+    );
+    if (!active) return { sessionId: id, stopped: false, runId: null };
+    const reason = body.reason ?? "Stopped by user";
+    const cancelled = await deps.db.tx(async (client) => {
+      const updated = await client.query(
+        `update runs set status = 'cancelled', pending_approvals = '[]'::jsonb, updated_at = now()
+         where id = $1 and tenant_id = $2 and status not in ('completed', 'failed', 'cancelled', 'handoff')
+         returning id`,
+        [active.id, access.scope.tenantId],
+      );
+      if (updated.rows.length === 0) return false;
+      await client.query(
+        `update approval_requests set status = 'cancelled', updated_at = now()
+         where run_id = $1 and status = 'pending'`,
+        [active.id],
+      );
+      await client.query(
+        `update outbox_jobs set status = 'cancelled', lease_owner = null, lease_expires_at = null, updated_at = now()
+         where run_id = $1 and status in ('pending', 'running')`,
+        [active.id],
+      );
+      return true;
+    });
+    if (!cancelled) return { sessionId: id, stopped: false, runId: active.id };
+    if (deps.config.executionMode === "engine") {
+      await createEngineClientForTenant(deps.config, auth.tenantId).cancel(active.id, reason).catch(() => undefined);
+    } else {
+      await executor.cancelRun(active.id, reason);
+    }
+    const fullRun = await deps.db.one<RunRow>(`select * from runs where id = $1`, [active.id]);
+    if (fullRun) await cancelDescendantSessions(deps.db, fullRun, reason).catch(() => undefined);
+    await auditScoped(deps.db, auth, access.scope, "run.cancel", "run", active.id, { reason, sessionId: id });
+    return { sessionId: id, stopped: true, runId: active.id, status: "cancelled" };
   });
 
   app.post("/v1/sessions/:id/steer", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
+    const access = await resolveChatAccess(
+      auth,
+      id,
+      "write",
+      "sessions:write",
+      requestedScope(request),
+    );
+    if (!access) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "session not found" } };
+    }
     const body = request.body as { content?: string };
     if (!body?.content?.trim()) {
       reply.code(400);
@@ -15341,6 +17370,17 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/sessions/:id/ask", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
+    const access = await resolveChatAccess(
+      auth,
+      id,
+      "write",
+      "sessions:write",
+      requestedScope(request),
+    );
+    if (!access) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "session not found" } };
+    }
     const body = request.body as { question?: string; timeoutMs?: number };
     if (!body?.question?.trim()) {
       reply.code(400);
@@ -15358,6 +17398,17 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/sessions/:id/wait", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
+    const access = await resolveChatAccess(
+      auth,
+      id,
+      "read",
+      "runs:read",
+      requestedScope(request),
+    );
+    if (!access) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "session not found" } };
+    }
     const body = (request.body ?? {}) as { for?: "message" | "completion"; timeoutMs?: number };
     const loaded = await sessionHandle({ db: deps.db, config: deps.config, modelFactory: deps.modelFactory, knowledge, webSearch }, auth, id);
     if (!loaded) {
@@ -15374,6 +17425,17 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/sessions/:id/resume", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
+    const access = await resolveChatAccess(
+      auth,
+      id,
+      "write",
+      "sessions:write",
+      requestedScope(request),
+    );
+    if (!access) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "session not found" } };
+    }
     const body = request.body as { approved?: boolean; reason?: string };
     if (typeof body?.approved !== "boolean") {
       reply.code(400);
@@ -15391,6 +17453,17 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/sessions/:id/close", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
+    const access = await resolveChatAccess(
+      auth,
+      id,
+      "write",
+      "sessions:write",
+      requestedScope(request),
+    );
+    if (!access) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "session not found" } };
+    }
     const loaded = await sessionHandle({ db: deps.db, config: deps.config, modelFactory: deps.modelFactory, knowledge, webSearch }, auth, id);
     if (!loaded) {
       reply.code(404);
@@ -15403,13 +17476,60 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/sessions/:id/cancel", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
+    const access = await resolveChatAccess(
+      auth,
+      id,
+      "write",
+      "sessions:write",
+      requestedScope(request),
+    );
+    if (!access) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "session not found" } };
+    }
     const body = (request.body ?? {}) as { reason?: string };
+    const reason = body.reason ?? "Cancelled by client";
+    if (access.row.kind === "root" || access.row.kind === "fork") {
+      const active = await deps.db.one<{ id: string }>(
+        `select id from runs
+         where session_id = $1 and tenant_id = $2 and status = any($3::text[])
+         order by created_at desc, id desc limit 1`,
+        [id, access.scope.tenantId, [...ACTIVE_RUN_STATUSES]],
+      );
+      if (!active) return { sessionId: id, status: "idle", stopped: false };
+      await deps.db.tx(async (client) => {
+        await client.query(
+          `update runs set status = 'cancelled', pending_approvals = '[]'::jsonb, updated_at = now()
+           where id = $1 and tenant_id = $2 and status not in ('completed', 'failed', 'cancelled', 'handoff')`,
+          [active.id, access.scope.tenantId],
+        );
+        await client.query(
+          `update approval_requests set status = 'cancelled', updated_at = now()
+           where run_id = $1 and status = 'pending'`,
+          [active.id],
+        );
+        await client.query(
+          `update outbox_jobs set status = 'cancelled', lease_owner = null, lease_expires_at = null, updated_at = now()
+           where run_id = $1 and status in ('pending', 'running')`,
+          [active.id],
+        );
+      });
+      if (deps.config.executionMode === "engine") {
+        await createEngineClientForTenant(deps.config, auth.tenantId).cancel(active.id, reason).catch(() => undefined);
+      } else {
+        await executor.cancelRun(active.id, reason);
+      }
+      const fullRun = await deps.db.one<RunRow>(`select * from runs where id = $1`, [active.id]);
+      if (fullRun) await cancelDescendantSessions(deps.db, fullRun, reason).catch(() => undefined);
+      await auditScoped(deps.db, auth, access.scope, "run.cancel", "run", active.id, { reason, sessionId: id });
+      return { sessionId: id, status: "cancelled", runId: active.id, stopped: true };
+    }
     const loaded = await sessionHandle({ db: deps.db, config: deps.config, modelFactory: deps.modelFactory, knowledge, webSearch }, auth, id);
     if (!loaded) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "session not found" } };
     }
-    await loaded.handle.cancel(body.reason ?? "Cancelled by client");
+    await loaded.handle.cancel(reason);
     return { sessionId: id, status: "cancelled" };
   });
 
@@ -15421,16 +17541,16 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   const providerPolicy = () => resolveProviderEndpointPolicy(deps.config);
   const providerExec = () => executorFor(deps.db);
-  const isProviderAdmin = (auth: { role: string; restrictedProjectId?: string | null }): boolean =>
-    auth.role === "admin" && !auth.restrictedProjectId;
-  const requireProviderAdmin = (auth: { role: string; restrictedProjectId?: string | null }) => {
+  const isProviderAdmin = (auth: Pick<AuthContext, "role" | "grants" | "restrictedProjectId">): boolean =>
+    canManageProviders(auth);
+  const requireProviderAdmin = (auth: Pick<AuthContext, "role" | "grants" | "restrictedProjectId">) => {
     if (!isProviderAdmin(auth)) {
       throw new ApiHttpError(
         403,
         "FORBIDDEN",
         auth.restrictedProjectId
           ? "project-restricted API keys cannot manage workspace-wide provider connections"
-          : "admin role required to manage model provider connections",
+          : "providers:manage permission or admin role required to manage model provider connections",
         { retryable: false },
       );
     }
@@ -15854,7 +17974,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         cached: result.cached,
       });
     }
-    return { ...result, manualModelEntry: true };
+    return { ...result, manualModelEntry: !isManagedInferencePreset(row.preset_id) };
   });
 
   app.get("/v1/models", async (request) => {
@@ -16050,9 +18170,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/web-search", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
+    if (!canManageWebSearch(auth)) {
       reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+      return { error: { code: "FORBIDDEN", message: "web_search:manage permission or admin role required" } };
     }
     const view = await webSearch.masked(auth.tenantId);
     return { ...view.settings, providers: view.providers, usage: view.usage };
@@ -16060,9 +18180,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.put("/v1/web-search", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
+    if (!canManageWebSearch(auth)) {
       reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+      return { error: { code: "FORBIDDEN", message: "web_search:manage permission or admin role required" } };
     }
     const body = (request.body ?? {}) as Record<string, unknown>;
     try {
@@ -16085,9 +18205,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/web-search/test", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
+    if (!canManageWebSearch(auth)) {
       reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+      return { error: { code: "FORBIDDEN", message: "web_search:manage permission or admin role required" } };
     }
     const body = (request.body ?? {}) as {
       provider?: string;
@@ -16114,9 +18234,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.get("/v1/web-search/usage", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
+    if (!canManageWebSearch(auth)) {
       reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+      return { error: { code: "FORBIDDEN", message: "web_search:manage permission or admin role required" } };
     }
     const view = await webSearch.masked(auth.tenantId);
     return { usage: view.usage, settings: view.settings };
@@ -16124,9 +18244,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.delete("/v1/web-search/credentials/:provider", async (request, reply) => {
     const auth = request.auth!;
-    if (auth.role !== "admin") {
+    if (!canManageWebSearch(auth)) {
       reply.code(403);
-      return { error: { code: "FORBIDDEN", message: "admin role required" } };
+      return { error: { code: "FORBIDDEN", message: "web_search:manage permission or admin role required" } };
     }
     const { provider } = request.params as { provider: string };
     try {
@@ -17377,21 +19497,23 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { error: { code: "FORBIDDEN", message: "admin role required" } };
     }
     const limit = Math.min(Math.max(Number((request.query as { limit?: string }).limit ?? 1000), 1), 5000);
-    const tables: Array<[string, string]> = [
+    const owner = chatOwnerForAuth(auth).ownerPrincipalId;
+    const tables: Array<[string, string, boolean?]> = [
       ["agents", `select * from agents where tenant_id = $1 order by created_at limit $2`],
       ["agentVersions", `select av.* from agent_versions av join agents a on a.id = av.agent_id where a.tenant_id = $1 order by av.created_at limit $2`],
       ["deployments", `select * from deployments where tenant_id = $1 order by created_at limit $2`],
       ["tools", `select * from tools where tenant_id = $1 order by created_at limit $2`],
       ["toolVersions", `select tv.* from tool_versions tv join tools t on t.id = tv.tool_id where t.tenant_id = $1 order by tv.created_at limit $2`],
-      ["sessionTranscript", `select t.* from session_transcript t join sessions s on s.session_id = t.session_id where s.tenant_id = $1 order by t.session_id, t.sequence limit $2`],
-      ["runs", `select * from runs where tenant_id = $1 order by created_at limit $2`],
-      ["runEvents", `select * from run_events where tenant_id = $1 order by id limit $2`],
-      ["approvalRequests", `select * from approval_requests where tenant_id = $1 order by created_at limit $2`],
-      ["sessions", `select * from sessions where tenant_id = $1 order by updated_at limit $2`],
-      ["sessionMessages", `select sm.* from session_messages sm join sessions s on s.session_id = sm.session_id where s.tenant_id = $1 order by sm.sequence limit $2`],
-      ["sessionState", `select ss.* from session_state ss join sessions s on s.session_id = ss.session_id where s.tenant_id = $1 limit $2`],
-      ["outboxJobs", `select * from outbox_jobs where tenant_id = $1 order by id limit $2`],
-      ["approvalDispatch", `select * from approval_dispatch where tenant_id = $1 order by id limit $2`],
+      ["chatRequests", `select * from chat_requests where tenant_id = $1 and owner_principal_id = $3 order by created_at limit $2`, true],
+      ["sessionTranscript", `select t.* from session_transcript t join sessions s on s.session_id = t.session_id where s.tenant_id = $1 and s.owner_principal_id = $3 and s.deleted_at is null order by t.session_id, t.sequence limit $2`, true],
+      ["runs", `select r.* from runs r join sessions s on s.session_id = r.session_id where r.tenant_id = $1 and s.owner_principal_id = $3 and s.deleted_at is null order by r.created_at limit $2`, true],
+      ["runEvents", `select re.* from run_events re join runs r on r.id = re.run_id join sessions s on s.session_id = r.session_id where re.tenant_id = $1 and s.owner_principal_id = $3 and s.deleted_at is null order by re.id limit $2`, true],
+      ["approvalRequests", `select ar.* from approval_requests ar join runs r on r.id = ar.run_id join sessions s on s.session_id = r.session_id where ar.tenant_id = $1 and s.owner_principal_id = $3 and s.deleted_at is null order by ar.created_at limit $2`, true],
+      ["sessions", `select * from sessions where tenant_id = $1 and owner_principal_id = $3 and deleted_at is null order by updated_at limit $2`, true],
+      ["sessionMessages", `select sm.* from session_messages sm join sessions s on s.session_id = sm.session_id where s.tenant_id = $1 and s.owner_principal_id = $3 and s.deleted_at is null order by sm.sequence limit $2`, true],
+      ["sessionState", `select ss.* from session_state ss join sessions s on s.session_id = ss.session_id where s.tenant_id = $1 and s.owner_principal_id = $3 and s.deleted_at is null limit $2`, true],
+      ["outboxJobs", `select oj.* from outbox_jobs oj join runs r on r.id = oj.run_id join sessions s on s.session_id = r.session_id where oj.tenant_id = $1 and s.owner_principal_id = $3 and s.deleted_at is null order by oj.id limit $2`, true],
+      ["approvalDispatch", `select ad.* from approval_dispatch ad join runs r on r.id = ad.run_id join sessions s on s.session_id = r.session_id where ad.tenant_id = $1 and s.owner_principal_id = $3 and s.deleted_at is null order by ad.id limit $2`, true],
       ["toolEffects", `select * from tool_effects where tenant_id = $1 order by updated_at limit $2`],
       ["runIdempotency", `select * from run_idempotency where tenant_id = $1 order by created_at limit $2`],
       ["auditLog", `select * from audit_log where tenant_id = $1 order by id limit $2`],
@@ -17409,12 +19531,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       ["knowledgeFeedback", `select * from knowledge_feedback where tenant_id = $1 order by id limit $2`],
       ["knowledgeEvaluations", `select * from knowledge_evaluations where tenant_id = $1 order by created_at limit $2`],
       ["knowledgeEvents", `select * from knowledge_events where tenant_id = $1 order by id limit $2`],
-      ["activityEvents", `select * from activity_events where tenant_id = $1 order by id limit $2`],
+      ["activityEvents", `select ae.* from activity_events ae where ae.tenant_id = $1 and (ae.session_id is null or ae.session_id in (select s.session_id from sessions s where s.tenant_id = $1 and s.owner_principal_id = $3 and s.deleted_at is null union select c.session_id from sessions c join sessions r on r.session_id = coalesce(c.root_session_id, c.parent_session_id) and r.tenant_id = c.tenant_id where c.tenant_id = $1 and r.owner_principal_id = $3 and c.deleted_at is null and r.deleted_at is null)) order by ae.id limit $2`, true],
     ];
     const data: Record<string, unknown[]> = {};
-    for (const [name, sql] of tables) {
+    for (const [name, sql, ownerScoped] of tables) {
       try {
-        data[name] = await deps.db.query(sql, [auth.tenantId, limit]);
+        data[name] = await deps.db.query(sql, ownerScoped ? [auth.tenantId, limit, owner] : [auth.tenantId, limit]);
       } catch (error) {
         reply.code(500);
         return {
@@ -17509,17 +19631,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.get("/v1/sessions/:id/tree", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
-    const row = await deps.db.one<{ kind: string }>(
-      `select kind from sessions where session_id = $1 and tenant_id = $2`,
-      [id, auth.tenantId],
-    );
-    if (!row) {
+    const access = await resolveChatAccess(auth, id, "read", "runs:read", requestedScope(request));
+    if (!access) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "session not found" } };
     }
     const sessions = await new PgSessionTranscriptStore(
       deps.db,
-      auth.tenantId,
+      access.scope.tenantId,
     ).getSessionTree(id);
     return { sessions: sessions.map((entry) => entry.descriptor) };
   });
@@ -17527,69 +19646,68 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.get("/v1/sessions/:id/transcript", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
-    const session = await deps.db.one<{ session_id: string }>(
-      `select session_id from sessions where session_id = $1 and tenant_id = $2`,
-      [id, auth.tenantId],
-    );
-    if (!session) {
+    const access = await resolveChatAccess(auth, id, "read", "runs:read", requestedScope(request));
+    if (!access) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "session not found" } };
     }
-    const query = request.query as { limit?: string; before?: string };
-    const limit = Math.min(Math.max(Number(query.limit ?? 200), 1), 500);
+    const query = request.query as { limit?: string; before?: string; after?: string };
+    const limit = Math.min(Math.max(Number(query.limit ?? 200) || 200, 1), 500);
+    const before = query.before !== undefined && Number.isFinite(Number(query.before)) ? Number(query.before) : null;
+    const after = query.after !== undefined && Number.isFinite(Number(query.after)) ? Number(query.after) : null;
+    const rows = await deps.db.query<Record<string, any>>(
+      `select sequence, message_id, run_id, agent_id, role, payload,
+              ui_visible, include_in_context, metadata, created_at
+       from session_transcript
+       where session_id = $1
+         and ($2::bigint is null or sequence < $2)
+         and ($3::bigint is null or sequence > $3)
+       order by sequence asc limit $4`,
+      [id, before, after, limit],
+    );
     return {
       sessionId: id,
-      messages: await deps.db.query(
-        `select sequence, message_id, run_id, agent_id, role, payload,
-                ui_visible, include_in_context, metadata, created_at
-         from session_transcript
-         where session_id = $1
-           and ($2::bigint is null or sequence < $2)
-         order by sequence desc limit $3`,
-        [id, query.before ?? null, limit],
-      ),
+      messages: rows,
+      ...(rows.length > 0 ? { nextCursor: String(rows[rows.length - 1]!.sequence) } : {}),
     };
   });
 
   app.post("/v1/sessions/:id/fork", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
-    const body = request.body as { atSequence?: number; title?: string } | undefined;
-    const source = await deps.db.one<{
-      session_id: string;
-      root_session_id: string | null;
-      deployment_id: string | null;
-      active_agent_id: string | null;
-      parent_agent_id: string | null;
-      model: string | null;
-      head_sequence: string;
-    }>(
-      `select session_id, root_session_id, deployment_id, active_agent_id,
-              parent_agent_id, model, head_sequence
-       from sessions where session_id = $1 and tenant_id = $2`,
-      [id, auth.tenantId],
-    );
-    if (!source) {
+    const access = await resolveChatAccess(auth, id, "write", "sessions:write", requestedScope(request));
+    if (!access) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "session not found" } };
     }
+    const source = access.row;
+    if (source.kind !== "root" && source.kind !== "fork") {
+      reply.code(400);
+      return { error: { code: "INVALID_SESSION", message: "child sessions cannot be forked" } };
+    }
+    const body = (request.body ?? {}) as { atSequence?: number; title?: string; clientRequestId?: string };
     const boundary = Math.max(
       0,
-      Math.min(Number(body?.atSequence ?? source.head_sequence), Number(source.head_sequence)),
+      Math.min(Number(body.atSequence ?? source.head_sequence), Number(source.head_sequence)),
     );
     const forkId = randomUUID();
+    const owner = chatOwnerForAuth(auth);
+    const forkTitle = typeof body.title === "string" && body.title.trim() ? body.title.trim() : source.title ?? null;
     await deps.db.tx(async (client) => {
       await client.query(
         `insert into sessions(
            session_id, tenant_id, kind, visibility, parent_session_id, root_session_id,
            fork_session_id, fork_boundary_sequence, deployment_id, active_agent_id,
-           parent_agent_id, model, title, head_sequence, descriptor
+           parent_agent_id, model, model_connection_id, title, title_manual, head_sequence, descriptor,
+           project_id, environment_id, mode, owner_principal_id, owner_kind, origin, revision,
+           last_activity_at, draft_id, draft_revision, draft_config_hash, deployment_pinned
          ) values (
-           $1, $2, 'fork', 'user', $3, $4, $3, $5, $6, $7, $8, $9, $10, $5, $11::jsonb
+           $1, $2, 'fork', 'user', $3, $4, $3, $5, $6, $7, $8, $9, $10, $11, $12, $5, $13::jsonb,
+           $14, $15, $16, $17, $18, $19, 1, now(), $20, $21, $22, $23
          )`,
         [
           forkId,
-          auth.tenantId,
+          access.scope.tenantId,
           source.session_id,
           source.root_session_id ?? source.session_id,
           boundary,
@@ -17597,7 +19715,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           source.active_agent_id,
           source.parent_agent_id,
           source.model,
-          body?.title ?? null,
+          source.model_connection_id ?? null,
+          forkTitle,
+          body.title !== undefined,
           JSON.stringify({
             sessionId: forkId,
             agentId: source.active_agent_id,
@@ -17607,6 +19727,16 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             createdAtMs: Date.now(),
             updatedAtMs: Date.now(),
           }),
+          source.project_id ?? null,
+          source.environment_id ?? null,
+          source.mode ?? "live",
+          owner.ownerPrincipalId,
+          owner.ownerKind,
+          source.origin ?? owner.origin,
+          source.draft_id ?? null,
+          source.draft_revision ?? null,
+          source.draft_config_hash ?? null,
+          source.deployment_pinned === true,
         ],
       );
       await client.query(
@@ -17614,28 +19744,34 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
            session_id, sequence, message_id, run_id, agent_id, role, payload,
            ui_visible, include_in_context, metadata, created_at
          )
-         select $1, sequence, message_id, run_id, agent_id, role, payload,
+         select $1, sequence, message_id, null, agent_id, role, payload,
                 ui_visible, include_in_context, metadata, created_at
          from session_transcript
          where session_id = $2 and sequence <= $3
          order by sequence`,
         [forkId, source.session_id, boundary],
       );
+      await client.query(
+        `insert into ownership_links(
+           resource_type, resource_id, owning_tenant_id, project_id, environment_id,
+           created_by_tenant_id, created_by_principal_id
+         ) values ('session', $1, $2, $3, $4, $5, $6)
+         on conflict (resource_type, resource_id) do nothing`,
+        [forkId, access.scope.tenantId, source.project_id ?? null, source.environment_id ?? null, auth.tenantId, auth.principalId],
+      );
     });
-    await audit(deps.db, auth, "session.fork", "session", forkId, {
+    await auditScoped(deps.db, auth, access.scope, "session.fork", "session", forkId, {
       sourceSessionId: id,
       atSequence: boundary,
     });
-    return { sessionId: forkId, sourceSessionId: id, atSequence: boundary };
+    return { sessionId: forkId, id: forkId, sourceSessionId: id, atSequence: boundary, title: forkTitle };
   });
 
   app.get("/v1/runs/:id", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
-    const run = await deps.db.one<RunRow>(
-      `select * from runs where id = $1 and tenant_id = $2`,
-      [id, auth.tenantId],
-    );
+    const ownedRun = await resolveOwnedRun(auth, id, { allowAdminRead: true });
+    const run = ownedRun?.run;
     if (!run) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "run not found" } };
@@ -17652,7 +19788,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as { reason?: string };
-    const run = await deps.db.one<RunRow>(`select * from runs where id = $1 and tenant_id = $2`, [id, auth.tenantId]);
+    const run = (await resolveOwnedRun(auth, id))?.run;
     if (!run) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "run not found" } };
@@ -17750,6 +19886,16 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
          and ($8::text is null or r.principal_id = $8)
          and ($9::text is null or ar.source = $9)
          and ($10::text is null or ar.connection_id = $10)
+         and (
+           $11::text is null
+           or exists (
+             select 1 from sessions owned
+             where owned.session_id = coalesce(s.root_session_id, s.session_id)
+               and owned.tenant_id = $1
+               and owned.owner_principal_id = $11
+               and owned.deleted_at is null
+           )
+         )
        order by ar.created_at desc
        limit $4`,
       [
@@ -17763,6 +19909,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         query.requester ?? null,
         query.source ?? null,
         query.connectionId ?? null,
+        auth.role === "admin" ? null : chatOwnerForAuth(auth).ownerPrincipalId,
       ],
     );
     return { approvals };
@@ -17931,8 +20078,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
          order by decision.decided_at desc
          limit 1
        ) d on true
-       where ar.tenant_id = $1 and ar.id = $2`,
-      [auth.tenantId, id],
+       where ar.tenant_id = $1 and ar.id = $2
+         and (
+           $3::text is null
+           or exists (
+             select 1 from sessions owned
+             where owned.session_id = coalesce(s.root_session_id, s.session_id)
+               and owned.tenant_id = $1
+               and owned.owner_principal_id = $3
+               and owned.deleted_at is null
+           )
+         )`,
+      [auth.tenantId, id, auth.role === "admin" ? null : chatOwnerForAuth(auth).ownerPrincipalId],
     );
     if (!approval) {
       reply.code(404);
@@ -18527,7 +20684,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(400);
       return { error: { code: "INVALID_DECISION", message: "approved must be boolean" } };
     }
-    const run = await deps.db.one<RunRow>(`select * from runs where id = $1 and tenant_id = $2`, [id, auth.tenantId]);
+    const run = (await resolveOwnedRun(auth, id))?.run;
     if (!run) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "run not found" } };
@@ -18713,7 +20870,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.get("/v1/runs/:id/events", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
-    const run = await deps.db.one(`select id from runs where id = $1 and tenant_id = $2`, [id, auth.tenantId]);
+    const run = (await resolveOwnedRun(auth, id, { allowAdminRead: true }))?.run;
     if (!run) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "run not found" } };
@@ -18730,7 +20887,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.get("/v1/runs/:id/events/stream", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
-    const run = await deps.db.one(`select id from runs where id = $1 and tenant_id = $2`, [id, auth.tenantId]);
+    const run = (await resolveOwnedRun(auth, id, { allowAdminRead: true }))?.run;
     if (!run) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "run not found" } };
@@ -18743,7 +20900,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       "run_id",
       id,
       metrics,
-      undefined,
+      {
+        reauthorize: async () => {
+          if (auth.paired && !(await pairedReauthorize(deps.db, auth))) return false;
+          return Boolean(await resolveOwnedRun(auth, id, { allowAdminRead: true }));
+        },
+      },
       sseCorsHeaders(request),
     );
   });
@@ -18751,21 +20913,30 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.get("/v1/sessions/:id/events/stream", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
-    const session = await deps.db.one(
-      `select session_id from sessions where session_id = $1 and tenant_id = $2`,
-      [id, auth.tenantId],
-    );
-    if (!session) {
+    const access = await resolveChatAccess(auth, id, "read", "runs:read", requestedScope(request));
+    if (!access) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "session not found" } };
     }
+    const kind = access.row.kind;
     return streamEvents(request, reply, deps.db, auth.tenantId, "session_id", id, metrics, {
-      snapshotMessages: async () =>
-        deps.db.query(
+      snapshotMessages: async () => {
+        if (kind === "root" || kind === "fork") {
+          const rows = await deps.db.query(
+            `select sequence, payload, metadata, created_at
+             from session_transcript
+             where session_id = $1 and ui_visible = true
+             order by sequence asc limit 1000`,
+            [id],
+          );
+          if (rows.length > 0) return rows;
+        }
+        return deps.db.query(
           `select sequence, payload from session_messages
            where session_id = $1 order by sequence asc limit 1000`,
           [id],
-        ),
+        );
+      },
       reauthorize: async () => {
         if (auth.embedded) {
           const row = await deps.db.one<{ ok: boolean }>(
@@ -18774,11 +20945,13 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           );
           if (!row?.ok) return false;
         }
+        if (auth.paired && !(await pairedReauthorize(deps.db, auth))) return false;
         const principal = await deps.db.one<{ id: string }>(
           `select id from principals where id = $1 and tenant_id = $2`,
           [auth.principalId, auth.tenantId],
         );
-        return Boolean(principal);
+        if (!principal) return false;
+        return Boolean(await resolveOwnedSessionRow(auth, id));
       },
     }, sseCorsHeaders(request));
   });
@@ -19578,6 +21751,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       id,
       metrics,
       sseCorsHeaders(request),
+      {
+        reauthorize: async () =>
+          !auth.paired || pairedReauthorize(deps.db, auth),
+      },
     );
   });
 
@@ -19789,10 +21966,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.get("/v1/runs/:id/activity", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
-    const run = await deps.db.one(`select id from runs where id = $1 and tenant_id = $2`, [
-      id,
-      auth.tenantId,
-    ]);
+    const run = (await resolveOwnedRun(auth, id, { allowAdminRead: true }))?.run;
     if (!run) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "run not found" } };
@@ -19801,6 +21975,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return {
       events: await activity.list(auth.tenantId, {
         runId: id,
+        ownerPrincipalId: chatOwnerForAuth(auth).ownerPrincipalId,
         ...(query.after ? { after: query.after } : {}),
         ...(query.limit ? { limit: Number(query.limit) } : {}),
         includeInternal: auth.role === "admin" && query.includeInternal === "true",
@@ -19808,7 +21983,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     };
   });
 
-  app.get("/v1/activity", async (request) => {
+  app.get("/v1/activity", async (request, reply) => {
     const auth = request.auth!;
     const query = request.query as {
       runId?: string;
@@ -19818,10 +21993,22 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       limit?: string;
       includeInternal?: string;
     };
+    if (query.sessionId) {
+      const owned = await resolveOwnedSessionRow(auth, query.sessionId);
+      if (!owned) {
+        reply.code(404);
+        return { error: { code: "NOT_FOUND", message: "session not found" } };
+      }
+    }
+    if (query.runId && (await activityRunDenied(auth, query.runId))) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "run not found" } };
+    }
     return {
       events: await activity.list(auth.tenantId, {
         ...(query.runId ? { runId: query.runId } : {}),
         ...(query.sessionId ? { sessionId: query.sessionId } : {}),
+        ownerPrincipalId: chatOwnerForAuth(auth).ownerPrincipalId,
         ...(query.kind ? { kind: query.kind as never } : {}),
         ...(query.after ? { after: query.after } : {}),
         ...(query.limit ? { limit: Number(query.limit) } : {}),
@@ -19837,6 +22024,15 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       sessionId?: string;
       includeInternal?: string;
     };
+    if (query.sessionId && !(await resolveOwnedSessionRow(auth, query.sessionId))) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "session not found" } };
+    }
+    if (query.runId && (await activityRunDenied(auth, query.runId))) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "run not found" } };
+    }
+    const owner = chatOwnerForAuth(auth).ownerPrincipalId;
     return streamActivityEvents(
       request,
       reply,
@@ -19845,10 +22041,19 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       {
         ...(query.runId ? { runId: query.runId } : {}),
         ...(query.sessionId ? { sessionId: query.sessionId } : {}),
+        ownerPrincipalId: owner,
         includeInternal: auth.role === "admin" && query.includeInternal === "true",
       },
       metrics,
       sseCorsHeaders(request),
+      {
+        reauthorize: async () => {
+          if (auth.paired && !(await pairedReauthorize(deps.db, auth))) return false;
+          if (query.sessionId && !(await resolveOwnedSessionRow(auth, query.sessionId))) return false;
+          if (query.runId && (await activityRunDenied(auth, query.runId))) return false;
+          return true;
+        },
+      },
     );
   });
 
@@ -20277,6 +22482,7 @@ function streamKnowledgeEvents(
   kbId: string,
   metrics: { sseConnections: number },
   corsHeaders: Record<string, string> = {},
+  options: { reauthorize?: () => Promise<boolean> } = {},
 ): void {
   const query = request.query as { after?: string };
   let lastId = Number(request.headers["last-event-id"] ?? query.after ?? 0);
@@ -20290,8 +22496,20 @@ function streamKnowledgeEvents(
   reply.raw.write(`retry: 1000\n\n`);
   metrics.sseConnections += 1;
   let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
+    clearInterval(timer);
+    clearInterval(heartbeat);
+    reply.raw.end();
+  };
   const send = async () => {
     if (closed) return;
+    if (options.reauthorize && !(await options.reauthorize())) {
+      close();
+      return;
+    }
     const events = await db.query<{ id: string; type: string; summary: string; data: unknown; created_at: Date }>(
       `select id, type, summary, data, created_at from knowledge_events
        where tenant_id = $1 and kb_id = $2 and id > $3 order by id asc limit 100`,
@@ -20311,14 +22529,7 @@ function streamKnowledgeEvents(
   const heartbeat = setInterval(() => {
     if (!closed) reply.raw.write(": ping\n\n");
   }, 15000);
-  request.raw.on("close", () => {
-    if (closed) return;
-    closed = true;
-    metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
-    clearInterval(timer);
-    clearInterval(heartbeat);
-    reply.raw.end();
-  });
+  request.raw.on("close", () => close());
 }
 
 function streamActivityEvents(
@@ -20326,9 +22537,10 @@ function streamActivityEvents(
   reply: FastifyReply,
   db: Database,
   tenantId: string,
-  filter: { runId?: string; sessionId?: string; includeInternal?: boolean },
+  filter: { runId?: string; sessionId?: string; ownerPrincipalId?: string; includeInternal?: boolean },
   metrics: { sseConnections: number },
   corsHeaders: Record<string, string> = {},
+  options: { reauthorize?: () => Promise<boolean> } = {},
 ): void {
   const query = request.query as { after?: string };
   let lastId = Number(request.headers["last-event-id"] ?? query.after ?? 0);
@@ -20342,8 +22554,23 @@ function streamActivityEvents(
   reply.raw.write(`retry: 1000\n\n`);
   metrics.sseConnections += 1;
   let closed = false;
+  const close = (notify = false) => {
+    if (closed) return;
+    closed = true;
+    metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
+    clearInterval(timer);
+    clearInterval(heartbeat);
+    if (notify) {
+      reply.raw.write(`event: closed\ndata: ${JSON.stringify({ reason: "authorization_lost" })}\n\n`);
+    }
+    reply.raw.end();
+  };
   const send = async () => {
     if (closed) return;
+    if (options.reauthorize && !(await options.reauthorize())) {
+      close(true);
+      return;
+    }
     const events = await db.query<{
       id: string;
       run_id: string | null;
@@ -20372,6 +22599,25 @@ function streamActivityEvents(
            )
          )
          and ($5::boolean or visibility = 'user')
+         and (
+           $6::text is null
+           or session_id is null
+           or session_id in (
+             select owned_root.session_id from sessions owned_root
+             where owned_root.tenant_id = $1
+               and owned_root.owner_principal_id = $6
+               and owned_root.deleted_at is null
+             union
+             select owned_child.session_id from sessions owned_child
+             join sessions owned_parent
+               on owned_parent.session_id = coalesce(owned_child.root_session_id, owned_child.parent_session_id)
+              and owned_parent.tenant_id = owned_child.tenant_id
+             where owned_child.tenant_id = $1
+               and owned_parent.owner_principal_id = $6
+               and owned_child.deleted_at is null
+               and owned_parent.deleted_at is null
+           )
+         )
        order by id asc limit 100`,
       [
         tenantId,
@@ -20379,6 +22625,7 @@ function streamActivityEvents(
         filter.runId ?? null,
         filter.sessionId ?? null,
         filter.includeInternal ?? false,
+        filter.ownerPrincipalId ?? null,
       ],
     );
     for (const event of events) {
@@ -20408,12 +22655,5 @@ function streamActivityEvents(
   const heartbeat = setInterval(() => {
     if (!closed) reply.raw.write(": ping\n\n");
   }, 15000);
-  request.raw.on("close", () => {
-    if (closed) return;
-    closed = true;
-    metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
-    clearInterval(timer);
-    clearInterval(heartbeat);
-    reply.raw.end();
-  });
+  request.raw.on("close", () => close());
 }

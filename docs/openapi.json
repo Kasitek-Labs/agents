@@ -2624,6 +2624,682 @@
             "format": "date-time"
           }
         }
+      },
+      "ChatSession": {
+        "type": "object",
+        "required": [
+          "id",
+          "sessionId",
+          "agentId",
+          "mode",
+          "revision"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "agentId": {
+            "type": "string",
+            "nullable": true
+          },
+          "activeAgentId": {
+            "type": "string",
+            "nullable": true
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "root",
+              "fork",
+              "child"
+            ]
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "draft"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "titleManual": {
+            "type": "boolean"
+          },
+          "titlePending": {
+            "type": "boolean",
+            "description": "True when the server can still replace the placeholder title with a model-generated title after a completed turn."
+          },
+          "archivedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "deletedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "lastActivityAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "createdAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "deploymentId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deploymentPinned": {
+            "type": "boolean",
+            "description": "True when the chat is pinned to deploymentVersion for tests/evaluation or because it is an embedded host chat."
+          },
+          "deploymentVersion": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Version of the chat's current deployment."
+          },
+          "activeDeploymentId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Currently active deployment for the agent, when it differs from a pinned deployment."
+          },
+          "activeVersion": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Version of the currently active deployment."
+          },
+          "effectiveDeploymentId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Deployment the chat's next message will use: the pinned deployment, otherwise the active deployment."
+          },
+          "effectiveVersion": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Version the chat's next message will use."
+          },
+          "versionSource": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "pinned",
+              "active",
+              "draft",
+              null
+            ]
+          },
+          "projectId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "environmentId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "modelConnectionId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "draftId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "draftRevision": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "draftConfigHash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ownerKind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "origin": {
+            "type": "string"
+          },
+          "runState": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latestRunStatus": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "preview": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "messageCount": {
+            "type": "integer"
+          },
+          "resolvedModel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "agentName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "ChatMessage": {
+        "type": "object",
+        "required": [
+          "id",
+          "role",
+          "content",
+          "sequence",
+          "createdAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "user",
+              "assistant",
+              "tool"
+            ]
+          },
+          "content": {
+            "type": "string"
+          },
+          "sequence": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Message-level flags. The final assistant message of a completed turn carries finishReason; a provider length stop also sets truncated=true and resumable=true."
+          },
+          "runId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deploymentId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Deployment that produced this turn."
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Agent version that produced this turn. Immutable run metadata used for inline version transitions."
+          },
+          "versionSource": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "pinned",
+              "active",
+              "draft",
+              null
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "ChatTurn": {
+        "type": "object",
+        "required": [
+          "sessionId",
+          "runId",
+          "status"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "runStatus": {
+            "type": "string"
+          },
+          "attempt": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "idempotent": {
+            "type": "boolean"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "draftRevision": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "draftConfigHash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deploymentId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "versionSource": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "pinned",
+              "active",
+              "draft",
+              null
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "ChatCreateRequest": {
+        "type": "object",
+        "properties": {
+          "agentId": {
+            "type": "string"
+          },
+          "deploymentId": {
+            "type": "string"
+          },
+          "pinned": {
+            "type": "boolean",
+            "description": "Pin the chat to the deployment resolved at creation instead of following the agent's active deployment on each new message. Supplying deploymentId or using an embedded browser session also pins the chat. Use for tests and evaluation."
+          },
+          "draftId": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "draft"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "description": "Optional first message. Creates the chat and sends the first turn atomically."
+          },
+          "content": {
+            "type": "string",
+            "description": "Alias for message."
+          },
+          "clientRequestId": {
+            "type": "string",
+            "description": "Stable client idempotency key for create-on-first-send. A retry returns the same chat and turn."
+          },
+          "model": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "connectionId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "model": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "model"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "memorySubject": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "type": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              }
+            }
+          },
+          "memoryTemporary": {
+            "type": "boolean"
+          },
+          "testMode": {
+            "type": "string",
+            "enum": [
+              "fixture",
+              "live"
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "ChatUpdateRequest": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "connectionId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "model": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "model"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "archived": {
+            "type": "boolean"
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "ChatMessageRequest": {
+        "type": "object",
+        "required": [
+          "content"
+        ],
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "clientRequestId": {
+            "type": "string"
+          },
+          "idempotencyKey": {
+            "type": "string"
+          },
+          "model": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "connectionId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "model": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "model"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "ChatRetryRequest": {
+        "type": "object",
+        "properties": {
+          "runId": {
+            "type": "string"
+          },
+          "clientRequestId": {
+            "type": "string"
+          },
+          "model": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "connectionId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "model": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "model"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "ChatContinueRequest": {
+        "type": "object",
+        "properties": {
+          "clientRequestId": {
+            "type": "string"
+          }
+        }
+      },
+      "ChatStopRequest": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "ChatListResponse": {
+        "type": "object",
+        "required": [
+          "sessions"
+        ],
+        "properties": {
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChatSession"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ChatDetailResponse": {
+        "type": "object",
+        "required": [
+          "session",
+          "messages"
+        ],
+        "properties": {
+          "session": {
+            "$ref": "#/components/schemas/ChatSession"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChatMessage"
+            }
+          },
+          "latestRun": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": true
+          },
+          "context": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "type": "string"
+          }
+        }
       }
     }
   },
@@ -3021,72 +3697,6 @@
         }
       }
     },
-    "/v1/eval/v1/capabilities": {
-      "get": {
-        "responses": {
-          "200": {
-            "description": "evaluation test capability metadata"
-          }
-        }
-      }
-    },
-    "/v1/eval/v1/scopes/{scopeId}/state": {
-      "get": {
-        "parameters": [
-          {
-            "name": "scopeId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "evaluation test scope state"
-          }
-        }
-      }
-    },
-    "/v1/eval/v1/scopes/{scopeId}/seed": {
-      "post": {
-        "parameters": [
-          {
-            "name": "scopeId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "evaluation test scope seeded"
-          }
-        }
-      }
-    },
-    "/v1/eval/v1/scopes/{scopeId}/reset": {
-      "post": {
-        "parameters": [
-          {
-            "name": "scopeId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "evaluation test scope reset"
-          }
-        }
-      }
-    },
     "/v1/runs/{id}/trajectory": {
       "get": {
         "parameters": [
@@ -3210,6 +3820,7 @@
     },
     "/v1/sessions/{id}": {
       "get": {
+        "summary": "Open a chat with ordered messages and latest run state",
         "parameters": [
           {
             "name": "id",
@@ -3218,15 +3829,138 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Return messages with sequence below this value to load older turns."
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "Session detail"
+            "description": "Chat detail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatDetailResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found or not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       },
       "patch": {
+        "summary": "Rename, change/reset model override, archive/restore or detect stale updates",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Expected chat revision; stale updates return 409 REVISION_CONFLICT."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatUpdateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Chat updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "session": {
+                      "$ref": "#/components/schemas/ChatSession"
+                    },
+                    "revision": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found or not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "REVISION_CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete a chat, stop active work and remove it from history/search/context immediately",
         "parameters": [
           {
             "name": "id",
@@ -3239,13 +3973,42 @@
         ],
         "responses": {
           "200": {
-            "description": "Session updated"
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "deleted": {
+                      "type": "boolean"
+                    },
+                    "sessionId": {
+                      "type": "string"
+                    },
+                    "cancelledRuns": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found or not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
     },
     "/v1/sessions/{id}/messages": {
       "post": {
+        "summary": "Send a message to a chat",
         "parameters": [
           {
             "name": "id",
@@ -3254,11 +4017,65 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatMessageRequest"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
-            "description": "Message accepted"
+            "description": "Turn accepted/completed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatTurn"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid message or model",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found or not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CHAT_BUSY or IDEMPOTENCY_CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -7654,25 +8471,151 @@
     },
     "/v1/sessions": {
       "get": {
+        "summary": "List and search the authenticated owner's chats",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Stable cursor from nextCursor (updated_at + session id tie-breaker)."
+          },
+          {
+            "name": "agentId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "mode",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "live",
+                "draft"
+              ]
+            }
+          },
+          {
+            "name": "archived",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "false",
+                "true",
+                "only",
+                "all"
+              ]
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Search titles and visible message text within the authorized owner scope."
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "includeChildren",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
-            "description": "Root sessions"
+            "description": "Chats",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid filter or cursor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       },
       "post": {
+        "summary": "Create a chat and optionally send the first turn with a client request id",
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "$ref": "#/components/schemas/ChatCreateRequest"
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Session created"
+            "description": "Chat created and optional first turn result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ChatSession"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ChatTurn"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict such as IDEMPOTENCY_CONFLICT, CHAT_BUSY, NO_ACTIVE_DRAFT or AGENT_NOT_DEPLOYED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -8819,7 +9762,8 @@
               }
             }
           }
-        }
+        },
+        "description": "Resumes from Last-Event-ID or ?after=. An out-of-range cursor reconciles a committed transcript snapshot before streaming live events. Authorization and ownership are revalidated while the stream is open."
       }
     },
     "/v1/capabilities": {
@@ -13021,6 +13965,22 @@
                   },
                   "live": {
                     "type": "boolean"
+                  },
+                  "model": {
+                    "type": "object",
+                    "description": "Optional per-run model binding override for the ephemeral sandbox version. The stored draft, deployments and workspace defaults are unchanged.",
+                    "properties": {
+                      "connectionId": {
+                        "type": "string"
+                      },
+                      "model": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "connectionId",
+                      "model"
+                    ]
                   }
                 }
               }
@@ -32342,6 +33302,445 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/retry": {
+      "post": {
+        "summary": "Retry the last turn as a distinct attempt without duplicating the user message",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatRetryRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Retry turn",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatTurn"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "NOTHING_TO_RETRY",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found or not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CHAT_BUSY or IDEMPOTENCY_CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/continue": {
+      "post": {
+        "summary": "Manually continue an assistant response that stopped for output length",
+        "description": "Only valid when the latest visible assistant message was persisted with finishReason=max_tokens and truncated=true. The continuation prompt is kept in model context but is not shown in the visible transcript.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatContinueRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Continuation turn",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatTurn"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found or not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CHAT_BUSY, NOTHING_TO_CONTINUE or IDEMPOTENCY_CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/stop": {
+      "post": {
+        "summary": "Stop the active run in a chat",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatStopRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stop result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "sessionId": {
+                      "type": "string"
+                    },
+                    "stopped": {
+                      "type": "boolean"
+                    },
+                    "runId": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found or not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/archive": {
+      "post": {
+        "summary": "Archive a chat (reversible)",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "session": {
+                      "$ref": "#/components/schemas/ChatSession"
+                    },
+                    "archived": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found or not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/restore": {
+      "post": {
+        "summary": "Restore an archived chat",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Restored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "session": {
+                      "$ref": "#/components/schemas/ChatSession"
+                    },
+                    "archived": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found or not owned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/eval/v1/capabilities": {
+      "get": {
+        "summary": "Evaluation test capability discovery",
+        "responses": {
+          "200": {
+            "description": "Evaluation test capability discovery"
+          }
+        }
+      }
+    },
+    "/v1/eval/v1/scopes/{scopeId}/state": {
+      "get": {
+        "summary": "Read isolated evaluation test scope state",
+        "parameters": [
+          {
+            "name": "scopeId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Read isolated evaluation test scope state"
+          }
+        }
+      }
+    },
+    "/v1/eval/v1/scopes/{scopeId}/seed": {
+      "post": {
+        "summary": "Seed isolated evaluation test scope state",
+        "parameters": [
+          {
+            "name": "scopeId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Seed isolated evaluation test scope state"
+          }
+        }
+      }
+    },
+    "/v1/eval/v1/scopes/{scopeId}/reset": {
+      "post": {
+        "summary": "Reset isolated evaluation test scope state",
+        "parameters": [
+          {
+            "name": "scopeId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Reset isolated evaluation test scope state"
+          }
+        }
+      }
+    },
+    "/v1/pairing/requests": {
+      "post": {
+        "summary": "Create a single-use Nexus server pairing request",
+        "responses": {
+          "200": {
+            "description": "Create a single-use Nexus server pairing request"
+          }
+        }
+      }
+    },
+    "/v1/pairing": {
+      "get": {
+        "summary": "List Nexus server pairings",
+        "responses": {
+          "200": {
+            "description": "List Nexus server pairings"
+          }
+        }
+      }
+    },
+    "/v1/pairing/{pairingId}/revoke": {
+      "post": {
+        "summary": "Revoke a Nexus server pairing",
+        "parameters": [
+          {
+            "name": "pairingId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Revoke a Nexus server pairing"
+          }
+        }
+      }
+    },
+    "/v1/pairing/key/rotate": {
+      "post": {
+        "summary": "Rotate the Nexus server pairing identity key",
+        "responses": {
+          "200": {
+            "description": "Rotate the Nexus server pairing identity key"
+          }
+        }
+      }
+    },
+    "/v1/pairing/inspect": {
+      "post": {
+        "summary": "Inspect a Nexus server pairing code",
+        "responses": {
+          "200": {
+            "description": "Inspect a Nexus server pairing code"
+          }
+        }
+      }
+    },
+    "/v1/pairing/complete": {
+      "post": {
+        "summary": "Complete a Nexus server pairing",
+        "responses": {
+          "200": {
+            "description": "Complete a Nexus server pairing"
+          }
+        }
+      }
+    },
+    "/v1/pairing/revoke": {
+      "post": {
+        "summary": "Revoke a pairing through a Cloud-signed DPoP grant",
+        "responses": {
+          "200": {
+            "description": "Revoke a pairing through a Cloud-signed DPoP grant"
+          }
+        }
+      }
+    },
+    "/v1/tools/builtin": {
+      "get": {
+        "summary": "List built-in tools available to agents",
+        "responses": {
+          "200": {
+            "description": "List built-in tools available to agents"
           }
         }
       }

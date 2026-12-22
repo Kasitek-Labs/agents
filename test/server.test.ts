@@ -398,7 +398,7 @@ describe("agent server", () => {
     expect(model.calls).toHaveLength(2);
   });
 
-  it("falls back to the first prompt when title generation fails", async () => {
+  it("keeps the placeholder title pending when title generation fails", async () => {
     await start(
       [{ content: "Done." }, { error: new Error("title provider failed") }],
       {},
@@ -414,11 +414,72 @@ describe("agent server", () => {
       content: "delete the test item",
     });
     expect(response.body.status).toBe("completed");
-    const row = await db.one<{ title: string | null }>(
-      `select title from sessions where session_id = $1`,
+    const row = await db.one<{ title: string | null; auto_title_at: Date | null }>(
+      `select title, auto_title_at from sessions where session_id = $1`,
       [sessionId],
     );
     expect(row?.title).toBe("delete the test item");
+    expect(row?.auto_title_at).toBeNull();
+    const detail = await request("GET", `/v1/sessions/${sessionId}`);
+    expect(detail.body.session.titlePending).toBe(true);
+  });
+
+  it("skips greeting-only turns and retries generation on the next meaningful exchange", async () => {
+    const { model } = await start(
+      [
+        { content: "Hello! How can I help?" },
+        { content: "Here is the launch plan." },
+        { error: new Error("title provider failed") },
+        { content: "Here are the budget details." },
+        { content: "Launch Plan Budget" },
+      ],
+      {},
+      undefined,
+      { generateSessionTitles: true },
+    );
+    const { deploymentId } = await createAgent("title-retry-agent", {
+      instructions: "Help.",
+      model: { model: "scripted" },
+    });
+    const sessionId = await createConversation(deploymentId);
+
+    const greeting = await request("POST", `/v1/sessions/${sessionId}/messages`, {
+      content: "Hey wassup",
+    });
+    expect(greeting.body.status).toBe("completed");
+    expect(model.calls).toHaveLength(1);
+    let row = await db.one<{ title: string | null; auto_title_at: Date | null }>(
+      `select title, auto_title_at from sessions where session_id = $1`,
+      [sessionId],
+    );
+    expect(row?.title).toBe("Hey wassup");
+    expect(row?.auto_title_at).toBeNull();
+    expect((await request("GET", `/v1/sessions/${sessionId}`)).body.session.titlePending).toBe(true);
+
+    const firstTopic = await request("POST", `/v1/sessions/${sessionId}/messages`, {
+      content: "Plan the launch",
+    });
+    expect(firstTopic.body.status).toBe("completed");
+    expect(model.calls).toHaveLength(3);
+    row = await db.one<{ title: string | null; auto_title_at: Date | null }>(
+      `select title, auto_title_at from sessions where session_id = $1`,
+      [sessionId],
+    );
+    expect(row?.title).toBe("Hey wassup");
+    expect(row?.auto_title_at).toBeNull();
+
+    const nextTopic = await request("POST", `/v1/sessions/${sessionId}/messages`, {
+      content: "What about budget?",
+    });
+    expect(nextTopic.body.status).toBe("completed");
+    expect(model.calls).toHaveLength(5);
+    row = await db.one<{ title: string | null; auto_title_at: Date | null }>(
+      `select title, auto_title_at from sessions where session_id = $1`,
+      [sessionId],
+    );
+    expect(row?.title).toBe("Launch Plan Budget");
+    expect(row?.auto_title_at).not.toBeNull();
+    expect((await request("GET", `/v1/sessions/${sessionId}`)).body.session.titlePending).toBe(false);
   });
 
   it("forks a session at a transcript boundary", async () => {

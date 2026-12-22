@@ -298,7 +298,7 @@ function prepareProviderBaseUrl(
   if (!managedInferenceEndpoint) {
     throw new ProviderError(
       "MANAGED_INFERENCE_NOT_CONFIGURED",
-      "KasiTek Auto is not enabled on this Agent Server. Set KASITEK_INFERENCE_URL before opting in.",
+      "Nexus Default is not enabled on this Agent Server. Set KASITEK_INFERENCE_URL before opting in.",
       { details: { fieldPath: "baseUrl", presetId } },
     );
   }
@@ -310,7 +310,7 @@ function prepareProviderBaseUrl(
   if (requested !== configured) {
     throw new ProviderError(
       "ENDPOINT_NOT_ALLOWED",
-      "KasiTek Auto uses the endpoint fixed by the Agent Server operator configuration",
+      "Nexus Default uses the endpoint fixed by the Agent Server operator configuration",
       { details: { fieldPath: "baseUrl", reason: "managed_endpoint_fixed" } },
     );
   }
@@ -321,8 +321,8 @@ function assertAllowedModelForPreset(presetId: string, model: string): void {
   if (!isManagedInferenceModelAllowed(presetId, model)) {
     throw new ProviderError(
       "MODEL_NOT_ALLOWED",
-      `KasiTek Auto only serves ${MANAGED_INFERENCE_MODEL}; paid model overrides are not accepted`,
-      { details: { fieldPath: "model", allowedModel: MANAGED_INFERENCE_MODEL } },
+      "Nexus Default only serves free OpenRouter models; paid model overrides are not accepted",
+      { details: { fieldPath: "model", allowedModel: MANAGED_INFERENCE_MODEL, freeModelsOnly: true } },
     );
   }
 }
@@ -420,7 +420,7 @@ export async function createProviderConnectionInTransaction(
     if (existingBinding || existingAgent || legacyCredential) {
       throw new ProviderError(
         "DEFAULT_CHANGED",
-        "existing agents, credentials or a workspace default are present; enable KasiTek Auto without changing the workspace default",
+        "existing agents, credentials or a workspace default are present; enable Nexus Default without changing the workspace default",
         { details: { fieldPath: "setDefault", reason: "existing_configuration" } },
       );
     }
@@ -1336,6 +1336,80 @@ function mapOpenAiModelRow(
   };
 }
 
+async function fetchManagedInferenceModels(params: {
+  baseUrl: string;
+  apiKey?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  refresh?: boolean;
+}): Promise<{ models: ProviderModel[]; truncated: boolean; available: boolean }> {
+  const defaultModel = (): ProviderModel => ({
+    id: MANAGED_INFERENCE_MODEL,
+    name: "Nexus Default",
+    free: true,
+  });
+  const fallback = (): { models: ProviderModel[]; truncated: boolean; available: boolean } => ({
+    models: [defaultModel()],
+    truncated: false,
+    available: false,
+  });
+  const url = `${params.baseUrl.replace(/\/+$/, "")}/models${params.refresh ? "?refresh=true" : ""}`;
+  let response: Response;
+  try {
+    response = await providerFetch(url, {
+      headers: {
+        accept: "application/json",
+        ...(params.apiKey ? { authorization: `Bearer ${params.apiKey}` } : {}),
+      },
+      timeoutMs: params.timeoutMs ?? 10_000,
+      ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+      policy: { allowLocalEndpoints: true },
+      context: "discovery",
+    });
+  } catch {
+    return fallback();
+  }
+  if (!response.ok) return fallback();
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    return fallback();
+  }
+  const rows =
+    payload && typeof payload === "object" && Array.isArray((payload as { models?: unknown }).models)
+      ? ((payload as { models: unknown[] }).models)
+      : null;
+  if (!rows) return fallback();
+  const models: ProviderModel[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const record = row as Record<string, unknown>;
+    const id = typeof record.id === "string" ? record.id.trim() : "";
+    if (!id || id.length > 200 || seen.has(id)) continue;
+    seen.add(id);
+    const rawName = typeof record.name === "string" ? record.name.trim() : "";
+    const name = rawName ? rawName.slice(0, 160) : id;
+    const contextLength =
+      typeof record.contextLength === "number" &&
+      Number.isFinite(record.contextLength) &&
+      record.contextLength > 0
+        ? Math.trunc(record.contextLength)
+        : undefined;
+    models.push({
+      id,
+      name,
+      free: true,
+      ...(contextLength !== undefined ? { contextLength } : {}),
+    });
+  }
+  if (!seen.has(MANAGED_INFERENCE_MODEL)) {
+    models.unshift(defaultModel());
+  }
+  return { models, truncated: false, available: true };
+}
+
 export async function fetchProviderModelsForPreset(
   params: FetchProviderModelsParams,
 ): Promise<{ models: ProviderModel[]; truncated: boolean }> {
@@ -1541,27 +1615,7 @@ export async function listConnectionModels(
     params.secret,
     { allowDisabled: params.allowDisabled },
   );
-  if (isManagedInferencePreset(resolved.row.preset_id)) {
-    const limitRaw = params.limit ?? 100;
-    const limit = Math.max(1, Math.min(500, Number.isFinite(limitRaw) ? Math.floor(limitRaw) : 100));
-    const models: ProviderModel[] = [
-      { id: MANAGED_INFERENCE_MODEL, name: "KasiTek Auto (Free)", free: true },
-    ];
-    return {
-      connectionId: params.connectionId,
-      models: models.slice(0, limit),
-      pagination: {
-        total: models.length,
-        limit,
-        hasMore: false,
-        nextCursor: null,
-      },
-      fetchedAt: new Date().toISOString(),
-      cached: false,
-      credentialVersion: Number(resolved.row.credential_version),
-      truncated: false,
-    };
-  }
+  const managed = isManagedInferencePreset(resolved.row.preset_id);
   const key = cacheKey(params.tenantId, params.connectionId);
   const fingerprint = settingsFingerprint(
     resolved.row.preset_id,
@@ -1581,16 +1635,23 @@ export async function listConnectionModels(
   if (!params.refresh && validEntry && entry) {
     cached = true;
   } else {
-    const fetched = await fetchProviderModelsForPreset({
-      preset: resolved.preset,
-      catalogue: resolved.catalogue,
-      baseUrl: resolved.baseUrl,
-      ...(resolved.apiKey ? { apiKey: resolved.apiKey } : {}),
-      settings: resolved.settings,
-      policy: params.policy,
-      ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
-      ...(params.maxModels !== undefined ? { maxModels: params.maxModels } : {}),
-    });
+    const fetched = managed
+      ? await fetchManagedInferenceModels({
+          baseUrl: resolved.baseUrl,
+          ...(resolved.apiKey ? { apiKey: resolved.apiKey } : {}),
+          ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+          ...(params.refresh ? { refresh: true } : {}),
+        })
+      : await fetchProviderModelsForPreset({
+          preset: resolved.preset,
+          catalogue: resolved.catalogue,
+          baseUrl: resolved.baseUrl,
+          ...(resolved.apiKey ? { apiKey: resolved.apiKey } : {}),
+          settings: resolved.settings,
+          policy: params.policy,
+          ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+          ...(params.maxModels !== undefined ? { maxModels: params.maxModels } : {}),
+        });
     entry = {
       models: fetched.models,
       truncated: fetched.truncated,
@@ -1599,7 +1660,8 @@ export async function listConnectionModels(
       credentialVersion,
       fingerprint,
     };
-    if (ttl > 0) {
+    const cacheable = !managed || ("available" in fetched ? fetched.available : true);
+    if (ttl > 0 && cacheable) {
       modelCache.delete(key);
       modelCache.set(key, entry);
       while (modelCache.size > MODEL_CACHE_MAX_ENTRIES) {
@@ -1722,9 +1784,18 @@ export async function testProviderConnectionConfig(
       baseUrl,
       isManagedInferencePreset(presetId) ? { allowLocalEndpoints: true } : policy,
     );
+    let models = 0;
+    if (isManagedInferencePreset(catalogue.id)) {
+      const discovered = await fetchManagedInferenceModels({
+        baseUrl,
+        ...(apiKey ? { apiKey } : {}),
+        ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+      });
+      models = discovered.models.length;
+    }
     return {
       ok: true,
-      models: isManagedInferencePreset(catalogue.id) ? 1 : 0,
+      models,
       truncated: false,
       latencyMs: Date.now() - startedAt,
       discoverySupported: false,

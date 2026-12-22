@@ -26,6 +26,9 @@ importers:
       fflate:
         specifier: ^0.8.3
         version: 0.8.3
+      jose:
+        specifier: 6.3.0
+        version: 6.3.0
       kysely:
         specifier: ^0.29.9
         version: 0.29.9
@@ -522,7 +525,7 @@ packages:
         optional: true
 
   '@kasitek/runtime@file:vendor/kasitek-runtime-0.1.0.tgz':
-    resolution: {integrity: sha512-baa0sqIP87seVk/O+OK3AkMeLGE+RPMIil7yNzSKeom7KNXZLItpu+e8c8508l/yo4mytFq7D2EKDYPoGSOq4A==, tarball: file:vendor/kasitek-runtime-0.1.0.tgz}
+    resolution: {integrity: sha512-2hsQvKactqj2m6ZKr3QElh1EPKiHJWb55e00yoVhruEpbZ8GiZmvv4RvrXm9mMvZW9QvERQH9VlpLbfsap7YXw==, tarball: file:vendor/kasitek-runtime-0.1.0.tgz}
     version: 0.1.0
     engines: {node: '>=24'}
 
