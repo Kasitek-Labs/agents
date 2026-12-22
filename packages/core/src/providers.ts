@@ -1,3 +1,4 @@
+import { managedLimits } from "./managed-limits.js";
 import {
   createProviderModelAdapter,
   type ModelCapabilities,
@@ -27,6 +28,7 @@ import {
 import {
   executorFor,
   fetchProviderModelsForPreset,
+  fetchManagedInferenceModels,
   getProviderConnectionRow,
   legacyMaskedProviderView,
   resolveConnectionCredentialMaterial,
@@ -461,16 +463,19 @@ export function createProviderAwareModelFactory(
       configurable: true,
       enumerable: false,
     });
-    const capabilities = await resolveModelCapabilities(db, tenantId, agentConfig, secret, {
-      policy: managedPolicy,
+    // Discover against the verified connection even for an explicit model
+    // window. The gateway can enforce a smaller independent input ceiling.
+    const discovery = await fetchManagedInferenceModels({
+      baseUrl: resolved.baseUrl,
+      ...(resolved.apiKey ? { apiKey: resolved.apiKey } : {}),
+      timeoutMs: 3000,
     });
-    if (capabilities.capabilities) {
-      Object.defineProperty(adapter, "capabilities", {
-        value: { ...(adapter.capabilities ?? {}), ...capabilities.capabilities },
-        configurable: true,
-        enumerable: false,
-      });
-    }
+    const limits = managedLimits(discovery.constraints, model, agentConfig.model,
+      discovery.models.find(entry => entry.id === model)?.contextLength);
+    Object.defineProperty(adapter, "capabilities", {
+      value: { ...resolved.preset.capabilities, ...adapter.capabilities, ...limits },
+      configurable: true,
+    });
     const binding: ProviderBindingMetadata = {
       connectionId: resolved.row.id || null,
       presetId: resolved.row.preset_id,

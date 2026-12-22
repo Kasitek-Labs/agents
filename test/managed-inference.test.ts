@@ -78,6 +78,7 @@ async function startMockCloud(): Promise<MockCloud> {
       response.end(
         JSON.stringify({
           defaultModel: MANAGED_INFERENCE_MODEL,
+          constraints: { version: 1, accounting: "nexus-v1", limits: { maxInputTokens: 8192, maxTools: 42 } },
           models: [
             { id: MANAGED_INFERENCE_MODEL, name: "Free Models Router", free: true, contextLength: 200_000 },
             { id: FREE_MODEL, name: "Meta: Llama 3.3 70B Instruct (free)", free: true, contextLength: 131_072 },
@@ -518,7 +519,7 @@ describe("managed inference provider opt-in and isolation", () => {
       });
       expect(managedResult.content).toBe("managed-ok");
       expect((managedAdapter as { lastServedModel?: string }).lastServedModel).toBe(ACTUAL_MODEL);
-      expect(cloud.calls).toHaveLength(1);
+      expect(cloud.calls.map(c => c.method)).toEqual(["GET", "POST"]);
       expect(byokCalls).toEqual(["byok-model"]);
 
       // A brand-new workspace can use Nexus Default as the working default without BYOK.
@@ -615,8 +616,11 @@ describe("managed inference provider opt-in and isolation", () => {
       expect(response.usage.totalTokens).toBe(22);
       expect(toolDeltas.length).toBeGreaterThan(0);
       expect((adapter as { lastServedModel?: string }).lastServedModel).toBe(ACTUAL_MODEL);
-      expect(cloud.calls).toHaveLength(1);
-      const call = cloud.calls[0]!;
+      expect(cloud.calls.map(c => c.method)).toEqual(["GET", "POST"]);
+      expect(adapter.capabilities).toMatchObject({
+        contextWindow: 200_000, maxInputTokens: 8192, maxTools: 42, inputAccounting: "nexus-v1",
+      });
+      const call = cloud.calls[1]!;
       expect(call.path).toBe("/v1/inference/chat/completions");
       expect(call.authorization).toBe(`Bearer ${GRANT_TOKEN}`);
       expect(call.body.model).toBe(MANAGED_INFERENCE_MODEL);

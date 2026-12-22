@@ -198,6 +198,10 @@ export class ResilientModelProvider implements ModelProviderPort {
         this.failures = 0;
         return response;
       } catch (error) {
+        // The runtime owns size recovery. Retrying the same oversized
+        // payload here cannot help and can open the provider circuit.
+        if (error instanceof Error && (/HTTP 413\b/.test(error.message) ||
+            (error as { details?: { status?: number } }).details?.status === 413)) throw error;
         lastError = error;
         providerMetrics.failures += 1;
         if (error instanceof Error && /timeout/i.test(error.message)) providerMetrics.timeouts += 1;
