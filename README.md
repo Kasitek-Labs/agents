@@ -69,6 +69,16 @@ The official TypeScript client (`@kasitek/agents-client`, in [`sdk/typescript`](
 | [Spectra](https://github.com/Kasitek-Labs/evals) | Evaluation platform for testing agent behaviour, reliability, and performance. | Apache-2.0 |
 | **Nexus** *(this repo)* | Self-hostable platform for deploying, managing, and operating AI agents. | SUL-1.0 *(SDK: Apache-2.0)* |
 
+## Product Telemetry & Privacy
+
+Nexus Agent Server includes optional, privacy-first anonymous product telemetry for release adoption, coarse feature/provider usage, token/cost totals, and scrubbed error diagnostics. No ingestion endpoint is configured by default, so zero outbound requests are sent unless `KASITEK_TELEMETRY_ENDPOINT` is explicitly set.
+
+- Disable immediately with `KASITEK_TELEMETRY=0` or `DO_NOT_TRACK=1` (CI is disabled by default).
+- Audit sanitized payloads locally without sending via `KASITEK_TELEMETRY_DEBUG=1`.
+- Inspect effective status at `GET /v1/telemetry` (returns only safe status flags and opt-out instructions).
+- Execution observability (ATIF trajectories and OpenTelemetry traces) is completely separate.
+- Full schema and opt-out precedence: [docs/product-telemetry.md](docs/product-telemetry.md).
+
 ## Documentation
 
 - [Documentation](docs/README.md) — architecture, approvals, knowledge and RAG, the operations runbook, and the [UI retirement guide](docs/verification/ui-retirement.md).

@@ -10,6 +10,12 @@ import { tracerFromEnv } from "../../../packages/core/src/telemetry.js";
 import { createKnowledgeService } from "../../../packages/core/src/knowledge/index.js";
 import { createMcpConnectionService } from "../../../packages/core/src/mcp/index.js";
 import { heartbeatWorker, markWorkerStopped } from "../../../packages/core/src/operations.js";
+import {
+  ProductTelemetryClient,
+  classifyModelFamily,
+  classifyProviderType,
+  detectTelemetryDeployment,
+} from "../../../packages/core/src/product-telemetry.js";
 
 const config = configFromEnv();
 const db = createDatabase(config.databaseUrl, config.dbPoolMax ?? 10);
@@ -30,6 +36,12 @@ await ensureBootstrapAdmin(db, {
 });
 
 const tracer = tracerFromEnv();
+const productTelemetry = new ProductTelemetryClient({
+  product: "agent-server",
+  version: config.serverVersion ?? "0.1.0",
+  deployment: detectTelemetryDeployment(process.env, "self-hosted"),
+  env: process.env,
+});
 const mcp = createMcpConnectionService(db, config, { tracer: tracer });
 const knowledge = createKnowledgeService(db, config, {
   workerId: config.workerId,
@@ -41,6 +53,7 @@ const app = buildApp({
   modelFactory: createProviderAwareModelFactory(db, config),
   knowledge,
   mcp,
+  productTelemetry,
   logger: true,
   generateSessionTitles: true,
   ...(tracer ? { tracer } : {}),
@@ -57,6 +70,7 @@ const worker = new LocalWorker(
     ...(config.runSource ? { runSource: config.runSource } : {}),
     knowledge,
     mcp,
+    productTelemetry,
   }),
   config.workerId,
   tracer,
@@ -99,3 +113,27 @@ process.on("SIGTERM", close);
 await heartbeatApiWorker();
 await app.listen({ port: config.port, host: "0.0.0.0" });
 console.log(`agent-server api listening on :${config.port}`);
+const configuredProvider =
+  config.model.mode === "deterministic"
+    ? "none"
+    : config.model.baseUrl?.includes("openrouter")
+      ? "openrouter"
+      : config.model.baseUrl?.includes("anthropic")
+        ? "anthropic"
+        : config.model.baseUrl?.includes("openai")
+          ? "openai"
+          : config.model.baseUrl?.includes("ollama")
+            ? "ollama"
+            : config.model.baseUrl
+              ? "openai-compatible"
+              : "other";
+void productTelemetry.maybePrintNotice();
+void productTelemetry.emit("server.started", {
+  db: "postgres",
+  authMode: "api-key",
+  usesMcp: Boolean(config.mcp?.enabled),
+  usesOtlp: Boolean(tracer),
+  providerType: classifyProviderType(configuredProvider),
+  modelFamily: classifyModelFamily(config.model.model),
+  success: true,
+});
