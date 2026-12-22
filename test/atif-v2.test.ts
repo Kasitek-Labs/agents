@@ -350,6 +350,7 @@ describe("ATIF v2 trajectory projection", () => {
       ["step.started", { runId: "run-all", turn: 1, step: "context" }],
       ["step.completed", { runId: "run-all", turn: 1, step: "context" }],
       ["message.started", { runId: "run-all", turn: 1, messageId: "msg-all", role: "assistant" }],
+      ["context.budget", { runId: "run-all", turn: 1, version: 1, limit: 16000, estimatedInputTokens: 1400, toolTokens: 600, activeTools: 2, evictedTools: 3 }],
       ["model.started", { runId: "run-all", turn: 1, callId: "m-all", provider: "openai", requestedModel: "gpt", attempt: 1, timestampMs: 10 }],
       ["text.delta", { runId: "run-all", turn: 1, messageId: "msg-all", delta: "hi" }],
       ["reasoning.delta", { runId: "run-all", turn: 1, messageId: "msg-all", delta: "thinking" }],
@@ -425,6 +426,7 @@ describe("ATIF v2 trajectory projection", () => {
         });
     const eventExtensions = rawExtensions(bundle.eventRecords);
     const trajectoryExtensions = rawExtensions(bundle.trajectoryRecords);
+    expect(JSON.stringify(bundle.trajectoryRecords.filter(row => row.type !== "extension"))).toContain("context.budget");
     expect(eventExtensions).toHaveLength(rows.length);
     expect(trajectoryExtensions).toHaveLength(rows.length);
     expect(new Set(eventExtensions.map((entry) => entry.event_type))).toEqual(
