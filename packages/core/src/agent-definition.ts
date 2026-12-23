@@ -96,6 +96,66 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Default conversational answer instruction (#159).
+ *
+ * The approved text is reproduced verbatim, including its one worked example.
+ * It is a presentation default only: it never relaxes access control or
+ * redaction, and composition places it after the author's instructions so
+ * explicit output formats keep precedence.
+ */
+export const CONVERSATIONAL_INSTRUCTION =
+  "Answer directly. For simple requests, keep responses brief. Describe actions in natural language without mentioning internal tool names. Summarize relevant tool results instead of reproducing raw output, unless explicitly requested. Preserve important limitations and uncertainties.\n\n" +
+  "For example, if the user asks “How many projects do I have in Linear?” and the verified total is 16, say “You have 16 projects in Linear.” Avoid “I called `mcp_linear__ListProjects` and got `totalCount: 16`.”";
+
+/**
+ * Framing that makes the default subordinate to agent and user formats.
+ * Kept separate from the approved text so the instruction above stays exact.
+ */
+export const CONVERSATIONAL_PRECEDENCE =
+  "Apply this presentation guidance by default. When the agent's instructions or the user's request specify an output format, follow that instead.";
+
+/** Whether a config should receive the default conversational instruction. */
+export function wantsCommunicationRule(config: { communicationRule?: boolean }): boolean {
+  return config.communicationRule !== false;
+}
+
+/**
+ * Append the instruction once when a caller assembles the system instructions.
+ *
+ * Author content is left byte-for-byte intact (no trimming or rewriting), and
+ * a rebuilt definition never accumulates duplicate copies.
+ */
+export function appendConversationalInstruction(instructions: string): string {
+  if (instructions.includes(CONVERSATIONAL_INSTRUCTION)) return instructions;
+  const block = `${CONVERSATIONAL_PRECEDENCE}\n\n${CONVERSATIONAL_INSTRUCTION}`;
+  return instructions.length > 0 ? `${instructions}\n\n${block}` : block;
+}
+
+/** Inputs that determine whether a run is a user-facing chat turn. */
+export interface ConversationalRunInput {
+  mode?: string | null;
+  sessionKind?: string | null;
+  parentRunId?: string | null;
+  evaluationIsolated?: boolean;
+  input?: Record<string, unknown> | null;
+}
+
+/**
+ * Only durable Live/Draft root or fork chats are eligible. Workflows, isolated
+ * evaluations, draft test runs, delegated/child sessions and machine
+ * consumers such as title or summary generation never reach this decision.
+ */
+export function isConversationalRun(input: ConversationalRunInput): boolean {
+  if (input.mode !== "live" && input.mode !== "draft") return false;
+  if (input.sessionKind !== "root" && input.sessionKind !== "fork") return false;
+  if (input.parentRunId) return false;
+  if (input.evaluationIsolated === true) return false;
+  const data = input.input ?? {};
+  if (data.evaluationRunId || data.draftTestRunId) return false;
+  return true;
+}
+
 /** Permissions a definition implicitly requires, derived from its config. */
 export function derivedPermissions(config: PortableAgentConfig): string[] {
   const required = new Set<string>();

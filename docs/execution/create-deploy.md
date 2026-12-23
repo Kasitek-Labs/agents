@@ -49,7 +49,21 @@ The deploy operation runs in one database transaction with the agent row locked 
 
 Deployment is idempotent by resource state and optionally by `Idempotency-Key`; replaying a timed-out deploy returns the stored response and does not duplicate pointer moves, history or audit events.
 
-### Wire examples
+### Agent answer style and tool-detail disclosure
+
+Eligible user-facing Live and Draft root or fork chats receive one default conversational instruction, appended at execution time in `buildAgentDefinition` after the author's instructions and web-tool guidance. The instruction and example are reproduced verbatim:
+
+> Answer directly. For simple requests, keep responses brief. Describe actions in natural language without mentioning internal tool names. Summarize relevant tool results instead of reproducing raw output, unless explicitly requested. Preserve important limitations and uncertainties.
+>
+> For example, if the user asks “How many projects do I have in Linear?” and the verified total is 16, say “You have 16 projects in Linear.” Avoid “I called `mcp_linear__ListProjects` and got `totalCount: 16`.”
+
+A short precedence sentence makes the style subordinate to explicit agent contracts and permitted user output formats. Eligibility is resolved once per run by the executor (`runs.mode` Live/Draft, session `root`/`fork`, no parent run, not evaluation-isolated, not a draft test run). The same decision applies to normal execution, approval resume, retries and continuation. Delegate targets, child sessions, workflows, isolated evaluations, draft test runs and title/summary generation do not receive it. Stored instructions, model selection, deployment version and policy are unchanged, and existing chats pick it up on their next eligible run without republishing.
+
+The eligible paths also enable Runtime `conversationalToolResults`: successful single-text MCP results reach the model as plain text and oversized tool results use one bounded plain preview through recording, compaction and request trimming. Structured, mixed, annotated and error results keep the existing safe path; events, artifacts, caches and approvals are unchanged. Set `config.communicationRule: false` to opt a version out of both the instruction and this presentation.
+
+The instruction is presentation guidance only: it never relaxes access control or redaction and steps aside when the user requests technical detail, code, exact JSON or a legitimate identifier. See [communication-rule.md](architecture/communication-rule.md) for verification evidence, limitations and rollback.
+
+## Wire examples
 
 ```bash
 # Create an ungrouped draft-only agent through the SDK

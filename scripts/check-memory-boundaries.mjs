@@ -15,7 +15,7 @@ const pinnedArtifacts = [
     name: "@kasitek/runtime",
     dependency: "file:vendor/kasitek-runtime-0.1.0.tgz",
     file: "kasitek-runtime-0.1.0.tgz",
-    sha256: "c6ed2a6faa7c616abaaa4876ef106477eb63ea82099500bfc0928b78c977905a",
+    sha256: "ececc3d8baaf160fd3cfcf619eb17671fc05639467f7c64396e21304189c3b7f",
   },
 ];
 const failures = [];
