@@ -161,6 +161,13 @@ export interface AgentVersionConfig {
   citationMode?: CitationMode;
   /** Logical reference to a registered memory binding (no credentials). */
   memoryBindingId?: string;
+  /**
+   * Opt a version out of the default conversational answer instruction (#159).
+   * The default applies only to user-facing Live/Draft chat turns and is on
+   * unless explicitly set to `false`; strict-JSON pipelines and evaluators
+   * should opt out.
+   */
+  communicationRule?: boolean;
 }
 
 export interface AgentRow {

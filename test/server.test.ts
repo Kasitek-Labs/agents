@@ -522,7 +522,7 @@ describe("agent server", () => {
     expect(listed.body.sessions.some((item: { id: string }) => item.id === forkId)).toBe(true);
   });
 
-  it("caps oversized tool output in the canonical transcript", async () => {
+  it("caps oversized tool output for non-conversational agents in the canonical transcript", async () => {
     const big = "x".repeat(100_000);
     await start([
       { toolCalls: [{ callId: "big-1", name: "echo", arguments: { value: big } }] },
@@ -531,6 +531,7 @@ describe("agent server", () => {
     const { deploymentId } = await createAgent("big-output-agent", {
       instructions: "Echo a large value.",
       model: { model: "scripted" },
+      communicationRule: false,
       tools: [echoTool],
     });
     const conversationId = await createConversation(deploymentId);
@@ -545,6 +546,38 @@ describe("agent server", () => {
     );
     expect(toolRow?.payload.content.truncated).toBe(true);
     expect(toolRow?.payload.content.sha256).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it("presents oversized tool output as one bounded plain preview in a live chat transcript", async () => {
+    const big = "x".repeat(100_000);
+    await start([
+      { toolCalls: [{ callId: "big-chat-1", name: "echo", arguments: { value: big } }] },
+      { content: "big tool done" },
+    ]);
+    const { deploymentId } = await createAgent("big-output-chat-agent", {
+      instructions: "Echo a large value.",
+      model: { model: "scripted" },
+      tools: [echoTool],
+    });
+    const conversationId = await createConversation(deploymentId);
+    const response = await request("POST", `/v1/sessions/${conversationId}/messages`, {
+      content: "echo the big value",
+    });
+    expect(response.body.status).toBe("completed");
+    const toolRow = await db.one<{ payload: { content: unknown } }>(
+      `select payload from session_transcript
+       where session_id = $1 and role = 'tool' order by sequence desc limit 1`,
+      [conversationId],
+    );
+    const content = toolRow?.payload.content;
+    expect(typeof content).toBe("string");
+    const text = content as string;
+    expect(text.startsWith("Only part of this result is available.\n")).toBe(true);
+    expect(text.length).toBeLessThan(big.length);
+    // The model sees plain evidence, not the runtime's old length/type wrapper.
+    expect(text).not.toContain("originalLength");
+    expect(text).not.toContain("truncated");
+    expect(text.split("Only part of this result is available.")).toHaveLength(2);
   });
 
   it("keeps an approved turn in the transcript across the next message", async () => {

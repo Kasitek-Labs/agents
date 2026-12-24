@@ -1,17 +1,22 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { createScriptedModelAdapter } from "@kasitek/runtime";
+import { createAgentRuntime, createScriptedModelAdapter } from "@kasitek/runtime";
 import type { FastifyInstance } from "fastify";
 import { buildApp } from "../apps/api/src/app.js";
 import { createDatabase, migrate, resetDatabase, type Database } from "../packages/db/src/db.js";
 import { seedIdentity } from "../packages/core/src/auth.js";
 import type { ServerConfig } from "../packages/core/src/config.js";
+import { buildAgentDefinition } from "../packages/core/src/runtime.js";
 import {
+  CONVERSATIONAL_INSTRUCTION,
+  CONVERSATIONAL_PRECEDENCE,
   PortableDefinitionError,
+  appendConversationalInstruction,
   parsePortableDefinition,
   portableDefinitionDigest,
   serializePortableDefinition,
   toPortableDefinition,
   validatePortableDefinition,
+  wantsCommunicationRule,
 } from "../packages/core/src/agent-definition.js";
 
 const databaseUrl = process.env.DATABASE_URL;
@@ -213,5 +218,106 @@ describe("AGT-20 portable agent definitions", () => {
     });
     expect(rejected.status).toBe(400);
     expect(JSON.stringify(rejected.body)).toContain("UNSUPPORTED_KIND");
+  });
+
+  describe("default conversational instruction (#159)", () => {
+    it("keeps the author's instructions intact and appends the approved text once", () => {
+      const author = "You are a personal assistant.";
+      const once = appendConversationalInstruction(author);
+      expect(once.startsWith(author)).toBe(true);
+      expect(once).toContain(CONVERSATIONAL_INSTRUCTION);
+      expect(once).toContain(CONVERSATIONAL_PRECEDENCE);
+      // Idempotent: rebuilding a definition must not stack copies.
+      expect(appendConversationalInstruction(once)).toBe(once);
+      expect(once.split(CONVERSATIONAL_INSTRUCTION)).toHaveLength(2);
+    });
+
+    it("uses the approved wording verbatim, with the example's backticks once", () => {
+      expect(CONVERSATIONAL_INSTRUCTION).toContain(
+        "Answer directly. For simple requests, keep responses brief.",
+      );
+      expect(CONVERSATIONAL_INSTRUCTION).toContain("How many projects do I have in Linear?");
+      expect(CONVERSATIONAL_INSTRUCTION).toContain("You have 16 projects in Linear.");
+      expect(CONVERSATIONAL_INSTRUCTION.split("`mcp_linear__ListProjects`")).toHaveLength(2);
+      expect(CONVERSATIONAL_INSTRUCTION.split("`totalCount: 16`")).toHaveLength(2);
+      expect(CONVERSATIONAL_INSTRUCTION).not.toContain("${");
+    });
+
+    it("handles empty instructions without a leading blank line", () => {
+      expect(appendConversationalInstruction("")).toBe(
+        `${CONVERSATIONAL_PRECEDENCE}\n\n${CONVERSATIONAL_INSTRUCTION}`,
+      );
+    });
+
+    it("is applied by default and can be opted out for machine consumers", () => {
+      expect(wantsCommunicationRule({})).toBe(true);
+      expect(wantsCommunicationRule({ communicationRule: true })).toBe(true);
+      expect(wantsCommunicationRule({ communicationRule: false })).toBe(false);
+
+      const on = buildAgentDefinition(
+        "chat-agent",
+        { instructions: "Be terse.", model: { model: "scripted" } },
+        [],
+        [],
+        undefined,
+        undefined,
+        undefined,
+        [],
+        undefined,
+        true,
+      );
+      expect(on.instructions).toContain("Be terse.");
+      expect(on.instructions.split(CONVERSATIONAL_INSTRUCTION)).toHaveLength(2);
+      expect(on.conversationalToolResults).toBe(true);
+
+      const off = buildAgentDefinition(
+        "strict-json-agent",
+        { instructions: "Be terse.", model: { model: "scripted" }, communicationRule: false },
+        [],
+        [],
+        undefined,
+        undefined,
+        undefined,
+        [],
+        undefined,
+        true,
+      );
+      expect(off.instructions).toBe("Be terse.");
+      expect(off.conversationalToolResults).toBeUndefined();
+    });
+
+    it("leaves non-chat definitions untouched", () => {
+      const agent = buildAgentDefinition(
+        "machine-agent",
+        { instructions: "Return JSON.", model: { model: "scripted" } },
+        [],
+        [],
+      );
+      expect(agent.instructions).toBe("Return JSON.");
+      expect(agent.conversationalToolResults).toBeUndefined();
+    });
+
+    it("reaches the model request exactly once for an eligible chat definition", async () => {
+      const model = createScriptedModelAdapter([{ content: "ok" }]);
+      const agent = buildAgentDefinition(
+        "chat-agent",
+        { instructions: "You are a personal assistant.", model: { model: "scripted" } },
+        [],
+        [],
+        undefined,
+        undefined,
+        undefined,
+        [],
+        undefined,
+        true,
+      );
+      const runtime = createAgentRuntime({ model });
+      const result = await runtime.run(agent, { prompt: "hello" });
+      expect(result.status).toBe("Completed");
+      const text = model.calls[0]!.systemInstructions;
+      expect(text.startsWith("You are a personal assistant.")).toBe(true);
+      expect(text.split(CONVERSATIONAL_INSTRUCTION)).toHaveLength(2);
+      expect(text).not.toContain("web_search and web_fetch");
+    });
   });
 });

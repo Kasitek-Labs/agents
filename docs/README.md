@@ -14,6 +14,7 @@ Start with system context and component architecture, then the execution flow an
 - [Data ownership](architecture/data-ownership.md)
 - [Security and trust boundaries](architecture/security.md)
 - [Persistent agent chat](architecture/persistent-chat.md)
+- [Agent answer style and tool-detail disclosure](architecture/communication-rule.md)
 - [Persistent chat rollout and rollback](operations/persistent-chat-rollout.md)
 
 ## Execution

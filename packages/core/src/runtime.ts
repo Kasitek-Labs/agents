@@ -32,6 +32,7 @@ import type { CitationMode } from "./knowledge/contracts.js";
 import { createWebSearchTools } from "./web-search/tools.js";
 import type { WebSearchServicePort } from "./web-search/contracts.js";
 import { createUtilityBuiltinTools } from "./builtin-tools.js";
+import { appendConversationalInstruction, wantsCommunicationRule } from "./agent-definition.js";
 
 export type ModelFactory = (
   config: AgentVersionConfig,
@@ -320,6 +321,13 @@ export interface AgentKnowledgeOptions {
   managedMemoryPolicy?: ManagedMemoryPolicy;
 }
 
+/**
+ * Build the Runtime agent definition for one run.
+ *
+ * `conversational` is resolved per run by the executor for user-facing chat
+ * turns only; when true and the version does not opt out, the approved
+ * instruction and `conversationalToolResults` presentation are enabled.
+ */
 export function buildAgentDefinition(
   agentId: string,
   config: AgentVersionConfig,
@@ -330,6 +338,8 @@ export function buildAgentDefinition(
   knowledgeOptions?: AgentKnowledgeOptions,
   catalog: readonly ToolConfig[] = [],
   runtimeContext?: ContextPolicy,
+  /** Resolved per run by the executor for user-facing chat only. */
+  conversational = false,
 ): AgentDefinition {
   const definitions: ToolDefinition[] = tools.map((tool) => toolDefinition(tool, effectStore, knowledgeOptions?.onExternalCost, knowledgeOptions?.invokeFrontendTool, knowledgeOptions?.requestInteraction));
   const catalogDefinitions: ToolDefinition[] = catalog.map((tool) => toolDefinition(tool, effectStore, knowledgeOptions?.onExternalCost, knowledgeOptions?.invokeFrontendTool, knowledgeOptions?.requestInteraction));
@@ -426,9 +436,14 @@ export function buildAgentDefinition(
     webToolDefinitions.length > 0
       ? "\n\nYou have live web access through the directly available web_search and web_fetch tools. Use web_search for current web information and web_fetch to read a page. Do not use search_tools to look for them; they are already loaded."
       : "";
+  const baseInstructions = `${config.instructions}${webInstruction}`;
+  const shouldCompose = conversational && wantsCommunicationRule(config);
   return {
     id: agentId,
-    instructions: `${config.instructions}${webInstruction}`,
+    instructions: shouldCompose
+      ? appendConversationalInstruction(baseInstructions)
+      : baseInstructions,
+    ...(shouldCompose ? { conversationalToolResults: true } : {}),
     ...(config.tuning ? { tuning: config.tuning } : {}),
     model: config.model,
     tools: definitions,

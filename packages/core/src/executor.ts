@@ -33,6 +33,7 @@ import {
   type ModelFactory,
   type SystemHealthPort,
 } from "./runtime.js";
+import { isConversationalRun } from "./agent-definition.js";
 import { createEngineClient } from "./engine-executor.js";
 import { EngineSessionPort } from "./engine-session.js";
 import type { AgentVersionConfig, RunRow, ToolConfig } from "../../contracts/src/types.js";
@@ -154,6 +155,30 @@ function filterLoadedToolsForIsolation(loaded: LoadedTools): LoadedTools {
     catalog: loaded.catalog.filter((tool) => isToolSandboxSafe(tool)),
     close: loaded.close,
   };
+}
+
+/**
+ * Resolve the conversational presentation default for one run.
+ *
+ * The decision is made here, not in `buildAgentDefinition`, so the same rule
+ * applies to a normal turn, a resumed approval and a retry without touching
+ * stored agent instructions. Only user-facing Live/Draft root and fork chats
+ * qualify; delegated children, workflows, isolated evaluations, draft test
+ * runs and auxiliary title/summary calls never use this path.
+ */
+function isConversationalChatTurn(input: {
+  run: RunRow;
+  sessionKind: string | null | undefined;
+  sessionMode: string | null | undefined;
+  evaluationIsolated: boolean;
+}): boolean {
+  return isConversationalRun({
+    mode: input.run.mode ?? input.sessionMode ?? null,
+    sessionKind: input.sessionKind ?? null,
+    parentRunId: input.run.parent_run_id ?? null,
+    evaluationIsolated: input.evaluationIsolated,
+    input: input.run.input ?? null,
+  });
 }
 
 async function loadLatestAgent(db: Database, tenantId: string, agentId: string): Promise<LoadedAgent | undefined> {
@@ -1102,6 +1127,14 @@ export class LocalRunExecutor implements RunExecutor {
     const transcriptStore = new PgSessionTranscriptStore(db, run.tenant_id);
     const session = await transcriptStore.getSession(sessionId);
     if (!session) throw new Error(`Unknown session ${sessionId}`);
+    // Resolved once per run, then reused by every agent definition built for
+    // this turn (main agent and delegate targets of a chat).
+    const conversational = isConversationalChatTurn({
+      run,
+      sessionKind: session.kind,
+      sessionMode: session.mode,
+      evaluationIsolated,
+    });
     const baseSequence =
       run.base_sequence !== null && run.base_sequence !== undefined
         ? Number(run.base_sequence)
@@ -1573,6 +1606,7 @@ export class LocalRunExecutor implements RunExecutor {
         knowledgeOptionsFor(mainKnowledge, memoryRuntime.policy),
         effectiveTools.catalog,
         createRuntimeContextPolicy(model, version.config, controller.signal),
+        conversational,
         ),
         claim,
         grants,
@@ -1849,13 +1883,15 @@ export class LocalRunExecutor implements RunExecutor {
       const resumeSession = run.session_id
         ? await db.one<{
             deployment_id: string | null;
+            kind: string | null;
+            mode: string | null;
             project_id: string | null;
             environment_id: string | null;
             memory_subject_type: string | null;
             memory_subject_id: string | null;
             memory_temporary: boolean;
           }>(
-            `select deployment_id, project_id, environment_id,
+            `select deployment_id, kind, mode, project_id, environment_id,
                     memory_subject_type, memory_subject_id, memory_temporary
              from sessions where session_id = $1 and tenant_id = $2`,
             [run.session_id, run.tenant_id],
@@ -1866,6 +1902,14 @@ export class LocalRunExecutor implements RunExecutor {
         tenantId: run.tenant_id,
         principalId: run.principal_id,
         deploymentId: resumeDeployment?.deployment_id ?? null,
+      });
+      // Approval resume keeps the same chat-eligible decision as the turn that
+      // paused, regardless of later flag or session changes.
+      const resumeConversational = isConversationalChatTurn({
+        run,
+        sessionKind: resumeSession?.kind,
+        sessionMode: resumeSession?.mode,
+        evaluationIsolated: resumeIsolated,
       });
       await this.assertWorkspaceBudget(run);
       const resumeExternalCosts: Array<{ toolName: string; costUsd: number }> = [];
@@ -1950,6 +1994,7 @@ export class LocalRunExecutor implements RunExecutor {
         },
         effectiveResumeTools.catalog,
         createRuntimeContextPolicy(model, version.config),
+        resumeConversational,
         ),
         undefined,
         resumeGrants,
