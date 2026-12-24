@@ -1,3 +1,4 @@
+import { oauthFamilyForCatalogueId } from "./oauth-apps.js";
 import type { McpCatalogueEntry } from "./types.js";
 
 export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
@@ -79,7 +80,7 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
       "https://docs.github.com/en/copilot/how-tos/copilot-in-your-ide/customize-copilot/extend-copilot-with-tools-and-context/set-up-the-github-mcp-server",
     risk: "high",
     requiresSetup: true,
-    setupNote: "Requires GitHub Copilot access. Enter a GitHub OAuth app client ID and secret, or use a bearer connection with a personal access token.",
+    setupNote: "Requires GitHub Copilot access. Configure a GitHub OAuth app in Settings → OAuth apps or use a bearer connection with a personal access token.",
     icon: { text: "G", color: "#24292f" },
   },
   {
@@ -93,7 +94,7 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://docs.slack.dev/ai/slack-mcp-server",
     risk: "high",
     requiresSetup: true,
-    setupNote: "Requires a Slack app client ID and secret with the MCP feature enabled.",
+    setupNote: "Configure a Slack OAuth app with the MCP feature enabled in Settings → OAuth apps.",
     icon: { text: "S", color: "#4a154b" },
   },
   {
@@ -107,7 +108,7 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://developers.google.com/workspace/guides/configure-mcp-servers",
     risk: "high",
     requiresSetup: true,
-    setupNote: "Requires a Google Cloud OAuth 2.0 Web application client with “Use this client for an AI-powered agent” enabled. Register the callback URL shown here.",
+    setupNote: "Requires a Google Cloud OAuth 2.0 Web application client with “Use this client for an AI-powered agent” enabled. Register the callback URL shown in Settings → OAuth apps.",
     icon: { text: "D", color: "#4285f4" },
   },
   {
@@ -121,7 +122,7 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://developers.google.com/workspace/guides/configure-mcp-servers",
     risk: "high",
     requiresSetup: true,
-    setupNote: "Requires a Google Cloud OAuth 2.0 Web application client with “Use this client for an AI-powered agent” enabled. Register the callback URL shown here.",
+    setupNote: "Requires a Google Cloud OAuth 2.0 Web application client with “Use this client for an AI-powered agent” enabled. Register the callback URL shown in Settings → OAuth apps.",
     icon: { text: "M", color: "#ea4335" },
   },
   {
@@ -135,7 +136,7 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://developers.google.com/workspace/guides/configure-mcp-servers",
     risk: "high",
     requiresSetup: true,
-    setupNote: "Requires a Google Cloud OAuth 2.0 Web application client with “Use this client for an AI-powered agent” enabled. Register the callback URL shown here.",
+    setupNote: "Requires a Google Cloud OAuth 2.0 Web application client with “Use this client for an AI-powered agent” enabled. Register the callback URL shown in Settings → OAuth apps.",
     icon: { text: "C", color: "#4285f4" },
   },
   {
@@ -149,7 +150,7 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://developers.asana.com/docs/using-asanas-mcp-server",
     risk: "high",
     requiresSetup: true,
-    setupNote: "Requires an Asana app client ID and secret.",
+    setupNote: "Configure an Asana OAuth app in Settings → OAuth apps.",
     icon: { text: "A", color: "#f06a6a" },
   },
   {
@@ -254,7 +255,7 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://developer.paypal.com/community/blog/paypal-mcp-server/",
     risk: "high",
     requiresSetup: true,
-    setupNote: "Requires a PayPal developer app client ID and secret with the MCP features enabled.",
+    setupNote: "Configure a PayPal OAuth app with MCP features enabled in Settings → OAuth apps.",
     icon: { text: "P", color: "#003087" },
   },
   {
@@ -307,7 +308,7 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://developer.box.com/guides/box-mcp/remote/",
     risk: "high",
     requiresSetup: true,
-    setupNote: "Requires a Box OAuth app client ID and secret configured for the remote MCP server. Register the callback URL shown here.",
+    setupNote: "Configure a Box OAuth app for the remote MCP server in Settings → OAuth apps and register the callback URL shown there.",
     icon: { text: "B", color: "#0061d5" },
   },
   {
@@ -360,8 +361,13 @@ export function validateCatalogue(entries: readonly McpCatalogueEntry[] = MCP_CA
     } catch {
       problems.push(`${entry.id}: serverUrl is not a valid URL`);
     }
-    if (entry.auth === "oauth" && entry.registration === "pre_registered" && !entry.setupNote) {
-      problems.push(`${entry.id}: pre-registered OAuth entries need setupNote`);
+    if (entry.auth === "oauth" && entry.registration === "pre_registered") {
+      if (!entry.setupNote) {
+        problems.push(`${entry.id}: pre-registered OAuth entries need setupNote`);
+      }
+      if (!oauthFamilyForCatalogueId(entry.id)) {
+        problems.push(`${entry.id}: pre-registered OAuth entries must map to an official OAuth app family`);
+      }
     }
     if (entry.requiresSetup && !entry.setupNote) {
       problems.push(`${entry.id}: requiresSetup entries need setupNote`);

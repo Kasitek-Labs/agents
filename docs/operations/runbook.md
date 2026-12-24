@@ -141,14 +141,26 @@ examples and deprecation plan.
 ## MCP connections
 
 MCP connectors are configured in Settings → Tools. Workspace credentials are shared by all agents in the tenant.
+Pre-registered OAuth apps are configured once per official provider family (Google, Slack, GitHub, Asana, PayPal, Box)
+in **Settings → OAuth apps** or through deployment env/`ServerConfig.mcp.oauthApps`; see
+[`mcp-oauth-apps.md`](mcp-oauth-apps.md) for setup, token binding, cleanup and the Google guide. Automatic providers
+such as Linear keep using SDK DCR/CIMD with no OAuth app setup.
 
 - `GET /v1/mcp/health` reports connection counts by status.
 - A `needs_auth` connection must be reconnected with `POST /v1/mcp/connections/{id}/oauth/start` or from the UI.
+- Changing an OAuth app client ID invalidates refresh for connections issued by the previous client; secret-only rotation with the same client ID refreshes without reconnect.
 - `POST /v1/mcp/connections/{id}/discover` refreshes the cached tool list.
 - Deleting a connection that an agent version references disables it instead of breaking the agent. Detach it from the agent, then delete it.
 - Tokens and client secrets are encrypted with `SECRETS_KEY`; rotate the key only with a planned credential reset.
-- CIMD requires an HTTPS `PUBLIC_BASE_URL`. HTTP local deployments fall back to DCR or a pre-registered OAuth client.
+- CIMD and pre-registered OAuth apps require a stable HTTPS `PUBLIC_BASE_URL` in production. All API/worker processes must share the same deployment OAuth env, public URL and secrets key.
 - `MCP_ALLOW_PRIVATE_URLS=true` is required for local or private-network MCP servers. Keep it false in production.
+
+Legacy per-connection OAuth client removal (run dry-run first, then execute under OAuth quiescence):
+
+```bash
+DATABASE_URL=postgresql://... pnpm oauth-apps:scrub-connection-clients --dry-run
+DATABASE_URL=postgresql://... pnpm oauth-apps:scrub-connection-clients --execute
+```
 
 Mock Compose smoke (mock MCP + OAuth provider):
 
@@ -198,9 +210,11 @@ If the client `pg_dump` is older than the server, set `PG_DUMP=/usr/lib/postgres
 - [ ] Catalogue entries have been verified against the real provider with a test account.
 - [ ] `PUBLIC_BASE_URL` is HTTPS and the OAuth callback is registered with every provider.
 - [ ] `MCP_ALLOW_PRIVATE_URLS=false` in production.
-- [ ] Migrations `0018` and `0019` are applied.
+- [ ] Migrations `0018`, `0019` and `0074` are applied.
 - [ ] `pnpm migrate:mcp` has been run and reports the expected legacy tool count.
 - [ ] `pnpm rollback:mcp` has been rehearsed on a database copy.
+- [ ] Legacy per-connection OAuth client cleanup `--dry-run` and `--execute` ran under OAuth quiescence and a repeat run was a no-op.
+- [ ] Deployment OAuth apps are identical on all API/worker processes and required connections were reconnected after client ID changes.
 - [ ] Mock MCP/OAuth smoke and load tests pass in the target environment.
 - [ ] `MCP_CONNECTIONS_ENABLED` and `MCP_CATALOGUE_ENABLED` match the rollout plan.
 

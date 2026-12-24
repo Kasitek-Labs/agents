@@ -7,8 +7,15 @@ import type { ServerConfig } from "../config.js";
 import type { ServerTracer } from "../telemetry.js";
 import { resolveMcpConfig } from "../config.js";
 import { secretsKeyFor } from "../providers.js";
+import { decryptUiSecret, encryptUiSecret } from "../ui-auth.js";
 import { catalogueEntry, MCP_CATALOGUE } from "./catalogue.js";
 import { decryptMcpCredentials, encryptMcpCredentials } from "./crypto.js";
+import {
+  MCP_OAUTH_FAMILIES,
+  oauthFamilyForCatalogueId,
+  oauthFamilyForProviderId,
+  oauthTokenEndpointAuthMethod,
+} from "./oauth-apps.js";
 import {
   McpAuthRequired,
   McpClientRegistrationRequired,
@@ -36,9 +43,12 @@ import type {
   McpDiscoveryDiff,
   McpDiscoverySnapshotView,
   McpDiscoveryState,
+  McpOAuthAppAdminView,
+  McpOAuthAppStatus,
   McpOAuthCallbackResult,
   McpOAuthStartResult,
   McpPreflightBlocker,
+  McpResolvedOAuthApp,
   McpToolDescriptor,
   McpTransportType,
 } from "./types.js";
@@ -51,7 +61,22 @@ export interface McpConnectionServiceOptions {
 
 interface McpCatalogueView extends McpCatalogueEntry {
   connection: McpConnectionView | null;
+  oauthApp?: McpOAuthAppStatus;
 }
+
+interface WorkspaceOAuthAppRow {
+  tenant_id: string;
+  provider: string;
+  client_id: string;
+  client_secret_encrypted: string;
+}
+
+type ResolvedOAuthClient =
+  | { kind: "app"; app: McpResolvedOAuthApp }
+  | { kind: "sdk"; registration: "auto" | "custom" };
+
+const TOKEN_PROVENANCE_MISMATCH_MESSAGE =
+  "Reconnect this connection: the saved tokens were issued by a different OAuth app than the currently configured app.";
 
 interface McpHealth {
   status: "ok" | "degraded";
@@ -249,10 +274,254 @@ export class McpConnectionService {
   async catalogue(tenantId: string): Promise<McpCatalogueView[]> {
     if (!this.cfg.catalogueEnabled) return [];
     const connections = await this.list(tenantId);
-    return MCP_CATALOGUE.map((entry) => ({
-      ...entry,
-      connection: connections.find((connection) => connection.catalogue_id === entry.id) ?? null,
-    }));
+    const statuses = await this.listOAuthAppStatus(tenantId);
+    const statusByFamily = new Map(statuses.map((status) => [status.family, status]));
+    return MCP_CATALOGUE.map((entry) => {
+      const family = entry.registration === "pre_registered" ? oauthFamilyForCatalogueId(entry.id) : undefined;
+      const oauthApp = family ? statusByFamily.get(family.id) : undefined;
+      return {
+        ...entry,
+        connection: connections.find((connection) => connection.catalogue_id === entry.id) ?? null,
+        ...(oauthApp ? { oauthApp } : {}),
+      };
+    });
+  }
+
+  private deploymentOAuthApp(familyId: string): { clientId: string; clientSecret: string } | undefined {
+    const configured = this.cfg.oauthApps?.[familyId];
+    if (!configured) return undefined;
+    const clientId = typeof configured.clientId === "string" ? configured.clientId.trim() : "";
+    const clientSecret = typeof configured.clientSecret === "string" ? configured.clientSecret : "";
+    if (!clientId || !clientSecret.trim()) {
+      throw new McpError(
+        "MCP_OAUTH_APP_CONFIG_INVALID",
+        `Deployment OAuth app configuration for ${familyId} requires both clientId and clientSecret`,
+        500,
+      );
+    }
+    return { clientId, clientSecret };
+  }
+
+  private async oauthAppViews(
+    tenantId: string,
+    includeClientId: boolean,
+  ): Promise<Array<McpOAuthAppStatus | McpOAuthAppAdminView>> {
+    const rows = await this.db.query<WorkspaceOAuthAppRow>(
+      `select tenant_id, provider, client_id, client_secret_encrypted
+       from mcp_oauth_apps where tenant_id = $1`,
+      [tenantId],
+    );
+    const workspaceByFamily = new Map(rows.map((row) => [row.provider, row]));
+    const deployment = this.cfg.oauthApps ?? {};
+    return MCP_OAUTH_FAMILIES.map((family) => {
+      const workspace = workspaceByFamily.get(family.id);
+      const deployed = deployment[family.id];
+      const deploymentConfigured =
+        Boolean(deployed) &&
+        typeof deployed?.clientId === "string" &&
+        deployed.clientId.trim().length > 0 &&
+        typeof deployed?.clientSecret === "string" &&
+        deployed.clientSecret.trim().length > 0;
+      const source: McpOAuthAppStatus["source"] = workspace
+        ? "workspace"
+        : deploymentConfigured
+          ? "deployment"
+          : "none";
+      const status: McpOAuthAppStatus = {
+        family: family.id,
+        name: family.name,
+        description: family.description,
+        setupNote: family.setupNote,
+        docsUrl: family.docsUrl,
+        scopes: [...family.scopes],
+        providers: family.providers.map((provider) => ({ ...provider })),
+        configured: source !== "none",
+        source,
+        workspaceConfigured: Boolean(workspace),
+        deploymentConfigured,
+        callbackUrl: mcpOAuthCallbackUrl(this.config),
+      };
+      if (!includeClientId) return status;
+      return {
+        ...status,
+        clientId: workspace?.client_id ?? (deploymentConfigured ? deployed!.clientId : null),
+      };
+    });
+  }
+
+  async listOAuthAppStatus(tenantId: string): Promise<McpOAuthAppStatus[]> {
+    return (await this.oauthAppViews(tenantId, false)) as McpOAuthAppStatus[];
+  }
+
+  async listOAuthApps(tenantId: string): Promise<McpOAuthAppAdminView[]> {
+    return (await this.oauthAppViews(tenantId, true)) as McpOAuthAppAdminView[];
+  }
+
+  async upsertOAuthApp(
+    tenantId: string,
+    provider: string,
+    input: { clientId?: string; clientSecret?: string },
+    actor?: string,
+  ): Promise<{ app: McpOAuthAppAdminView; clientIdChanged: boolean; secretChanged: boolean }> {
+    const family = oauthFamilyForProviderId(provider);
+    if (!family) {
+      throw new McpError("MCP_OAUTH_FAMILY_NOT_FOUND", "OAuth app provider family not found", 404);
+    }
+    const rawClientId = input.clientId;
+    const clientIdProvided = typeof rawClientId === "string" && rawClientId.trim().length > 0;
+    if (rawClientId !== undefined && !clientIdProvided) {
+      throw new McpError("MCP_INVALID_OAUTH_APP", "clientId must be a non-empty string", 400);
+    }
+    const rawClientSecret = input.clientSecret;
+    const secretProvided = typeof rawClientSecret === "string" && rawClientSecret.trim().length > 0;
+    if (rawClientSecret !== undefined && !secretProvided) {
+      throw new McpError("MCP_INVALID_OAUTH_APP", "clientSecret must be a non-empty string", 400);
+    }
+    const existing = await this.db.one<WorkspaceOAuthAppRow>(
+      `select tenant_id, provider, client_id, client_secret_encrypted
+       from mcp_oauth_apps where tenant_id = $1 and provider = $2`,
+      [tenantId, family.id],
+    );
+    if (!existing) {
+      if (!clientIdProvided || !secretProvided) {
+        throw new McpError(
+          "MCP_INVALID_OAUTH_APP",
+          "clientId and clientSecret are required when creating an OAuth app",
+          400,
+        );
+      }
+      const clientId = rawClientId!.trim();
+      const encrypted = encryptUiSecret(this.secret, rawClientSecret!);
+      await this.db.query(
+        `insert into mcp_oauth_apps(
+           tenant_id, provider, client_id, client_secret_encrypted, created_by, updated_by
+         ) values ($1, $2, $3, $4, $5, $5)`,
+        [tenantId, family.id, clientId, encrypted, actor ?? null],
+      );
+      const app = (await this.listOAuthApps(tenantId)).find((entry) => entry.family === family.id)!;
+      return { app, clientIdChanged: true, secretChanged: true };
+    }
+    const nextClientId = clientIdProvided ? rawClientId!.trim() : existing.client_id;
+    const clientIdChanged = nextClientId !== existing.client_id;
+    if (clientIdChanged && !secretProvided) {
+      throw new McpError(
+        "MCP_INVALID_OAUTH_APP",
+        "A new clientSecret is required when changing clientId",
+        400,
+      );
+    }
+    let encryptedSecret = existing.client_secret_encrypted;
+    let secretChanged = false;
+    if (secretProvided) {
+      encryptedSecret = encryptUiSecret(this.secret, rawClientSecret!);
+      secretChanged = true;
+    } else if (clientIdChanged) {
+      throw new McpError(
+        "MCP_INVALID_OAUTH_APP",
+        "A new clientSecret is required when changing clientId",
+        400,
+      );
+    }
+    if (clientIdChanged || secretChanged) {
+      await this.db.query(
+        `update mcp_oauth_apps
+         set client_id = $3, client_secret_encrypted = $4, updated_by = $5, updated_at = now()
+         where tenant_id = $1 and provider = $2`,
+        [tenantId, family.id, nextClientId, encryptedSecret, actor ?? null],
+      );
+    }
+    const app = (await this.listOAuthApps(tenantId)).find((entry) => entry.family === family.id)!;
+    return { app, clientIdChanged, secretChanged };
+  }
+
+  async deleteOAuthApp(
+    tenantId: string,
+    provider: string,
+  ): Promise<{ deleted: boolean; app: McpOAuthAppAdminView }> {
+    const family = oauthFamilyForProviderId(provider);
+    if (!family) {
+      throw new McpError("MCP_OAUTH_FAMILY_NOT_FOUND", "OAuth app provider family not found", 404);
+    }
+    const deleted = await this.db.one<{ provider: string }>(
+      `delete from mcp_oauth_apps where tenant_id = $1 and provider = $2 returning provider`,
+      [tenantId, family.id],
+    );
+    const app = (await this.listOAuthApps(tenantId)).find((entry) => entry.family === family.id)!;
+    return { deleted: Boolean(deleted), app };
+  }
+
+  private async resolveOAuthClient(row: McpConnectionRow): Promise<ResolvedOAuthClient> {
+    const entry = row.catalogue_id ? catalogueEntry(row.catalogue_id) : undefined;
+    if (entry && entry.registration === "auto") {
+      return { kind: "sdk", registration: "auto" };
+    }
+    if (!entry) {
+      return { kind: "sdk", registration: "custom" };
+    }
+    const family = oauthFamilyForCatalogueId(entry.id);
+    if (!family) {
+      throw new McpClientRegistrationRequired(
+        `${entry.name} does not map to an officially supported OAuth app family.`,
+        { serverUrl: row.server_url, callbackUrl: mcpOAuthCallbackUrl(this.config) },
+      );
+    }
+    const workspace = await this.db.one<WorkspaceOAuthAppRow>(
+      `select tenant_id, provider, client_id, client_secret_encrypted
+       from mcp_oauth_apps where tenant_id = $1 and provider = $2`,
+      [row.tenant_id, family.id],
+    );
+    if (workspace) {
+      let clientSecret: string;
+      try {
+        clientSecret = decryptUiSecret(this.secret, workspace.client_secret_encrypted);
+      } catch {
+        throw new McpError(
+          "MCP_OAUTH_APP_UNAVAILABLE",
+          `The workspace ${family.name} OAuth app could not be read. Update it in Settings → OAuth apps.`,
+          409,
+        );
+      }
+      if (!workspace.client_id.trim() || !clientSecret.trim()) {
+        throw new McpError(
+          "MCP_OAUTH_APP_UNAVAILABLE",
+          `The workspace ${family.name} OAuth app is incomplete. Update it in Settings → OAuth apps.`,
+          409,
+        );
+      }
+      return {
+        kind: "app",
+        app: {
+          family: family.id,
+          source: "workspace",
+          clientId: workspace.client_id,
+          clientSecret,
+          tokenEndpointAuthMethod: oauthTokenEndpointAuthMethod(family),
+        },
+      };
+    }
+    const deployment = this.deploymentOAuthApp(family.id);
+    if (deployment) {
+      return {
+        kind: "app",
+        app: {
+          family: family.id,
+          source: "deployment",
+          clientId: deployment.clientId,
+          clientSecret: deployment.clientSecret,
+          tokenEndpointAuthMethod: oauthTokenEndpointAuthMethod(family),
+        },
+      };
+    }
+    throw new McpClientRegistrationRequired(
+      `${family.name} OAuth isn’t configured. Add a ${family.name} OAuth app in Settings → OAuth apps or configure deployment credentials.`,
+      {
+        provider: family.id,
+        family: family.id,
+        callbackUrl: mcpOAuthCallbackUrl(this.config),
+        docsUrl: family.docsUrl,
+        setupNote: family.setupNote,
+      },
+    );
   }
 
   async list(tenantId: string): Promise<McpConnectionView[]> {
@@ -283,6 +552,14 @@ export class McpConnectionService {
     input: McpConnectionInput,
   ): Promise<McpConnectionView> {
     if (!this.cfg.enabled) throw new McpError("MCP_DISABLED", "MCP connections are disabled on this server", 404);
+    const rawInput = input as McpConnectionInput & Record<string, unknown>;
+    if (rawInput.clientId !== undefined || rawInput.clientSecret !== undefined) {
+      throw new McpError(
+        "MCP_LEGACY_OAUTH_CLIENT_FIELDS",
+        "OAuth app credentials are configured in Settings → OAuth apps or deployment configuration, not on a connection.",
+        400,
+      );
+    }
     const count = await this.db.one<{ count: string }>(
       `select count(*)::text as count from mcp_connections where tenant_id = $1`,
       [tenantId],
@@ -327,20 +604,20 @@ export class McpConnectionService {
     const transport: McpTransportType =
       input.transport ?? (serverUrl.toLowerCase().endsWith("/sse") ? "sse" : "streamable_http");
     const iconData = validateIcon(input.iconData);
-    const scope = input.scope?.trim() || entry?.scopes?.join(" ") || undefined;
-    const client = input.clientId
-      ? {
-          client_id: input.clientId.trim(),
-          ...(input.clientSecret ? { client_secret: input.clientSecret } : {}),
-        }
-      : undefined;
+    const requestedScope = input.scope?.trim();
+    if (entry && requestedScope) {
+      throw new McpError(
+        "MCP_INVALID_CONNECTION",
+        "Scopes for catalogue providers are defined by the catalogue entry and cannot be overridden per connection",
+        400,
+      );
+    }
+    const scope = requestedScope || entry?.scopes?.join(" ") || undefined;
     const credentials: McpCredentials = {
       ...(Object.keys(headers).length > 0 ? { headers } : {}),
-      ...(client ? { client } : {}),
     };
     const authConfig: JsonObject = {
       ...(scope ? { scope } : {}),
-      ...(input.clientId ? { clientId: input.clientId.trim() } : {}),
       ...(entry ? { registration: entry.registration } : {}),
       ...(input.includeTools?.length ? { includeTools: input.includeTools } : {}),
       ...(input.risk ? { risk: input.risk } : {}),
@@ -899,9 +1176,14 @@ export class McpConnectionService {
     if (!row) throw new McpError("MCP_NOT_FOUND", "MCP connection not found", 404);
     if (row.auth_type !== "oauth") throw new McpError("MCP_NOT_OAUTH", "This connection does not use OAuth");
     if (row.status === "disabled") throw new McpConnectionDisabled();
+    const entry = row.catalogue_id ? catalogueEntry(row.catalogue_id) : undefined;
+    const preRegistered = entry?.registration === "pre_registered";
+    const resolved = await this.resolveOAuthClient(row);
     const provider = new McpOAuthProvider(this.db, this.config, row, {
       mode: "interactive",
       principalId,
+      preRegistered,
+      ...(resolved.kind === "app" ? { resolvedClient: resolved.app } : {}),
     });
     const guardedFetch = createGuardedFetch(
       { allowPrivateUrls: this.cfg.allowPrivateUrls },
@@ -925,12 +1207,14 @@ export class McpConnectionService {
         status: "authorization_required",
       };
     } catch (error) {
-      if (error instanceof McpAuthRequired) throw error;
+      if (error instanceof McpAuthRequired || error instanceof McpClientRegistrationRequired) throw error;
       const message = error instanceof Error ? error.message : String(error);
       await this.setStatus(tenantId, id, "error", message);
-      if (/registration|client information|invalid_client|client_id/i.test(message) && !row.auth_config.clientId) {
+      if (/registration|client information/i.test(message) && resolved.kind === "sdk") {
         throw new McpClientRegistrationRequired(
-          "This MCP server requires an OAuth client ID and secret. Add them under advanced OAuth settings.",
+          entry?.registration === "auto"
+            ? "This provider did not allow automatic OAuth client registration (DCR/CIMD)."
+            : "This custom MCP server requires a pre-registered OAuth client or does not support automatic registration (DCR/CIMD). Use bearer/no auth or a server that supports DCR/CIMD.",
           { serverUrl: row.server_url, callbackUrl: mcpOAuthCallbackUrl(this.config) },
         );
       }
@@ -943,12 +1227,15 @@ export class McpConnectionService {
       tenant_id: string;
       connection_id: string;
       code_verifier: string;
+      redirect_uri: string;
       expires_at: Date;
       expected_issuer: string | null;
       issuer_required: boolean;
+      oauth_client_id: string | null;
+      oauth_client_source: string | null;
     }>(
-      `select tenant_id, connection_id, code_verifier, expires_at,
-              expected_issuer, issuer_required
+      `select tenant_id, connection_id, code_verifier, redirect_uri, expires_at,
+              expected_issuer, issuer_required, oauth_client_id, oauth_client_source
        from mcp_oauth_states where state = $1`,
       [state],
     );
@@ -963,19 +1250,83 @@ export class McpConnectionService {
     if (iss && row.expected_issuer && iss !== row.expected_issuer) {
       throw new McpError("MCP_OAUTH_ISSUER_MISMATCH", "The authorization response issuer does not match", 400);
     }
+    if (!row.oauth_client_id) {
+      await this.db.query(`delete from mcp_oauth_states where state = $1`, [state]);
+      throw new McpError(
+        "MCP_OAUTH_APP_CHANGED",
+        "OAuth authorization was started by an older server version or without client binding; restart connection",
+        409,
+      );
+    }
+    if (row.redirect_uri !== mcpOAuthCallbackUrl(this.config)) {
+      await this.db.query(`delete from mcp_oauth_states where state = $1`, [state]);
+      throw new McpError(
+        "MCP_OAUTH_REDIRECT_CHANGED",
+        "The callback URL changed while authorization was pending; restart connection",
+        409,
+      );
+    }
     await this.db.query(`delete from mcp_oauth_states where state = $1`, [state]);
     const connection = await this.getRow(row.tenant_id, row.connection_id);
     if (!connection) throw new McpError("MCP_NOT_FOUND", "MCP connection not found", 404);
-    const provider = new McpOAuthProvider(this.db, this.config, connection, {
-      mode: "interactive",
-      state,
-      codeVerifierOverride: row.code_verifier,
-    });
+    const entry = connection.catalogue_id ? catalogueEntry(connection.catalogue_id) : undefined;
+    const preRegistered = entry?.registration === "pre_registered";
     const guardedFetch = createGuardedFetch(
       { allowPrivateUrls: this.cfg.allowPrivateUrls },
       this.fetchImpl,
     );
     try {
+      let resolved: ResolvedOAuthClient;
+      try {
+        resolved = await this.resolveOAuthClient(connection);
+      } catch (error) {
+        if (preRegistered) {
+          throw new McpError(
+            "MCP_OAUTH_APP_CHANGED",
+            "OAuth app changed while authorization was pending; restart connection",
+            409,
+          );
+        }
+        throw error;
+      }
+      let resolvedClient: McpResolvedOAuthApp | undefined;
+      if (resolved.kind === "app") {
+        if (
+          row.oauth_client_source !== resolved.app.source ||
+          row.oauth_client_id !== resolved.app.clientId
+        ) {
+          throw new McpError(
+            "MCP_OAUTH_APP_CHANGED",
+            "OAuth app changed while authorization was pending; restart connection",
+            409,
+          );
+        }
+        resolvedClient = resolved.app;
+      } else {
+        if (row.oauth_client_source !== null) {
+          throw new McpError(
+            "MCP_OAUTH_APP_CHANGED",
+            "OAuth app source changed while authorization was pending; restart connection",
+            409,
+          );
+        }
+        const credentials = decryptMcpCredentials(this.secret, connection.encrypted_credentials);
+        if (!credentials.client?.client_id || credentials.client.client_id !== row.oauth_client_id) {
+          throw new McpError(
+            "MCP_OAUTH_APP_CHANGED",
+            "OAuth client changed while authorization was pending; restart connection",
+            409,
+          );
+        }
+      }
+      const provider = new McpOAuthProvider(this.db, this.config, connection, {
+        mode: "interactive",
+        state,
+        codeVerifierOverride: row.code_verifier,
+        authorizationCodeFlow: true,
+        preRegistered,
+        ...(resolvedClient ? { resolvedClient } : {}),
+      });
       await oauthAuth(provider, {
         serverUrl: connection.server_url,
         authorizationCode: code,
@@ -1056,44 +1407,6 @@ export class McpConnectionService {
     }
   }
 
-  async updateOAuthClient(
-    tenantId: string,
-    id: string,
-    input: { clientId?: string; clientSecret?: string; scope?: string },
-  ): Promise<McpConnectionView | undefined> {
-    const row = await this.getRow(tenantId, id);
-    if (!row) return undefined;
-    if (row.auth_type !== "oauth") throw new McpError("MCP_NOT_OAUTH", "This connection does not use OAuth");
-    const credentials = decryptMcpCredentials(this.secret, row.encrypted_credentials);
-    const authConfig = asAuthConfig(row.auth_config);
-    if (input.clientId?.trim()) {
-      const existingSecret = credentials.client?.client_secret;
-      credentials.client = {
-        client_id: input.clientId.trim(),
-        ...(input.clientSecret ? { client_secret: input.clientSecret } : existingSecret ? { client_secret: existingSecret } : {}),
-      };
-      authConfig.clientId = input.clientId.trim();
-    } else if (input.clientSecret) {
-      if (!credentials.client?.client_id) {
-        throw new McpError("MCP_CLIENT_ID_REQUIRED", "Enter a client ID with the client secret");
-      }
-      credentials.client = { ...credentials.client, client_secret: input.clientSecret };
-    }
-    if (input.scope !== undefined) {
-      if (input.scope.trim()) authConfig.scope = input.scope.trim();
-      else delete authConfig.scope;
-    }
-    delete authConfig.discovery;
-    await this.db.query(
-      `update mcp_connections
-       set encrypted_credentials = $3, auth_config = $4::jsonb, status = 'pending',
-           last_error = null, updated_at = now()
-       where id = $1 and tenant_id = $2`,
-      [id, tenantId, encryptMcpCredentials(this.secret, credentials), JSON.stringify(authConfig)],
-    );
-    return this.get(tenantId, id);
-  }
-
   async disconnect(tenantId: string, id: string): Promise<McpConnectionView | undefined> {
     const row = await this.getRow(tenantId, id);
     if (!row) return undefined;
@@ -1103,6 +1416,8 @@ export class McpConnectionService {
       delete credentials.tokens;
       delete credentials.client;
       delete authConfig.discovery;
+      delete authConfig.clientSource;
+      delete authConfig.clientId;
     } else if (row.auth_type === "bearer") {
       delete credentials.headers;
     }
@@ -1284,12 +1599,27 @@ export class McpConnectionService {
     const current = await this.refreshIfNeeded(row);
     const credentials = decryptMcpCredentials(this.secret, current.encrypted_credentials);
     const headers = credentials.headers ?? {};
+    const entry = current.catalogue_id ? catalogueEntry(current.catalogue_id) : undefined;
+    const preRegistered = entry?.registration === "pre_registered";
+    let resolved: ResolvedOAuthClient | undefined;
+    let resolutionError: unknown;
+    if (current.auth_type === "oauth") {
+      try {
+        resolved = await this.resolveOAuthClient(current);
+      } catch (error) {
+        resolutionError = error;
+        if (!preRegistered || !credentials.tokens?.access_token) throw error;
+      }
+    }
     const authProvider =
       current.auth_type === "oauth"
         ? new McpOAuthProvider(this.db, this.config, current, {
             mode: options.mode ?? "run",
+            preRegistered,
             ...(options.state ? { state: options.state } : {}),
             ...(options.principalId ? { principalId: options.principalId } : {}),
+            ...(resolved?.kind === "app" ? { resolvedClient: resolved.app } : {}),
+            ...(resolutionError instanceof Error ? { resolutionError } : {}),
           })
         : undefined;
     return new McpSdkTransport({
@@ -1320,12 +1650,42 @@ export class McpConnectionService {
     let lock = this.refreshLocks.get(key);
     if (!lock) {
       lock = (async () => {
-        const provider = new McpOAuthProvider(this.db, this.config, row, { mode: "run" });
+        const current = (await this.getRow(row.tenant_id, row.id)) ?? row;
+        const currentCredentials = decryptMcpCredentials(this.secret, current.encrypted_credentials);
+        const currentTokens = currentCredentials.tokens;
+        if (
+          !currentTokens?.refresh_token ||
+          !currentTokens.expires_at ||
+          currentTokens.expires_at > Date.now() + 5 * 60 * 1000
+        ) {
+          return;
+        }
+        const entry = current.catalogue_id ? catalogueEntry(current.catalogue_id) : undefined;
+        const preRegistered = entry?.registration === "pre_registered";
+        const resolved = await this.resolveOAuthClient(current);
+        const expectedClientId =
+          resolved.kind === "app" ? resolved.app.clientId : currentCredentials.client?.client_id;
+        if (
+          !expectedClientId ||
+          !currentTokens.oauth_client_id ||
+          currentTokens.oauth_client_id !== expectedClientId
+        ) {
+          const message = expectedClientId
+            ? TOKEN_PROVENANCE_MISMATCH_MESSAGE
+            : "Reconnect this connection: no OAuth client registration is available for the saved tokens.";
+          await this.setStatus(row.tenant_id, row.id, "needs_auth", message);
+          throw new McpAuthRequired(message, row.id);
+        }
+        const provider = new McpOAuthProvider(this.db, this.config, current, {
+          mode: "run",
+          preRegistered,
+          ...(resolved.kind === "app" ? { resolvedClient: resolved.app } : {}),
+        });
         const guardedFetch = createGuardedFetch(
           { allowPrivateUrls: this.cfg.allowPrivateUrls },
           this.fetchImpl,
         );
-        await oauthAuth(provider, { serverUrl: row.server_url, fetchFn: guardedFetch });
+        await oauthAuth(provider, { serverUrl: current.server_url, fetchFn: guardedFetch });
       })().finally(() => this.refreshLocks.delete(key));
       this.refreshLocks.set(key, lock);
     }

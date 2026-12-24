@@ -472,6 +472,7 @@ describe("MCP OAuth", () => {
       expires_at: Date.now() - 1000,
       refresh_token: "refresh-1",
       scope: "mcp",
+      oauth_client_id: "dcr-client",
     };
     await db.query(
       `update mcp_connections set encrypted_credentials = $3 where id = $1 and tenant_id = $2`,

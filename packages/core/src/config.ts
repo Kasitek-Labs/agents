@@ -1,6 +1,8 @@
 import type { RunSource } from "@kasitek/runtime";
 import { z } from "zod";
 import type { CitationMode } from "./knowledge/contracts.js";
+import { MCP_OAUTH_FAMILIES, oauthEnvNames } from "./mcp/oauth-apps.js";
+import type { McpOAuthAppConfig } from "./mcp/types.js";
 
 export interface EngineConnectionConfig {
   baseUrl: string;
@@ -71,6 +73,8 @@ export interface McpConfig {
   requestTimeoutMs: number;
   maxConnectionsPerTenant: number;
   discoveryCacheTtlMs: number;
+  /** Deployment-level OAuth apps keyed by official provider family. */
+  oauthApps?: Record<string, McpOAuthAppConfig>;
 }
 
 export interface ServerConfig {
@@ -311,6 +315,18 @@ const envSchema = z.object({
   MCP_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
   MCP_MAX_CONNECTIONS_PER_TENANT: z.coerce.number().int().positive().default(50),
   MCP_DISCOVERY_CACHE_TTL_MS: z.coerce.number().int().positive().default(300_000),
+  GOOGLE_OAUTH_CLIENT_ID: z.preprocess(emptyToUndefined, z.string().optional()),
+  GOOGLE_OAUTH_CLIENT_SECRET: z.preprocess(emptyToUndefined, z.string().optional()),
+  SLACK_OAUTH_CLIENT_ID: z.preprocess(emptyToUndefined, z.string().optional()),
+  SLACK_OAUTH_CLIENT_SECRET: z.preprocess(emptyToUndefined, z.string().optional()),
+  GITHUB_OAUTH_CLIENT_ID: z.preprocess(emptyToUndefined, z.string().optional()),
+  GITHUB_OAUTH_CLIENT_SECRET: z.preprocess(emptyToUndefined, z.string().optional()),
+  ASANA_OAUTH_CLIENT_ID: z.preprocess(emptyToUndefined, z.string().optional()),
+  ASANA_OAUTH_CLIENT_SECRET: z.preprocess(emptyToUndefined, z.string().optional()),
+  PAYPAL_OAUTH_CLIENT_ID: z.preprocess(emptyToUndefined, z.string().optional()),
+  PAYPAL_OAUTH_CLIENT_SECRET: z.preprocess(emptyToUndefined, z.string().optional()),
+  BOX_OAUTH_CLIENT_ID: z.preprocess(emptyToUndefined, z.string().optional()),
+  BOX_OAUTH_CLIENT_SECRET: z.preprocess(emptyToUndefined, z.string().optional()),
   PROVIDER_ALLOW_LOCAL_ENDPOINTS: z.enum(["true", "false"]).default("false"),
   KASITEK_INFERENCE_URL: z.preprocess(
     emptyToUndefined,
@@ -392,6 +408,36 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
     engines = z.record(z.string(), engineSchema).parse(rawEngines);
   }
   const production = env.NODE_ENV === "production";
+  const parsedEnv = parsed as unknown as Record<string, string | undefined>;
+  const oauthApps: Record<string, McpOAuthAppConfig> = {};
+  for (const family of MCP_OAUTH_FAMILIES) {
+    const names = oauthEnvNames(family);
+    const rawClientId = parsedEnv[names.clientId];
+    const rawClientSecret = parsedEnv[names.clientSecret];
+    const clientId = typeof rawClientId === "string" ? rawClientId.trim() : "";
+    const clientSecret = typeof rawClientSecret === "string" ? rawClientSecret.trim() : "";
+    if ((clientId && !clientSecret) || (!clientId && clientSecret)) {
+      throw new Error(`${names.clientId} and ${names.clientSecret} must be configured together`);
+    }
+    if (clientId && clientSecret) oauthApps[family.id] = { clientId, clientSecret };
+  }
+  const mcpEnabled = parsed.MCP_CONNECTIONS_ENABLED === "true";
+  if (production && (mcpEnabled || Object.keys(oauthApps).length > 0)) {
+    const baseUrl = parsed.PUBLIC_BASE_URL;
+    let validHttps = false;
+    if (baseUrl) {
+      try {
+        validHttps = new URL(baseUrl).protocol === "https:";
+      } catch {
+        validHttps = false;
+      }
+    }
+    if (!validHttps) {
+      throw new Error(
+        "PUBLIC_BASE_URL must be a configured HTTPS URL in production when MCP connections or deployment OAuth apps are enabled",
+      );
+    }
+  }
   return {
     port: parsed.PORT,
     databaseUrl: parsed.DATABASE_URL,
@@ -591,6 +637,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
       requestTimeoutMs: parsed.MCP_REQUEST_TIMEOUT_MS,
       maxConnectionsPerTenant: parsed.MCP_MAX_CONNECTIONS_PER_TENANT,
       discoveryCacheTtlMs: parsed.MCP_DISCOVERY_CACHE_TTL_MS,
+      ...(Object.keys(oauthApps).length > 0 ? { oauthApps } : {}),
     },
     publicBaseUrl: parsed.PUBLIC_BASE_URL ?? `http://localhost:${parsed.PORT}`,
     ...(parsed.SMTP_URL ? { smtpUrl: parsed.SMTP_URL } : {}),

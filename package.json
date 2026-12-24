@@ -45,6 +45,7 @@
     "dev:engine-approval-dispatcher": "tsx apps/worker/src/engine-approval-dispatcher-main.ts",
     "start:engine-approval-dispatcher": "node dist/apps/worker/src/engine-approval-dispatcher-main.js",
     "cleanup:loop": "tsx apps/api/src/cleanup-main.ts",
+    "oauth-apps:scrub-connection-clients": "tsx apps/api/src/oauth-apps-scrub-main.ts",
     "smoke:compose": "./scripts/compose-smoke.sh",
     "smoke:clean-install": "./scripts/clean-install-smoke.sh",
     "smoke:load": "node scripts/load-smoke.mjs",

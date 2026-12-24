@@ -2,6 +2,8 @@ export * from "./backfill.js";
 export * from "./catalogue.js";
 export * from "./crypto.js";
 export * from "./errors.js";
+export * from "./oauth-apps.js";
+export * from "./oauth-cleanup.js";
 export * from "./oauth-provider.js";
 export * from "./service.js";
 export * from "./transport.js";

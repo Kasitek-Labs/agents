@@ -1003,6 +1003,7 @@ export interface McpCatalogueEntry {
   requiresSetup: boolean;
   setupNote?: string;
   icon: { text: string; color: string };
+  oauthApp?: McpOAuthAppStatus | null;
   connection?: McpConnection | null;
   [key: string]: unknown;
 }
@@ -1018,10 +1019,27 @@ export interface McpConnectionInput {
   scope?: string;
   headers?: Record<string, string>;
   token?: string;
-  clientId?: string;
-  clientSecret?: string;
   requiresApproval?: boolean;
   includeTools?: string[];
+}
+
+export interface McpOAuthAppStatus {
+  family: string;
+  name: string;
+  description: string;
+  setupNote: string;
+  docsUrl: string;
+  scopes: string[];
+  providers: Array<{ id: string; name: string }>;
+  configured: boolean;
+  source: "workspace" | "deployment" | "none";
+  workspaceConfigured: boolean;
+  deploymentConfigured: boolean;
+  callbackUrl: string;
+}
+
+export interface McpOAuthAppAdmin extends McpOAuthAppStatus {
+  clientId: string | null;
 }
 
 export interface KnowledgeDocument {
@@ -2087,6 +2105,20 @@ export class AgentServerClient {
 
   listMcpCatalogue() { return this.request<{ entries: McpCatalogueEntry[] }>("GET", "/v1/mcp/catalogue"); }
   listMcpConnections() { return this.request<{ connections: McpConnection[] }>("GET", "/v1/mcp/connections"); }
+  listMcpOAuthApps() { return this.request<{ apps: McpOAuthAppAdmin[] }>("GET", "/v1/mcp/oauth-apps"); }
+  upsertMcpOAuthApp(provider: string, input: { clientId?: string; clientSecret?: string }) {
+    return this.request<{ app: McpOAuthAppAdmin; clientIdChanged: boolean; secretChanged: boolean }>(
+      "PUT",
+      `/v1/mcp/oauth-apps/${encodeURIComponent(provider)}`,
+      input,
+    );
+  }
+  deleteMcpOAuthApp(provider: string) {
+    return this.request<{ deleted: boolean; app: McpOAuthAppAdmin }>(
+      "DELETE",
+      `/v1/mcp/oauth-apps/${encodeURIComponent(provider)}`,
+    );
+  }
   createMcpConnection(input: McpConnectionInput) { return this.request<{ connection: McpConnection }>("POST", "/v1/mcp/connections", input); }
   getMcpConnection(id: string) { return this.request<{ connection: McpConnection }>("GET", `/v1/mcp/connections/${encodeURIComponent(id)}`); }
   updateMcpConnection(id: string, patch: Record<string, unknown>) { return this.request<{ connection: McpConnection }>("PATCH", `/v1/mcp/connections/${encodeURIComponent(id)}`, patch); }
@@ -2109,7 +2141,6 @@ export class AgentServerClient {
   }
   listMcpConnectionTools(id: string) { return this.request<{ tools: McpTool[] }>("GET", `/v1/mcp/connections/${encodeURIComponent(id)}/tools`); }
   startMcpOAuth(id: string) { return this.request<{ status: string; authorizationUrl?: string; connection: McpConnection }>("POST", `/v1/mcp/connections/${encodeURIComponent(id)}/oauth/start`, {}); }
-  updateMcpOAuthClient(id: string, input: { clientId?: string; clientSecret?: string; scope?: string }) { return this.request<{ connection: McpConnection }>("PATCH", `/v1/mcp/connections/${encodeURIComponent(id)}/oauth/client`, input); }
   disconnectMcpOAuth(id: string) { return this.request<{ connection: McpConnection }>("POST", `/v1/mcp/connections/${encodeURIComponent(id)}/oauth/disconnect`, {}); }
   getMcpHealth() { return this.request<{ health: Record<string, unknown> }>("GET", "/v1/mcp/health"); }
 
