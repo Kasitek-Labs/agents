@@ -90,6 +90,17 @@ export interface ProviderModel {
   contextLength?: number;
   maxOutputTokens?: number;
   free?: boolean;
+  /** Managed gateway model tier (`free`, `free_credit`, `paid`), when advertised. */
+  tier?: "free" | "free_credit" | "paid";
+  /** Whether the workspace can call this model right now, when advertised. */
+  available?: boolean;
+  requiresCredits?: boolean;
+  requiresUpgrade?: boolean;
+  /** Customer-facing price per 1M tokens, when advertised by the gateway. */
+  pricing?: {
+    inputMicroUsdPerMillion?: number;
+    outputMicroUsdPerMillion?: number;
+  };
 }
 
 export interface ProviderCatalogueCapabilities {
@@ -321,12 +332,51 @@ export function isManagedInferencePreset(presetId: string): boolean {
 
 const MANAGED_FREE_MODEL_PATTERN = /^[~a-z0-9][a-z0-9._~/-]*:free$/i;
 
-export function isManagedInferenceModelAllowed(presetId: string, model: string | undefined | null): boolean {
+const managedInferenceAllowlists = new Map<string, ReadonlySet<string>>();
+
+function managedInferenceAllowlistKey(baseUrl: string): string {
+  return baseUrl.trim().replace(/\/+$/, "");
+}
+
+/** Caches the model ids advertised by a managed inference gateway catalogue. */
+export function rememberManagedInferenceModels(
+  baseUrl: string,
+  modelIds: Iterable<string>,
+): void {
+  const key = managedInferenceAllowlistKey(baseUrl);
+  if (!key) return;
+  const allowlist = new Set<string>();
+  for (const id of modelIds) {
+    if (typeof id !== "string") continue;
+    const candidate = id.trim();
+    if (candidate && candidate.length <= 200) allowlist.add(candidate);
+  }
+  if (allowlist.size > 0) managedInferenceAllowlists.set(key, allowlist);
+}
+
+export function managedInferenceModelAllowlist(
+  baseUrl: string | null | undefined,
+): ReadonlySet<string> | null {
+  if (!baseUrl) return null;
+  return managedInferenceAllowlists.get(managedInferenceAllowlistKey(baseUrl)) ?? null;
+}
+
+export function clearManagedInferenceModelAllowlists(): void {
+  managedInferenceAllowlists.clear();
+}
+
+export function isManagedInferenceModelAllowed(
+  presetId: string,
+  model: string | undefined | null,
+  allowlist?: ReadonlySet<string> | null,
+): boolean {
   if (!isManagedInferencePreset(presetId)) return true;
   if (typeof model !== "string") return false;
   const candidate = model.trim();
   if (!candidate || candidate.length > 200) return false;
-  return candidate === MANAGED_INFERENCE_MODEL || MANAGED_FREE_MODEL_PATTERN.test(candidate);
+  if (candidate === MANAGED_INFERENCE_MODEL || MANAGED_FREE_MODEL_PATTERN.test(candidate))
+    return true;
+  return allowlist?.has(candidate) === true;
 }
 
 export function managedPresetDefinition(): ModelProviderPreset {
