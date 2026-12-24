@@ -1,6 +1,6 @@
 import type { ToolDefinition } from "@kasitek/runtime";
 
-export type WebSearchProviderId = "tavily" | "brave" | "exa";
+export type WebSearchProviderId = "tavily" | "brave" | "exa" | "remote";
 
 export interface WebSearchSettings {
   tenantId: string;
@@ -68,8 +68,10 @@ export interface WebSearchProviderResult {
 export interface WebSearchProviderConfig {
   apiKey: string;
   baseUrl?: string;
-  safeSearch: boolean;
-  contextTokens: number;
+  endpointUrl?: string;
+  timeoutMs?: number;
+  safeSearch?: boolean;
+  contextTokens?: number;
 }
 
 export interface WebSearchProvider {

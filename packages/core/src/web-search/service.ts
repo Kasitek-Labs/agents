@@ -4,6 +4,7 @@ import type {
   WebFetchResult,
   WebSearchInput,
   WebSearchProvider,
+  WebSearchProviderCapabilities,
   WebSearchProviderId,
   WebSearchResult,
   WebSearchServiceOptions,
@@ -56,7 +57,7 @@ export interface WebSearchMaskedView {
     defaultBaseUrl: string;
     baseUrl?: string;
     hasApiKey: boolean;
-    capabilities: (typeof WEB_SEARCH_PROVIDER_PRESETS)[WebSearchProviderId]["capabilities"];
+    capabilities: WebSearchProviderCapabilities;
   }>;
   usage: { searches: number; fetches: number; bytesFetched: number };
 }
@@ -119,7 +120,11 @@ export class WebSearchService implements WebSearchServicePort {
     const byProvider = new Map(credentials.map((credential) => [credential.provider, credential]));
     return {
       settings,
-      providers: (Object.keys(WEB_SEARCH_PROVIDER_PRESETS) as WebSearchProviderId[]).map((id) => {
+      providers: (
+        Object.keys(WEB_SEARCH_PROVIDER_PRESETS) as Array<
+          Exclude<WebSearchProviderId, "remote">
+        >
+      ).map((id) => {
         const preset = WEB_SEARCH_PROVIDER_PRESETS[id];
         const credential = byProvider.get(id);
         return {
