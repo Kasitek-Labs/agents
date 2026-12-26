@@ -69,7 +69,7 @@
     "@kasitek/runtime": "file:vendor/kasitek-runtime-0.1.0.tgz",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@mozilla/readability": "^0.6.0",
-    "fastify": "^5.2.0",
+    "fastify": "^5.12.10",
     "fflate": "^0.8.3",
     "jose": "6.3.0",
     "kysely": "^0.29.9",
