@@ -1,11 +1,28 @@
 name: ci
 on:
+  push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
+  release-metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Verify release validation scripts and current metadata
+        run: ./scripts/ci/verify-release-metadata.sh
+
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     services:
       postgres:
         image: mirror.gcr.io/pgvector/pgvector:pg16
@@ -37,55 +54,15 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - name: Build and test engine
-        working-directory: execution
-        run: cargo build -p kasitek-execution-server && cargo test -p kasitek-execution-server
-      - name: Install server
-        working-directory: agents
-        run: pnpm install --frozen-lockfile
-      - name: Memory library boundary
-        working-directory: agents
-        run: pnpm check:memory-boundaries
-      - name: Lint, typecheck, and build
-        working-directory: agents
-        run: pnpm lint && pnpm typecheck && pnpm build
-      - name: OpenAPI spec freshness
-        working-directory: agents
-        run: pnpm generate:openapi && pnpm generate:sdk && git diff --exit-code docs/openapi.json sdk/typescript/src/generated.ts sdk/typescript/src/schema.ts
-      - name: Migrate
+      - name: Verify server, vendored Runtime/Memory, and Execution checks
         working-directory: agents
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/kasitek_agent_server_test
-        run: pnpm migrate
-      - name: Validate Compose files
-        working-directory: agents
-        env:
-          EXECUTION_MODE: engine
-          POSTGRES_PASSWORD: test
-          SERVER_API_KEY: test
-          UI_SESSION_SECRET: test-ui-session-secret-at-least-32-chars
-          SECRETS_KEY: test-secrets-key-at-least-32-chars
-        run: |
-          docker compose --profile engine config >/dev/null
-          docker compose -f deploy/compose.yaml --profile engine config >/dev/null
-      - name: Test
-        working-directory: agents
-        env:
-          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/kasitek_agent_server_test
-          ENGINE_BINARY_REQUIRED: "true"
-        run: |
-          # The engine-mode job runs these six files in parallel with their own Postgres.
-          pnpm test \
-            --exclude test/engine-api-e2e.test.ts \
-            --exclude test/engine-contract.test.ts \
-            --exclude test/engine-run-executor.test.ts \
-            --exclude test/run-session.test.ts \
-            --exclude test/engine-interactive-session.test.ts \
-            --exclude test/engine-child-e2e.test.ts
-
+        run: ./scripts/ci/verify-test.sh
 
   clean-install:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     services:
       postgres:
         image: mirror.gcr.io/pgvector/pgvector:pg16
@@ -109,21 +86,12 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - name: Install and build server
-        working-directory: agents
-        run: pnpm install --frozen-lockfile && pnpm check:memory-boundaries && pnpm build
-      - name: Install, build and test public SDK
-        working-directory: agents/sdk/typescript
-        run: pnpm install --frozen-lockfile --ignore-workspace && pnpm build && pnpm test
-      - name: Install clean-install reference client
-        working-directory: agents
-        run: pnpm --dir reference/clean-install install --frozen-lockfile
-      - name: Clean-install smoke twice from clean schemas
+      - name: Verify SDK tests and clean-install smoke
         working-directory: agents
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/kasitek_agent_server_test
           CLEAN_INSTALL_OUTPUT_DIR: ${{ github.workspace }}/clean-install-artifacts
-        run: ./scripts/clean-install-smoke.sh
+        run: ./scripts/ci/verify-clean-install.sh
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -133,6 +101,7 @@ jobs:
 
   engine-mode:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     services:
       postgres:
         image: mirror.gcr.io/pgvector/pgvector:pg16
@@ -164,20 +133,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - name: Build engine
-        working-directory: execution
-        run: cargo build -p kasitek-execution-server
-      - name: Install server
-        working-directory: agents
-        run: pnpm install --frozen-lockfile && pnpm build
-      - name: Migrate
+      - name: Verify Execution engine-mode integration
         working-directory: agents
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/kasitek_agent_server_test
-        run: pnpm migrate
-      - name: Engine mode tests
-        working-directory: agents
-        env:
-          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/kasitek_agent_server_test
-          ENGINE_BINARY_REQUIRED: "true"
-        run: pnpm test test/engine-api-e2e.test.ts test/engine-contract.test.ts test/engine-run-executor.test.ts test/run-session.test.ts test/engine-interactive-session.test.ts test/engine-child-e2e.test.ts
+        run: ./scripts/ci/verify-engine-mode.sh
