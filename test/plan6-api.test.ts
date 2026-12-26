@@ -532,6 +532,14 @@ describe("Plan 6 replay and sandbox isolation API (AGT-73)", () => {
         expect(toolCalls.some((call) => call.name === "http_probe" && call.status === "ok")).toBe(false);
         expect(JSON.stringify(trial.execution_summary ?? {})).not.toContain("http_probe:ok");
       }
+      // Terminal run status is visible before the separate cleanup transaction commits.
+      await expect.poll(async () => {
+        const run = await db.one<{ cleanup_status: string }>(
+          `select cleanup_status from evaluation_runs where id = $1`,
+          [runId],
+        );
+        return run?.cleanup_status;
+      }, { timeout: 10_000 }).toBe("completed");
       const sandboxDeployments = await db.query<{ id: string }>(
         `select id from deployments where name like 'eval-%' and id = $1`,
         [started.body.run.sandboxDeploymentId],
