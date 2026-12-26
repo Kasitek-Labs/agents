@@ -1029,6 +1029,16 @@
                 "type": "null"
               }
             ]
+          },
+          "oauthApp": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/McpOAuthAppStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -1081,12 +1091,6 @@
             }
           },
           "token": {
-            "type": "string"
-          },
-          "clientId": {
-            "type": "string"
-          },
-          "clientSecret": {
             "type": "string"
           },
           "requiresApproval": {
@@ -3300,6 +3304,84 @@
             "type": "string"
           }
         }
+      },
+      "McpOAuthAppStatus": {
+        "type": "object",
+        "properties": {
+          "family": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "setupNote": {
+            "type": "string"
+          },
+          "docsUrl": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "workspace",
+              "deployment",
+              "none"
+            ]
+          },
+          "workspaceConfigured": {
+            "type": "boolean"
+          },
+          "deploymentConfigured": {
+            "type": "boolean"
+          },
+          "callbackUrl": {
+            "type": "string"
+          }
+        }
+      },
+      "McpOAuthAppAdmin": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/McpOAuthAppStatus"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "clientId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        ]
       }
     }
   },
@@ -3349,15 +3431,29 @@
                     "optOutEnvVars"
                   ],
                   "properties": {
-                    "enabled": { "type": "boolean" },
-                    "active": { "type": "boolean" },
-                    "reason": { "type": "string" },
-                    "endpointConfigured": { "type": "boolean" },
-                    "debug": { "type": "boolean" },
-                    "docsUrl": { "type": "string" },
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "active": {
+                      "type": "boolean"
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "endpointConfigured": {
+                      "type": "boolean"
+                    },
+                    "debug": {
+                      "type": "boolean"
+                    },
+                    "docsUrl": {
+                      "type": "string"
+                    },
                     "optOutEnvVars": {
                       "type": "array",
-                      "items": { "type": "string" }
+                      "items": {
+                        "type": "string"
+                      }
                     }
                   }
                 }
@@ -7689,6 +7785,191 @@
         }
       }
     },
+    "/v1/mcp/oauth-apps": {
+      "get": {
+        "summary": "List official OAuth app provider families with workspace/deployment status (admin)",
+        "responses": {
+          "200": {
+            "description": "OAuth app provider families",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "apps": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/McpOAuthAppAdmin"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/mcp/oauth-apps/{provider}": {
+      "put": {
+        "summary": "Create or update a workspace OAuth app override",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "clientId": {
+                    "type": "string"
+                  },
+                  "clientSecret": {
+                    "type": "string",
+                    "writeOnly": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OAuth app updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "app": {
+                      "$ref": "#/components/schemas/McpOAuthAppAdmin"
+                    },
+                    "clientIdChanged": {
+                      "type": "boolean"
+                    },
+                    "secretChanged": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Remove a workspace OAuth app override",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OAuth app override removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "deleted": {
+                      "type": "boolean"
+                    },
+                    "app": {
+                      "$ref": "#/components/schemas/McpOAuthAppAdmin"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/mcp/connections": {
       "get": {
         "summary": "List MCP connections",
@@ -8047,68 +8328,6 @@
           },
           "409": {
             "description": "client registration required",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/mcp/connections/{id}/oauth/client": {
-      "patch": {
-        "summary": "Set a pre-registered OAuth client",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "clientId": {
-                    "type": "string"
-                  },
-                  "clientSecret": {
-                    "type": "string"
-                  },
-                  "scope": {
-                    "type": "string"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "MCP connection",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "connection": {
-                      "$ref": "#/components/schemas/McpConnection"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "not found",
             "content": {
               "application/json": {
                 "schema": {

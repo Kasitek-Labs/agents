@@ -10,15 +10,27 @@ import type { Database } from "../../../db/src/db.js";
 import type { ServerConfig } from "../config.js";
 import { secretsKeyFor } from "../providers.js";
 import { decryptMcpCredentials, encryptMcpCredentials } from "./crypto.js";
-import { McpAuthRequired } from "./errors.js";
+import { McpAuthRequired, McpClientRegistrationRequired } from "./errors.js";
 import type { JsonObject } from "@kasitek/runtime";
-import type { McpConnectionRow, McpCredentials } from "./types.js";
+import type {
+  McpConnectionRow,
+  McpCredentials,
+  McpResolvedOAuthApp,
+} from "./types.js";
 
 export interface McpOAuthProviderOptions {
   mode: "interactive" | "run";
   principalId?: string;
   state?: string;
   codeVerifierOverride?: string;
+  /** Resolved workspace/deployment app for an official pre-registered provider. */
+  resolvedClient?: McpResolvedOAuthApp;
+  /** Pre-registered providers must never fall through to SDK DCR/CIMD. */
+  preRegistered?: boolean;
+  /** Resolution error to surface if SDK auth tries to use client information. */
+  resolutionError?: Error;
+  /** True for the authorization-code exchange so stale tokens from an earlier client are dropped. */
+  authorizationCodeFlow?: boolean;
 }
 
 function baseUrlFor(config: ServerConfig): string {
@@ -87,11 +99,14 @@ export class McpOAuthProvider implements OAuthClientProvider {
       | Record<string, unknown>
       | undefined;
     const issuerRequired = metadata?.authorization_response_iss_parameter_supported === true;
+    const snapshotClientId = this.effectiveClientId() ?? null;
+    const snapshotSource = this.options.resolvedClient?.source ?? null;
     await this.db.query(
       `insert into mcp_oauth_states(
          state, tenant_id, connection_id, principal_id, code_verifier,
-         redirect_uri, expected_issuer, issuer_required, scopes, resource, expires_at
-       ) values ($1, $2, $3, $4, '', $5, $6, $7, $8, $9, now() + interval '10 minutes')`,
+         redirect_uri, expected_issuer, issuer_required, scopes, resource,
+         oauth_client_id, oauth_client_source, expires_at
+       ) values ($1, $2, $3, $4, '', $5, $6, $7, $8, $9, $10, $11, now() + interval '10 minutes')`,
       [
         state,
         this.connection.tenant_id,
@@ -102,6 +117,8 @@ export class McpOAuthProvider implements OAuthClientProvider {
         issuerRequired,
         scope ?? null,
         resource ?? null,
+        snapshotClientId,
+        snapshotSource,
       ],
     );
     this.pendingState = state;
@@ -131,30 +148,69 @@ export class McpOAuthProvider implements OAuthClientProvider {
   }
 
   clientInformation(): OAuthClientInformationMixed | undefined {
+    if (this.options.resolvedClient) {
+      return {
+        client_id: this.options.resolvedClient.clientId,
+        client_secret: this.options.resolvedClient.clientSecret,
+        token_endpoint_auth_method: this.options.resolvedClient.tokenEndpointAuthMethod,
+      } as OAuthClientInformationMixed;
+    }
+    if (this.options.preRegistered) {
+      throw (
+        this.options.resolutionError ??
+        new McpClientRegistrationRequired(
+          "This provider requires an OAuth app. Configure it in Settings → OAuth apps or deployment configuration.",
+          { callbackUrl: this.redirectUrl },
+        )
+      );
+    }
     return this.credentials.client as OAuthClientInformationMixed | undefined;
   }
 
   async saveClientInformation(clientInformation: OAuthClientInformationMixed): Promise<void> {
+    // SDK auth() calls this to stamp issuer binding. A resolved pre-registered
+    // app is supplied on every call from configuration, so it must never be
+    // written into the connection's encrypted credentials.
+    if (this.options.resolvedClient) return;
+    if (this.options.preRegistered) {
+      throw (
+        this.options.resolutionError ??
+        new McpClientRegistrationRequired(
+          "This provider requires an OAuth app and cannot use dynamic client registration.",
+          { callbackUrl: this.redirectUrl },
+        )
+      );
+    }
     this.credentials = {
       ...this.credentials,
       client: clientInformation as McpCredentials["client"],
     };
+    const metadataUrl = mcpClientMetadataUrl(this.config);
+    const nextConfig: JsonObject = { ...this.authConfig };
     if (typeof clientInformation.client_id === "string") {
-      this.authConfig = { ...this.authConfig, clientId: clientInformation.client_id };
+      nextConfig.clientSource =
+        metadataUrl && clientInformation.client_id === metadataUrl ? "sdk_cimd" : "sdk_dcr";
+      delete nextConfig.clientId;
     }
+    this.authConfig = nextConfig;
     await this.persist();
   }
 
   tokens(): OAuthTokens | undefined {
     const tokens = this.credentials.tokens;
     if (!tokens?.access_token) return undefined;
+    const effectiveClientId = this.effectiveClientId();
+    const provenanceMatches =
+      effectiveClientId !== undefined && tokens.oauth_client_id === effectiveClientId;
     return {
       access_token: tokens.access_token,
       token_type: tokens.token_type ?? "Bearer",
       ...(tokens.expires_at
         ? { expires_in: Math.max(0, Math.floor((tokens.expires_at - Date.now()) / 1000)) }
         : {}),
-      ...(tokens.refresh_token ? { refresh_token: tokens.refresh_token } : {}),
+      // Never let the SDK refresh a token with a different client. The access
+      // token remains usable until expiry, then auth falls back to reconnect.
+      ...(provenanceMatches && tokens.refresh_token ? { refresh_token: tokens.refresh_token } : {}),
       ...(tokens.scope ? { scope: tokens.scope } : {}),
       ...(tokens.issuer ? { issuer: tokens.issuer } : {}),
       ...(tokens.id_token ? { id_token: tokens.id_token } : {}),
@@ -163,6 +219,17 @@ export class McpOAuthProvider implements OAuthClientProvider {
 
   async saveTokens(tokens: OAuthTokens): Promise<void> {
     const expiresAt = tokens.expires_in ? Date.now() + tokens.expires_in * 1000 : undefined;
+    const previous = this.credentials.tokens;
+    const effectiveClientId = this.effectiveClientId() ?? previous?.oauth_client_id;
+    const source =
+      this.options.resolvedClient?.source ??
+      (previous && previous.oauth_client_id === effectiveClientId ? previous.oauth_client_source : undefined);
+    const priorIdToken =
+      !this.options.authorizationCodeFlow &&
+      previous?.id_token &&
+      previous.oauth_client_id === effectiveClientId
+        ? previous.id_token
+        : undefined;
     this.credentials = {
       ...this.credentials,
       tokens: {
@@ -173,9 +240,13 @@ export class McpOAuthProvider implements OAuthClientProvider {
         ...(tokens.refresh_token ? { refresh_token: tokens.refresh_token } : {}),
         ...(tokens.scope ? { scope: tokens.scope } : {}),
         ...(tokens.issuer ? { issuer: tokens.issuer } : {}),
-        ...((tokens.id_token ?? this.credentials.tokens?.id_token)
-          ? { id_token: tokens.id_token ?? this.credentials.tokens?.id_token }
-          : {}),
+        ...(tokens.id_token
+          ? { id_token: tokens.id_token }
+          : priorIdToken
+            ? { id_token: priorIdToken }
+            : {}),
+        ...(effectiveClientId ? { oauth_client_id: effectiveClientId } : {}),
+        ...(source ? { oauth_client_source: source } : {}),
       },
     };
     await this.persist();
@@ -207,6 +278,8 @@ export class McpOAuthProvider implements OAuthClientProvider {
     }
     if (scope === "all" || scope === "client") {
       this.credentials = { ...this.credentials, client: undefined };
+      const { clientSource: _clientSource, clientId: _clientId, ...rest } = this.authConfig;
+      this.authConfig = rest;
     }
     if (scope === "all" || scope === "discovery") {
       const { discovery: _discovery, ...rest } = this.authConfig;
@@ -219,6 +292,13 @@ export class McpOAuthProvider implements OAuthClientProvider {
       }
     }
     await this.persist();
+  }
+
+  private effectiveClientId(): string | undefined {
+    if (this.options.resolvedClient) return this.options.resolvedClient.clientId;
+    if (this.options.preRegistered) return undefined;
+    const clientId = this.credentials.client?.client_id;
+    return typeof clientId === "string" && clientId ? clientId : undefined;
   }
 
   private async persist(): Promise<void> {

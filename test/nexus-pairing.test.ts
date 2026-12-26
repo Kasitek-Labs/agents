@@ -819,6 +819,10 @@ describe("Nexus Agent Server pairing", () => {
     expect(connections.statusCode).toBe(200);
     expect(connections.json().canManage).toBe(true);
 
+    const oauthApps = await pairedRequest(managerToken, browser, "GET", "/v1/mcp/oauth-apps");
+    expect(oauthApps.statusCode).toBe(200);
+    expect(Array.isArray(oauthApps.json().apps)).toBe(true);
+
     const createdConnection = await pairedRequest(managerToken, browser, "POST", "/v1/provider-connections", {
       payload: {
         name: "Paired owner connection",
@@ -895,6 +899,9 @@ describe("Nexus Agent Server pairing", () => {
     const readConnections = await pairedRequest(readToken, browser, "GET", "/v1/provider-connections");
     expect(readConnections.statusCode).toBe(200);
     expect(readConnections.json().canManage).toBe(false);
+    const readOauthApps = await pairedRequest(readToken, browser, "GET", "/v1/mcp/oauth-apps");
+    expect(readOauthApps.statusCode).toBe(403);
+    expect(readOauthApps.json().error.code).toBe("MISSING_PERMISSION");
     const readWebSearch = await pairedRequest(readToken, browser, "GET", "/v1/web-search");
     expect(readWebSearch.statusCode).toBe(403);
     expect(readWebSearch.json().error.code).toBe("MISSING_PERMISSION");

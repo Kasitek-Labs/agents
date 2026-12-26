@@ -39,6 +39,7 @@ describe("configFromEnv fail-closed behaviour", () => {
       NODE_ENV: "production",
       SERVER_API_KEY: "real-secret-key",
       UI_SESSION_SECRET: "y".repeat(32),
+      PUBLIC_BASE_URL: "https://agents.example.com",
     });
     expect(config.apiKey).toBe("real-secret-key");
     expect(config.ui.secureCookies).toBe(true);
@@ -74,6 +75,54 @@ describe("configFromEnv fail-closed behaviour", () => {
     expect(defaults.smtpUrl).toBeUndefined();
     expect(defaults.resendApiKey).toBeUndefined();
     expect(defaults.passwordResetDebugReturnLink).toBeUndefined();
+  });
+
+  it("parses official provider OAuth app env pairs and rejects half-configured pairs", () => {
+    const config = configFromEnv({
+      ...baseEnv,
+      GOOGLE_OAUTH_CLIENT_ID: "google-id",
+      GOOGLE_OAUTH_CLIENT_SECRET: "google-secret",
+      PAYPAL_OAUTH_CLIENT_ID: "paypal-id",
+      PAYPAL_OAUTH_CLIENT_SECRET: "paypal-secret",
+    });
+    expect(config.mcp?.oauthApps).toEqual({
+      google: { clientId: "google-id", clientSecret: "google-secret" },
+      paypal: { clientId: "paypal-id", clientSecret: "paypal-secret" },
+    });
+
+    expect(() =>
+      configFromEnv({
+        ...baseEnv,
+        SLACK_OAUTH_CLIENT_ID: "slack-id",
+      }),
+    ).toThrow(/SLACK_OAUTH_CLIENT_ID and SLACK_OAUTH_CLIENT_SECRET must be configured together/);
+    expect(() =>
+      configFromEnv({
+        ...baseEnv,
+        GITHUB_OAUTH_CLIENT_SECRET: "github-secret",
+      }),
+    ).toThrow(/GITHUB_OAUTH_CLIENT_ID and GITHUB_OAUTH_CLIENT_SECRET must be configured together/);
+  });
+
+  it("requires an HTTPS PUBLIC_BASE_URL when deployment OAuth apps are configured in production", () => {
+    const productionEnv = {
+      ...baseEnv,
+      NODE_ENV: "production",
+      SERVER_API_KEY: "real-secret-key",
+      UI_SESSION_SECRET: "y".repeat(32),
+      GOOGLE_OAUTH_CLIENT_ID: "google-id",
+      GOOGLE_OAUTH_CLIENT_SECRET: "google-secret",
+    };
+    expect(() => configFromEnv(productionEnv)).toThrow(/PUBLIC_BASE_URL must be a configured HTTPS URL/);
+    expect(() =>
+      configFromEnv({ ...productionEnv, PUBLIC_BASE_URL: "http://mcp.example.com" }),
+    ).toThrow(/PUBLIC_BASE_URL must be a configured HTTPS URL/);
+    const configured = configFromEnv({
+      ...productionEnv,
+      PUBLIC_BASE_URL: "https://mcp.example.com",
+    });
+    expect(configured.publicBaseUrl).toBe("https://mcp.example.com");
+    expect(configured.mcp?.oauthApps?.google?.clientId).toBe("google-id");
   });
 
   it("refuses password reset debug links in production", () => {

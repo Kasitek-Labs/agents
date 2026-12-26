@@ -4999,6 +4999,181 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/mcp/oauth-apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List official OAuth app provider families with workspace/deployment status (admin) */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OAuth app provider families */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            apps?: components["schemas"]["McpOAuthAppAdmin"][];
+                        };
+                    };
+                };
+                /** @description unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/oauth-apps/{provider}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Create or update a workspace OAuth app override */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    provider: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        clientId?: string;
+                        clientSecret?: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description OAuth app updated */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            app?: components["schemas"]["McpOAuthAppAdmin"];
+                            clientIdChanged?: boolean;
+                            secretChanged?: boolean;
+                        };
+                    };
+                };
+                /** @description invalid request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        /** Remove a workspace OAuth app override */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    provider: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OAuth app override removed */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            deleted?: boolean;
+                            app?: components["schemas"]["McpOAuthAppAdmin"];
+                        };
+                    };
+                };
+                /** @description forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/mcp/connections": {
         parameters: {
             query?: never;
@@ -5368,63 +5543,6 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
-        trace?: never;
-    };
-    "/v1/mcp/connections/{id}/oauth/client": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        /** Set a pre-registered OAuth client */
-        patch: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        clientId?: string;
-                        clientSecret?: string;
-                        scope?: string;
-                    };
-                };
-            };
-            responses: {
-                /** @description MCP connection */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            connection?: components["schemas"]["McpConnection"];
-                        };
-                    };
-                };
-                /** @description not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
         trace?: never;
     };
     "/v1/mcp/connections/{id}/oauth/disconnect": {
@@ -30475,6 +30593,7 @@ export interface components {
                 color?: string;
             };
             connection?: components["schemas"]["McpConnection"] | null;
+            oauthApp?: components["schemas"]["McpOAuthAppStatus"] | null;
         };
         McpConnectionInput: {
             name: string;
@@ -30492,8 +30611,6 @@ export interface components {
                 [key: string]: string;
             };
             token?: string;
-            clientId?: string;
-            clientSecret?: string;
             requiresApproval?: boolean;
             includeTools?: string[];
         };
@@ -31134,6 +31251,27 @@ export interface components {
             };
             hasMore?: boolean;
             nextCursor?: string;
+        };
+        McpOAuthAppStatus: {
+            family?: string;
+            name?: string;
+            description?: string;
+            setupNote?: string;
+            docsUrl?: string;
+            scopes?: string[];
+            providers?: {
+                id?: string;
+                name?: string;
+            }[];
+            configured?: boolean;
+            /** @enum {string} */
+            source?: "workspace" | "deployment" | "none";
+            workspaceConfigured?: boolean;
+            deploymentConfigured?: boolean;
+            callbackUrl?: string;
+        };
+        McpOAuthAppAdmin: components["schemas"]["McpOAuthAppStatus"] & {
+            clientId?: string | null;
         };
     };
     responses: never;

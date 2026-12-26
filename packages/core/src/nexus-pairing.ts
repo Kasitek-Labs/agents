@@ -1424,6 +1424,7 @@ function pairedPermissionCandidates(method: string, pathname: string): readonly 
     case "memory":
       return read ? ["memory:read"] : ["memory:write"];
     case "mcp":
+      if (pathname.startsWith("/v1/mcp/oauth-apps")) return ["providers:manage"];
       if (pathname.startsWith("/v1/mcp/oauth")) return [];
       return read ? ["tools:read"] : ["tools:write"];
     case "tools":

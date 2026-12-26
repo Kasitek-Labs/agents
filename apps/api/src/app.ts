@@ -14056,9 +14056,64 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     };
   });
 
+  const oauthAppAccessError = (reply: FastifyReply) => {
+    reply.code(403);
+    return {
+      error: {
+        code: "FORBIDDEN",
+        message: "providers:manage permission or admin role required to manage OAuth apps",
+      },
+    };
+  };
+
   app.get("/v1/mcp/catalogue", async (request) => {
     const auth = request.auth!;
     return { entries: await mcp.catalogue(auth.tenantId) };
+  });
+
+  app.get("/v1/mcp/oauth-apps", async (request, reply) => {
+    const auth = request.auth!;
+    if (!canManageProviders(auth)) return oauthAppAccessError(reply);
+    return { apps: await mcp.listOAuthApps(auth.tenantId) };
+  });
+
+  app.put("/v1/mcp/oauth-apps/:provider", async (request, reply) => {
+    const auth = request.auth!;
+    if (!canManageProviders(auth)) return oauthAppAccessError(reply);
+    const { provider } = request.params as { provider: string };
+    const body = (request.body ?? {}) as { clientId?: string; clientSecret?: string };
+    try {
+      const result = await mcp.upsertOAuthApp(
+        auth.tenantId,
+        provider,
+        { clientId: body.clientId, clientSecret: body.clientSecret },
+        auth.principalId,
+      );
+      await audit(deps.db, auth, "mcp.oauth_app.update", "oauth_app", result.app.family, {
+        provider: result.app.family,
+        clientIdChanged: result.clientIdChanged,
+        secretChanged: result.secretChanged,
+      });
+      return result;
+    } catch (error) {
+      return mcpError(reply, error);
+    }
+  });
+
+  app.delete("/v1/mcp/oauth-apps/:provider", async (request, reply) => {
+    const auth = request.auth!;
+    if (!canManageProviders(auth)) return oauthAppAccessError(reply);
+    const { provider } = request.params as { provider: string };
+    try {
+      const result = await mcp.deleteOAuthApp(auth.tenantId, provider);
+      await audit(deps.db, auth, "mcp.oauth_app.delete", "oauth_app", result.app.family, {
+        provider: result.app.family,
+        deleted: result.deleted,
+      });
+      return result;
+    } catch (error) {
+      return mcpError(reply, error);
+    }
   });
 
   app.get("/v1/mcp/connections", async (request) => {
@@ -14099,8 +14154,19 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const auth = request.auth!;
     if (!canManageTools(auth)) return toolsAccessError(reply);
     const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (body.clientId !== undefined || body.clientSecret !== undefined) {
+      reply.code(400);
+      return {
+        error: {
+          code: "MCP_LEGACY_OAUTH_CLIENT_FIELDS",
+          message:
+            "OAuth app credentials are configured in Settings → OAuth apps or deployment configuration, not on a connection.",
+        },
+      };
+    }
     try {
-      const connection = await mcp.update(auth.tenantId, id, request.body as McpConnectionPatch);
+      const connection = await mcp.update(auth.tenantId, id, body as McpConnectionPatch);
       if (!connection) {
         reply.code(404);
         return { error: { code: "NOT_FOUND", message: "MCP connection not found" } };
@@ -14733,24 +14799,6 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         status: result.status,
       });
       return result;
-    } catch (error) {
-      return mcpError(reply, error);
-    }
-  });
-
-  app.patch("/v1/mcp/connections/:id/oauth/client", async (request, reply) => {
-    const auth = request.auth!;
-    if (!canManageTools(auth)) return toolsAccessError(reply);
-    const { id } = request.params as { id: string };
-    const body = request.body as { clientId?: string; clientSecret?: string; scope?: string };
-    try {
-      const connection = await mcp.updateOAuthClient(auth.tenantId, id, body ?? {});
-      if (!connection) {
-        reply.code(404);
-        return { error: { code: "NOT_FOUND", message: "MCP connection not found" } };
-      }
-      await audit(deps.db, auth, "mcp.oauth.client.update", "mcp_connection", id);
-      return { connection };
     } catch (error) {
       return mcpError(reply, error);
     }

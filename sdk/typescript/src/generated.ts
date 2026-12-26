@@ -488,6 +488,21 @@ export const openapiOperations = [
   },
   {
     "method": "GET",
+    "path": "/v1/mcp/oauth-apps",
+    "description": null
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/mcp/oauth-apps/{provider}",
+    "description": null
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/mcp/oauth-apps/{provider}",
+    "description": null
+  },
+  {
+    "method": "GET",
     "path": "/v1/mcp/connections",
     "description": null
   },
@@ -524,11 +539,6 @@ export const openapiOperations = [
   {
     "method": "POST",
     "path": "/v1/mcp/connections/{id}/oauth/start",
-    "description": null
-  },
-  {
-    "method": "PATCH",
-    "path": "/v1/mcp/connections/{id}/oauth/client",
     "description": null
   },
   {

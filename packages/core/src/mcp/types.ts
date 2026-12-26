@@ -166,14 +166,48 @@ export interface McpConnectionInput {
   transport?: McpTransportType;
   authType: McpAuthType;
   catalogueId?: string;
+  /** Optional non-secret scope hint for custom MCP DCR/CIMD connections only. */
   scope?: string;
   headers?: Record<string, string>;
   token?: string;
-  clientId?: string;
-  clientSecret?: string;
   includeTools?: string[];
   /** Default risk class for every discovered tool on this connection. */
   risk?: ToolRisk;
+}
+
+export type McpOAuthClientSource = "workspace" | "deployment";
+export type McpOAuthTokenEndpointAuthMethod = "client_secret_basic" | "client_secret_post";
+
+export interface McpOAuthAppConfig {
+  clientId: string;
+  clientSecret: string;
+}
+
+export interface McpResolvedOAuthApp {
+  family: string;
+  source: McpOAuthClientSource;
+  clientId: string;
+  clientSecret: string;
+  tokenEndpointAuthMethod: McpOAuthTokenEndpointAuthMethod;
+}
+
+export interface McpOAuthAppStatus {
+  family: string;
+  name: string;
+  description: string;
+  setupNote: string;
+  docsUrl: string;
+  scopes: string[];
+  providers: Array<{ id: string; name: string }>;
+  configured: boolean;
+  source: "workspace" | "deployment" | "none";
+  workspaceConfigured: boolean;
+  deploymentConfigured: boolean;
+  callbackUrl: string;
+}
+
+export interface McpOAuthAppAdminView extends McpOAuthAppStatus {
+  clientId: string | null;
 }
 
 export interface McpConnectionPatch {
@@ -207,6 +241,9 @@ export interface McpCredentials {
     scope?: string;
     issuer?: string;
     id_token?: string;
+    /** Non-secret OAuth client ID that issued these tokens. */
+    oauth_client_id?: string;
+    oauth_client_source?: "workspace" | "deployment";
   };
   client?: {
     client_id: string;
