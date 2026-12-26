@@ -5,65 +5,280 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Validated release tag to check out and package (for example v0.2.0)"
+        required: true
+        type: string
+      publish:
+        description: "Publish container, npm, and GitHub release artifacts (false performs validation and packaging only)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
-jobs:
-  verify:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: pnpm
-      - name: Verify server build
-        run: pnpm install --frozen-lockfile && pnpm lint && pnpm typecheck && pnpm build
-      - name: Verify TypeScript SDK
-        working-directory: sdk/typescript
-        run: pnpm install --frozen-lockfile --ignore-workspace && pnpm build && pnpm test
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
-  github-release:
-    needs: verify
-    if: startsWith(github.ref, 'refs/tags/v')
+jobs:
+  preflight:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
-      contents: write
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      version: ${{ steps.validate.outputs.version }}
+      major_minor: ${{ steps.validate.outputs.major_minor }}
+      sdk_version: ${{ steps.validate.outputs.sdk_version }}
+      runtime_version: ${{ steps.validate.outputs.runtime_version }}
+      memory_version: ${{ steps.validate.outputs.memory_version }}
+      source_sha: ${{ steps.validate.outputs.source_sha }}
+      missing_checks: ${{ steps.ci.outputs.missing_checks }}
     steps:
+      - name: Require validated tag for manual release
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.tag == ''
+        run: |
+          echo "workflow_dispatch requires inputs.tag (for example v0.2.0); manual releases must identify the validated tagged source." >&2
+          exit 1
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
+          fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - name: Pack TypeScript SDK release artifact
-        working-directory: sdk/typescript
+      - name: Validate tag, versions, changelog, and tagged source
+        id: validate
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: node scripts/release/validate-release.mjs --tag "$RELEASE_TAG" --output "$GITHUB_OUTPUT"
+      - name: Reuse or identify missing CI checks for exact release commit
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          pnpm install --frozen-lockfile --ignore-workspace
-          pnpm build
-          mkdir -p ../../release-artifacts
-          pnpm pack --pack-destination ../../release-artifacts
-          (cd ../../release-artifacts && sha256sum *.tgz > SHA256SUMS.txt)
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+          node scripts/release/check-ci.mjs \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "${{ steps.validate.outputs.source_sha }}" \
+            --workflow ci.yml \
+            --required "release-metadata,test,clean-install,engine-mode" \
+            --output "$GITHUB_OUTPUT"
+      - name: Record validated release source
+        env:
+          MISSING_CHECKS: ${{ steps.ci.outputs.missing_checks }}
+          SATISFIED_CHECKS: ${{ steps.ci.outputs.satisfied_checks }}
+        run: |
+          {
+            echo "### Validated release source"
+            echo ""
+            echo "- Tag: \`${{ steps.validate.outputs.tag }}\`"
+            echo "- Source commit: \`${{ steps.validate.outputs.source_sha }}\`"
+            echo "- Server version: \`${{ steps.validate.outputs.version }}\`"
+            echo "- SDK version: \`${{ steps.validate.outputs.sdk_version }}\`"
+            echo "- Bundled Runtime/Memory: \`${{ steps.validate.outputs.runtime_version }}\` / \`${{ steps.validate.outputs.memory_version }}\`"
+            echo "- Reused exact-commit CI checks: \`${SATISFIED_CHECKS:-none}\`"
+            echo "- Checks to run once in this workflow: \`${MISSING_CHECKS:-none}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify-release-metadata:
+    needs: preflight
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(format(',{0},', needs.preflight.outputs.missing_checks), ',release-metadata,') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
         with:
-          generate_release_notes: true
-          files: |
+          ref: ${{ needs.preflight.outputs.source_sha }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Run missing release-metadata check once
+        run: ./scripts/ci/verify-release-metadata.sh
+
+  verify-test:
+    needs: preflight
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(format(',{0},', needs.preflight.outputs.missing_checks), ',test,') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: mirror.gcr.io/pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: kasitek_agent_server_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+          path: agents
+      - uses: actions/checkout@v7
+        with:
+          repository: Kasitek-Labs/execution
+          path: execution
+      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: execution
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Run missing server/Execution CI check once
+        working-directory: agents
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/kasitek_agent_server_test
+        run: ./scripts/ci/verify-test.sh
+
+  verify-clean-install:
+    needs: preflight
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(format(',{0},', needs.preflight.outputs.missing_checks), ',clean-install,') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: mirror.gcr.io/pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: kasitek_agent_server_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+          path: agents
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Run missing clean-install CI check once
+        working-directory: agents
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/kasitek_agent_server_test
+        run: ./scripts/ci/verify-clean-install.sh
+
+  verify-engine-mode:
+    needs: preflight
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(format(',{0},', needs.preflight.outputs.missing_checks), ',engine-mode,') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: mirror.gcr.io/pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: kasitek_agent_server_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+          path: agents
+      - uses: actions/checkout@v7
+        with:
+          repository: Kasitek-Labs/execution
+          path: execution
+      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: execution
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Run missing engine-mode CI check once
+        working-directory: agents
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/kasitek_agent_server_test
+        run: ./scripts/ci/verify-engine-mode.sh
+
+  package-sdk:
+    needs:
+      - preflight
+      - verify-release-metadata
+      - verify-test
+      - verify-clean-install
+      - verify-engine-mode
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.verify-release-metadata.result == 'success' || needs.verify-release-metadata.result == 'skipped') && (needs.verify-test.result == 'success' || needs.verify-test.result == 'skipped') && (needs.verify-clean-install.result == 'success' || needs.verify-clean-install.result == 'skipped') && (needs.verify-engine-mode.result == 'success' || needs.verify-engine-mode.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Build SDK
+        working-directory: sdk/typescript
+        run: pnpm install --frozen-lockfile --ignore-workspace && pnpm build
+      - name: Pack and verify SDK tarball once
+        run: node scripts/release/pack-sdk.mjs --root . --out-dir release-artifacts
+      - uses: actions/upload-artifact@v7
+        with:
+          name: agents-sdk-tarball
+          path: |
             release-artifacts/*.tgz
             release-artifacts/SHA256SUMS.txt
+          retention-days: 14
+      - name: Dry run summary
+        if: ${{ !(startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
+        run: |
+          echo "Dry run complete for ${{ needs.preflight.outputs.tag }} at ${{ needs.preflight.outputs.source_sha }}: validated tag/source/CI and uploaded the verified SDK tarball artifact; no registry, container, or GitHub release writes were performed." >> "$GITHUB_STEP_SUMMARY"
 
   docker:
-    needs: verify
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs:
+      - preflight
+      - verify-release-metadata
+      - verify-test
+      - verify-clean-install
+      - verify-engine-mode
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.verify-release-metadata.result == 'success' || needs.verify-release-metadata.result == 'skipped') && (needs.verify-test.result == 'success' || needs.verify-test.result == 'skipped') && (needs.verify-clean-install.result == 'success' || needs.verify-clean-install.result == 'skipped') && (needs.verify-engine-mode.result == 'success' || needs.verify-engine-mode.result == 'skipped') && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
@@ -75,10 +290,13 @@ jobs:
         with:
           images: ghcr.io/kasitek-labs/agents
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=ref,event=tag
+            type=raw,value=${{ needs.preflight.outputs.version }}
+            type=raw,value=${{ needs.preflight.outputs.major_minor }}
+            type=raw,value=${{ needs.preflight.outputs.tag }}
             type=raw,value=latest
+          labels: |
+            org.opencontainers.image.version=${{ needs.preflight.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.preflight.outputs.source_sha }}
       - id: build
         uses: docker/build-push-action@v7
         with:
@@ -87,6 +305,9 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            NEXUS_BUILD_ID=${{ needs.preflight.outputs.source_sha }}
+            NEXUS_SERVER_VERSION=${{ needs.preflight.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - uses: actions/attest-build-provenance@v4
@@ -96,29 +317,79 @@ jobs:
           push-to-registry: true
 
   publish-npm:
-    needs: verify
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs:
+      - preflight
+      - verify-release-metadata
+      - verify-test
+      - verify-clean-install
+      - verify-engine-mode
+      - package-sdk
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.verify-release-metadata.result == 'success' || needs.verify-release-metadata.result == 'skipped') && (needs.verify-test.result == 'success' || needs.verify-test.result == 'skipped') && (needs.verify-clean-install.result == 'success' || needs.verify-clean-install.result == 'skipped') && (needs.verify-engine-mode.result == 'success' || needs.verify-engine-mode.result == 'skipped') && needs.package-sdk.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
       - uses: actions/setup-node@v7
         with:
           node-version: 24
           registry-url: "https://registry.npmjs.org"
-      - name: Build and publish @kasitek/agents-client
-        working-directory: sdk/typescript
+      - uses: actions/download-artifact@v7
+        with:
+          name: agents-sdk-tarball
+          path: release-artifacts
+      - name: Publish verified @kasitek/agents-client tarball
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: node scripts/release/publish-npm.mjs --root . --artifact-dir release-artifacts
+
+  github-release:
+    needs:
+      - preflight
+      - verify-release-metadata
+      - verify-test
+      - verify-clean-install
+      - verify-engine-mode
+      - package-sdk
+      - publish-npm
+      - docker
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.verify-release-metadata.result == 'success' || needs.verify-release-metadata.result == 'skipped') && (needs.verify-test.result == 'success' || needs.verify-test.result == 'skipped') && (needs.verify-clean-install.result == 'success' || needs.verify-clean-install.result == 'skipped') && (needs.verify-engine-mode.result == 'success' || needs.verify-engine-mode.result == 'skipped') && needs.package-sdk.result == 'success' && needs.publish-npm.result == 'success' && needs.docker.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v7
+        with:
+          name: agents-sdk-tarball
+          path: release-artifacts
+      - name: Render release notes with source, checksums, and container digest
         run: |
-          pnpm install --frozen-lockfile --ignore-workspace
-          pnpm build
-          VERSION=$(node -p "require('./package.json').version")
-          if npm view "@kasitek/agents-client@${VERSION}" version >/dev/null 2>&1; then
-            echo "@kasitek/agents-client@${VERSION} is already published on npm; skipping."
-          else
-            npm publish --provenance --access public
-          fi
+          node scripts/release/render-release-notes.mjs \
+            --root . \
+            --tag "${{ needs.preflight.outputs.tag }}" \
+            --sha "${{ needs.preflight.outputs.source_sha }}" \
+            --docker-digest "${{ needs.docker.outputs.digest }}" \
+            --output release-notes.md
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.preflight.outputs.tag }}
+          name: ${{ needs.preflight.outputs.tag }}
+          body_path: release-notes.md
+          generate_release_notes: false
+          fail_on_unmatched_files: true
+          files: |
+            release-artifacts/*.tgz
+            release-artifacts/SHA256SUMS.txt
+            release-notes.md

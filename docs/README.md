@@ -44,6 +44,7 @@ Start with system context and component architecture, then the execution flow an
 - [Clean-install reference scenario](verification/clean-install.md)
 - [Persistent chat verification](verification/persistent-chat.md)
 - [UI and package retirement](verification/ui-retirement.md)
+- [Releasing and dry-run procedure](operations/releasing.md)
 
 ## Decisions
 

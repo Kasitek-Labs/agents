@@ -6,7 +6,7 @@ export default defineConfig({
     environment: "node",
     timeout: 30000,
     hookTimeout: 30000,
-    exclude: ["**/node_modules/**", "dist/**", "sdk/**"],
+    exclude: ["**/node_modules/**", "dist/**", "sdk/**", "scripts/release/**/*.test.mjs"],
     globalSetup: ["./test/support/global-setup.ts"],
     setupFiles: ["./test/support/worker-env.ts"],
     fileParallelism: true,
