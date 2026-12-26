@@ -3,6 +3,8 @@ import { createDatabase, migrate, resetDatabase, type Database } from "../packag
 import { seedIdentity } from "../packages/core/src/auth.js";
 import { BraveSearchProvider } from "../packages/core/src/web-search/brave.js";
 import { ExaSearchProvider } from "../packages/core/src/web-search/exa.js";
+import { createWebSearchProvider } from "../packages/core/src/web-search/providers.js";
+import { RemoteSearchProvider } from "../packages/core/src/web-search/remote.js";
 import { TavilySearchProvider } from "../packages/core/src/web-search/tavily.js";
 import { WebSearchService, WebSearchError } from "../packages/core/src/web-search/service.js";
 import { getWebSearchSettings } from "../packages/core/src/web-search/settings.js";
@@ -212,6 +214,216 @@ describe("web search provider adapters", () => {
       snippet: "Relevant excerpt",
       provider: "exa",
     });
+  });
+});
+
+describe("remote web search provider", () => {
+  const baseInput = {
+    query: "agent gateway",
+    limit: 2,
+    safeSearch: true,
+    contextTokens: 2048,
+    maxSnippetChars: 800,
+  } as const;
+
+  it("maps normalized gateway results with bearer auth and forwarded options", async () => {
+    let seenUrl = "";
+    let seenInit: RequestInit | undefined;
+    const adapter = new RemoteSearchProvider(async (input, init) => {
+      seenUrl = String(input);
+      seenInit = init;
+      return jsonResponse({
+        requestId: "gw-request-1",
+        results: [
+          {
+            title: "Gateway result",
+            url: "https://example.com/gateway",
+            snippet: "Gateway snippet",
+            publishedAt: "2026-12-01",
+            score: 0.87,
+          },
+          {
+            title: "Content fallback",
+            url: "https://example.com/content",
+            content: "Content fallback snippet",
+          },
+        ],
+      });
+    });
+
+    const result = await adapter.search(
+      {
+        ...baseInput,
+        includeDomains: ["example.com"],
+        excludeDomains: ["spam.example"],
+        safeSearch: false,
+      },
+      {
+        apiKey: "gateway-token",
+        baseUrl: "https://gateway.test/",
+        safeSearch: false,
+        contextTokens: 2048,
+      },
+    );
+
+    expect(seenUrl).toBe("https://gateway.test/v1/search");
+    expect(seenInit?.method).toBe("POST");
+    expect(seenInit?.redirect).toBe("manual");
+    const headers = new Headers(seenInit?.headers);
+    expect(headers.get("authorization")).toBe("Bearer gateway-token");
+    expect(JSON.parse(String(seenInit?.body))).toEqual({
+      query: "agent gateway",
+      maxResults: 2,
+      allowedDomains: ["example.com"],
+      blockedDomains: ["spam.example"],
+      safeSearch: false,
+    });
+    expect(result.requestId).toBe("gw-request-1");
+    expect(result.results).toEqual([
+      {
+        title: "Gateway result",
+        url: "https://example.com/gateway",
+        snippet: "Gateway snippet",
+        publishedAt: "2026-12-01",
+        score: 0.87,
+        provider: "remote",
+      },
+      {
+        title: "Content fallback",
+        url: "https://example.com/content",
+        snippet: "Content fallback snippet",
+        provider: "remote",
+      },
+    ]);
+  });
+
+  it("accepts an explicit endpoint URL and is created by the provider registry", async () => {
+    let seenUrl = "";
+    const adapter = new RemoteSearchProvider({
+      fetchImpl: async (input) => {
+        seenUrl = String(input);
+        return jsonResponse({ results: [] });
+      },
+      endpointUrl: "https://gateway.test/custom/search",
+      apiKey: "constructor-token",
+      timeoutMs: 5000,
+      safeSearch: true,
+      contextTokens: 1024,
+    });
+    const result = await adapter.search({
+      query: "constructor config",
+      limit: 1,
+      safeSearch: true,
+      contextTokens: 1024,
+      maxSnippetChars: 800,
+    });
+    expect(seenUrl).toBe("https://gateway.test/custom/search");
+    expect(result.results).toEqual([]);
+    expect(createWebSearchProvider("remote", async () => jsonResponse({ results: [] }))).toBeInstanceOf(
+      RemoteSearchProvider,
+    );
+  });
+
+  it("rejects non-HTTP gateway URLs before calling fetch", async () => {
+    let called = false;
+    const adapter = new RemoteSearchProvider(async () => {
+      called = true;
+      return jsonResponse({ results: [] });
+    });
+    const config = {
+      apiKey: "gateway-token",
+      safeSearch: true,
+      contextTokens: 2048,
+    };
+    await expect(
+      adapter.search(baseInput, { ...config, baseUrl: "ftp://gateway.test" }),
+    ).rejects.toMatchObject({ code: "WEB_SEARCH_PROVIDER_ERROR" });
+    await expect(
+      adapter.search(baseInput, { ...config, endpointUrl: "not a valid url" }),
+    ).rejects.toThrow(/not a valid URL/i);
+    expect(called).toBe(false);
+  });
+
+  it("rejects gateway redirects without following them", async () => {
+    let seenInit: RequestInit | undefined;
+    const adapter = new RemoteSearchProvider(async (_input, init) => {
+      seenInit = init;
+      return new Response(null, {
+        status: 302,
+        headers: { location: "https://evil.example/search" },
+      });
+    });
+    await expect(
+      adapter.search(baseInput, {
+        apiKey: "gateway-token",
+        baseUrl: "https://gateway.test",
+        safeSearch: true,
+        contextTokens: 2048,
+      }),
+    ).rejects.toMatchObject({
+      code: "WEB_SEARCH_PROVIDER_ERROR",
+      status: 302,
+      retryable: false,
+      message: expect.stringMatching(/redirect/i),
+    });
+    expect(seenInit?.redirect).toBe("manual");
+  });
+
+  it("preserves non-retryable gateway error messages for 401/402/403/429 bodies", async () => {
+    const cases = [
+      {
+        status: 401,
+        code: "WEB_SEARCH_AUTH_FAILED",
+        body: { error: { code: "INVALID_TOKEN", message: "Gateway token is invalid" } },
+        expected: ["INVALID_TOKEN", "Gateway token is invalid"],
+      },
+      {
+        status: 402,
+        code: "WEB_SEARCH_PROVIDER_ERROR",
+        body: { error: { code: "SEARCH_QUOTA_REQUIRED", message: "Gateway search allowance is unavailable" } },
+        expected: ["SEARCH_QUOTA_REQUIRED", "Gateway search allowance is unavailable"],
+      },
+      {
+        status: 403,
+        code: "WEB_SEARCH_AUTH_FAILED",
+        body: { code: "FORBIDDEN", message: "Gateway access is not permitted" },
+        expected: ["FORBIDDEN", "Gateway access is not permitted"],
+      },
+      {
+        status: 429,
+        code: "WEB_SEARCH_RATE_LIMITED",
+        body: { error: { code: "QUOTA_EXCEEDED", message: "Gateway search quota exhausted" } },
+        expected: ["QUOTA_EXCEEDED", "Gateway search quota exhausted"],
+      },
+      {
+        status: 429,
+        code: "WEB_SEARCH_RATE_LIMITED",
+        body: { code: "RATE_LIMITED", message: "Gateway asks clients to slow down" },
+        expected: ["RATE_LIMITED", "Gateway asks clients to slow down"],
+      },
+    ];
+    for (const entry of cases) {
+      const adapter = new RemoteSearchProvider(async () => jsonResponse(entry.body, entry.status));
+      const error = await adapter
+        .search(baseInput, {
+          apiKey: "gateway-token",
+          baseUrl: "https://gateway.test",
+          safeSearch: true,
+          contextTokens: 2048,
+        })
+        .then(
+          () => undefined,
+          (caught: unknown) => caught,
+        );
+      expect(error).toMatchObject({
+        code: entry.code,
+        status: entry.status,
+        retryable: false,
+      });
+      for (const expected of entry.expected) {
+        expect((error as Error).message).toContain(expected);
+      }
+    }
   });
 });
 

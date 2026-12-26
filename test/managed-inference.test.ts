@@ -391,6 +391,7 @@ describe("managed inference provider opt-in and isolation", () => {
       expect(test.status).toBe(200);
       expect(test.json).toMatchObject({ ok: true, models: 2, inferenceProbe: "not_run" });
       expect(cloud.calls.map((entry) => `${entry.method} ${entry.path}`)).toEqual([
+        "GET /v1/inference/models?refresh=true",
         "GET /v1/inference/models",
         "GET /v1/inference/models",
       ]);

@@ -416,6 +416,14 @@ describe("conversational instruction request capture (#159)", () => {
       message: "delegate this",
     });
     expect(child.status, JSON.stringify(child.body)).toBe(200);
+    // The spawn response precedes the final mailbox write. Wait before resetting sessions.
+    await expect.poll(async () => {
+      const result = await db.one<{ message_id: string }>(
+        `select message_id from session_messages where session_id = $1 and payload->>'type' = 'result' limit 1`,
+        [child.body.sessionId],
+      );
+      return result?.message_id;
+    }, { timeout: 5000 }).toBeDefined();
     const childRequest = chatRequests(requests).at(-1)!;
     expect(childRequest.systemInstructions).toBe(author);
   }, 20_000);

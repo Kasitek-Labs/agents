@@ -10,12 +10,14 @@ import {
   classifyProviderHttpStatus,
   isManagedInferenceModelAllowed,
   isManagedInferencePreset,
+  managedInferenceModelAllowlist,
   modelDiscoveryUrl,
   normalizeBaseUrl,
   normalizeConnectionName,
   providerAuthHeaders,
   providerFetch,
   providerFailureFromError,
+  rememberManagedInferenceModels,
   resolveRuntimePreset,
   validateProviderSettings,
   type ProviderCataloguePreset,
@@ -317,14 +319,31 @@ function prepareProviderBaseUrl(
   return configured;
 }
 
-function assertAllowedModelForPreset(presetId: string, model: string): void {
-  if (!isManagedInferenceModelAllowed(presetId, model)) {
-    throw new ProviderError(
-      "MODEL_NOT_ALLOWED",
-      "Nexus Default only serves free OpenRouter models; paid model overrides are not accepted",
-      { details: { fieldPath: "model", allowedModel: MANAGED_INFERENCE_MODEL, freeModelsOnly: true } },
-    );
+async function assertAllowedModelForPreset(
+  presetId: string,
+  model: string,
+  options: {
+    baseUrl?: string | null;
+    apiKey?: string | null;
+    fetchModels?: boolean;
+  } = {},
+): Promise<void> {
+  if (isManagedInferenceModelAllowed(presetId, model, managedInferenceModelAllowlist(options.baseUrl)))
+    return;
+  if (isManagedInferencePreset(presetId) && options.fetchModels && options.baseUrl) {
+    await fetchManagedInferenceModels({
+      baseUrl: options.baseUrl,
+      ...(options.apiKey ? { apiKey: options.apiKey } : {}),
+      refresh: true,
+    });
+    if (isManagedInferenceModelAllowed(presetId, model, managedInferenceModelAllowlist(options.baseUrl)))
+      return;
   }
+  throw new ProviderError(
+    "MODEL_NOT_ALLOWED",
+    "This model is not offered by Nexus Default for this workspace",
+    { details: { fieldPath: "model", allowedModel: MANAGED_INFERENCE_MODEL } },
+  );
 }
 
 async function assertSecretRefOwned(
@@ -409,7 +428,12 @@ export async function createProviderConnectionInTransaction(
       details: { fieldPath: "model" },
     });
   }
-  if (modelInput) assertAllowedModelForPreset(catalogue.id, modelInput);
+  if (modelInput)
+    await assertAllowedModelForPreset(catalogue.id, modelInput, {
+      baseUrl,
+      apiKey: credential.mode === "apiKey" ? credential.apiKey : null,
+      fetchModels: credential.mode === "apiKey",
+    });
   if (isManagedInferencePreset(catalogue.id) && input.setDefault === true) {
     const existingBinding = await getDefaultBindingRow(exec, tenantId);
     const existingAgent = await exec.one(`select 1 as ok from agents where tenant_id = $1 limit 1`, [tenantId]);
@@ -1080,7 +1104,7 @@ export async function setDefaultProviderBinding(
         details: { connectionId: params.connectionId },
       });
     }
-    assertAllowedModelForPreset(row.preset_id, model);
+    await assertAllowedModelForPreset(row.preset_id, model, { baseUrl: row.base_url });
     const binding = await exec.one<ProviderDefaultBindingRow>(
       `insert into provider_default_bindings(tenant_id, connection_id, model, updated_by_principal_id)
        values ($1, $2, $3, $4)
@@ -1336,6 +1360,32 @@ function mapOpenAiModelRow(
   };
 }
 
+function managedModelPricing(value: unknown): ProviderModel["pricing"] | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const input =
+    typeof record.inputMicroUsdPerMillion === "number" &&
+    Number.isFinite(record.inputMicroUsdPerMillion) &&
+    record.inputMicroUsdPerMillion >= 0
+      ? Math.trunc(record.inputMicroUsdPerMillion)
+      : undefined;
+  const output =
+    typeof record.outputMicroUsdPerMillion === "number" &&
+    Number.isFinite(record.outputMicroUsdPerMillion) &&
+    record.outputMicroUsdPerMillion >= 0
+      ? Math.trunc(record.outputMicroUsdPerMillion)
+      : undefined;
+  if (input === undefined && output === undefined) return undefined;
+  return {
+    ...(input !== undefined ? { inputMicroUsdPerMillion: input } : {}),
+    ...(output !== undefined ? { outputMicroUsdPerMillion: output } : {}),
+  };
+}
+
+function managedModelTier(value: unknown): ProviderModel["tier"] | undefined {
+  return value === "free" || value === "free_credit" || value === "paid" ? value : undefined;
+}
+
 export async function fetchManagedInferenceModels(params: {
   baseUrl: string;
   apiKey?: string;
@@ -1397,15 +1447,33 @@ export async function fetchManagedInferenceModels(params: {
       record.contextLength > 0
         ? Math.trunc(record.contextLength)
         : undefined;
+    const tier = managedModelTier(record.tier);
+    const available = typeof record.available === "boolean" ? record.available : undefined;
+    const requiresCredits =
+      typeof record.requiresCredits === "boolean" ? record.requiresCredits : undefined;
+    const requiresUpgrade =
+      typeof record.requiresUpgrade === "boolean" ? record.requiresUpgrade : undefined;
+    const pricing = managedModelPricing(record.pricing);
     models.push({
       id,
       name,
-      free: true,
+      free: typeof record.free === "boolean" ? record.free : true,
+      ...(tier ? { tier } : {}),
+      ...(available !== undefined ? { available } : {}),
+      ...(requiresCredits !== undefined ? { requiresCredits } : {}),
+      ...(requiresUpgrade !== undefined ? { requiresUpgrade } : {}),
+      ...(pricing ? { pricing } : {}),
       ...(contextLength !== undefined ? { contextLength } : {}),
     });
   }
   if (!seen.has(MANAGED_INFERENCE_MODEL)) {
     models.unshift(defaultModel());
+  }
+  if (rows.length > 0) {
+    rememberManagedInferenceModels(
+      params.baseUrl,
+      models.map((model) => model.id),
+    );
   }
   return { models, truncated: false, available: true, constraints: (payload as { constraints?: unknown }).constraints };
 }

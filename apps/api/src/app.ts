@@ -399,6 +399,7 @@ import {
   cataloguePreset,
   isManagedInferenceModelAllowed,
   isManagedInferencePreset,
+  managedInferenceModelAllowlist,
   normalizeBaseUrl,
   providerCatalogue,
   resolveProviderEndpointPolicy,
@@ -688,11 +689,17 @@ async function validateAgentModelBinding(
   }
   if (isManagedInferencePreset(connection.preset_id)) {
     const modelName = typeof model.model === "string" ? model.model.trim() : "";
-    if (!isManagedInferenceModelAllowed(connection.preset_id, modelName)) {
+    if (
+      !isManagedInferenceModelAllowed(
+        connection.preset_id,
+        modelName,
+        managedInferenceModelAllowlist(connection.base_url),
+      )
+    ) {
       throw new ApiHttpError(
         400,
         "MODEL_NOT_ALLOWED",
-        "Nexus Default only serves free OpenRouter models; paid model overrides are not accepted.",
+        "This model is not offered by Nexus Default for this workspace.",
         {
           fieldPath: "config.model.model",
           retryable: false,
@@ -700,7 +707,6 @@ async function validateAgentModelBinding(
             connectionId,
             presetId: connection.preset_id,
             allowedModel: MANAGED_INFERENCE_MODEL,
-            freeModelsOnly: true,
           },
         },
       );

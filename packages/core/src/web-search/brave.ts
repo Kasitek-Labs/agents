@@ -122,7 +122,7 @@ export class BraveSearchProvider implements WebSearchProvider {
           q: domainQuery(input),
           count: input.limit,
           maximum_number_of_urls: input.limit,
-          maximum_number_of_tokens: config.contextTokens,
+          maximum_number_of_tokens: config.contextTokens ?? 4096,
           safesearch: safeSearch(input.safeSearch),
           ...(freshness(input.freshness) ? { freshness: freshness(input.freshness) } : {}),
           enable_source_metadata: true,

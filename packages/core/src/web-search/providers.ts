@@ -1,6 +1,7 @@
 import type { WebSearchProvider, WebSearchProviderId } from "./contracts.js";
 import { BraveSearchProvider } from "./brave.js";
 import { ExaSearchProvider } from "./exa.js";
+import { RemoteSearchProvider } from "./remote.js";
 import { TavilySearchProvider } from "./tavily.js";
 
 export function createWebSearchProvider(
@@ -14,5 +15,7 @@ export function createWebSearchProvider(
       return new BraveSearchProvider(fetchImpl);
     case "exa":
       return new ExaSearchProvider(fetchImpl);
+    case "remote":
+      return new RemoteSearchProvider(fetchImpl);
   }
 }

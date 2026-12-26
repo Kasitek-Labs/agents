@@ -8,10 +8,10 @@ import { workspaceSpendUsd } from "./usage.js";
 import { documentAclAllows, isDocumentExpired } from "./knowledge/access.js";
 import { resolveWorkflowReference } from "./workflows/store.js";
 import {
-  MANAGED_INFERENCE_MODEL,
   cataloguePreset,
   isManagedInferenceModelAllowed,
   isManagedInferencePreset,
+  managedInferenceModelAllowlist,
 } from "./provider-catalog.js";
 import {
   MemoryControlPlaneError,
@@ -146,10 +146,11 @@ export async function preflightAgentDefinition(
         name: string;
         status: string;
         preset_id: string;
+        base_url: string;
         encrypted_api_key: string | null;
         secret_ref_id: string | null;
       }>(
-        `select id, name, status, preset_id, encrypted_api_key, secret_ref_id from provider_connections
+        `select id, name, status, preset_id, base_url, encrypted_api_key, secret_ref_id from provider_connections
          where id = $1 and tenant_id = $2`,
         [requestedConnectionId, scope.tenantId],
       );
@@ -170,12 +171,18 @@ export async function preflightAgentDefinition(
       } else {
         bindings.providerConfigured = true;
         if (isManagedInferencePreset(connection.preset_id)) {
-          if (!isManagedInferenceModelAllowed(connection.preset_id, modelName)) {
+          if (
+            !isManagedInferenceModelAllowed(
+              connection.preset_id,
+              modelName,
+              managedInferenceModelAllowlist(connection.base_url),
+            )
+          ) {
             block(
               "/config/model/model",
               "MODEL_NOT_ALLOWED",
-              "Nexus Default only serves free OpenRouter models",
-              `Select a free model such as ${MANAGED_INFERENCE_MODEL} or another provider connection.`,
+              "This model is not offered for Nexus Default in this workspace",
+              `Select an available Nexus Default model or another provider connection.`,
             );
           }
           if (!config.managedInference?.endpointUrl) {
@@ -222,23 +229,30 @@ export async function preflightAgentDefinition(
       const defaultConnection = await db.one<{
         id: string;
         preset_id: string;
+        base_url: string;
         encrypted_api_key: string | null;
         secret_ref_id: string | null;
         model?: string;
       }>(
-        `select pc.id, pc.preset_id, pc.encrypted_api_key, pc.secret_ref_id, b.model
+        `select pc.id, pc.preset_id, pc.base_url, pc.encrypted_api_key, pc.secret_ref_id, b.model
          from provider_default_bindings b
          join provider_connections pc on pc.id = b.connection_id and pc.tenant_id = b.tenant_id
          where b.tenant_id = $1 and pc.status = 'active'`,
         [scope.tenantId],
       );
       if (defaultConnection && isManagedInferencePreset(defaultConnection.preset_id)) {
-        if (!isManagedInferenceModelAllowed(defaultConnection.preset_id, defaultConnection.model ?? modelName)) {
+        if (
+          !isManagedInferenceModelAllowed(
+            defaultConnection.preset_id,
+            defaultConnection.model ?? modelName,
+            managedInferenceModelAllowlist(defaultConnection.base_url),
+          )
+        ) {
           block(
             "/config/model/model",
             "MODEL_NOT_ALLOWED",
-            "Nexus Default only serves free OpenRouter models",
-            `Select a free model such as ${MANAGED_INFERENCE_MODEL} in the workspace default binding or use another connection.`,
+            "This model is not offered for Nexus Default in this workspace",
+            `Select an available Nexus Default model in the workspace default binding or use another connection.`,
           );
         }
         if (!config.managedInference?.endpointUrl) {

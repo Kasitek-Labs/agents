@@ -18,6 +18,7 @@ import {
   isManagedInferenceModelAllowed,
   isManagedInferencePreset,
   legacyPresetView,
+  managedInferenceModelAllowlist,
   providerCatalogue,
   providerFetch,
   resolveProviderEndpointPolicy,
@@ -443,11 +444,31 @@ export function createProviderAwareModelFactory(
         { details: { fieldPath: "baseUrl", reason: "managed_endpoint_mismatch" } },
       );
     }
-    if (!isManagedInferenceModelAllowed(resolved.row.preset_id, model)) {
+    let managedModelAllowed = isManagedInferenceModelAllowed(
+      resolved.row.preset_id,
+      model,
+      managedInferenceModelAllowlist(resolved.baseUrl),
+    );
+    if (!managedModelAllowed && isManagedInferencePreset(resolved.row.preset_id)) {
+      try {
+        await fetchManagedInferenceModels({
+          baseUrl: resolved.baseUrl,
+          ...(resolved.apiKey ? { apiKey: resolved.apiKey } : {}),
+        });
+        managedModelAllowed = isManagedInferenceModelAllowed(
+          resolved.row.preset_id,
+          model,
+          managedInferenceModelAllowlist(resolved.baseUrl),
+        );
+      } catch {
+        managedModelAllowed = false;
+      }
+    }
+    if (!managedModelAllowed) {
       throw new ProviderError(
         "MODEL_NOT_ALLOWED",
-        "Nexus Default only serves free OpenRouter models; paid model overrides are not accepted",
-        { details: { fieldPath: "model", allowedModel: MANAGED_INFERENCE_MODEL, freeModelsOnly: true } },
+        "This model is not offered by Nexus Default for this workspace",
+        { details: { fieldPath: "model", allowedModel: MANAGED_INFERENCE_MODEL } },
       );
     }
     const managedPolicy: ProviderEndpointPolicy = { allowLocalEndpoints: true };

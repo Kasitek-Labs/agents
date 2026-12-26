@@ -7,7 +7,9 @@ export interface WebSearchProviderPreset {
   capabilities: WebSearchProviderCapabilities;
 }
 
-export const WEB_SEARCH_PROVIDER_PRESETS: Readonly<Record<WebSearchProviderId, WebSearchProviderPreset>> = {
+export const WEB_SEARCH_PROVIDER_PRESETS: Readonly<
+  Record<Exclude<WebSearchProviderId, "remote">, WebSearchProviderPreset>
+> = {
   tavily: {
     id: "tavily",
     name: "Tavily",
@@ -49,5 +51,8 @@ export const WEB_SEARCH_PROVIDER_PRESETS: Readonly<Record<WebSearchProviderId, W
 export const WEB_SEARCH_PROVIDER_IDS = Object.keys(WEB_SEARCH_PROVIDER_PRESETS) as WebSearchProviderId[];
 
 export function isWebSearchProviderId(value: unknown): value is WebSearchProviderId {
-  return typeof value === "string" && value in WEB_SEARCH_PROVIDER_PRESETS;
+  return (
+    typeof value === "string" &&
+    (value === "remote" || value in WEB_SEARCH_PROVIDER_PRESETS)
+  );
 }
