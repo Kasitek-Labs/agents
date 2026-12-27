@@ -17,13 +17,29 @@ let mcpUrl = "";
 
 interface MockTool {
   name: string;
+  title?: string;
   description?: string;
   inputSchema: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
   annotations?: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
+}
+
+interface MockToolCallResult {
+  content: unknown;
+  isError?: boolean;
+  structuredContent?: unknown;
 }
 
 let mockTools: MockTool[] = [];
 let failListTools = false;
+let listHandler:
+  | ((cursor: string | undefined) => { tools: MockTool[]; nextCursor?: string } | null)
+  | undefined;
+let toolResultHandler:
+  | ((name: string, args: Record<string, unknown>) => MockToolCallResult | undefined)
+  | undefined;
+const listCursors: Array<string | undefined> = [];
 
 const config: ServerConfig = {
   port: 0,
@@ -70,7 +86,16 @@ function startMockMcp(): Promise<void> {
       return;
     }
     const raw = await readBody(request);
-    let message: { id?: string | number; method?: string; params?: { protocolVersion?: string } };
+    let message: {
+      id?: string | number;
+      method?: string;
+      params?: {
+        protocolVersion?: string;
+        cursor?: string;
+        name?: string;
+        arguments?: Record<string, unknown>;
+      };
+    };
     try {
       message = JSON.parse(raw) as typeof message;
     } catch {
@@ -96,6 +121,8 @@ function startMockMcp(): Promise<void> {
       return;
     }
     if (message.method === "tools/list") {
+      const cursor = message.params?.cursor;
+      listCursors.push(cursor);
       if (failListTools) {
         json(response, {
           jsonrpc: "2.0",
@@ -104,26 +131,53 @@ function startMockMcp(): Promise<void> {
         });
         return;
       }
+      let page: { tools: MockTool[]; nextCursor?: string };
+      if (listHandler) {
+        const resolved = listHandler(cursor);
+        if (!resolved) {
+          json(response, {
+            jsonrpc: "2.0",
+            id: message.id,
+            error: {
+              code: -32603,
+              message: `mock page discovery failure for cursor ${cursor ?? ""}`,
+            },
+          });
+          return;
+        }
+        page = resolved;
+      } else {
+        page = { tools: mockTools };
+      }
       json(response, {
         jsonrpc: "2.0",
         id: message.id,
         result: {
-          tools: mockTools.map((tool) => ({
+          tools: page.tools.map((tool) => ({
             name: tool.name,
-            title: tool.name,
+            title: tool.title ?? tool.name,
             description: tool.description ?? tool.name,
             inputSchema: tool.inputSchema,
+            ...(tool.outputSchema ? { outputSchema: tool.outputSchema } : {}),
             annotations: tool.annotations ?? {},
+            ...(tool._meta ? { _meta: tool._meta } : {}),
           })),
+          ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
         },
       });
       return;
     }
     if (message.method === "tools/call") {
+      const name = String(message.params?.name ?? "");
+      const args = (message.params?.arguments ?? {}) as Record<string, unknown>;
+      const result = toolResultHandler?.(name, args) ?? {
+        content: [{ type: "text", text: "ok" }],
+        isError: false,
+      };
       json(response, {
         jsonrpc: "2.0",
         id: message.id,
-        result: { content: [{ type: "text", text: "ok" }], isError: false },
+        result,
       });
       return;
     }
@@ -191,6 +245,9 @@ beforeEach(async () => {
     apiKey: "builder-key",
   });
   failListTools = false;
+  listHandler = undefined;
+  toolResultHandler = undefined;
+  listCursors.length = 0;
   mockTools = [
     {
       name: "list_jobs",
@@ -377,5 +434,327 @@ describe("AGT-11 MCP discovery as a versioned diff", () => {
     expect(blocked.body.error.details.blockers).toEqual(
       expect.arrayContaining([expect.objectContaining({ toolName: "list_jobs", reason: "removed" })]),
     );
+  });
+});
+
+describe("MCP paginated discovery snapshots", () => {
+  const firstPageTools: MockTool[] = [
+    {
+      name: "list_jobs",
+      title: "List Jobs",
+      description: "List jobs from the provider",
+      inputSchema: {
+        type: "object",
+        properties: { limit: { type: "number" } },
+      },
+      annotations: { readOnlyHint: true },
+      _meta: { securitySchemes: [{ type: "noauth" }] },
+    },
+    {
+      name: "create_job",
+      description: "Create a job",
+      inputSchema: {
+        type: "object",
+        required: ["slotId"],
+        properties: { slotId: { type: "string" } },
+      },
+      annotations: {},
+    },
+  ];
+  const secondPageTool: MockTool = {
+    name: "export_jobs",
+    title: "Export Jobs",
+    description: "Export a job",
+    inputSchema: {
+      type: "object",
+      required: ["jobId"],
+      properties: { jobId: { type: "string" } },
+    },
+    outputSchema: {
+      type: "object",
+      required: ["exported"],
+      properties: { exported: { type: "boolean" } },
+    },
+    annotations: { readOnlyHint: true },
+    _meta: { securitySchemes: [{ type: "oauth2" }] },
+  };
+
+  it("discovers all pages, accepts a second-page tool, invokes it through an agent, and reports a stable diff", async () => {
+    let exposeSecondPage = false;
+    listHandler = (cursor) => {
+      if (cursor === undefined) {
+        return exposeSecondPage
+          ? { tools: firstPageTools, nextCursor: "opaque-page-two-cursor" }
+          : { tools: firstPageTools };
+      }
+      if (exposeSecondPage && cursor === "opaque-page-two-cursor") {
+        return { tools: [secondPageTool] };
+      }
+      return null;
+    };
+
+    const connection = await createConnection("Paged Backend");
+    expect(connection.status).toBe("connected");
+    expect((await request("GET", `/v1/mcp/connections/${connection.id}`)).body.connection.tool_count).toBe(2);
+
+    const materialized = await db.one<{ id: string; config: Record<string, any> }>(
+      `select id, config from tools where connection_id = $1 and tenant_id = 'tenant-a'`,
+      [connection.id],
+    );
+    expect(materialized?.config.mcp.includeTools.sort()).toEqual(["create_job", "list_jobs"]);
+    const agentConfig = {
+      instructions: "Use the paged field backend.",
+      model: { model: "scripted" },
+      toolIds: [materialized!.id],
+    };
+    const createdAgent = await request("POST", "/v1/agents", {
+      name: "paged-agent",
+      config: agentConfig,
+    });
+    expect(createdAgent.status, JSON.stringify(createdAgent.body)).toBe(200);
+    const deployedV1 = await request("POST", `/v1/agents/${createdAgent.body.id}/deploy`, {});
+    expect(deployedV1.status, JSON.stringify(deployedV1.body)).toBe(200);
+    const oldBindingQuery = `select tv.config from deployments d
+      join agent_version_tools avt on avt.version_id = d.version_id
+      join tool_versions tv on tv.id = avt.tool_version_id
+      where d.id = $1`;
+    const oldBindingBefore = await db.one<{ config: Record<string, any> }>(oldBindingQuery, [
+      deployedV1.body.id,
+    ]);
+    expect(oldBindingBefore?.config.mcp.includeTools.sort()).toEqual(["create_job", "list_jobs"]);
+
+    exposeSecondPage = true;
+    const staged = await request("POST", `/v1/mcp/connections/${connection.id}/discover`, {});
+    expect(staged.status, JSON.stringify(staged.body)).toBe(200);
+    expect(listCursors.slice(-2)).toEqual([undefined, "opaque-page-two-cursor"]);
+    expect(staged.body.discovery.pending).toMatchObject({ status: "staged" });
+    expect(staged.body.discovery.diff.added.map((entry: { name: string }) => entry.name)).toEqual([
+      "export_jobs",
+    ]);
+    expect(staged.body.discovery.diff.changed).toEqual([]);
+    expect(staged.body.discovery.diff.removed).toEqual([]);
+
+    // Staging a newly discovered tool does not publish it or widen existing grants.
+    const beforeAccept = await request("GET", `/v1/mcp/connections/${connection.id}`);
+    expect(beforeAccept.body.connection.tools.map((tool: { name: string }) => tool.name).sort()).toEqual([
+      "create_job",
+      "list_jobs",
+    ]);
+    const materializedBeforeAccept = await db.one<{ config: Record<string, any> }>(
+      `select config from tools where id = $1`,
+      [materialized!.id],
+    );
+    expect(materializedBeforeAccept?.config.mcp.includeTools.sort()).toEqual([
+      "create_job",
+      "list_jobs",
+    ]);
+    const oldBindingWhileStaged = await db.one<{ config: Record<string, any> }>(oldBindingQuery, [
+      deployedV1.body.id,
+    ]);
+    expect(oldBindingWhileStaged?.config.mcp.includeTools.sort()).toEqual([
+      "create_job",
+      "list_jobs",
+    ]);
+
+    const accepted = await request(
+      "POST",
+      `/v1/mcp/connections/${connection.id}/discovery/accept`,
+      { names: ["export_jobs"] },
+    );
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+    expect(accepted.body.discovery.acceptedNames.sort()).toEqual([
+      "create_job",
+      "export_jobs",
+      "list_jobs",
+    ]);
+
+    const acceptanceState = await request("GET", `/v1/mcp/connections/${connection.id}/discovery`);
+    const acceptedExport = acceptanceState.body.discovery.accepted.tools.find(
+      (tool: { name: string }) => tool.name === "export_jobs",
+    );
+    const acceptedList = acceptanceState.body.discovery.accepted.tools.find(
+      (tool: { name: string }) => tool.name === "list_jobs",
+    );
+    expect(acceptedList.inputSchema.properties.limit).toEqual({ type: "number" });
+    expect(acceptedList.securitySchemes).toEqual([{ type: "noauth" }]);
+    expect(acceptedExport.inputSchema.required).toEqual(["jobId"]);
+    expect(acceptedExport.outputSchema).toEqual(secondPageTool.outputSchema);
+    expect(acceptedExport.securitySchemes).toEqual([{ type: "oauth2" }]);
+
+    // Existing agent versions remain pinned to their old tool version.
+    const oldBindingAfterAccept = await db.one<{ config: Record<string, any> }>(oldBindingQuery, [
+      deployedV1.body.id,
+    ]);
+    expect(oldBindingAfterAccept?.config.mcp.includeTools.sort()).toEqual([
+      "create_job",
+      "list_jobs",
+    ]);
+
+    const stable = await request("POST", `/v1/mcp/connections/${connection.id}/discover`, {});
+    expect(stable.status, JSON.stringify(stable.body)).toBe(200);
+    expect(stable.body.discovery.diff.added).toEqual([]);
+    expect(stable.body.discovery.diff.changed).toEqual([]);
+    expect(stable.body.discovery.diff.removed).toEqual([]);
+    expect(stable.body.discovery.diff.unchanged).toEqual([
+      "create_job",
+      "export_jobs",
+      "list_jobs",
+    ]);
+    expect(stable.body.discovery.pending.digest).toBe(stable.body.discovery.accepted.digest);
+
+    const v2 = await request("POST", `/v1/agents/${createdAgent.body.id}/versions`, {
+      config: agentConfig,
+    });
+    expect(v2.status, JSON.stringify(v2.body)).toBe(200);
+    const deployedV2 = await request("POST", `/v1/agents/${createdAgent.body.id}/deploy`, {
+      versionId: v2.body.id,
+    });
+    expect(deployedV2.status, JSON.stringify(deployedV2.body)).toBe(200);
+
+    const calledTools: Array<{ name: string; args: Record<string, unknown> }> = [];
+    toolResultHandler = (name, args) => {
+      calledTools.push({ name, args });
+      if (name === "export_jobs") {
+        return {
+          content: [{ type: "text", text: `exported:${String(args.jobId ?? "")}` }],
+          isError: false,
+        };
+      }
+      return undefined;
+    };
+
+    const latestTool = await db.one<{ config: Record<string, any> }>(
+      `select config from tools where id = $1`,
+      [materialized!.id],
+    );
+    const prefix = latestTool!.config.mcp.prefix as string;
+    await app.close();
+    app = buildApp({
+      db,
+      config,
+      modelFactory: () =>
+        createScriptedModelAdapter([
+          { toolCalls: [{ callId: "export-call", name: `${prefix}export_jobs`, arguments: { jobId: "job-42" } }] },
+          { content: "paged export finished" },
+        ]),
+    });
+    await app.ready();
+    const auth = { authorization: "Bearer test-key" };
+    const conversation = await app.inject({
+      method: "POST",
+      url: "/v1/sessions",
+      headers: auth,
+      payload: { deploymentId: deployedV2.body.id },
+    });
+    expect(conversation.statusCode, conversation.body).toBe(200);
+    const message = await app.inject({
+      method: "POST",
+      url: `/v1/sessions/${conversation.json().id}/messages`,
+      headers: auth,
+      payload: { content: "export job 42" },
+    });
+    expect(message.statusCode, message.body).toBe(200);
+    expect(message.json().status).toBe("completed");
+    expect(calledTools).toEqual([{ name: "export_jobs", args: { jobId: "job-42" } }]);
+    const transcript = await app.inject({
+      method: "GET",
+      url: `/v1/sessions/${conversation.json().id}`,
+      headers: auth,
+    });
+    expect(transcript.json().messages.at(-1).content).toBe("paged export finished");
+  });
+
+  it("leaves no partial snapshot or tools when initial paginated discovery fails", async () => {
+    listHandler = (cursor) =>
+      cursor === undefined
+        ? { tools: [firstPageTools[0]!], nextCursor: "opaque-initial-failure-cursor" }
+        : null;
+    const created = await request("POST", "/v1/mcp/connections", {
+      name: "Failing Initial",
+      serverUrl: mcpUrl,
+      authType: "none",
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    expect(created.body.connection.status).toBe("error");
+    expect(JSON.stringify(created.body)).not.toContain("opaque-initial-failure-cursor");
+    const counts = await db.one<{ tools: number; snapshots: number }>(
+      `select
+         (select count(*)::int from mcp_connection_tools where connection_id = $1) as tools,
+         (select count(*)::int from mcp_discovery_snapshots where connection_id = $1) as snapshots`,
+      [created.body.connection.id],
+    );
+    expect(counts).toEqual({ tools: 0, snapshots: 0 });
+  });
+
+  it("preserves the accepted snapshot and grants on failed second pages and repeated cursors", async () => {
+    let mode: "ok" | "fail_second" | "repeat_cursor" = "ok";
+    listHandler = (cursor) => {
+      if (mode === "ok") {
+        return cursor === undefined ? { tools: firstPageTools } : null;
+      }
+      if (mode === "fail_second") {
+        return cursor === undefined
+          ? { tools: firstPageTools, nextCursor: "opaque-failing-second-cursor" }
+          : null;
+      }
+      if (cursor === undefined) {
+        return { tools: firstPageTools, nextCursor: "opaque-repeated-cursor" };
+      }
+      if (cursor === "opaque-repeated-cursor") {
+        return { tools: [], nextCursor: "opaque-repeated-cursor" };
+      }
+      return null;
+    };
+
+    const connection = await createConnection("Refresh Backend");
+    const initial = await request("GET", `/v1/mcp/connections/${connection.id}/discovery`);
+    const initialDigest = initial.body.discovery.accepted.digest as string;
+    const initialSnapshotId = initial.body.discovery.accepted.id as string;
+    const materialized = await db.one<{ id: string; config: Record<string, any> }>(
+      `select id, config from tools where connection_id = $1 and tenant_id = 'tenant-a'`,
+      [connection.id],
+    );
+
+    mode = "fail_second";
+    const failedPage = await request("POST", `/v1/mcp/connections/${connection.id}/discover`, {});
+    expect(failedPage.status).toBeGreaterThanOrEqual(400);
+    expect(failedPage.body.error.code).toBe("MCP_DISCOVERY_FAILED");
+    expect(failedPage.body.error.message).toContain("MCP tool discovery failed");
+    expect(JSON.stringify(failedPage.body)).not.toContain("opaque-failing-second-cursor");
+    let state = await request("GET", `/v1/mcp/connections/${connection.id}/discovery`);
+    expect(state.body.discovery.accepted.id).toBe(initialSnapshotId);
+    expect(state.body.discovery.accepted.digest).toBe(initialDigest);
+    expect(state.body.discovery.pending).toBeNull();
+    expect(
+      state.body.discovery.accepted.tools.map((tool: { name: string }) => tool.name).sort(),
+    ).toEqual(["create_job", "list_jobs"]);
+    expect((await request("GET", `/v1/mcp/connections/${connection.id}`)).body.connection.tools).toHaveLength(2);
+
+    mode = "repeat_cursor";
+    const repeated = await request("POST", `/v1/mcp/connections/${connection.id}/discover`, {});
+    expect(repeated.status).toBeGreaterThanOrEqual(400);
+    expect(repeated.body.error.code).toBe("MCP_DISCOVERY_FAILED");
+    expect(repeated.body.error.message).toContain("repeated pagination cursor");
+    expect(JSON.stringify(repeated.body)).not.toContain("opaque-repeated-cursor");
+    state = await request("GET", `/v1/mcp/connections/${connection.id}/discovery`);
+    expect(state.body.discovery.accepted.id).toBe(initialSnapshotId);
+    expect(state.body.discovery.accepted.digest).toBe(initialDigest);
+    expect(state.body.discovery.pending).toBeNull();
+    const acceptedRows = await db.query<{ name: string }>(
+      `select name from mcp_connection_tools where connection_id = $1 order by name asc`,
+      [connection.id],
+    );
+    expect(acceptedRows.map((row) => row.name)).toEqual(["create_job", "list_jobs"]);
+    const materializedAfter = await db.one<{ config: Record<string, any> }>(
+      `select config from tools where id = $1`,
+      [materialized!.id],
+    );
+    expect(materializedAfter?.config.mcp.includeTools.sort()).toEqual(["create_job", "list_jobs"]);
+    const stagedCount = await db.one<{ count: number }>(
+      `select count(*)::int as count from mcp_discovery_snapshots
+       where connection_id = $1 and status = 'staged'`,
+      [connection.id],
+    );
+    expect(stagedCount?.count).toBe(0);
   });
 });
