@@ -1,8 +1,19 @@
-import { ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import {
+  CallToolResultSchema,
+  ErrorCode,
+  ListToolsResultSchema,
+  McpError as SdkMcpError,
+} from "@modelcontextprotocol/sdk/types.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { UnauthorizedError, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import type {
+  JsonSchemaType,
+  JsonSchemaValidator,
+  jsonSchemaValidator,
+} from "@modelcontextprotocol/sdk/validation/types.js";
 import type { ServerTracer } from "../telemetry.js";
 import type {
   JsonObject,
@@ -11,8 +22,13 @@ import type {
   McpCallToolResult,
   McpClientTransport,
 } from "@kasitek/runtime";
-import { McpAuthRequired, McpDiscoveryError } from "./errors.js";
-import type { McpToolDescriptor, McpTransportType } from "./types.js";
+import { McpAuthRequired, McpDiscoveryError, McpResponseTooLargeError } from "./errors.js";
+import {
+  MCP_RESPONSE_LIMITS,
+  createResponseBoundedFetch,
+  type McpOperationKind,
+} from "./response-limits.js";
+import type { McpToolDescriptor, McpToolExecution, McpTransportType } from "./types.js";
 
 export interface McpSdkTransportOptions {
   connectionId?: string;
@@ -32,10 +48,16 @@ export interface McpSdkTransportOptions {
   maxDiscoveryPages?: number;
   maxDiscoveryTools?: number;
   maxDiscoveryResponseBytes?: number;
+  /** Maximum decoded size of a single discovery message/page response. */
+  maxDiscoveryMessageBytes?: number;
+  /** Maximum decoded size of a single tool call response. */
+  maxToolResponseBytes?: number;
   /** Total wall-clock deadline for one complete discovery, including connect. Defaults to timeoutMs. */
   discoveryDeadlineMs?: number;
   /** Pre-loaded accepted tool metadata (e.g., from mcp_discovery_snapshots). */
   knownTools?: readonly McpToolDescriptor[];
+  /** Custom JSON Schema validator provider for lazy tool output validation. */
+  jsonSchemaValidator?: jsonSchemaValidator;
 }
 
 /**
@@ -65,6 +87,20 @@ interface ResolvedDiscoveryLimits {
   maxTools: number;
   maxResponseBytes: number;
   deadlineMs: number;
+}
+
+interface ActiveDiscoveryState {
+  remainingBytes: number;
+  pageBytes: number;
+  pageBytesObserved: boolean;
+  maxPageBytes: number;
+  totalLimitBytes: number;
+  overflowError?: McpResponseTooLargeError;
+}
+
+interface CompiledOutputValidator {
+  schemaSignature: string;
+  validate: JsonSchemaValidator<unknown>;
 }
 
 type SdkListToolsResult = Awaited<ReturnType<Client["listTools"]>>;
@@ -105,9 +141,21 @@ export class McpSdkTransport implements McpClientTransport {
   private client?: Client;
   private closed = false;
   private toolsCache?: { tools: readonly McpToolDescriptor[]; expiresAt: number };
-  private lastCompleteDiscovery?: { rawTools: readonly SdkTool[] };
+  private toolMetadata = new Map<string, McpToolDescriptor>();
+  private compiledOutputValidators = new Map<string, CompiledOutputValidator>();
+  private schemaValidator?: jsonSchemaValidator;
+  private activeDiscovery?: ActiveDiscoveryState;
+  private activeDiscoveryController?: AbortController;
+  private pendingStreamOverflow?: McpResponseTooLargeError;
+  private inflightCalls = new Set<AbortController>();
 
-  constructor(private readonly options: McpSdkTransportOptions) {}
+  constructor(private readonly options: McpSdkTransportOptions) {
+    if (options.knownTools?.length) {
+      for (const tool of options.knownTools) {
+        this.toolMetadata.set(tool.name, tool);
+      }
+    }
+  }
 
   async listTools(signal?: AbortSignal): Promise<readonly McpToolDescriptor[]> {
     if (signal?.aborted) {
@@ -117,6 +165,7 @@ export class McpSdkTransport implements McpClientTransport {
       return this.toolsCache.tools;
     }
     const limits = this.discoveryLimits();
+    const discoveryMessageCap = this.discoveryMessageLimit();
     const deadlineAt = Date.now() + limits.deadlineMs;
     const controller = new AbortController();
     let deadlineExpired = false;
@@ -129,8 +178,18 @@ export class McpSdkTransport implements McpClientTransport {
     timer.unref?.();
 
     try {
+      // Connect before enabling discovery byte accounting so small test limits
+      // like maxDiscoveryResponseBytes never reject the initialize handshake.
       const client = await this.connect(controller.signal);
-      const rawTools: SdkTool[] = [];
+      this.activeDiscovery = {
+        remainingBytes: limits.maxResponseBytes,
+        pageBytes: 0,
+        pageBytesObserved: false,
+        maxPageBytes: Math.min(discoveryMessageCap, limits.maxResponseBytes),
+        totalLimitBytes: limits.maxResponseBytes,
+      };
+      this.activeDiscoveryController = controller;
+
       const descriptors: McpToolDescriptor[] = [];
       const seenNames = new Map<string, string>();
       const seenCursorValues = new Set<string>();
@@ -157,8 +216,9 @@ export class McpSdkTransport implements McpClientTransport {
             `MCP tool discovery exceeded its ${limits.deadlineMs}ms total deadline; no tools were published.`,
           );
         }
-        // SDK listTools replaces live validators on every page. Use its
-        // underlying request and schema, then publish metadata only once.
+        const discoveryState = this.activeDiscovery;
+        this.resetDiscoveryPage(discoveryState);
+
         const request = cursor === undefined
           ? { method: "tools/list" as const }
           : { method: "tools/list" as const, params: { cursor } };
@@ -168,6 +228,10 @@ export class McpSdkTransport implements McpClientTransport {
             ? { timeout: this.options.timeoutMs }
             : {}),
         });
+        const pageOverflow = this.currentDiscoveryOverflow();
+        if (pageOverflow) {
+          throw this.discoveryOverflowError(pageOverflow, limits);
+        }
         if (deadlineExpired || Date.now() >= deadlineAt) {
           throw new McpDiscoveryError(
             `MCP tool discovery exceeded its ${limits.deadlineMs}ms total deadline; no tools were published.`,
@@ -177,7 +241,11 @@ export class McpSdkTransport implements McpClientTransport {
           throw new McpDiscoveryError(MCP_DISCOVERY_FAILURE_MESSAGES.cancelled);
         }
         pages += 1;
-        responseBytes += Buffer.byteLength(JSON.stringify(result), "utf8");
+        const observedPageBytes = discoveryState.pageBytesObserved
+          ? discoveryState.pageBytes
+          : Buffer.byteLength(JSON.stringify(result), "utf8");
+        responseBytes += observedPageBytes;
+        discoveryState.remainingBytes = Math.max(0, limits.maxResponseBytes - responseBytes);
         if (responseBytes > limits.maxResponseBytes) {
           throw new McpDiscoveryError(
             `MCP tool discovery exceeded the maximum response size of ${limits.maxResponseBytes} bytes; no tools were published.`,
@@ -186,7 +254,7 @@ export class McpSdkTransport implements McpClientTransport {
         if (!Array.isArray(result.tools)) {
           throw new McpDiscoveryError(MCP_DISCOVERY_FAILURE_MESSAGES.missingTools);
         }
-        if (rawTools.length + result.tools.length > limits.maxTools) {
+        if (descriptors.length + result.tools.length > limits.maxTools) {
           throw new McpDiscoveryError(
             `MCP tool discovery exceeded the maximum of ${limits.maxTools} tools; no tools were published.`,
           );
@@ -204,7 +272,6 @@ export class McpSdkTransport implements McpClientTransport {
             continue;
           }
           seenNames.set(tool.name, signature);
-          rawTools.push(tool);
           descriptors.push(descriptor);
         }
         const nextCursor = result.nextCursor;
@@ -214,6 +281,11 @@ export class McpSdkTransport implements McpClientTransport {
         }
         if (seenCursorValues.has(nextCursor)) {
           throw new McpDiscoveryError(MCP_DISCOVERY_FAILURE_MESSAGES.repeatedCursor);
+        }
+        if (responseBytes >= limits.maxResponseBytes) {
+          throw new McpDiscoveryError(
+            `MCP tool discovery exceeded the maximum response size of ${limits.maxResponseBytes} bytes; no tools were published.`,
+          );
         }
         seenCursorValues.add(nextCursor);
         cursor = nextCursor;
@@ -226,16 +298,22 @@ export class McpSdkTransport implements McpClientTransport {
       if (signal?.aborted) {
         throw new McpDiscoveryError(MCP_DISCOVERY_FAILURE_MESSAGES.cancelled);
       }
-      // The SDK replaces its metadata/output-validator cache on every
-      // listTools page. Re-register the complete staged catalogue on the same
-      // client so early-page output schemas remain validated on callTool.
-      try {
-        this.cacheSdkToolMetadata(client, rawTools);
-      } catch (error) {
-        this.restoreSdkToolMetadata(client);
-        throw error;
+
+      const nextToolMetadata = new Map<string, McpToolDescriptor>();
+      for (const descriptor of descriptors) {
+        nextToolMetadata.set(descriptor.name, descriptor);
       }
-      this.lastCompleteDiscovery = { rawTools };
+      this.toolMetadata = nextToolMetadata;
+      for (const [toolName, cached] of this.compiledOutputValidators) {
+        const nextDescriptor = nextToolMetadata.get(toolName);
+        if (
+          !nextDescriptor?.outputSchema ||
+          canonicalJson(nextDescriptor.outputSchema) !== cached.schemaSignature
+        ) {
+          this.compiledOutputValidators.delete(toolName);
+        }
+      }
+
       const ttl = this.options.cacheTtlMs ?? 0;
       if (ttl > 0) {
         this.toolsCache = { tools: descriptors, expiresAt: Date.now() + ttl };
@@ -243,8 +321,22 @@ export class McpSdkTransport implements McpClientTransport {
       return descriptors;
     } catch (error) {
       if (error instanceof McpDiscoveryError || error instanceof McpAuthRequired) throw error;
+      const overflow =
+        this.findOverflowError(error, controller.signal) ?? this.activeDiscovery?.overflowError;
+      if (overflow) {
+        if (this.pendingStreamOverflow === overflow) {
+          this.pendingStreamOverflow = undefined;
+        }
+        throw this.discoveryOverflowError(overflow, limits);
+      }
       throw this.mapDiscoveryError(error, signal, deadlineExpired, limits);
     } finally {
+      const discoveryOverflow = this.activeDiscovery?.overflowError;
+      if (discoveryOverflow && this.pendingStreamOverflow === discoveryOverflow) {
+        this.pendingStreamOverflow = undefined;
+      }
+      this.activeDiscovery = undefined;
+      this.activeDiscoveryController = undefined;
       clearTimeout(timer);
       signal?.removeEventListener("abort", onCallerAbort);
     }
@@ -256,23 +348,91 @@ export class McpSdkTransport implements McpClientTransport {
     signal?: AbortSignal,
     meta?: JsonObject,
   ): Promise<McpCallToolResult> {
-    const client = await this.connect(signal);
+    const toolMeta = this.toolMetadata.get(name);
+    if (toolMeta?.execution?.taskSupport === "required") {
+      const error = new SdkMcpError(
+        ErrorCode.InvalidRequest,
+        `Tool "${name}" requires task-based execution and cannot be invoked through tools/call.`,
+      );
+      (error as Error & { definitive?: boolean }).definitive = true;
+      throw error;
+    }
+    if (signal?.aborted) {
+      throw this.createPreDispatchAbortError(signal);
+    }
+
+    let client: Client;
+    try {
+      client = await this.connect(signal);
+    } catch (error) {
+      const mapped = this.mapError(error);
+      if (mapped instanceof McpAuthRequired) {
+        (mapped as Error & { definitive?: boolean }).definitive = true;
+      }
+      throw mapped;
+    }
+    if (signal?.aborted) {
+      throw this.createPreDispatchAbortError(signal);
+    }
+
+    const callController = new AbortController();
+    this.inflightCalls.add(callController);
+    const onCallerAbort = () => callController.abort(signal?.reason);
+    signal?.addEventListener("abort", onCallerAbort, { once: true });
+
     const started = Date.now();
     const span = this.options.tracer?.startSpan("mcp.tool.call", {
       ...(this.options.connectionId ? { connectionId: this.options.connectionId } : {}),
       toolName: name,
     });
     try {
-      const result = await client.callTool(
-        { name, arguments: args, ...(meta ? { _meta: meta } : {}) },
-        undefined,
+      const result = await client.request(
         {
-          ...(signal ? { signal } : {}),
+          method: "tools/call",
+          params: {
+            name,
+            arguments: args,
+            ...(meta ? { _meta: meta } : {}),
+          },
+        },
+        CallToolResultSchema,
+        {
+          signal: callController.signal,
           ...(this.options.timeoutMs ? { timeout: this.options.timeoutMs } : {}),
         },
       );
+      if (callController.signal.aborted && callController.signal.reason instanceof McpResponseTooLargeError) {
+        throw callController.signal.reason;
+      }
+      if (result.isError) {
+        mcpToolMetrics.calls += 1;
+        span?.setAttribute("outcome", "tool_error");
+        return {
+          content: result.content as JsonValue,
+          isError: true,
+          ...(result.structuredContent !== undefined
+            ? { structuredContent: result.structuredContent as JsonValue }
+            : {}),
+        };
+      }
+      if (toolMeta?.outputSchema) {
+        if (result.structuredContent === undefined) {
+          throw new SdkMcpError(
+            ErrorCode.InvalidRequest,
+            `Tool ${name} has an output schema but did not return structured content`,
+          );
+        }
+        const validate = this.getOutputValidator(name, toolMeta.outputSchema);
+        const validation = validate(result.structuredContent);
+        if (!validation.valid) {
+          throw new SdkMcpError(
+            ErrorCode.InvalidParams,
+            `Structured content does not match the tool's output schema: ${validation.errorMessage}`,
+          );
+        }
+      }
       mcpToolMetrics.calls += 1;
-      span?.setAttribute("outcome", result.isError ? "tool_error" : "ok");
+      span?.setAttribute("outcome", "ok");
       return {
         content: result.content as JsonValue,
         ...(result.isError !== undefined && result.isError !== null
@@ -285,9 +445,19 @@ export class McpSdkTransport implements McpClientTransport {
     } catch (error) {
       mcpToolMetrics.failures += 1;
       span?.setAttribute("outcome", "error");
+      const overflow = this.findOverflowError(error, callController.signal);
+      if (overflow) {
+        if (this.pendingStreamOverflow === overflow) {
+          this.pendingStreamOverflow = undefined;
+        }
+        span?.setAttribute("error", overflow.name);
+        throw overflow;
+      }
       span?.setAttribute("error", error instanceof Error ? error.name : "MCPError");
       throw this.mapError(error);
     } finally {
+      this.inflightCalls.delete(callController);
+      signal?.removeEventListener("abort", onCallerAbort);
       mcpToolMetrics.latencyMs += Date.now() - started;
       mcpToolMetrics.samples += 1;
       span?.setAttribute("durationMs", Date.now() - started);
@@ -297,6 +467,11 @@ export class McpSdkTransport implements McpClientTransport {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.activeDiscoveryController?.abort();
+    for (const controller of this.inflightCalls) {
+      controller.abort();
+    }
+    this.inflightCalls.clear();
     const client = this.client;
     this.client = undefined;
     if (client) await client.close().catch(() => undefined);
@@ -317,6 +492,20 @@ export class McpSdkTransport implements McpClientTransport {
     };
   }
 
+  private discoveryMessageLimit(): number {
+    return positiveLimit(
+      this.options.maxDiscoveryMessageBytes,
+      MCP_RESPONSE_LIMITS.maxDiscoveryMessageBytes,
+    );
+  }
+
+  private toolResponseLimit(): number {
+    return positiveLimit(
+      this.options.maxToolResponseBytes,
+      MCP_RESPONSE_LIMITS.maxToolResultBytes,
+    );
+  }
+
   private describeTool(tool: SdkTool): McpToolDescriptor {
     return {
       name: tool.name,
@@ -328,24 +517,79 @@ export class McpSdkTransport implements McpClientTransport {
       securitySchemes: Array.isArray(tool._meta?.securitySchemes)
         ? (tool._meta.securitySchemes as JsonObject[])
         : [],
+      ...(tool.execution ? { execution: asJsonObject(tool.execution) as McpToolExecution } : {}),
     };
   }
 
-  private cacheSdkToolMetadata(client: Client, tools: readonly SdkTool[]): void {
-    // The installed SDK keeps this helper private in its declaration file but
-    // exposes it on the client instance and documents it as the post-listTools
-    // metadata cache hook.
-    const target = client as unknown as {
-      cacheToolMetadata?: (tools: readonly SdkTool[]) => void;
-    };
-    if (!target.cacheToolMetadata) {
-      throw new McpDiscoveryError("MCP SDK metadata validation unavailable. Check the SDK version.");
+  private resetDiscoveryPage(state: ActiveDiscoveryState): void {
+    state.pageBytes = 0;
+    state.pageBytesObserved = false;
+    state.overflowError = undefined;
+  }
+
+  private currentDiscoveryOverflow(): McpResponseTooLargeError | undefined {
+    return this.activeDiscovery?.overflowError;
+  }
+
+  private getOutputValidator(name: string, outputSchema: JsonSchema): JsonSchemaValidator<unknown> {
+    const schemaSignature = canonicalJson(outputSchema);
+    const cached = this.compiledOutputValidators.get(name);
+    if (cached && cached.schemaSignature === schemaSignature) {
+      return cached.validate;
     }
-    target.cacheToolMetadata(tools);
+    this.schemaValidator ??= this.options.jsonSchemaValidator ?? new AjvJsonSchemaValidator();
+    const validate = this.schemaValidator.getValidator(outputSchema as JsonSchemaType);
+    this.compiledOutputValidators.set(name, { schemaSignature, validate });
+    return validate;
   }
 
-  private restoreSdkToolMetadata(client: Client): void {
-    this.cacheSdkToolMetadata(client, this.lastCompleteDiscovery?.rawTools ?? []);
+  private createPreDispatchAbortError(signal: AbortSignal): Error {
+    const reason = signal.reason;
+    const message = reason instanceof Error ? reason.message : "The operation was aborted.";
+    const error = new Error(message);
+    error.name = reason instanceof Error ? reason.name : "AbortError";
+    (error as Error & { definitive?: boolean }).definitive = true;
+    return error;
+  }
+
+  private findOverflowError(
+    error: unknown,
+    signal?: AbortSignal,
+  ): McpResponseTooLargeError | undefined {
+    let current: unknown = error;
+    const seen = new Set<unknown>();
+    while (current && typeof current === "object" && !seen.has(current)) {
+      seen.add(current);
+      if (current instanceof McpResponseTooLargeError) return current;
+      current = "cause" in current ? (current as { cause?: unknown }).cause : undefined;
+    }
+    if (signal?.aborted && signal.reason instanceof McpResponseTooLargeError) {
+      return signal.reason;
+    }
+    return undefined;
+  }
+
+  private discoveryOverflowError(
+    overflow: McpResponseTooLargeError,
+    limits: ResolvedDiscoveryLimits,
+  ): McpDiscoveryError {
+    if (
+      this.activeDiscovery &&
+      this.activeDiscovery.maxPageBytes < this.activeDiscovery.totalLimitBytes &&
+      overflow.limitBytes === this.activeDiscovery.maxPageBytes
+    ) {
+      return new McpDiscoveryError(
+        `MCP tool discovery page exceeded the maximum message size of ${overflow.limitBytes} bytes; no tools were published.`,
+      );
+    }
+    if (!this.activeDiscovery && overflow.operation === "protocol") {
+      return new McpDiscoveryError(
+        `MCP tool discovery exceeded the maximum message size of ${overflow.limitBytes} bytes; no tools were published.`,
+      );
+    }
+    return new McpDiscoveryError(
+      `MCP tool discovery exceeded the maximum response size of ${limits.maxResponseBytes} bytes; no tools were published.`,
+    );
   }
 
   private mapDiscoveryError(
@@ -377,13 +621,79 @@ export class McpSdkTransport implements McpClientTransport {
       { capabilities: {} },
     );
     const url = new URL(this.options.serverUrl);
+    let transport: SSEClientTransport | StreamableHTTPClientTransport | undefined;
+
+    const abortForStreamOverflow = (overflow: McpResponseTooLargeError): void => {
+      if (this.activeDiscovery && overflow.operation === "discovery") {
+        this.activeDiscovery.overflowError = overflow;
+        this.activeDiscoveryController?.abort(overflow);
+      }
+      for (const controller of this.inflightCalls) {
+        controller.abort(overflow);
+      }
+      if (this.client === client) {
+        this.client = undefined;
+      }
+      void transport?.close().catch(() => undefined);
+      void client.close().catch(() => undefined);
+    };
+
+    const boundedFetch = createResponseBoundedFetch(this.options.fetch ?? globalThis.fetch, {
+      getMaxBytes: (op: McpOperationKind) => {
+        if (op === "discovery") {
+          if (this.activeDiscovery) {
+            return Math.max(
+              1,
+              Math.min(this.activeDiscovery.maxPageBytes, this.activeDiscovery.remainingBytes),
+            );
+          }
+          return this.discoveryMessageLimit();
+        }
+        if (op === "tool_call") {
+          return this.toolResponseLimit();
+        }
+        return this.discoveryMessageLimit();
+      },
+      getActiveStreamOperation: (): McpOperationKind => {
+        if (this.activeDiscovery) return "discovery";
+        if (this.inflightCalls.size > 0) return "tool_call";
+        return "protocol";
+      },
+      maxErrorBodyBytes: MCP_RESPONSE_LIMITS.maxErrorBodyBytes,
+      onResponseBytes: (op: McpOperationKind, decodedBytes: number) => {
+        if (op === "discovery" && this.activeDiscovery) {
+          this.activeDiscovery.pageBytes += decodedBytes;
+          this.activeDiscovery.pageBytesObserved = true;
+        }
+      },
+      onOverflow: (overflow: McpResponseTooLargeError) => {
+        if (overflow.operation === "discovery" && this.activeDiscovery) {
+          this.activeDiscovery.overflowError = overflow;
+        }
+        this.pendingStreamOverflow = overflow;
+        if (this.options.transport === "sse") {
+          abortForStreamOverflow(overflow);
+        }
+      },
+    });
+
+    client.onerror = (error) => {
+      const overflow = this.pendingStreamOverflow;
+      if (!overflow) return;
+      const text = error instanceof Error ? error.message : String(error);
+      if (text.includes("SSE stream disconnected") && text.includes(overflow.message)) {
+        this.pendingStreamOverflow = undefined;
+        abortForStreamOverflow(overflow);
+      }
+    };
+
     const common = {
       ...(this.options.authProvider ? { authProvider: this.options.authProvider } : {}),
-      ...(this.options.fetch ? { fetch: this.options.fetch } : {}),
+      fetch: boundedFetch,
       ...(this.options.headers ? { requestInit: { headers: this.options.headers } } : {}),
       redirectPolicy: "same-origin" as const,
     };
-    const transport =
+    transport =
       this.options.transport === "sse"
         ? new SSEClientTransport(url, common)
         : new StreamableHTTPClientTransport(url, common);
@@ -394,11 +704,21 @@ export class McpSdkTransport implements McpClientTransport {
       });
     } catch (error) {
       await client.close().catch(() => undefined);
+      const overflow =
+        this.options.transport === "sse" && this.pendingStreamOverflow
+          ? this.pendingStreamOverflow
+          : this.findOverflowError(error, signal);
+      if (overflow) {
+        if (this.pendingStreamOverflow === overflow) {
+          this.pendingStreamOverflow = undefined;
+        }
+        throw overflow;
+      }
       throw this.mapError(error);
     }
-    if (this.options.knownTools?.length && !this.lastCompleteDiscovery) {
-      this.cacheSdkToolMetadata(client, this.options.knownTools as unknown as readonly SdkTool[]);
-      this.lastCompleteDiscovery = { rawTools: this.options.knownTools as unknown as readonly SdkTool[] };
+    if (this.closed) {
+      await client.close().catch(() => undefined);
+      throw new Error("MCP transport is closed");
     }
     this.client = client;
     return client;

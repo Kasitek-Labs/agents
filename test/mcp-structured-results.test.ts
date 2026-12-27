@@ -1,4 +1,9 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import type { JsonSchemaType, jsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/types.js";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createDatabase, migrate, resetDatabase, type Database } from "../packages/db/src/db.js";
 import { seedIdentity } from "../packages/core/src/auth.js";
@@ -29,6 +34,7 @@ interface MockTool {
   inputSchema: Record<string, unknown>;
   outputSchema?: Record<string, unknown>;
   annotations?: Record<string, unknown>;
+  execution?: { taskSupport?: "optional" | "required" | "forbidden" };
 }
 
 interface MockCallResult {
@@ -42,6 +48,10 @@ let mockServer: ReturnType<typeof createServer>;
 let serverUrl = "";
 let mockTools: MockTool[] = [];
 let mockResults: Record<string, MockCallResult> = {};
+let mockListHandler:
+  | ((cursor: string | undefined) => { tools: MockTool[]; nextCursor?: string })
+  | undefined;
+let toolsCallCount = 0;
 
 const config: ServerConfig = {
   port: 0,
@@ -100,6 +110,7 @@ function startMockMcp(): Promise<void> {
       method?: string;
       params?: {
         protocolVersion?: string;
+        cursor?: string;
         name?: string;
         arguments?: Record<string, unknown>;
       };
@@ -129,14 +140,18 @@ function startMockMcp(): Promise<void> {
       return;
     }
     if (message.method === "tools/list") {
+      const result = mockListHandler
+        ? mockListHandler(message.params?.cursor)
+        : { tools: mockTools };
       json(response, {
         jsonrpc: "2.0",
         id: message.id,
-        result: { tools: mockTools },
+        result,
       });
       return;
     }
     if (message.method === "tools/call") {
+      toolsCallCount += 1;
       const name = message.params?.name ?? "";
       const result = mockResults[name];
       if (!result) {
@@ -191,6 +206,8 @@ beforeEach(async () => {
   });
   mockTools = [];
   mockResults = {};
+  mockListHandler = undefined;
+  toolsCallCount = 0;
 });
 
 function resetMock(tools: MockTool[], results: Record<string, MockCallResult>): void {
@@ -710,6 +727,439 @@ describe("MCP structured results end to end", () => {
       expect(largeModelText).not.toContain("item-199");
     } finally {
       await app.close();
+    }
+  });
+
+  it("skips output schema validation on isError results while preserving, redacting and bounding error details", async () => {
+    const strictSchema = {
+      type: "object",
+      required: ["ok"],
+      properties: { ok: { type: "boolean" } },
+    };
+    const largeErrorItems = Array.from({ length: 200 }, (_, index) => ({
+      id: `item-${index}`,
+      description: "x".repeat(50),
+    }));
+    resetMock(
+      [
+        {
+          name: "schema_error_with_structured",
+          inputSchema: { type: "object", properties: {} },
+          outputSchema: strictSchema,
+        },
+        {
+          name: "schema_error_without_structured",
+          inputSchema: { type: "object", properties: {} },
+          outputSchema: strictSchema,
+        },
+        {
+          name: "schema_error_large",
+          inputSchema: { type: "object", properties: {} },
+          outputSchema: strictSchema,
+        },
+      ],
+      {
+        schema_error_with_structured: {
+          content: [{ type: "text", text: "rejected SECRET_SENTINEL sk-supersecret1234567890" }],
+          isError: true,
+          structuredContent: {
+            code: "E_REJECTED",
+            details: { field: "email" },
+            secret: "SECRET_SENTINEL",
+            apiKey: "sk-supersecret1234567890",
+          },
+        },
+        schema_error_without_structured: {
+          content: [{ type: "text", text: "plain upstream failure" }],
+          isError: true,
+        },
+        schema_error_large: {
+          content: [{ type: "text", text: "large upstream failure" }],
+          isError: true,
+          structuredContent: {
+            code: "E_TOO_LARGE",
+            items: largeErrorItems,
+            nextCursor: "err-cursor-next",
+          },
+        },
+      },
+    );
+
+    const transport = createSdkTransport();
+    try {
+      await transport.listTools();
+
+      const withStructured = await transport.callTool("schema_error_with_structured", {});
+      expect(withStructured).toEqual({
+        content: [{ type: "text", text: "rejected SECRET_SENTINEL sk-supersecret1234567890" }],
+        isError: true,
+        structuredContent: {
+          code: "E_REJECTED",
+          details: { field: "email" },
+          secret: "SECRET_SENTINEL",
+          apiKey: "sk-supersecret1234567890",
+        },
+      });
+
+      const withoutStructured = await transport.callTool("schema_error_without_structured", {});
+      expect(withoutStructured).toEqual({
+        content: [{ type: "text", text: "plain upstream failure" }],
+        isError: true,
+      });
+      expect("structuredContent" in withoutStructured).toBe(false);
+
+      // Verify runtime redaction scrubs SECRET_SENTINEL across both content and
+      // structuredContent on error results for both events and model messages.
+      const adapterTools = await createMcpToolAdapter({ transport }).loadTools();
+      const runtimeModel = createScriptedModelAdapter([
+        toolTurn("schema_error_with_structured", "runtime-schema-error-call"),
+        { content: "done" },
+      ]);
+      const runtimeEvents: RunEvent[] = [];
+      const runtimeOutcome = await createAgentRuntime({ model: runtimeModel }).run(
+        {
+          id: "mcp-schema-error-runtime",
+          instructions: "Use the connected MCP tool.",
+          model: { model: "test" },
+          conversationalToolResults: true,
+          redaction: { secrets: ["SECRET_SENTINEL", "sk-supersecret1234567890"] },
+          tools: adapterTools,
+        },
+        { prompt: "Call schema_error_with_structured" },
+        { onEvent: (event) => runtimeEvents.push(event) },
+      );
+      expect(runtimeOutcome.status).toBe("Completed");
+      const runtimeCompleted = runtimeEvents.find((event) => event.type === "tool.completed");
+      expect(runtimeCompleted).toMatchObject({
+        isError: true,
+        result: {
+          error: expect.stringContaining("rejected [REDACTED] [REDACTED]"),
+          content: [{ type: "text", text: "rejected [REDACTED] [REDACTED]" }],
+          structuredContent: {
+            code: "E_REJECTED",
+            details: { field: "email" },
+            secret: "[REDACTED]",
+            apiKey: "[REDACTED]",
+          },
+        },
+      });
+      expect(JSON.stringify(runtimeCompleted)).not.toContain("SECRET_SENTINEL");
+      expect(JSON.stringify(runtimeCompleted)).not.toContain("sk-supersecret1234567890");
+      const runtimeToolMessage = modelToolMessage(runtimeModel, 1);
+      expect(runtimeToolMessage.isError).toBe(true);
+      expect(runtimeToolMessage.content).toMatchObject({
+        content: [{ type: "text", text: "rejected [REDACTED] [REDACTED]" }],
+        structuredContent: {
+          code: "E_REJECTED",
+          details: { field: "email" },
+          secret: "[REDACTED]",
+          apiKey: "[REDACTED]",
+        },
+      });
+      expect(JSON.stringify(runtimeToolMessage)).not.toContain("SECRET_SENTINEL");
+      expect(JSON.stringify(runtimeToolMessage)).not.toContain("sk-supersecret1234567890");
+    } finally {
+      await transport.close();
+    }
+
+    const { service, toolId, prefix } = await createConnection("Schema Error Mock");
+    // In buildApp, appendEvent uses pattern/key-based redactSecrets (no per-agent custom secret list).
+    mockResults.schema_error_with_structured = {
+      content: [{ type: "text", text: "rejected sk-supersecret1234567890" }],
+      isError: true,
+      structuredContent: {
+        code: "E_REJECTED",
+        details: { field: "email" },
+        secret: "SECRET_SENTINEL",
+        apiKey: "sk-supersecret1234567890",
+      },
+    };
+    const model = createScriptedModelAdapter([
+      toolTurn(`${prefix}schema_error_with_structured`, "schema-error-structured-call"),
+      { content: "done" },
+      toolTurn(`${prefix}schema_error_without_structured`, "schema-error-plain-call"),
+      { content: "done" },
+      toolTurn(`${prefix}schema_error_large`, "schema-error-large-call"),
+      { content: "done" },
+    ]);
+    const app = buildApp({ db, config, modelFactory: () => model, mcp: service });
+    await app.ready();
+    try {
+      const deploymentId = await createAgentAndDeployment(
+        app,
+        toolId,
+        "mcp-schema-error-agent",
+        { maxToolResultTokens: 120 },
+      );
+
+      const structuredErrorRun = await runSessionToolTurn(
+        app,
+        deploymentId,
+        "call schema_error_with_structured",
+      );
+      expect(structuredErrorRun.completed.data.isError).toBe(true);
+      expect(structuredErrorRun.completed.data.result).toMatchObject({
+        error: expect.stringContaining("sk-[REDACTED]"),
+        content: [{ type: "text", text: expect.stringContaining("sk-[REDACTED]") }],
+        structuredContent: {
+          code: "E_REJECTED",
+          details: { field: "email" },
+          secret: "[REDACTED]",
+          apiKey: "[REDACTED]",
+        },
+      });
+      expect(JSON.stringify(structuredErrorRun.completed)).not.toContain("SECRET_SENTINEL");
+      expect(JSON.stringify(structuredErrorRun.completed)).not.toContain("sk-supersecret1234567890");
+
+      const structuredErrorMsg = modelToolMessage(model, 1);
+      expect(structuredErrorMsg.isError).toBe(true);
+      expect(structuredErrorMsg.content).toMatchObject({
+        structuredContent: {
+          code: "E_REJECTED",
+          details: { field: "email" },
+        },
+      });
+
+      const plainErrorRun = await runSessionToolTurn(
+        app,
+        deploymentId,
+        "call schema_error_without_structured",
+      );
+      expect(plainErrorRun.completed.data.isError).toBe(true);
+      expect(plainErrorRun.completed.data.result).toMatchObject({
+        error: expect.stringContaining("plain upstream failure"),
+        content: [{ type: "text", text: "plain upstream failure" }],
+      });
+      expect(String(plainErrorRun.completed.data.result.error)).not.toMatch(
+        /did not return structured content/i,
+      );
+      expect(modelToolMessage(model, 3).isError).toBe(true);
+
+      const largeErrorRun = await runSessionToolTurn(
+        app,
+        deploymentId,
+        "call schema_error_large",
+      );
+      expect(largeErrorRun.completed.data.isError).toBe(true);
+      const largeErrorResult = largeErrorRun.completed.data.result as Record<string, any>;
+      expect(largeErrorResult).toMatchObject({
+        truncated: true,
+        originalType: "object",
+      });
+      expect(typeof largeErrorResult.preview).toBe("string");
+      expect(largeErrorResult.preview.length).toBeLessThanOrEqual(360);
+      expect(JSON.stringify(largeErrorRun.completed)).not.toContain("item-199");
+      const largeErrorModelMsg = modelToolMessage(model, 5);
+      expect(largeErrorModelMsg.isError).toBe(true);
+      expect(JSON.stringify(largeErrorModelMsg.content)).not.toContain("item-199");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("validates output schemas for tools discovered on both the first and last pages", async () => {
+    const okSchema = {
+      type: "object",
+      required: ["ok"],
+      properties: { ok: { type: "boolean" } },
+    };
+    mockListHandler = (cursor) => {
+      if (cursor === undefined) {
+        return {
+          tools: [
+            { name: "first_valid", inputSchema: { type: "object", properties: {} }, outputSchema: okSchema },
+            { name: "first_invalid", inputSchema: { type: "object", properties: {} }, outputSchema: okSchema },
+            { name: "first_missing", inputSchema: { type: "object", properties: {} }, outputSchema: okSchema },
+          ],
+          nextCursor: "page-2",
+        };
+      }
+      return {
+        tools: [
+          { name: "last_valid", inputSchema: { type: "object", properties: {} }, outputSchema: okSchema },
+          { name: "last_invalid", inputSchema: { type: "object", properties: {} }, outputSchema: okSchema },
+          { name: "last_missing", inputSchema: { type: "object", properties: {} }, outputSchema: okSchema },
+        ],
+      };
+    };
+    mockResults = {
+      first_valid: { content: [], isError: false, structuredContent: { ok: true } },
+      first_invalid: { content: [], isError: false, structuredContent: { ok: "nope" } },
+      first_missing: { content: [{ type: "text", text: "missing" }], isError: false },
+      last_valid: { content: [], isError: false, structuredContent: { ok: false } },
+      last_invalid: { content: [], isError: false, structuredContent: { ok: 123 } },
+      last_missing: { content: [{ type: "text", text: "missing" }], isError: false },
+    };
+
+    const transport = createSdkTransport();
+    try {
+      const tools = await transport.listTools();
+      expect(tools.map((tool) => tool.name)).toEqual([
+        "first_valid",
+        "first_invalid",
+        "first_missing",
+        "last_valid",
+        "last_invalid",
+        "last_missing",
+      ]);
+
+      await expect(transport.callTool("first_valid", {})).resolves.toMatchObject({
+        isError: false,
+        structuredContent: { ok: true },
+      });
+      await expect(transport.callTool("first_invalid", {})).rejects.toThrow(
+        /Structured content does not match the tool's output schema/i,
+      );
+      await expect(transport.callTool("first_missing", {})).rejects.toThrow(
+        /did not return structured content/i,
+      );
+
+      await expect(transport.callTool("last_valid", {})).resolves.toMatchObject({
+        isError: false,
+        structuredContent: { ok: false },
+      });
+      await expect(transport.callTool("last_invalid", {})).rejects.toThrow(
+        /Structured content does not match the tool's output schema/i,
+      );
+      await expect(transport.callTool("last_missing", {})).rejects.toThrow(
+        /did not return structured content/i,
+      );
+    } finally {
+      await transport.close();
+    }
+  });
+
+  it("compiles output schema validators lazily and reuses them across repeated calls", async () => {
+    const tools = Array.from({ length: 10 }, (_, index) => ({
+      name: `tool_${index}`,
+      inputSchema: { type: "object", properties: {} },
+      outputSchema: {
+        type: "object",
+        required: ["index"],
+        properties: { index: { type: "number" } },
+      },
+    }));
+    const results = Object.fromEntries(
+      tools.map((tool, index) => [
+        tool.name,
+        { content: [], isError: false, structuredContent: { index } },
+      ]),
+    );
+    resetMock(tools, results);
+
+    const backing = new AjvJsonSchemaValidator();
+    let getValidatorCalls = 0;
+    const spyingValidator: jsonSchemaValidator = {
+      getValidator<T>(schema: JsonSchemaType) {
+        getValidatorCalls += 1;
+        return backing.getValidator<T>(schema);
+      },
+    };
+    const transport = new McpSdkTransport({
+      serverUrl,
+      fetch: createGuardedFetch({ allowPrivateUrls: true }),
+      timeoutMs: 5_000,
+      jsonSchemaValidator: spyingValidator,
+    });
+    try {
+      const discovered = await transport.listTools();
+      expect(discovered).toHaveLength(10);
+      expect(getValidatorCalls).toBe(0);
+
+      await expect(transport.callTool("tool_3", {})).resolves.toMatchObject({
+        isError: false,
+        structuredContent: { index: 3 },
+      });
+      expect(getValidatorCalls).toBe(1);
+
+      await expect(transport.callTool("tool_3", {})).resolves.toMatchObject({
+        isError: false,
+        structuredContent: { index: 3 },
+      });
+      expect(getValidatorCalls).toBe(1);
+    } finally {
+      await transport.close();
+    }
+  });
+
+  it("rejects task-required tools before dispatching tools/call directly and from accepted snapshots", async () => {
+    resetMock(
+      [
+        {
+          name: "task_only",
+          inputSchema: { type: "object", properties: {} },
+          execution: { taskSupport: "required" },
+        },
+      ],
+      {
+        task_only: {
+          content: [{ type: "text", text: "should never run" }],
+          isError: false,
+        },
+      },
+    );
+
+    const transport = createSdkTransport();
+    try {
+      const discovered = await transport.listTools();
+      expect(discovered[0]?.execution).toEqual({ taskSupport: "required" });
+      await expect(transport.callTool("task_only", {})).rejects.toMatchObject({
+        message: expect.stringMatching(/requires task-based execution/i),
+        definitive: true,
+      });
+      expect(toolsCallCount).toBe(0);
+    } finally {
+      await transport.close();
+    }
+
+    const { service, toolId, prefix } = await createConnection("Task Required Mock");
+    const model = createScriptedModelAdapter([
+      toolTurn(`${prefix}task_only`, "task-only-call"),
+      { content: "done" },
+    ]);
+    const app = buildApp({ db, config, modelFactory: () => model, mcp: service });
+    await app.ready();
+    try {
+      const deploymentId = await createAgentAndDeployment(app, toolId, "mcp-task-required-agent");
+      const run = await runSessionToolTurn(app, deploymentId, "call task_only");
+      expect(run.completed.data.isError).toBe(true);
+      expect(String(run.completed.data.result.error)).toMatch(/requires task-based execution/i);
+      expect(modelToolMessage(model, 1).isError).toBe(true);
+      expect(toolsCallCount).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("contains no references to private MCP SDK metadata or validator internals", () => {
+    const mcpDir = resolve(dirname(fileURLToPath(import.meta.url)), "../packages/core/src/mcp");
+    const forbidden = [
+      "cacheToolMetadata",
+      "_cachedToolOutputValidators",
+      "_cachedKnownTaskTools",
+      "_cachedRequiredTaskTools",
+      "_jsonSchemaValidator",
+    ];
+    const collectTsFiles = (dir: string): string[] => {
+      const entries = readdirSync(dir, { withFileTypes: true });
+      const files: string[] = [];
+      for (const entry of entries) {
+        const fullPath = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          files.push(...collectTsFiles(fullPath));
+        } else if (entry.isFile() && entry.name.endsWith(".ts")) {
+          files.push(fullPath);
+        }
+      }
+      return files;
+    };
+    const files = collectTsFiles(mcpDir);
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      const source = readFileSync(file, "utf8");
+      for (const token of forbidden) {
+        expect(source, `${file} must not reference ${token}`).not.toContain(token);
+      }
     }
   });
 });
