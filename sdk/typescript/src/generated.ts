@@ -2308,6 +2308,21 @@ export const openapiOperations = [
   },
   {
     "method": "GET",
+    "path": "/v1/pairing/capabilities",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/pairing/enroll",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/pairing/enroll/activate",
+    "description": null
+  },
+  {
+    "method": "GET",
     "path": "/v1/tools/builtin",
     "description": null
   }

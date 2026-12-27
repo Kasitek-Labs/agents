@@ -33940,6 +33940,36 @@
         }
       }
     },
+    "/v1/pairing/capabilities": {
+      "get": {
+        "summary": "Discover Nexus server pairing and enrollment capabilities",
+        "responses": {
+          "200": {
+            "description": "Discover Nexus server pairing and enrollment capabilities"
+          }
+        }
+      }
+    },
+    "/v1/pairing/enroll": {
+      "post": {
+        "summary": "Inspect or claim a cloud-initiated Nexus server enrollment",
+        "responses": {
+          "200": {
+            "description": "Inspect or claim a cloud-initiated Nexus server enrollment"
+          }
+        }
+      }
+    },
+    "/v1/pairing/enroll/activate": {
+      "post": {
+        "summary": "Activate a claimed Nexus server enrollment with a Cloud-signed DPoP grant",
+        "responses": {
+          "200": {
+            "description": "Activate a claimed Nexus server enrollment with a Cloud-signed DPoP grant"
+          }
+        }
+      }
+    },
     "/v1/tools/builtin": {
       "get": {
         "summary": "List built-in tools available to agents",

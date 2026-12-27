@@ -1,7 +1,7 @@
 ---
 owner: platform-engineering
 status: current
-last_reviewed: 2026-12-21
+last_reviewed: 2026-12-27
 ---
 
 # Secure Nexus server pairing
@@ -11,7 +11,66 @@ without receiving or storing a static Cloud API key. The full cross-product prot
 claim definitions and Cloud-side release record live in the KasiTek Cloud repository at
 `products/cloud/docs/secure-server-pairing.md`.
 
-## Administrator setup
+## Cloud-initiated enrollment
+
+Administrators can connect a server by generating a single-use setup command in Nexus
+Cloud (**Connect server -> Setup command** or **Existing server**) instead of looking
+up workspace UUIDs or copying pairing codes back. Legacy `nxp_...` pairing codes remain
+supported for compatibility.
+
+```bash
+# Protected stdin input (recommended; never pass enrollment tokens on argv)
+printf '%s\n' "$NEXUS_ENROLL_TOKEN" | \
+AGENTS_API_URL=http://127.0.0.1:3100 \
+AGENTS_ADMIN_API_KEY="$ADMIN_API_KEY" \
+pnpm pairing enroll \
+  --cloud-issuer https://nexus.example.com \
+  --server-url https://agents.example.com \
+  --preset operator \
+  --token-stdin \
+  --yes
+```
+
+Inside a running container:
+
+```bash
+printf '%s\n' "$NEXUS_ENROLL_TOKEN" | \
+docker exec -i -e NEXUS_ENROLL_TOKEN \
+  -e AGENTS_API_URL=http://127.0.0.1:3100 \
+  -e AGENTS_ADMIN_API_KEY="$ADMIN_API_KEY" \
+  <container-name> node /app/dist/apps/api/src/pairing-cli.js enroll \
+  --cloud-issuer https://nexus.example.com \
+  --preset operator \
+  --token-stdin
+```
+
+- Enrollment tokens (`nxe_...`) are 256-bit random values with a 300-second TTL, stored
+  only as SHA-256 hashes (`enrollment_token_hash`), and never printed, logged, or placed
+  in URLs. Token input precedence is `--token-stdin` > `NEXUS_ENROLL_TOKEN` > hidden
+  no-echo TTY prompt; `--token` on argv is rejected.
+- `GET /v1/pairing/capabilities` (unauthenticated read-only discovery) advertises
+  `product: "nexus"`, `protocolVersion: "1.0"`, `modes: ["enrollment", "code"]`,
+  `enrollmentSupported: true`, `interactiveApprovalSupported: false`, persistent
+  `serverId`, `serverOrigin`, `keyThumbprint`, and `permissionPresets`.
+- `POST /v1/pairing/enroll` (local administrator Bearer key) inspects the enrollment
+  via `/.well-known/nexus/configuration` (`enrollment_inspect_url` /
+  `enrollment_claim_url`), enforces `product === "nexus"`, signs an ES256
+  `nexus-enrollment-claim+jwt` using the persistent server identity key, persists a
+  pending row idempotently, and returns the non-secret `approvalUrl`
+  (`?enrollment=<id>`). Passing `inspectOnly: true` previews workspace and permissions
+  without claiming.
+- `POST /v1/pairing/enroll/activate` (DPoP-bound Cloud `nexus-pairing-grant`, exempt
+  from Bearer auth alongside `/v1/pairing/complete`) atomically activates the pending
+  enrollment pairing (revoking any older active pairing for the same tenant, Cloud
+  issuer, and Cloud workspace) and returns a signed `nexus-pairing-receipt` containing
+  `enrollment_id`.
+- **One-time startup enrollment** (optional for unattended deployments): set
+  `NEXUS_ENROLL_TOKEN` and `NEXUS_ENROLL_ISSUER` (with optional `NEXUS_ENROLL_PRESET` or
+  `NEXUS_ENROLL_PERMISSIONS`). The server runs enrollment once after startup and skips
+  silently on restarts once `enrollment_token_hash` is recorded in `pending` or `active`
+  state. Tokens are scrubbed from logs and errors.
+
+## Legacy pairing code setup
 
 Create a single-use pairing code bound to the exact Cloud issuer, Cloud workspace,
 server origin, product `nexus` and local permission ceiling:
@@ -125,6 +184,10 @@ path and forward the `Authorization` and `DPoP` headers.
 - `nexus_pairing_identities` — per-pairing Cloud subject to local principal mapping,
   grants and status.
 - `nexus_dpop_replays` — `jti` replay cache with expiry.
+
+`0075_nexus_enrollment.sql` extends `nexus_pairings` with nullable `enrollment_id`
+(partial unique index) and `enrollment_token_hash` (partial lookup index) for
+cloud-initiated enrollment. No plaintext enrollment tokens are persisted.
 
 The migration is additive and does not alter existing API keys, UI sessions or
 embedded browser sessions.

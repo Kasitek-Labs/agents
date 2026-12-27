@@ -165,6 +165,13 @@ export interface ServerConfig {
   managedInference?: {
     endpointUrl: string;
   };
+  /** Optional one-time startup cloud enrollment configuration. */
+  enrollment?: {
+    token: string;
+    issuer: string;
+    preset?: "readonly" | "operator" | "full";
+    permissions?: string[];
+  };
 }
 
 const emptyToUndefined = (value: unknown) =>
@@ -341,6 +348,10 @@ const envSchema = z.object({
   ),
   NEXUS_SERVER_VERSION: z.preprocess(emptyToUndefined, z.string().min(1).optional()),
   NEXUS_EVALUATION_TEST_CAPABILITIES: z.enum(["true", "false"]).default("false"),
+  NEXUS_ENROLL_TOKEN: z.preprocess(emptyToUndefined, z.string().optional()),
+  NEXUS_ENROLL_ISSUER: z.preprocess(emptyToUndefined, z.string().optional()),
+  NEXUS_ENROLL_PRESET: z.preprocess(emptyToUndefined, z.enum(["readonly", "operator", "full"]).optional()),
+  NEXUS_ENROLL_PERMISSIONS: z.preprocess(emptyToUndefined, z.string().optional()),
   SMTP_URL: z.preprocess(
     (value) => (value === "" ? undefined : value),
     z.string().min(1).optional(),
@@ -384,6 +395,24 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
     if (parsed.PASSWORD_RESET_DEBUG_RETURN_LINK === "true") {
       throw new Error("PASSWORD_RESET_DEBUG_RETURN_LINK is not allowed in production");
     }
+  }
+  const enrollToken = parsed.NEXUS_ENROLL_TOKEN?.trim() || undefined;
+  const enrollIssuer = parsed.NEXUS_ENROLL_ISSUER?.trim() || undefined;
+  if ((enrollToken && !enrollIssuer) || (!enrollToken && enrollIssuer)) {
+    throw new Error("NEXUS_ENROLL_TOKEN and NEXUS_ENROLL_ISSUER must be configured together");
+  }
+  if (enrollToken && (!enrollToken.startsWith("nxe_") || /\s/.test(enrollToken))) {
+    throw new Error("NEXUS_ENROLL_TOKEN must be a valid nxe_ enrollment token");
+  }
+  if (parsed.NEXUS_ENROLL_PRESET && parsed.NEXUS_ENROLL_PERMISSIONS) {
+    throw new Error("NEXUS_ENROLL_PRESET and NEXUS_ENROLL_PERMISSIONS cannot both be set");
+  }
+  const enrollPermissions = parsed.NEXUS_ENROLL_PERMISSIONS
+    ?.split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (parsed.NEXUS_ENROLL_PERMISSIONS && (!enrollPermissions || enrollPermissions.length === 0)) {
+    throw new Error("NEXUS_ENROLL_PERMISSIONS must include at least one permission");
   }
   const baseUrl =
     parsed.OPENAI_BASE_URL ??
@@ -653,6 +682,16 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
       : {}),
     ...(parsed.BOOTSTRAP_ADMIN_NAME
       ? { bootstrapAdminName: parsed.BOOTSTRAP_ADMIN_NAME }
+      : {}),
+    ...(enrollToken && enrollIssuer
+      ? {
+          enrollment: {
+            token: enrollToken,
+            issuer: enrollIssuer,
+            ...(parsed.NEXUS_ENROLL_PRESET ? { preset: parsed.NEXUS_ENROLL_PRESET } : {}),
+            ...(enrollPermissions && enrollPermissions.length > 0 ? { permissions: enrollPermissions } : {}),
+          },
+        }
       : {}),
   };
 }
