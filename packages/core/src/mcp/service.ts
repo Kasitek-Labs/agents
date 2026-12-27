@@ -8,8 +8,29 @@ import type { ServerTracer } from "../telemetry.js";
 import { resolveMcpConfig } from "../config.js";
 import { secretsKeyFor } from "../providers.js";
 import { decryptUiSecret, encryptUiSecret } from "../ui-auth.js";
-import { catalogueEntry, MCP_CATALOGUE } from "./catalogue.js";
+import { catalogueEntry, CURATED_REGISTRY_MAPPINGS, MCP_CATALOGUE } from "./catalogue.js";
 import { decryptMcpCredentials, encryptMcpCredentials } from "./crypto.js";
+import { normalizeRemoteUrlForMatch } from "./registry-parser.js";
+import {
+  DEFAULT_REGISTRY_INDEX_ID,
+  getCombinedCatalogueListing,
+  getRegistrySyncStatus,
+  searchCombinedCatalogue,
+} from "./registry-store.js";
+import {
+  DEFAULT_MCP_REGISTRY_SYNC_CONFIG,
+  McpRegistrySyncWorker,
+  type McpRegistrySyncOnceOptions,
+} from "./registry-sync.js";
+import type {
+  McpCatalogueListingDetail,
+  McpCatalogueListingSummary,
+  McpCatalogueSearchParams,
+  McpCatalogueSearchResult,
+  McpRegistrySyncConfig,
+  McpRegistrySyncResult,
+  McpRegistrySyncStatus,
+} from "./registry-types.js";
 import {
   MCP_OAUTH_FAMILIES,
   oauthFamilyForCatalogueId,
@@ -67,6 +88,48 @@ export interface McpConnectionServiceOptions {
 interface McpCatalogueView extends McpCatalogueEntry {
   connection: McpConnectionView | null;
   oauthApp?: McpOAuthAppStatus;
+}
+
+export interface McpCatalogueListingSummaryView extends McpCatalogueListingSummary {
+  connection: McpConnectionView | null;
+  connectionCount: number;
+  oauthApp?: McpOAuthAppStatus;
+}
+
+export interface McpCatalogueListingDetailView extends McpCatalogueListingDetail {
+  connection: McpConnectionView | null;
+  connectionCount: number;
+  oauthApp?: McpOAuthAppStatus;
+}
+
+export interface McpCatalogueSearchResultView extends Omit<McpCatalogueSearchResult, "entries"> {
+  entries: McpCatalogueListingSummaryView[];
+}
+
+function resolveRegistrySyncConfig(config: ServerConfig): McpRegistrySyncConfig {
+  const raw = (config.mcp as { registrySync?: Partial<McpRegistrySyncConfig> } | undefined)
+    ?.registrySync;
+  if (!raw) return { ...DEFAULT_MCP_REGISTRY_SYNC_CONFIG };
+  return {
+    enabled: raw.enabled ?? DEFAULT_MCP_REGISTRY_SYNC_CONFIG.enabled,
+    baseUrl: raw.baseUrl ?? DEFAULT_MCP_REGISTRY_SYNC_CONFIG.baseUrl,
+    intervalMs: raw.intervalMs ?? DEFAULT_MCP_REGISTRY_SYNC_CONFIG.intervalMs,
+    overlapMs: raw.overlapMs ?? DEFAULT_MCP_REGISTRY_SYNC_CONFIG.overlapMs,
+    pageLimit: raw.pageLimit ?? DEFAULT_MCP_REGISTRY_SYNC_CONFIG.pageLimit,
+    maxPages: raw.maxPages ?? DEFAULT_MCP_REGISTRY_SYNC_CONFIG.maxPages,
+    requestTimeoutMs: raw.requestTimeoutMs ?? DEFAULT_MCP_REGISTRY_SYNC_CONFIG.requestTimeoutMs,
+    maxPageBytes: raw.maxPageBytes ?? DEFAULT_MCP_REGISTRY_SYNC_CONFIG.maxPageBytes,
+    maxRetries: raw.maxRetries ?? DEFAULT_MCP_REGISTRY_SYNC_CONFIG.maxRetries,
+    allowPrivateUrls: raw.allowPrivateUrls ?? DEFAULT_MCP_REGISTRY_SYNC_CONFIG.allowPrivateUrls,
+  };
+}
+
+function safeNormalizeRemoteUrl(raw: string): string | null {
+  try {
+    return normalizeRemoteUrlForMatch(raw) || null;
+  } catch {
+    return null;
+  }
 }
 
 interface WorkspaceOAuthAppRow {
@@ -326,6 +389,8 @@ function discoveredTool(tool: McpToolDescriptor): McpDiscoveredTool {
 
 export class McpConnectionService {
   private readonly cfg;
+  private readonly registrySyncConfig: McpRegistrySyncConfig;
+  private readonly registryWorker: McpRegistrySyncWorker;
   private readonly secret: string;
   private readonly fetchImpl: typeof fetch;
   private readonly tracer?: ServerTracer;
@@ -337,9 +402,16 @@ export class McpConnectionService {
     private readonly options: McpConnectionServiceOptions = {},
   ) {
     this.cfg = resolveMcpConfig(config);
+    this.registrySyncConfig = resolveRegistrySyncConfig(config);
     this.secret = secretsKeyFor(config);
     this.fetchImpl = options.fetch ?? fetch;
     this.tracer = options.tracer;
+    this.registryWorker = new McpRegistrySyncWorker(db, this.registrySyncConfig, {
+      fetch: this.fetchImpl,
+      workerId: `${config.workerId}:registry:${randomUUID().slice(0, 8)}`,
+      indexId: DEFAULT_REGISTRY_INDEX_ID,
+      mappings: CURATED_REGISTRY_MAPPINGS,
+    });
   }
 
   get enabled(): boolean {
@@ -364,6 +436,102 @@ export class McpConnectionService {
         ...(oauthApp ? { oauthApp } : {}),
       };
     });
+  }
+
+  async searchCatalogue(
+    tenantId: string,
+    params: McpCatalogueSearchParams = {},
+  ): Promise<McpCatalogueSearchResultView> {
+    if (!this.cfg.catalogueEnabled) {
+      const status = await this.catalogueSyncStatus();
+      return {
+        entries: [],
+        nextCursor: null,
+        total: 0,
+        freshness: status.freshness,
+        lastSyncedAt: status.lastSucceededAt,
+        stale: status.freshness === "stale",
+      };
+    }
+    const [result, connections, statuses] = await Promise.all([
+      searchCombinedCatalogue(
+        this.db,
+        DEFAULT_REGISTRY_INDEX_ID,
+        MCP_CATALOGUE,
+        CURATED_REGISTRY_MAPPINGS,
+        params,
+        this.registrySyncConfig,
+      ),
+      this.list(tenantId),
+      this.listOAuthAppStatus(tenantId),
+    ]);
+    const connectionsByCatalogueId = new Map<string, McpConnectionView[]>();
+    for (const connection of connections) {
+      if (!connection.catalogue_id) continue;
+      const list = connectionsByCatalogueId.get(connection.catalogue_id);
+      if (list) list.push(connection);
+      else connectionsByCatalogueId.set(connection.catalogue_id, [connection]);
+    }
+    const statusByFamily = new Map(statuses.map((status) => [status.family, status]));
+    const entries: McpCatalogueListingSummaryView[] = result.entries.map((entry) => {
+      const matched = connectionsByCatalogueId.get(entry.id) ?? [];
+      const family =
+        entry.source === "curated" && entry.registration === "pre_registered"
+          ? oauthFamilyForCatalogueId(entry.id)
+          : undefined;
+      const oauthApp = family ? statusByFamily.get(family.id) : undefined;
+      return {
+        ...entry,
+        connection: matched[0] ?? null,
+        connectionCount: matched.length,
+        ...(oauthApp ? { oauthApp } : {}),
+      };
+    });
+    return { ...result, entries };
+  }
+
+  async getCatalogueListing(
+    tenantId: string,
+    stableId: string,
+  ): Promise<McpCatalogueListingDetailView | undefined> {
+    if (!this.cfg.catalogueEnabled) return undefined;
+    const listing = await getCombinedCatalogueListing(
+      this.db,
+      DEFAULT_REGISTRY_INDEX_ID,
+      MCP_CATALOGUE,
+      CURATED_REGISTRY_MAPPINGS,
+      stableId,
+      this.registrySyncConfig,
+    );
+    if (!listing) return undefined;
+    const [connections, statuses] = await Promise.all([
+      this.list(tenantId),
+      this.listOAuthAppStatus(tenantId),
+    ]);
+    const matched = connections.filter((connection) => connection.catalogue_id === listing.id);
+    const family =
+      listing.source === "curated" && listing.registration === "pre_registered"
+        ? oauthFamilyForCatalogueId(listing.id)
+        : undefined;
+    const oauthApp = family ? statuses.find((status) => status.family === family.id) : undefined;
+    return {
+      ...listing,
+      connection: matched[0] ?? null,
+      connectionCount: matched.length,
+      ...(oauthApp ? { oauthApp } : {}),
+    };
+  }
+
+  async catalogueSyncStatus(): Promise<McpRegistrySyncStatus> {
+    return getRegistrySyncStatus(this.db, DEFAULT_REGISTRY_INDEX_ID, this.registrySyncConfig);
+  }
+
+  async syncCatalogue(options: McpRegistrySyncOnceOptions = {}): Promise<McpRegistrySyncResult> {
+    return this.registryWorker.syncOnce(options);
+  }
+
+  async startRegistrySync(signal: AbortSignal): Promise<void> {
+    return this.registryWorker.start(signal);
   }
 
   private deploymentOAuthApp(familyId: string): { clientId: string; clientSecret: string } | undefined {
@@ -647,10 +815,69 @@ export class McpConnectionService {
       throw new McpConnectionLimit(this.cfg.maxConnectionsPerTenant);
     }
     const entry = input.catalogueId ? catalogueEntry(input.catalogueId) : undefined;
-    if (input.catalogueId && !entry) throw new McpError("MCP_CATALOGUE_NOT_FOUND", "Catalogue entry not found", 404);
+    let listing: McpCatalogueListingDetail | undefined;
+    if (input.catalogueId && (!entry || input.expectedListingDigest !== undefined)) {
+      listing = await getCombinedCatalogueListing(
+        this.db,
+        DEFAULT_REGISTRY_INDEX_ID,
+        MCP_CATALOGUE,
+        CURATED_REGISTRY_MAPPINGS,
+        input.catalogueId,
+        this.registrySyncConfig,
+      );
+    }
+    if (input.catalogueId && !entry && !listing) {
+      throw new McpError("MCP_CATALOGUE_NOT_FOUND", "Catalogue entry not found", 404);
+    }
+    if (listing) {
+      if (listing.upstreamStatus === "deleted") {
+        throw new McpError(
+          "MCP_CATALOGUE_LISTING_DELETED",
+          "This registry listing was deleted upstream and cannot accept new connections",
+          409,
+        );
+      }
+      if (listing.compatibility === "incompatible") {
+        throw new McpError(
+          "MCP_CATALOGUE_INCOMPATIBLE",
+          listing.compatibilityReason ?? "This registry listing has no connectable remote endpoint",
+          400,
+        );
+      }
+      if (
+        input.expectedListingDigest !== undefined &&
+        input.expectedListingDigest !== listing.metadataDigest
+      ) {
+        throw new McpError(
+          "MCP_CATALOGUE_LISTING_CHANGED",
+          "Catalogue listing changed since preview; refresh and review before connecting",
+          409,
+        );
+      }
+    }
     const name = input.name?.trim();
     if (!name) throw new McpError("MCP_INVALID_CONNECTION", "Name is required");
-    const serverUrl = (input.serverUrl || entry?.serverUrl || "").trim();
+    const rawServerUrl = input.serverUrl?.trim() || "";
+    if (!entry && listing && rawServerUrl) {
+      const normalizedRequested = safeNormalizeRemoteUrl(rawServerUrl);
+      const allowedUrls = new Set<string>();
+      for (const remote of listing.remotes) {
+        const normalizedRemote = safeNormalizeRemoteUrl(remote.url);
+        if (normalizedRemote) allowedUrls.add(normalizedRemote);
+      }
+      if (listing.serverUrl) {
+        const normalizedPrimary = safeNormalizeRemoteUrl(listing.serverUrl);
+        if (normalizedPrimary) allowedUrls.add(normalizedPrimary);
+      }
+      if (!normalizedRequested || !allowedUrls.has(normalizedRequested)) {
+        throw new McpError(
+          "MCP_CATALOGUE_LISTING_CHANGED",
+          "Selected server URL does not match the current catalogue listing; refresh and review before connecting",
+          409,
+        );
+      }
+    }
+    const serverUrl = (rawServerUrl || entry?.serverUrl || listing?.serverUrl || "").trim();
     if (!serverUrl) throw new McpError("MCP_INVALID_CONNECTION", "Server URL is required");
     await assertMcpUrlAllowed(serverUrl, { allowPrivateUrls: this.cfg.allowPrivateUrls });
     const existing = await this.db.one(
@@ -658,7 +885,9 @@ export class McpConnectionService {
       [tenantId, name],
     );
     if (existing) throw new McpError("MCP_NAME_TAKEN", "A connection with that name already exists", 409);
-    const authType: McpAuthType = input.authType ?? entry?.auth ?? "none";
+    const listingAuth: McpAuthType | undefined =
+      listing && listing.auth !== "unknown" ? listing.auth : undefined;
+    const authType: McpAuthType = input.authType ?? entry?.auth ?? listingAuth ?? "none";
     if (authType === "oauth") {
       const pending = await this.db.one<{ name: string }>(
         `select name from mcp_connections
@@ -670,7 +899,7 @@ export class McpConnectionService {
       if (pending) {
         throw new McpError(
           "MCP_OAUTH_PENDING",
-          `A ${entry?.name ?? "connection"} authorization is already pending as “${pending.name}”. Complete or remove it before adding another.`,
+          `A ${entry?.name ?? listing?.name ?? "connection"} authorization is already pending as “${pending.name}”. Complete or remove it before adding another.`,
           409,
         );
       }
@@ -681,7 +910,9 @@ export class McpConnectionService {
       throw new McpError("MCP_INVALID_HEADER", "OAuth connections manage the Authorization header automatically");
     }
     const transport: McpTransportType =
-      input.transport ?? (serverUrl.toLowerCase().endsWith("/sse") ? "sse" : "streamable_http");
+      input.transport ??
+      listing?.transport ??
+      (serverUrl.toLowerCase().endsWith("/sse") ? "sse" : "streamable_http");
     const iconData = validateIcon(input.iconData);
     const retryPolicy = validateRetryPolicy(input.retryPolicy);
     const requestedScope = input.scope?.trim();
@@ -1793,6 +2024,12 @@ export class McpConnectionService {
       last_error: row.last_error,
       account_label: row.account_label ?? null,
       account_email: row.account_email ?? null,
+      ...(row.catalogue_review_required !== undefined
+        ? { catalogue_review_required: row.catalogue_review_required }
+        : {}),
+      ...(row.catalogue_review_reason !== undefined
+        ? { catalogue_review_reason: row.catalogue_review_reason }
+        : {}),
       ...(row.auth_type === "oauth"
         ? { oauth_callback_url: mcpOAuthCallbackUrl(this.config) }
         : {}),
