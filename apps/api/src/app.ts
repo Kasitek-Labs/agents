@@ -342,6 +342,16 @@ import {
   testUnifiedConnection,
 } from "../../../packages/core/src/connections.js";
 import {
+  HttpConnectionError,
+  findHttpConnectionsByOrigin,
+  getHttpConnectionDependencies,
+  isHttpConnectionRevoked,
+  prepareHttpConnectionAuth,
+  rotateHttpConnectionCredential,
+  testHttpConnection,
+  type HttpConnectionInputAuth,
+} from "../../../packages/core/src/http-connections.js";
+import {
   ApiHttpError,
   CursorCodec,
   apiErrorResponse,
@@ -1322,6 +1332,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (error instanceof PairingError) {
       reply.code(error.statusCode).send({
         error: { code: error.code, message: error.message, requestId: request.id },
+      });
+      return;
+    }
+    if (error instanceof HttpConnectionError) {
+      reply.code(error.statusCode).send({
+        error: {
+          code: error.code,
+          message: redactSecrets(error.message),
+          ...(error.fieldPath ? { fieldPath: error.fieldPath } : {}),
+          retryable: false,
+          requestId: request.id,
+        },
       });
       return;
     }
@@ -13804,11 +13826,130 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
    * that connection's origin, and write effects must explicitly declare
    * deduplicated retry (with an idempotency header) or manual reconciliation.
    */
+  const parseHttpConnectionHealthPath = (raw: unknown): string | null => {
+    if (raw === undefined || raw === null || raw === "") return null;
+    if (typeof raw === "string" && raw.startsWith("/")) return raw;
+    throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "healthPath must start with /", {
+      fieldPath: "healthPath",
+      retryable: false,
+    });
+  };
+  const sha256Hex = (value: string) => createHash("sha256").update(value).digest("hex");
+  const HTTP_AUTH_KEYS = [
+    "authType",
+    "secretRefId",
+    "secret",
+    "username",
+    "password",
+    "headerName",
+    "paramName",
+    "location",
+    "prefix",
+    "headers",
+    "headerSecretRefs",
+  ] as const;
+  const extractHttpConnectionAuthInput = (
+    body: Record<string, unknown>,
+  ): { provided: boolean; input: HttpConnectionInputAuth } => {
+    const nestedRaw = body.auth;
+    const hasNested = nestedRaw !== undefined;
+    if (hasNested && (nestedRaw === null || typeof nestedRaw !== "object" || Array.isArray(nestedRaw))) {
+      throw new HttpConnectionError(400, "INVALID_HTTP_CONNECTION_AUTH", "auth must be an object", "auth");
+    }
+    const nested = (nestedRaw ?? {}) as Record<string, unknown>;
+    const merged: Record<string, unknown> = { ...nested };
+    let provided = hasNested;
+    for (const key of HTTP_AUTH_KEYS) {
+      if (key in body && body[key] !== undefined) {
+        merged[key] = body[key];
+        provided = true;
+      } else if (key in nested && nested[key] !== undefined) {
+        provided = true;
+      }
+    }
+    const readOptStringOrNull = (key: string): string | null | undefined => {
+      if (!(key in merged) || merged[key] === undefined) return undefined;
+      if (merged[key] === null) return null;
+      if (typeof merged[key] !== "string") {
+        throw new HttpConnectionError(400, "INVALID_HTTP_CONNECTION_AUTH", `${key} must be a string or null`, `auth.${key}`);
+      }
+      return merged[key];
+    };
+    const input: HttpConnectionInputAuth = {};
+    if (merged.authType !== undefined) {
+      if (typeof merged.authType !== "string") {
+        throw new HttpConnectionError(400, "INVALID_HTTP_CONNECTION_AUTH", "authType must be a string", "auth.authType");
+      }
+      input.authType = merged.authType as HttpConnectionInputAuth["authType"];
+    }
+    const secretRefId = readOptStringOrNull("secretRefId");
+    if (secretRefId !== undefined) input.secretRefId = secretRefId;
+    const secret = readOptStringOrNull("secret");
+    if (secret !== undefined) input.secret = secret;
+    const username = readOptStringOrNull("username");
+    if (username !== undefined) input.username = username;
+    const password = readOptStringOrNull("password");
+    if (password !== undefined) input.password = password;
+    const headerName = readOptStringOrNull("headerName");
+    if (headerName !== undefined) input.headerName = headerName;
+    const paramName = readOptStringOrNull("paramName");
+    if (paramName !== undefined) input.paramName = paramName;
+    const prefix = readOptStringOrNull("prefix");
+    if (prefix !== undefined) input.prefix = prefix;
+    if (merged.location !== undefined) {
+      if (merged.location !== null && merged.location !== "header" && merged.location !== "query") {
+        throw new HttpConnectionError(
+          400,
+          "INVALID_HTTP_CONNECTION_AUTH",
+          'API key location must be "header" or "query".',
+          "auth.location",
+        );
+      }
+      input.location = merged.location;
+    }
+    if (merged.headers !== undefined) {
+      input.headers = merged.headers as HttpConnectionInputAuth["headers"];
+    }
+    if (merged.headerSecretRefs !== undefined) {
+      input.headerSecretRefs = merged.headerSecretRefs as HttpConnectionInputAuth["headerSecretRefs"];
+    }
+    return { provided, input };
+  };
+  const hashAuthInputForIdempotency = (input: HttpConnectionInputAuth) => ({
+    ...(input.authType !== undefined ? { authType: input.authType } : {}),
+    ...(input.secretRefId !== undefined ? { secretRefId: input.secretRefId } : {}),
+    ...(input.secret !== undefined
+      ? { secretHash: typeof input.secret === "string" ? sha256Hex(input.secret) : input.secret }
+      : {}),
+    ...(input.username !== undefined ? { username: input.username } : {}),
+    ...(input.password !== undefined
+      ? { passwordHash: typeof input.password === "string" ? sha256Hex(input.password) : input.password }
+      : {}),
+    ...(input.headerName !== undefined ? { headerName: input.headerName } : {}),
+    ...(input.paramName !== undefined ? { paramName: input.paramName } : {}),
+    ...(input.location !== undefined ? { location: input.location } : {}),
+    ...(input.prefix !== undefined ? { prefix: input.prefix } : {}),
+    ...(input.headers !== undefined
+      ? {
+          headersHash:
+            input.headers && typeof input.headers === "object" && !Array.isArray(input.headers)
+              ? Object.fromEntries(
+                  Object.entries(input.headers)
+                    .sort(([a], [b]) => a.localeCompare(b))
+                    .map(([k, v]) => [k, sha256Hex(String(v))]),
+                )
+              : input.headers,
+        }
+      : {}),
+    ...(input.headerSecretRefs !== undefined ? { headerSecretRefs: input.headerSecretRefs } : {}),
+  });
+
   const validateManagedHttpTool = async (input: {
     tenantId: string;
     kind: string;
     config: Record<string, unknown>;
     connectionId?: unknown;
+    inlineConnection?: { id: string; base_url: string; status: string };
     outputSchema?: unknown;
     risk?: unknown;
     retry?: unknown;
@@ -13847,7 +13988,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
 
     let connection: { id: string; base_url: string; status: string } | undefined;
-    if (connectionId) {
+    if (input.inlineConnection) {
+      connection = input.inlineConnection;
+      config.connectionId = connection.id;
+    } else if (connectionId) {
       connection = await deps.db.one<{ id: string; base_url: string; status: string }>(
         `select id, base_url, status from http_connections where id = $1 and tenant_id = $2`,
         [connectionId, input.tenantId],
@@ -13864,6 +14008,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           retryable: false,
         });
       }
+      if (await isHttpConnectionRevoked(deps.db, input.tenantId, connection.id)) {
+        throw new ApiHttpError(400, "INVALID_TOOL", "connectionId resolves to a revoked HTTP connection", {
+          fieldPath: "connectionId",
+          retryable: false,
+        });
+      }
       config.connectionId = connection.id;
     }
 
@@ -13874,6 +14024,27 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           ? config.url.trim()
           : undefined;
     if (urlValue) config.url = urlValue;
+    if (!connection && urlValue && /^https?:\/\//i.test(urlValue)) {
+      const originMatches = await findHttpConnectionsByOrigin(deps.db, input.tenantId, urlValue);
+      if (originMatches.ambiguous) {
+        throw new ApiHttpError(
+          409,
+          "AMBIGUOUS_HTTP_CONNECTION",
+          "Multiple HTTP connections match this origin; specify connectionId explicitly",
+          {
+            fieldPath: "connectionId",
+            retryable: false,
+            details: {
+              matchingConnections: originMatches.matches.map((m) => ({
+                id: m.id,
+                name: m.name,
+                baseUrl: m.baseUrl,
+              })),
+            },
+          },
+        );
+      }
+    }
     const allowedHostsRaw = input.allowedHosts ?? config.allowedHosts;
     const allowedHosts = Array.isArray(allowedHostsRaw)
       ? allowedHostsRaw.filter((entry): entry is string => typeof entry === "string")
@@ -13970,7 +14141,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { config, httpConnectionId: connection?.id ?? null };
   };
 
-  app.post("/v1/tools", async (request) => {
+  app.post("/v1/tools", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "tools:write", requestedScope(request));
     const body = request.body as ToolBody;
@@ -13980,11 +14151,69 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const id = randomUUID();
     const versionId = randomUUID();
     const rawBody = body as unknown as Record<string, any>;
+    let inlineConnectionSpec:
+      | {
+          id: string;
+          name: string;
+          baseUrl: string;
+          healthPath: string | null;
+          preparedAuth: Awaited<ReturnType<typeof prepareHttpConnectionAuth>>;
+        }
+      | undefined;
+    if (rawBody.connection !== undefined) {
+      if (rawBody.connectionId !== undefined || (body.config && "connectionId" in body.config && body.config.connectionId !== undefined)) {
+        throw new ApiHttpError(400, "INVALID_TOOL", "Provide either connectionId or connection, not both", {
+          fieldPath: "connection",
+          retryable: false,
+        });
+      }
+      if (body.kind !== "http") {
+        throw new ApiHttpError(400, "INVALID_TOOL", "Inline HTTP connection creation is only supported for HTTP tools", {
+          fieldPath: "connection",
+          retryable: false,
+        });
+      }
+      if (rawBody.connection === null || typeof rawBody.connection !== "object" || Array.isArray(rawBody.connection)) {
+        throw new ApiHttpError(400, "INVALID_TOOL", "connection must be an object", {
+          fieldPath: "connection",
+          retryable: false,
+        });
+      }
+      if (!canManageTools(auth) || auth.tenantId !== scope.tenantId) return toolsAccessError(reply);
+      const connBody = rawBody.connection as Record<string, unknown>;
+      const connName = typeof connBody.name === "string" ? connBody.name.trim() : "";
+      if (!connName || connName.length > 200) {
+        throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "connection.name is required", {
+          fieldPath: "connection.name",
+          retryable: false,
+        });
+      }
+      const connBaseUrl = validateHttpConnectionUrl(connBody.baseUrl);
+      const connHealthPath = parseHttpConnectionHealthPath(connBody.healthPath);
+      const { input: connAuthInput } = extractHttpConnectionAuthInput(connBody);
+      const preparedAuth = await prepareHttpConnectionAuth(deps.db, deps.config, scope.tenantId, connAuthInput);
+      inlineConnectionSpec = {
+        id: randomUUID(),
+        name: connName,
+        baseUrl: connBaseUrl,
+        healthPath: connHealthPath,
+        preparedAuth,
+      };
+    }
     const validated = await validateManagedHttpTool({
       tenantId: scope.tenantId,
       kind: body.kind,
       config: body.config ?? {},
       connectionId: rawBody.connectionId,
+      ...(inlineConnectionSpec
+        ? {
+            inlineConnection: {
+              id: inlineConnectionSpec.id,
+              base_url: inlineConnectionSpec.baseUrl,
+              status: "unavailable",
+            },
+          }
+        : {}),
       outputSchema: rawBody.outputSchema,
       risk: rawBody.risk,
       retry: rawBody.retry,
@@ -13993,7 +14222,48 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       idempotencyHeader: rawBody.idempotencyHeader,
     });
     const config = validated.config;
+    let createdConnection: ReturnType<typeof serializeHttpConnection> | undefined;
     await deps.db.tx(async (client) => {
+      if (inlineConnectionSpec) {
+        const duplicate = await client.query(
+          `select id from http_connections where tenant_id = $1 and lower(name) = lower($2)`,
+          [scope.tenantId, inlineConnectionSpec.name],
+        );
+        if (duplicate.rows.length > 0) {
+          throw new ApiHttpError(409, "HTTP_CONNECTION_EXISTS", "An HTTP connection with that name already exists", {
+            fieldPath: "connection.name",
+            retryable: false,
+          });
+        }
+        const insertedConn = await client.query<Record<string, unknown>>(
+          `insert into http_connections(
+             id, tenant_id, project_id, environment_id, name, base_url, health_path,
+             auth_type, auth_config, auth_secret_ref_id, encrypted_secret, test_proof,
+             created_by_principal_id
+           ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, 'none', $12)
+           returning *`,
+          [
+            inlineConnectionSpec.id,
+            scope.tenantId,
+            scope.projectId,
+            scope.environmentId,
+            inlineConnectionSpec.name,
+            inlineConnectionSpec.baseUrl,
+            inlineConnectionSpec.healthPath,
+            inlineConnectionSpec.preparedAuth.authType,
+            JSON.stringify(inlineConnectionSpec.preparedAuth.authConfig),
+            inlineConnectionSpec.preparedAuth.authSecretRefId,
+            inlineConnectionSpec.preparedAuth.encryptedSecret,
+            auth.principalId,
+          ],
+        );
+        createdConnection = serializeHttpConnection(insertedConn.rows[0]!);
+        await audit(client, auth, "http_connection.create", "http_connection", inlineConnectionSpec.id, {
+          name: inlineConnectionSpec.name,
+          baseUrl: inlineConnectionSpec.baseUrl,
+          authType: inlineConnectionSpec.preparedAuth.authType,
+        });
+      }
       await client.query(
         `insert into tools(id, tenant_id, name, kind, schema, config, project_id, environment_id, http_connection_id)
          values ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9)`,
@@ -14013,7 +14283,17 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       );
       await auditScoped(client, auth, scope, "tool.create", "tool", id, { versionId });
     });
-    return { id, versionId, name: body.name, kind: body.kind, version: 1, projectId: scope.projectId, environmentId: scope.environmentId, httpConnectionId: validated.httpConnectionId };
+    return {
+      id,
+      versionId,
+      name: body.name,
+      kind: body.kind,
+      version: 1,
+      projectId: scope.projectId,
+      environmentId: scope.environmentId,
+      httpConnectionId: validated.httpConnectionId,
+      ...(createdConnection ? { connection: createdConnection } : {}),
+    };
   });
 
   app.post("/v1/tools/:id/versions", async (request, reply) => {
@@ -14672,12 +14952,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
     if (!canManageTools(auth) || auth.tenantId !== scope.tenantId) return toolsAccessError(reply);
-    const body = (request.body ?? {}) as {
-      name?: unknown;
-      baseUrl?: unknown;
-      healthPath?: unknown;
-      secretRefId?: unknown;
-    };
+    const body = (request.body ?? {}) as Record<string, unknown>;
     const name = typeof body.name === "string" ? body.name.trim() : "";
     if (!name || name.length > 200) {
       throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "name is required", {
@@ -14686,34 +14961,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       });
     }
     const baseUrl = validateHttpConnectionUrl(body.baseUrl);
-    const healthPath =
-      body.healthPath === undefined || body.healthPath === null
-        ? "/health"
-        : typeof body.healthPath === "string" && body.healthPath.startsWith("/")
-          ? body.healthPath
-          : (() => {
-              throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "healthPath must start with /", {
-                fieldPath: "healthPath",
-                retryable: false,
-              });
-            })();
-    const secretRefId =
-      typeof body.secretRefId === "string" && body.secretRefId.trim() ? body.secretRefId.trim() : null;
-    if (secretRefId) {
-      const ref = await deps.db.one(
-        `select id from secret_refs where id = $1 and tenant_id = $2`,
-        [secretRefId, scope.tenantId],
-      );
-      if (!ref) {
-        throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "secretRefId does not exist in this workspace", {
-          fieldPath: "secretRefId",
-          retryable: false,
-        });
-      }
-    }
+    const healthPath = parseHttpConnectionHealthPath(body.healthPath);
+    const { input: authInput } = extractHttpConnectionAuthInput(body);
+    const preparedAuth = await prepareHttpConnectionAuth(deps.db, deps.config, scope.tenantId, authInput);
     const result = await executeIdempotentMutation(deps.db, request, auth, {
       scope: "POST /v1/http-connections",
-      payload: { name, baseUrl, healthPath, secretRefId },
+      payload: { name, baseUrl, healthPath, auth: hashAuthInputForIdempotency(authInput) },
       run: async (client) => {
         const duplicate = await client.query(
           `select id from http_connections where tenant_id = $1 and lower(name) = lower($2)`,
@@ -14729,12 +14982,30 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         const inserted = await client.query<Record<string, unknown>>(
           `insert into http_connections(
              id, tenant_id, project_id, environment_id, name, base_url, health_path,
-             auth_secret_ref_id, created_by_principal_id
-           ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             auth_type, auth_config, auth_secret_ref_id, encrypted_secret, test_proof,
+             created_by_principal_id
+           ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, 'none', $12)
            returning *`,
-          [id, scope.tenantId, scope.projectId, scope.environmentId, name, baseUrl, healthPath, secretRefId, auth.principalId],
+          [
+            id,
+            scope.tenantId,
+            scope.projectId,
+            scope.environmentId,
+            name,
+            baseUrl,
+            healthPath,
+            preparedAuth.authType,
+            JSON.stringify(preparedAuth.authConfig),
+            preparedAuth.authSecretRefId,
+            preparedAuth.encryptedSecret,
+            auth.principalId,
+          ],
         );
-        await audit(client, auth, "http_connection.create", "http_connection", id, { name, baseUrl });
+        await audit(client, auth, "http_connection.create", "http_connection", id, {
+          name,
+          baseUrl,
+          authType: preparedAuth.authType,
+        });
         return {
           status: 201,
           resourceId: id,
@@ -14841,32 +15112,23 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
               });
             })();
     const baseUrl = body.baseUrl === undefined ? undefined : validateHttpConnectionUrl(body.baseUrl);
-    const healthPath =
-      body.healthPath === undefined
-        ? undefined
-        : typeof body.healthPath === "string" && body.healthPath.startsWith("/")
-          ? body.healthPath
-          : (() => {
-              throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "healthPath must start with /", {
-                fieldPath: "healthPath",
-                retryable: false,
-              });
-            })();
-    const secretRefProvided = "secretRefId" in body;
-    const secretRefId =
-      body.secretRefId === null || body.secretRefId === undefined
-        ? null
-        : typeof body.secretRefId === "string" && body.secretRefId.trim()
-          ? body.secretRefId.trim()
-          : (() => {
-              throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "secretRefId must be a string or null", {
-                fieldPath: "secretRefId",
-                retryable: false,
-              });
-            })();
+    const healthPathProvided = body.healthPath !== undefined;
+    const healthPath = healthPathProvided ? parseHttpConnectionHealthPath(body.healthPath) : null;
+    const { provided: authProvided, input: authInput } = extractHttpConnectionAuthInput(body);
+    const preparedAuth = authProvided
+      ? await prepareHttpConnectionAuth(deps.db, deps.config, auth.tenantId, authInput)
+      : undefined;
     const result = await executeIdempotentMutation(deps.db, request, auth, {
       scope: `PATCH /v1/http-connections/${id}`,
-      payload: { name, baseUrl, healthPath, secretRefProvided, secretRefId, expected },
+      payload: {
+        name,
+        baseUrl,
+        healthPathProvided,
+        healthPath,
+        authProvided,
+        ...(authProvided ? { auth: hashAuthInputForIdempotency(authInput) } : {}),
+        expected,
+      },
       run: async (client) => {
         const current = await client.query<Record<string, unknown>>(
           `select * from http_connections where id = $1 for update`,
@@ -14887,18 +15149,6 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             details: { currentRevision: Number(row.revision) },
           });
         }
-        if (secretRefId) {
-          const ref = await client.query(`select id from secret_refs where id = $1 and tenant_id = $2`, [
-            secretRefId,
-            auth.tenantId,
-          ]);
-          if (ref.rows.length === 0) {
-            throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "secretRefId does not exist in this workspace", {
-              fieldPath: "secretRefId",
-              retryable: false,
-            });
-          }
-        }
         if (name !== undefined) {
           const duplicate = await client.query(
             `select id from http_connections where tenant_id = $1 and lower(name) = lower($2) and id <> $3`,
@@ -14915,14 +15165,30 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           `update http_connections
            set name = coalesce($2, name),
                base_url = coalesce($3, base_url),
-               health_path = coalesce($4, health_path),
-               auth_secret_ref_id = case when $5::boolean then $6::text else auth_secret_ref_id end,
-               status = case when $2 is not null or $3 is not null then 'unavailable' else status end,
+               health_path = case when $4::boolean then $5::text else health_path end,
+               auth_type = case when $6::boolean then $7::text else auth_type end,
+               auth_config = case when $6::boolean then $8::jsonb else auth_config end,
+               auth_secret_ref_id = case when $6::boolean then $9::text else auth_secret_ref_id end,
+               encrypted_secret = case when $6::boolean then $10::text else encrypted_secret end,
+               status = case when $2 is not null or $3 is not null or $6::boolean then 'unavailable' else status end,
+               test_proof = case when $3 is not null or $6::boolean then 'none' else test_proof end,
                revision = revision + 1,
                updated_at = now()
-           where id = $1 and revision = $7
+           where id = $1 and revision = $11
            returning *`,
-          [id, name ?? null, baseUrl ?? null, healthPath ?? null, secretRefProvided, secretRefId, expected],
+          [
+            id,
+            name ?? null,
+            baseUrl ?? null,
+            healthPathProvided,
+            healthPath,
+            authProvided,
+            preparedAuth?.authType ?? null,
+            preparedAuth ? JSON.stringify(preparedAuth.authConfig) : null,
+            preparedAuth?.authSecretRefId ?? null,
+            preparedAuth?.encryptedSecret ?? null,
+            expected,
+          ],
         );
         if (updated.rows.length === 0) {
           throw new ApiHttpError(409, "REVISION_CONFLICT", "HTTP connection was updated concurrently", { retryable: false });
@@ -14930,12 +15196,13 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         const next = updated.rows[0]!;
         await audit(client, auth, "http_connection.update", "http_connection", id, {
           revision: Number(next.revision),
+          ...(preparedAuth ? { authType: preparedAuth.authType } : {}),
         });
         return { status: 200, resourceId: id, body: { connection: serializeHttpConnection(next) } };
       },
     });
     reply.code(result.status);
-    reply.header("etag", etagForRevision(Number((result.body as { connection: Record<string, unknown> }).connection.revision)));
+    reply.header("etag", etagForRevision(result.body.connection.revision));
     if (result.replayed) reply.header("idempotency-replayed", "true");
     return result.body;
   });
@@ -14968,6 +15235,99 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     await deps.db.query(`delete from http_connections where id = $1 and tenant_id = $2`, [id, auth.tenantId]);
     await audit(deps.db, auth, "http_connection.delete", "http_connection", id, { references });
     return { deleted: true, disabled: false, references };
+  });
+
+  app.get("/v1/http-connections/:id/dependencies", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    const { id } = request.params as { id: string };
+    const row = await deps.db.one<Record<string, unknown>>(
+      `select h.id from http_connections h
+       where h.id = $1 and ${scopeFilterSql(scope, "h", {
+         tenant: 2,
+         project: 3,
+         environment: 4,
+         legacyDefault: 5,
+       })}`,
+      [id, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
+    );
+    if (!row) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "HTTP connection not found" } };
+    }
+    const dependencies = await getHttpConnectionDependencies(deps.db, scope.tenantId, id);
+    return { dependencies };
+  });
+
+  app.post("/v1/http-connections/:id/test", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "tools:write", requestedScope(request));
+    if (!canManageTools(auth) || auth.tenantId !== scope.tenantId) return toolsAccessError(reply);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (body.path !== undefined && typeof body.path !== "string") {
+      throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "path must be a string", {
+        fieldPath: "path",
+        retryable: false,
+      });
+    }
+    let method: "GET" | "HEAD" | undefined;
+    if (body.method !== undefined) {
+      const normalized = typeof body.method === "string" ? body.method.toUpperCase() : "";
+      if (normalized !== "GET" && normalized !== "HEAD") {
+        throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "method must be GET or HEAD", {
+          fieldPath: "method",
+          retryable: false,
+        });
+      }
+      method = normalized;
+    }
+    const result = await testHttpConnection(deps.db, deps.config, scope.tenantId, id, {
+      ...(body.path !== undefined ? { path: body.path } : {}),
+      ...(method !== undefined ? { method } : {}),
+    });
+    if (!result) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "HTTP connection not found" } };
+    }
+    await audit(deps.db, auth, "http_connection.test", "http_connection", id, {
+      ok: result.ok,
+      status: result.status,
+      verificationState: result.verificationState,
+      proof: result.proof,
+    });
+    return { result };
+  });
+
+  app.post("/v1/http-connections/:id/rotate", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    if (!canManageTools(auth) || auth.tenantId !== scope.tenantId) return toolsAccessError(reply);
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const expectedRevision = parseExpectedRevision(request, body);
+    const { input: authInput } = extractHttpConnectionAuthInput(body);
+    if (body.testPath !== undefined && typeof body.testPath !== "string") {
+      throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "testPath must be a string", {
+        fieldPath: "testPath",
+        retryable: false,
+      });
+    }
+    const rotated = await rotateHttpConnectionCredential(deps.db, deps.config, scope.tenantId, id, {
+      ...authInput,
+      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+      principalId: auth.principalId,
+      ...(body.testPath !== undefined ? { testPath: body.testPath } : {}),
+    });
+    await audit(deps.db, auth, "http_connection.rotate", "http_connection", id, {
+      rotationId: rotated.rotationId,
+      credentialVersion: rotated.credentialVersion,
+      authType: rotated.connection.authType,
+      probed: rotated.probed,
+      proof: rotated.proof,
+    });
+    reply.header("etag", etagForRevision(rotated.connection.revision));
+    return rotated;
   });
 
   app.post("/v1/mcp/connections/:id/oauth/start", async (request, reply) => {

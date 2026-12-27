@@ -15,6 +15,12 @@ import { McpSdkTransport } from "./mcp/transport.js";
 import { resolveMcpConfig } from "./config.js";
 import { createGuardedFetch } from "./mcp/url.js";
 import type { WebSearchService } from "./web-search/service.js";
+import {
+  applyHttpAuthToHeadersAndUrl,
+  serializeHttpConnectionRecord,
+  testHttpConnection,
+} from "./http-connections.js";
+import { readBoundedBodyBytes, validateHttpDestination } from "./http-tools.js";
 
 export type ConnectionKind = "provider" | "web-search" | "secret-ref" | "mcp" | "http";
 export type ConnectionStatus = "available" | "unavailable" | "needs_auth" | "error" | "disabled";
@@ -77,8 +83,12 @@ interface HttpConnectionRow {
   environment_id: string | null;
   name: string;
   base_url: string;
-  health_path: string;
+  health_path: string | null;
   auth_secret_ref_id: string | null;
+  auth_type?: string;
+  auth_config?: Record<string, unknown> | null;
+  encrypted_secret?: string | null;
+  test_proof?: string;
   status: ConnectionStatus;
   last_health_at: Date | null;
   last_error_code: string | null;
@@ -86,22 +96,7 @@ interface HttpConnectionRow {
 }
 
 export function serializeHttpConnection(row: Record<string, unknown>) {
-  return {
-    id: String(row.id),
-    tenantId: String(row.tenant_id),
-    projectId: (row.project_id as string | null) ?? null,
-    environmentId: (row.environment_id as string | null) ?? null,
-    name: String(row.name),
-    baseUrl: String(row.base_url),
-    healthPath: String(row.health_path),
-    hasAuth: row.auth_secret_ref_id !== null && row.auth_secret_ref_id !== undefined,
-    status: String(row.status),
-    lastHealthAt: iso(row.last_health_at),
-    lastErrorCode: (row.last_error_code as string | null) ?? null,
-    revision: Number(row.revision),
-    createdAt: iso(row.created_at),
-    updatedAt: iso(row.updated_at),
-  };
+  return serializeHttpConnectionRecord(row);
 }
 
 function httpSummary(row: HttpConnectionRow): ConnectionSummary {
@@ -441,7 +436,7 @@ export async function getUnifiedConnection(
     const row = await db.one<HttpConnectionRow>(`select * from http_connections where ${where}`, params);
     if (!row) return undefined;
     summary = httpSummary(row);
-    detail = serializeHttpConnection(row as unknown as Record<string, unknown>);
+    detail = { ...serializeHttpConnection(row as unknown as Record<string, unknown>) };
   }
 
   summary.credentialVersion = await credentialVersion(db, tenantId, parsed.kind, parsed.nativeId);
@@ -529,60 +524,14 @@ export async function testUnifiedConnection(
     );
   }
 
-  const row = await db.one<HttpConnectionRow>(
-    `select * from http_connections where id = $1 and tenant_id = $2`,
-    [parsed.nativeId, tenantId],
-  );
-  if (!row) return undefined;
-  if (row.status === "disabled") {
-    return done(false, "disabled", "HTTP connection is disabled.");
-  }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5_000);
-  try {
-    const headers: Record<string, string> = {};
-    if (row.auth_secret_ref_id) {
-      try {
-        const value = await resolveStoredSecret(db, tenantId, row.auth_secret_ref_id);
-        if (value) headers.authorization = `Bearer ${value}`;
-      } catch {
-        await db.query(
-          `update http_connections set status = 'needs_auth', last_health_at = now(), last_error_code = 'CREDENTIAL_UNAVAILABLE', updated_at = now()
-           where id = $1 and tenant_id = $2`,
-          [row.id, tenantId],
-        );
-        return done(false, "needs_auth", "HTTP connection credential could not be resolved.");
-      }
-    }
-    const url = new URL(row.health_path || "/health", row.base_url).toString();
-    const response = await fetch(url, { headers, signal: controller.signal });
-    await response.body?.cancel().catch(() => undefined);
-    const status: ConnectionStatus =
-      response.status >= 200 && response.status < 300
-        ? "available"
-        : response.status === 401 || response.status === 403
-          ? "needs_auth"
-          : "error";
-    await db.query(
-      `update http_connections set status = $3, last_health_at = now(), last_error_code = $4, updated_at = now()
-       where id = $1 and tenant_id = $2`,
-      [row.id, tenantId, status, response.ok ? null : `HTTP_${response.status}`],
-    );
-    return done(
-      response.ok,
-      status,
-      response.ok ? "HTTP connection succeeded." : "HTTP connection test failed.",
-    );
-  } catch {
-    await db.query(
-      `update http_connections set status = 'error', last_health_at = now(), last_error_code = 'NETWORK_ERROR', updated_at = now()
-       where id = $1 and tenant_id = $2`,
-      [row.id, tenantId],
-    );
-    return done(false, "error", "HTTP connection test failed.");
-  } finally {
-    clearTimeout(timer);
-  }
+  const result = await testHttpConnection(db, config, tenantId, parsed.nativeId);
+  if (!result) return undefined;
+  return {
+    ok: result.ok,
+    status: result.status,
+    latencyMs: result.latencyMs,
+    message: result.message,
+  };
 }
 
 export class CredentialRotationError extends Error {
@@ -841,23 +790,70 @@ export async function rotateConnectionCredential(
         await transport.close().catch(() => undefined);
       }
     } else if (kind === "http") {
-      const row = await db.one<{ base_url: string; health_path: string }>(
-        `select base_url, health_path from http_connections where id = $1 and tenant_id = $2`,
+      const row = await db.one<{
+        base_url: string;
+        health_path: string | null;
+        auth_type?: string;
+        auth_config?: Record<string, unknown> | null;
+      }>(
+        `select base_url, health_path, auth_type, auth_config from http_connections where id = $1 and tenant_id = $2`,
         [nativeId, tenantId],
       );
       if (!row) throw new Error("connection missing");
       const value = await resolveStoredSecret(db, tenantId, stagedSecretRefId!);
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5_000);
-      try {
-        const response = await fetch(new URL(row.health_path || "/health", row.base_url).toString(), {
-          headers: value ? { authorization: `Bearer ${value}` } : {},
-          signal: controller.signal,
-        });
-        await response.body?.cancel().catch(() => undefined);
-        if (!response.ok) throw new Error("health check failed");
-      } finally {
-        clearTimeout(timer);
+      if (row.health_path && row.health_path.trim().length > 0) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5_000);
+        try {
+          const baseUrl = new URL(row.base_url);
+          const candidate = /^https?:\/\//i.test(row.health_path)
+            ? new URL(row.health_path)
+            : new URL(row.health_path, baseUrl);
+          if (row.health_path.startsWith("//") || candidate.origin !== baseUrl.origin) {
+            throw new Error("health check destination origin mismatch");
+          }
+          const targetUrl = await validateHttpDestination(candidate.toString(), {
+            approvedOrigin: baseUrl.origin,
+            allowedHosts: [baseUrl.hostname],
+          });
+          const headers: Record<string, string> = {};
+          const authConfig = row.auth_config ?? {};
+          const authType = row.auth_type ?? "bearer";
+          if (authType === "api_key" && value) {
+            const location = authConfig.location === "query" ? "query" : "header";
+            const name = location === "query"
+              ? (typeof authConfig.paramName === "string" ? authConfig.paramName : "")
+              : (typeof authConfig.headerName === "string" ? authConfig.headerName : "");
+            if (name) {
+              applyHttpAuthToHeadersAndUrl(targetUrl, headers, { type: "api_key", location, name, value });
+            }
+          } else if (authType === "basic" && value && typeof authConfig.username === "string" && authConfig.username) {
+            applyHttpAuthToHeadersAndUrl(targetUrl, headers, {
+              type: "basic",
+              username: authConfig.username,
+              password: value,
+            });
+          } else if (value) {
+            applyHttpAuthToHeadersAndUrl(targetUrl, headers, {
+              type: "bearer",
+              token: value,
+              ...(typeof authConfig.headerName === "string" && authConfig.headerName
+                ? { headerName: authConfig.headerName }
+                : {}),
+              ...(typeof authConfig.prefix === "string" ? { prefix: authConfig.prefix } : {}),
+            });
+          }
+          const response = await fetch(targetUrl.toString(), {
+            method: "GET",
+            headers,
+            redirect: "manual",
+            signal: controller.signal,
+          });
+          await readBoundedBodyBytes(response, 64 * 1024);
+          if (!response.ok) throw new Error("health check failed");
+        } finally {
+          clearTimeout(timer);
+        }
       }
     } else {
       const ref = await db.one<{ provider: string; reference: string }>(
@@ -996,7 +992,14 @@ export async function rotateConnectionCredential(
       } else if (kind === "http") {
         const updated = await client.query(
           `update http_connections
-           set auth_secret_ref_id = $3, status = 'unavailable', last_error_code = null, revision = revision + 1, updated_at = now()
+           set auth_secret_ref_id = $3,
+               encrypted_secret = null,
+               auth_type = case when auth_type = 'none' then 'bearer' else auth_type end,
+               test_proof = 'none',
+               status = 'unavailable',
+               last_error_code = null,
+               revision = revision + 1,
+               updated_at = now()
            where id = $1 and tenant_id = $2`,
           [nativeId, tenantId, stagedSecretRefId],
         );
@@ -1092,8 +1095,14 @@ export async function revokeConnectionCredential(
     } else if (kind === "http") {
       await client.query(
         `update http_connections
-         set status = 'disabled', auth_secret_ref_id = null, last_error_code = 'REVOKED',
-             revision = revision + 1, updated_at = now()
+         set status = 'disabled',
+             auth_secret_ref_id = null,
+             encrypted_secret = null,
+             auth_config = '{}'::jsonb,
+             test_proof = 'none',
+             last_error_code = 'REVOKED',
+             revision = revision + 1,
+             updated_at = now()
          where id = $1 and tenant_id = $2`,
         [nativeId, tenantId],
       );
