@@ -62,6 +62,7 @@ import { requestInteractionViaDb } from "./interactions.js";
 import { redactSecrets } from "./security.js";
 import { PgToolEffectStore } from "./tool-effects.js";
 import { resolveStoredSecret } from "./secrets.js";
+import { isHttpConnectionRevoked, resolveHttpConnectionRuntimeAuth } from "./http-connections.js";
 import { ResilientModelProvider } from "./resilience.js";
 import { ProviderError } from "./provider-catalog.js";
 import type { CitationMode } from "./knowledge/contracts.js";
@@ -416,27 +417,57 @@ async function resolveManagedHttpTool(
   db: Database,
   tenantId: string,
   tool: ToolConfig,
+  config?: ServerConfig,
 ): Promise<ToolConfig> {
   if (tool.kind !== "http" || !tool.connectionId) return tool;
-  const connection = await db.one<{ id: string; base_url: string; auth_secret_ref_id: string | null; status: string }>(
-    `select id, base_url, auth_secret_ref_id, status from http_connections where id = $1 and tenant_id = $2`,
+  const connection = await db.one<{
+    id: string;
+    base_url: string;
+    auth_type: string;
+    auth_config: Record<string, unknown> | null;
+    auth_secret_ref_id: string | null;
+    encrypted_secret: string | null;
+    status: string;
+  }>(
+    `select id, base_url, auth_type, auth_config, auth_secret_ref_id, encrypted_secret, status
+     from http_connections where id = $1 and tenant_id = $2`,
     [tool.connectionId, tenantId],
   );
   if (!connection) throw new Error(`Unknown HTTP connection for tool ${tool.name}`);
   if (connection.status === "disabled") {
     throw new Error(`HTTP connection for tool ${tool.name} is disabled`);
   }
+  if (await isHttpConnectionRevoked(db, tenantId, connection.id)) {
+    throw new Error(`HTTP connection for tool ${tool.name} is revoked`);
+  }
+  const approvedOrigin = new URL(connection.base_url).origin;
   const rawUrl = tool.url ?? "";
   const absolute = /^https?:\/\//i.test(rawUrl);
+  if (absolute && new URL(rawUrl).origin !== approvedOrigin) {
+    throw new Error(`HTTP tool ${tool.name} URL origin does not match its approved connection origin`);
+  }
   const base = connection.base_url.endsWith("/") ? connection.base_url : `${connection.base_url}/`;
   const url = !rawUrl ? connection.base_url : absolute ? rawUrl : new URL(rawUrl.replace(/^\//, ""), base).toString();
+  if (new URL(url).origin !== approvedOrigin) {
+    throw new Error(`HTTP tool ${tool.name} URL origin does not match its approved connection origin`);
+  }
   let authToken = tool.authToken;
-  if (!authToken && connection.auth_secret_ref_id) {
+  let httpAuth: Awaited<ReturnType<typeof resolveHttpConnectionRuntimeAuth>> | undefined;
+  if (config) {
+    httpAuth = await resolveHttpConnectionRuntimeAuth(db, config, tenantId, connection);
+  } else if (!authToken && connection.auth_secret_ref_id) {
     authToken = await resolveStoredSecret(db, tenantId, connection.auth_secret_ref_id);
   }
   // The approved connection origin is the allowlist entry for this tool.
   const allowedHosts = [...new Set([...(tool.allowedHosts ?? []), new URL(url).hostname])];
-  return { ...tool, url, allowedHosts, ...(authToken ? { authToken } : {}) };
+  return {
+    ...tool,
+    url,
+    allowedHosts,
+    approvedOrigin,
+    ...(httpAuth && (httpAuth.type !== "none" || !authToken) ? { httpAuth } : {}),
+    ...(authToken ? { authToken } : {}),
+  };
 }
 
 async function toolFromRow(
@@ -554,7 +585,7 @@ export async function loadTools(
   config: AgentVersionConfig,
   agentVersionId?: string,
   mcp?: McpConnectionService,
-  options: { sandboxIsolation?: boolean; displays?: McpDisplays } = {},
+  options: { sandboxIsolation?: boolean; displays?: McpDisplays; config?: ServerConfig } = {},
 ): Promise<LoadedTools> {
   const sandboxIsolation = options.sandboxIsolation === true;
   const alwaysByName = new Map<string, ToolConfig>();
@@ -588,7 +619,7 @@ export async function loadTools(
     // Sandbox evaluation runs never resolve managed HTTP connections, MCP
     // transports or credentials for tools outside the local-safe allowlist.
     if (sandboxIsolation && !isToolSandboxSafe(rawTool)) return;
-    const tool = await resolveManagedHttpTool(db, tenantId, rawTool);
+    const tool = await resolveManagedHttpTool(db, tenantId, rawTool, options.config);
     const resolved =
       mcp && !sandboxIsolation
         ? await mcp.resolveToolConfig(tenantId, tool)
@@ -1495,7 +1526,7 @@ export class LocalRunExecutor implements RunExecutor {
         version.config,
         run.agent_version_id,
         this.options.mcp,
-        { sandboxIsolation: evaluationIsolated, displays },
+        { sandboxIsolation: evaluationIsolated, displays, config: this.options.config },
       );
       toolClosers.push(loadedTools.close);
       const effectiveTools = evaluationIsolated
@@ -1595,7 +1626,7 @@ export class LocalRunExecutor implements RunExecutor {
           target.config,
           target.versionId,
           this.options.mcp,
-          { sandboxIsolation: evaluationIsolated, displays },
+          { sandboxIsolation: evaluationIsolated, displays, config: this.options.config },
         );
         toolClosers.push(loadedTargetTools.close);
         const targetTools = evaluationIsolated
@@ -2053,7 +2084,7 @@ export class LocalRunExecutor implements RunExecutor {
       version.config,
       run.agent_version_id,
       this.options.mcp,
-      { sandboxIsolation: resumeIsolated },
+      { sandboxIsolation: resumeIsolated, config: this.options.config },
     );
     const effectiveResumeTools = resumeIsolated
       ? filterLoadedToolsForIsolation(loadedTools)

@@ -1,8 +1,9 @@
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/\b(?:sk|rk|pk)[-_][A-Za-z0-9_-]{8,}\b/g, "sk-[REDACTED]"],
   [/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1[REDACTED]"],
-  [/("(?:api[_-]?key|auth[_-]?token|token|secret|password)"\s*:\s*")[^"]*(")/gi, "$1[REDACTED]$2"],
-  [/\b(?:api[_-]?key|token|secret|password)=([^\s&]+)/gi, "secret=[REDACTED]"],
+  [/\b(Basic\s+)[A-Za-z0-9+/=_-]+/gi, "$1[REDACTED]"],
+  [/("(?:api[_-]?key|apikey|x-api-key|auth[_-]?token|access[_-]?token|client[_-]?secret|token|secret|password)"\s*:\s*")[^"]*(")/gi, "$1[REDACTED]$2"],
+  [/\b(?:api[_-]?key|apikey|x-api-key|access_token|client_secret|token|secret|password)=([^\s&]+)/gi, "secret=[REDACTED]"],
 ];
 
 export function redactSecrets(value: string): string {
