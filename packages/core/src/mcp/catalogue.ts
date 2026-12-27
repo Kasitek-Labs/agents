@@ -1,4 +1,5 @@
 import { oauthFamilyForCatalogueId } from "./oauth-apps.js";
+import type { McpCuratedRegistryMapping } from "./registry-types.js";
 import type { McpCatalogueEntry } from "./types.js";
 
 export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
@@ -341,6 +342,171 @@ export function catalogueVerification(entry: McpCatalogueEntry): string[] {
 export function catalogueEntry(id: string): McpCatalogueEntry | undefined {
   return MCP_CATALOGUE.find((entry) => entry.id === id);
 }
+
+function normalizeCatalogueRemoteUrl(raw: string): string {
+  const url = new URL(raw.trim());
+  url.hash = "";
+  url.search = "";
+  const origin = url.origin.toLowerCase();
+  const pathname = url.pathname.replace(/\/+$/, "").toLowerCase();
+  return `${origin}${pathname}`;
+}
+
+function curatedRemoteUrls(curatedId: string): string[] {
+  const entry = catalogueEntry(curatedId);
+  return entry ? [normalizeCatalogueRemoteUrl(entry.serverUrl)] : [];
+}
+
+/**
+ * Explicit registry-to-curated connector mappings.
+ * Matches use verified vendor reverse-DNS registry names or normalized remote URLs — never display names alone.
+ */
+export const CURATED_REGISTRY_MAPPINGS: readonly McpCuratedRegistryMapping[] = [
+  {
+    curatedId: "linear",
+    registryNames: ["app.linear/mcp"],
+    remoteUrls: curatedRemoteUrls("linear"),
+    aliases: ["linear", "issues", "cycles", "projects"],
+  },
+  {
+    curatedId: "notion",
+    registryNames: ["com.notion/mcp"],
+    remoteUrls: curatedRemoteUrls("notion"),
+    aliases: ["notion", "wiki", "docs", "databases"],
+  },
+  {
+    curatedId: "sentry",
+    registryNames: ["dev.sentry/mcp"],
+    remoteUrls: curatedRemoteUrls("sentry"),
+    aliases: ["sentry", "errors", "traces", "observability"],
+  },
+  {
+    curatedId: "atlassian",
+    registryNames: ["com.atlassian/atlassian-mcp-server", "com.atlassian/mcp"],
+    remoteUrls: curatedRemoteUrls("atlassian"),
+    aliases: ["atlassian", "jira", "confluence", "compass"],
+  },
+  {
+    curatedId: "stripe",
+    registryNames: ["com.stripe/mcp"],
+    remoteUrls: curatedRemoteUrls("stripe"),
+    aliases: ["stripe", "payments", "billing", "invoices"],
+  },
+  {
+    curatedId: "github",
+    registryNames: ["io.github.github/github-mcp-server"],
+    remoteUrls: curatedRemoteUrls("github"),
+    aliases: ["github", "gh", "pull requests", "repositories", "copilot"],
+  },
+  {
+    curatedId: "slack",
+    registryNames: ["com.slack/mcp"],
+    remoteUrls: curatedRemoteUrls("slack"),
+    aliases: ["slack", "chat", "channels", "messages"],
+  },
+  {
+    curatedId: "google-drive",
+    registryNames: ["com.googleapis.drivemcp/mcp"],
+    remoteUrls: curatedRemoteUrls("google-drive"),
+    aliases: ["google drive", "gdrive", "drive", "google workspace", "files"],
+  },
+  {
+    curatedId: "gmail",
+    registryNames: ["com.googleapis.gmailmcp/mcp"],
+    remoteUrls: curatedRemoteUrls("gmail"),
+    aliases: ["gmail", "google mail", "email", "google workspace"],
+  },
+  {
+    curatedId: "google-calendar",
+    registryNames: ["com.googleapis.calendarmcp/mcp"],
+    remoteUrls: curatedRemoteUrls("google-calendar"),
+    aliases: ["google calendar", "gcal", "calendar", "events", "google workspace"],
+  },
+  {
+    curatedId: "asana",
+    registryNames: ["com.asana/mcp"],
+    remoteUrls: curatedRemoteUrls("asana"),
+    aliases: ["asana", "tasks", "projects"],
+  },
+  {
+    curatedId: "vercel",
+    registryNames: ["com.vercel/vercel-mcp", "com.vercel/mcp"],
+    remoteUrls: curatedRemoteUrls("vercel"),
+    aliases: ["vercel", "deployments", "hosting", "analytics"],
+  },
+  {
+    curatedId: "cloudflare",
+    registryNames: ["com.cloudflare.mcp/mcp", "com.cloudflare/mcp"],
+    remoteUrls: curatedRemoteUrls("cloudflare"),
+    aliases: ["cloudflare", "workers", "r2", "d1", "kv", "dns"],
+  },
+  {
+    curatedId: "neon",
+    registryNames: ["tech.neon/mcp"],
+    remoteUrls: curatedRemoteUrls("neon"),
+    aliases: ["neon", "postgres", "postgresql", "database"],
+  },
+  {
+    curatedId: "posthog",
+    registryNames: ["com.posthog/mcp"],
+    remoteUrls: curatedRemoteUrls("posthog"),
+    aliases: ["posthog", "product analytics", "feature flags", "experiments"],
+  },
+  {
+    curatedId: "gitlab",
+    registryNames: ["com.gitlab/mcp"],
+    remoteUrls: curatedRemoteUrls("gitlab"),
+    aliases: ["gitlab", "merge requests", "pipelines", "repositories"],
+  },
+  {
+    curatedId: "datadog",
+    registryNames: ["com.datadoghq/mcp"],
+    remoteUrls: curatedRemoteUrls("datadog"),
+    aliases: ["datadog", "logs", "metrics", "monitors", "incidents"],
+  },
+  {
+    curatedId: "hubspot",
+    registryNames: ["com.hubspot/mcp"],
+    remoteUrls: curatedRemoteUrls("hubspot"),
+    aliases: ["hubspot", "crm", "contacts", "deals", "tickets"],
+  },
+  {
+    curatedId: "paypal",
+    registryNames: ["com.paypal/mcp"],
+    remoteUrls: curatedRemoteUrls("paypal"),
+    aliases: ["paypal", "payments", "invoices", "subscriptions"],
+  },
+  {
+    curatedId: "clickup",
+    registryNames: ["com.clickup/mcp"],
+    remoteUrls: curatedRemoteUrls("clickup"),
+    aliases: ["clickup", "tasks", "docs", "spaces"],
+  },
+  {
+    curatedId: "monday",
+    registryNames: ["com.monday/mcp"],
+    remoteUrls: curatedRemoteUrls("monday"),
+    aliases: ["monday", "monday.com", "boards", "items"],
+  },
+  {
+    curatedId: "airtable",
+    registryNames: ["com.airtable/mcp"],
+    remoteUrls: curatedRemoteUrls("airtable"),
+    aliases: ["airtable", "bases", "tables", "records"],
+  },
+  {
+    curatedId: "box",
+    registryNames: ["com.box/mcp"],
+    remoteUrls: curatedRemoteUrls("box"),
+    aliases: ["box", "files", "folders", "box ai"],
+  },
+  {
+    curatedId: "zapier",
+    registryNames: ["com.zapier/mcp"],
+    remoteUrls: curatedRemoteUrls("zapier"),
+    aliases: ["zapier", "automation", "zaps", "workflows"],
+  },
+];
 
 export function validateCatalogue(entries: readonly McpCatalogueEntry[] = MCP_CATALOGUE): string[] {
   const problems: string[] = [];

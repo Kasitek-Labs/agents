@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { CitationMode } from "./knowledge/contracts.js";
 import { MCP_OAUTH_FAMILIES, oauthEnvNames } from "./mcp/oauth-apps.js";
 import type { McpOAuthAppConfig } from "./mcp/types.js";
+import type { McpRegistrySyncConfig } from "./mcp/registry-types.js";
 
 export interface EngineConnectionConfig {
   baseUrl: string;
@@ -75,6 +76,8 @@ export interface McpConfig {
   discoveryCacheTtlMs: number;
   /** Deployment-level OAuth apps keyed by official provider family. */
   oauthApps?: Record<string, McpOAuthAppConfig>;
+  /** Optional Official MCP Registry sync configuration (disabled by default). */
+  registrySync?: Partial<McpRegistrySyncConfig>;
 }
 
 export interface ServerConfig {
@@ -322,6 +325,12 @@ const envSchema = z.object({
   MCP_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
   MCP_MAX_CONNECTIONS_PER_TENANT: z.coerce.number().int().positive().default(50),
   MCP_DISCOVERY_CACHE_TTL_MS: z.coerce.number().int().positive().default(300_000),
+  MCP_REGISTRY_SYNC_ENABLED: z.enum(["true", "false"]).default("false"),
+  MCP_REGISTRY_BASE_URL: z.preprocess(
+    emptyToUndefined,
+    z.string().url().default("https://registry.modelcontextprotocol.io"),
+  ),
+  MCP_REGISTRY_SYNC_INTERVAL_MS: z.coerce.number().int().positive().default(3_600_000),
   GOOGLE_OAUTH_CLIENT_ID: z.preprocess(emptyToUndefined, z.string().optional()),
   GOOGLE_OAUTH_CLIENT_SECRET: z.preprocess(emptyToUndefined, z.string().optional()),
   SLACK_OAUTH_CLIENT_ID: z.preprocess(emptyToUndefined, z.string().optional()),
@@ -667,6 +676,12 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
       maxConnectionsPerTenant: parsed.MCP_MAX_CONNECTIONS_PER_TENANT,
       discoveryCacheTtlMs: parsed.MCP_DISCOVERY_CACHE_TTL_MS,
       ...(Object.keys(oauthApps).length > 0 ? { oauthApps } : {}),
+      registrySync: {
+        enabled: parsed.MCP_REGISTRY_SYNC_ENABLED === "true",
+        baseUrl: parsed.MCP_REGISTRY_BASE_URL.replace(/\/+$/, ""),
+        intervalMs: parsed.MCP_REGISTRY_SYNC_INTERVAL_MS,
+        allowPrivateUrls: parsed.MCP_ALLOW_PRIVATE_URLS === "true",
+      },
     },
     publicBaseUrl: parsed.PUBLIC_BASE_URL ?? `http://localhost:${parsed.PORT}`,
     ...(parsed.SMTP_URL ? { smtpUrl: parsed.SMTP_URL } : {}),

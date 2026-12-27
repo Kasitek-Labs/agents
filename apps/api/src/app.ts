@@ -14176,6 +14176,82 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { entries: await mcp.catalogue(auth.tenantId) };
   });
 
+  app.get("/v1/mcp/catalogue/search", async (request, reply) => {
+    const auth = request.auth!;
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const rawLimit = query.limit;
+    const limit =
+      typeof rawLimit === "string" && rawLimit.trim() !== ""
+        ? Number.parseInt(rawLimit, 10)
+        : undefined;
+    try {
+      return await mcp.searchCatalogue(auth.tenantId, {
+        ...(typeof query.q === "string" ? { q: query.q } : {}),
+        ...(typeof query.category === "string" ? { category: query.category } : {}),
+        ...(query.verification === "verified" || query.verification === "community" || query.verification === "all"
+          ? { verification: query.verification }
+          : {}),
+        ...(query.source === "curated" || query.source === "registry" || query.source === "all"
+          ? { source: query.source }
+          : {}),
+        ...(query.compatibility === "compatible" ||
+        query.compatibility === "compatible_with_setup" ||
+        query.compatibility === "incompatible" ||
+        query.compatibility === "connectable" ||
+        query.compatibility === "all"
+          ? { compatibility: query.compatibility }
+          : {}),
+        ...(query.includeDeprecated === "true" || query.includeDeprecated === true
+          ? { includeDeprecated: true }
+          : {}),
+        ...(limit !== undefined && Number.isFinite(limit) ? { limit } : {}),
+        ...(typeof query.cursor === "string" ? { cursor: query.cursor } : {}),
+      });
+    } catch (error) {
+      return mcpError(reply, error);
+    }
+  });
+
+  app.get("/v1/mcp/catalogue/status", async () => {
+    return { status: await mcp.catalogueSyncStatus() };
+  });
+
+  app.post("/v1/mcp/catalogue/sync", async (request, reply) => {
+    const auth = request.auth!;
+    if (!canManageProviders(auth)) {
+      reply.code(403);
+      return { error: { code: "FORBIDDEN", message: "Admin access is required to refresh the MCP catalogue" } };
+    }
+    const body = (request.body ?? {}) as { mode?: unknown };
+    const mode =
+      body.mode === "rebuild" || body.mode === "incremental" || body.mode === "auto"
+        ? body.mode
+        : "auto";
+    try {
+      const result = await mcp.syncCatalogue({ mode, force: true });
+      await audit(deps.db, auth, "mcp.catalogue.sync", "mcp_registry", "official", {
+        mode,
+        ok: result.ok,
+        pagesFetched: result.pagesFetched,
+        recordsProcessed: result.recordsProcessed,
+      });
+      return { result, status: await mcp.catalogueSyncStatus() };
+    } catch (error) {
+      return mcpError(reply, error);
+    }
+  });
+
+  app.get("/v1/mcp/catalogue/:id", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const listing = await mcp.getCatalogueListing(auth.tenantId, id);
+    if (!listing) {
+      reply.code(404);
+      return { error: { code: "NOT_FOUND", message: "Catalogue listing not found" } };
+    }
+    return { listing };
+  });
+
   app.get("/v1/mcp/oauth-apps", async (request, reply) => {
     const auth = request.auth!;
     if (!canManageProviders(auth)) return oauthAppAccessError(reply);

@@ -23,6 +23,8 @@ export interface McpConnectionRow {
   account_identity: string | null;
   account_label: string | null;
   account_email: string | null;
+  catalogue_review_required?: boolean;
+  catalogue_review_reason?: string | null;
   created_by: string | null;
   created_at: Date;
   updated_at: Date;
@@ -143,6 +145,8 @@ export interface McpConnectionView {
   last_error: string | null;
   account_label: string | null;
   account_email: string | null;
+  catalogue_review_required?: boolean;
+  catalogue_review_reason?: string | null;
   /** Exact redirect URI to register with an OAuth provider. */
   oauth_callback_url?: string;
   created_by: string | null;
@@ -193,6 +197,8 @@ export interface McpConnectionInput {
   transport?: McpTransportType;
   authType: McpAuthType;
   catalogueId?: string;
+  /** Expected metadata digest from catalogue preview to guard against TOCTOU listing changes. */
+  expectedListingDigest?: string;
   /** Optional non-secret scope hint for custom MCP DCR/CIMD connections only. */
   scope?: string;
   headers?: Record<string, string>;

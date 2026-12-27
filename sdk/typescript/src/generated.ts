@@ -488,6 +488,26 @@ export const openapiOperations = [
   },
   {
     "method": "GET",
+    "path": "/v1/mcp/catalogue/search",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/mcp/catalogue/status",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/mcp/catalogue/sync",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/mcp/catalogue/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
     "path": "/v1/mcp/oauth-apps",
     "description": null
   },

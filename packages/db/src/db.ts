@@ -58,6 +58,7 @@ export async function resetDatabase(db: Database): Promise<void> {
   const statement = `
     truncate table
       knowledge_webhook_deliveries, knowledge_webhooks,
+      mcp_registry_servers, mcp_registry_sync_state,
       mcp_oauth_apps, mcp_oauth_states, mcp_connection_tools, mcp_connections,
       activity_events, knowledge_events, knowledge_embedding_cache,
       knowledge_feedback, knowledge_retrieval_logs, knowledge_evaluations, knowledge_jobs,
