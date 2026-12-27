@@ -60,8 +60,6 @@
     "rehearse:knowledge:backend": "tsx scripts/knowledge-backend-rehearsal.ts",
     "rehearse:knowledge:restore": "tsx scripts/knowledge-rehearsal.ts",
     "bench:knowledge:scale-local": "tsx scripts/knowledge-scale-local.ts",
-    "migrate:mcp": "tsx scripts/migrate-mcp-connections.ts",
-    "rollback:mcp": "tsx scripts/rollback-mcp-connections.ts",
     "smoke:mcp": "bash scripts/mcp-compose-smoke.sh"
   },
   "dependencies": {

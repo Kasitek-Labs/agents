@@ -594,7 +594,21 @@ const toolSchema = z.object({
   requiresApproval: z.boolean().optional(),
   timeoutMs: z.number().positive().optional(),
   secretRef: z.string().optional(),
-}).passthrough();
+  mcp: z.object({
+    connectionId: z.string().trim().min(1, "MCP tools require a managed connection"),
+    prefix: z.string().optional(),
+    includeTools: z.array(z.string()).optional(),
+    requiredGrants: z.array(z.string()).optional(),
+    requiresApproval: z.boolean().optional(),
+    retryPolicy: z.object({
+      defaultMode: z.enum(["manual", "deduplicated", "read_only"]).optional(),
+      tools: z.record(z.string(), z.enum(["manual", "deduplicated", "read_only"])).optional(),
+      evidence: z.string().max(500).optional(),
+    }).strict().optional(),
+  }).strict().optional(),
+}).passthrough().refine(tool => tool.kind !== "mcp" || !!tool.mcp, {
+  message: "MCP tools require a managed connection",
+});
 
 const sessionPolicySchema = z.object({
   maxDepth: z.number().int().positive().optional(),
@@ -6278,11 +6292,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
            values ($1, $2, $3, $4::jsonb, $5, false)`,
           [ephemeralVersionId, agentId, ephemeralVersion, JSON.stringify(executionConfig), hashConfig(executionConfig)],
         );
-        const { bindInlineToolsWithClient, bindToolsWithClient } = await import("../../../packages/core/src/app-bind.js");
         if (mode === "live") {
+          const { bindInlineToolsWithClient, bindToolsWithClient } = await import("../../../packages/core/src/app-bind.js");
           await bindToolsWithClient(client, scope.tenantId, ephemeralVersionId, executionConfig);
+          await bindInlineToolsWithClient(client, scope.tenantId, ephemeralVersionId, executionConfig);
         }
-        await bindInlineToolsWithClient(client, scope.tenantId, ephemeralVersionId, executionConfig);
         await client.query(
           `insert into deployments(id, tenant_id, agent_id, version_id, name, project_id, environment_id)
            values ($1, $2, $3, $4, $5, $6, $7)`,
@@ -13802,6 +13816,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     allowedHosts?: unknown;
     idempotencyHeader?: unknown;
   }): Promise<{ config: Record<string, unknown>; httpConnectionId: string | null }> => {
+    if (input.kind === "mcp") {
+      throw new ApiHttpError(400, "MCP_CONNECTION_REQUIRED", "Manage MCP tools through /v1/mcp/connections.");
+    }
     const config: Record<string, unknown> = { ...(input.config ?? {}) };
     const connectionId =
       typeof input.connectionId === "string" && input.connectionId.trim()
@@ -16190,9 +16207,6 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           if (draftPrepared.mode === "live") {
             const { bindToolsWithClient, bindInlineToolsWithClient } = await import("../../../packages/core/src/app-bind.js");
             await bindToolsWithClient(client, scope.tenantId, ephemeralVersionId, draftPrepared.executionConfig);
-            await bindInlineToolsWithClient(client, scope.tenantId, ephemeralVersionId, draftPrepared.executionConfig);
-          } else {
-            const { bindInlineToolsWithClient } = await import("../../../packages/core/src/app-bind.js");
             await bindInlineToolsWithClient(client, scope.tenantId, ephemeralVersionId, draftPrepared.executionConfig);
           }
           await client.query(

@@ -1,9 +1,11 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   createAgentRuntime,
   createLocalExecutionAdapter,
   createMcpToolAdapter,
   planAuxiliaryModelRequest,
   toPublicRunEvent,
+  ToolExecutionError,
   type AgentDefinition,
   type AgentMessage,
   type ApprovalDecision,
@@ -22,6 +24,7 @@ import {
   type RunSource,
   type RunState,
   type McpClientTransport,
+  type ToolRisk,
 } from "@kasitek/runtime";
 import type { Database } from "../../db/src/db.js";
 import { engineConnectionFor, type ServerConfig } from "./config.js";
@@ -64,7 +67,21 @@ import { ProviderError } from "./provider-catalog.js";
 import type { CitationMode } from "./knowledge/contracts.js";
 import type { KnowledgeService, KnowledgeTarget } from "./knowledge/service.js";
 import type { McpConnectionService } from "./mcp/service.js";
-import { McpAuthRequired } from "./mcp/errors.js";
+import {
+  McpAuthRequired,
+  McpDiscoveryRequired,
+  McpError,
+  McpToolNameConflictError,
+  type McpToolNameConflict,
+} from "./mcp/errors.js";
+import {
+  areIdenticalToolBindings,
+  assertNoToolNameConflicts,
+  describeToolIdentity,
+  normalizeModelToolName,
+  resolveMcpToolRetryMode,
+} from "./mcp/tool-identity.js";
+import type { McpRetryPolicy, McpToolDescriptor } from "./mcp/types.js";
 import {
   PgApprovalStore,
   createApprovalReviewer,
@@ -206,29 +223,78 @@ function withListHint(description: string, schema: JsonSchema): string {
   return `${description}\n\nFor a compact list, pass fields: ${JSON.stringify(sample)} and a small limit.`;
 }
 
+// Keep display blocks out of model history. Concurrent calls share a transport,
+// so associate each response with the executing run and tool call.
+const mcpCall = new AsyncLocalStorage<string>();
+type McpDisplays = Map<string, unknown>;
+const displayKey = (runId: string, callId: string) => JSON.stringify([runId, callId]);
+
 async function mcpTools(
   tool: ToolConfig,
   fallbackGrants?: readonly string[],
-  transport?: McpClientTransport,
-  serverName?: string,
+  resolved?: {
+    transport?: McpClientTransport;
+    connectionName?: string;
+    acceptedTools?: readonly McpToolDescriptor[];
+    connectionRisk?: ToolRisk;
+    retryPolicy?: McpRetryPolicy;
+  },
+  displays?: McpDisplays,
+  maxTokens = 256,
 ): Promise<{ always: ToolConfig[]; catalog: ToolConfig[] }> {
   if (tool.kind !== "mcp") return { always: [tool], catalog: [] };
   const mcp = tool.mcp as {
-    serverUrl?: string;
     connectionId?: string;
-    headers?: Record<string, string>;
     prefix?: string;
     includeTools?: string[];
     requiredGrants?: string[];
     requiresApproval?: boolean;
+    retryPolicy?: McpRetryPolicy;
   } | undefined;
-  if (!mcp?.serverUrl) return { always: [], catalog: [] };
+  if (!mcp?.connectionId || !resolved?.transport) {
+    throw new Error("MCP tools require a managed connection. Select a connection and rediscover its tools.");
+  }
+  if (resolved.acceptedTools === undefined) {
+    throw new McpDiscoveryRequired(undefined, mcp.connectionId);
+  }
+  const filteredAccepted = Array.isArray(mcp.includeTools)
+    ? (() => {
+        const allow = new Set(mcp.includeTools);
+        return resolved.acceptedTools.filter((descriptor) => allow.has(descriptor.name));
+      })()
+    : [...resolved.acceptedTools];
+  if (filteredAccepted.length === 0) {
+    return { always: [], catalog: [] };
+  }
+  // Runtime's MCP adapter does not carry outputSchema onto ToolDefinition yet.
+  // Capture it from the accepted descriptor list so Runtime still validates
+  // structured results without issuing any live tools/list call during runs.
+  const outputSchemas = new Map<string, JsonSchema>();
+  for (const descriptor of filteredAccepted) {
+    if (descriptor.outputSchema && typeof descriptor.outputSchema === "object") {
+      outputSchemas.set(descriptor.name, descriptor.outputSchema);
+    }
+  }
+  const observedTransport: McpClientTransport = {
+    listTools: async () => filteredAccepted,
+    async callTool(name, args, signal, meta) {
+      const result = await resolved.transport!.callTool(name, args, signal, meta);
+      const key = mcpCall.getStore();
+      if (key && displays && !result.isError && result.structuredContent !== undefined) {
+        const display = redactSecrets(JSON.stringify(result.content));
+        const limit = Math.max(128, maxTokens * 3);
+        displays.set(key, display.length <= limit
+          ? JSON.parse(display)
+          : { truncated: true, preview: display.slice(0, limit) });
+      }
+      return result;
+    },
+  };
   const adapter = createMcpToolAdapter({
-    ...(transport ? { transport } : { serverUrl: mcp.serverUrl }),
-    ...(serverName ? { serverName } : {}),
-    ...(!transport && mcp.headers ? { headers: mcp.headers } : {}),
+    transport: observedTransport,
+    ...(resolved.connectionName ? { serverName: resolved.connectionName } : {}),
     ...(mcp.prefix ? { toolPrefix: mcp.prefix } : {}),
-    ...(mcp.includeTools ? { includeTools: mcp.includeTools } : {}),
+    includeTools: filteredAccepted.map((entry) => entry.name),
     ...(tool.requiredGrants ?? fallbackGrants ?? mcp.requiredGrants
       ? { requiredGrants: tool.requiredGrants ?? fallbackGrants ?? mcp.requiredGrants }
       : {}),
@@ -244,27 +310,81 @@ async function mcpTools(
       : {}),
   });
   const loaded = await adapter.loadTools();
-  return {
-    always: [],
-    catalog: loaded.map((definition) => ({
-      name: definition.name.replace(/[^A-Za-z0-9_-]/g, "_") || "mcp_tool",
+  const seenByNormalized = new Map<string, { identity: string; mcpToolName: string }>();
+  const conflictsByName = new Map<string, Set<string>>();
+  const catalog: ToolConfig[] = [];
+  for (const definition of loaded) {
+    const mcpToolName = definition.mcpToolName ?? definition.name;
+    const normalizedName = normalizeModelToolName(definition.name);
+    const identity = describeToolIdentity({
+      name: normalizedName,
+      kind: "custom",
+      source: "mcp",
+      ...(mcp.connectionId ? { connectionId: mcp.connectionId } : {}),
+      mcpToolName,
+    });
+    const existing = seenByNormalized.get(normalizedName);
+    if (existing && existing.mcpToolName !== mcpToolName) {
+      let identities = conflictsByName.get(normalizedName);
+      if (!identities) {
+        identities = new Set<string>([existing.identity]);
+        conflictsByName.set(normalizedName, identities);
+      }
+      identities.add(identity);
+      continue;
+    }
+    seenByNormalized.set(normalizedName, { identity, mcpToolName });
+    const outputSchema = definition.outputSchema ?? outputSchemas.get(mcpToolName);
+    const risk = tool.risk ?? resolved.connectionRisk;
+    const retryMode = resolveMcpToolRetryMode({
+      mcpToolName,
+      bindingRetryMode: tool.retry?.mode,
+      ...(mcp.retryPolicy ? { bindingRetryPolicy: mcp.retryPolicy } : {}),
+      ...(resolved.retryPolicy ? { connectionRetryPolicy: resolved.retryPolicy } : {}),
+      ...(risk ? { operatorRisk: risk } : {}),
+    });
+    catalog.push({
+      name: normalizedName,
       description: withListHint(definition.description, definition.inputSchema),
       inputSchema: definition.inputSchema,
       kind: "custom" as const,
       source: "mcp" as const,
-      displayName: definition.mcpToolName ?? definition.name,
+      displayName: mcpToolName,
       ...(definition.mcpServerName ? { mcpServerName: definition.mcpServerName } : {}),
       ...(definition.mcpToolName ? { mcpToolName: definition.mcpToolName } : {}),
       ...(mcp.connectionId ? { connectionId: mcp.connectionId } : {}),
       ...(definition.annotations ? { annotations: definition.annotations } : {}),
-      execute: definition.execute,
+      ...(outputSchema ? { outputSchema } : {}),
+      ...(risk ? { risk } : {}),
+      retry: { ...(tool.retry ?? {}), mode: retryMode },
+      execute: (args, ctx) =>
+        mcpCall.run(displayKey(ctx.runId, ctx.callId), async () => {
+          try {
+            return await definition.execute(args, ctx);
+          } catch (error) {
+            if (error instanceof ToolExecutionError) {
+              (error as Error & { definitive?: boolean }).definitive = true;
+            }
+            throw error;
+          }
+        }),
       ...(definition.requiredGrants ? { requiredGrants: definition.requiredGrants } : {}),
       ...(definition.requiresApproval !== undefined
         ? { requiresApproval: definition.requiresApproval }
         : {}),
       ...(definition.timeoutMs !== undefined ? { timeoutMs: definition.timeoutMs } : {}),
-    })),
-  };
+    });
+  }
+  if (conflictsByName.size > 0) {
+    const conflicts: McpToolNameConflict[] = [...conflictsByName.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([normalizedName, identities]) => ({
+        normalizedName,
+        identities: [...identities].sort(),
+      }));
+    throw new McpToolNameConflictError(conflicts);
+  }
+  return { always: [], catalog };
 }
 
 async function resolveSecret(
@@ -333,7 +453,7 @@ async function toolFromRow(
     timeoutMs?: number;
     secretRef?: string;
     signingSecretRef?: string;
-    retry?: { maxAttempts?: number; backoffMs?: number };
+    retry?: ToolConfig["retry"];
     costPerCallUsd?: number;
     frontend?: boolean;
     interaction?: boolean;
@@ -350,6 +470,12 @@ async function toolFromRow(
     annotations?: ToolConfig["annotations"];
   };
   const policy = (row.policy ?? {}) as { requiresApproval?: boolean; timeoutMs?: number };
+  const effectiveGrants =
+    extra.requiredGrants !== undefined
+      ? extra.requiredGrants
+      : row.grants && row.grants.length > 0
+        ? row.grants
+        : undefined;
   const base: ToolConfig = {
     name: row.name,
     description: extra.description ?? `Call the ${row.name} tool with the provided arguments.`,
@@ -363,7 +489,7 @@ async function toolFromRow(
     ...(extra.annotations ? { annotations: extra.annotations } : {}),
     ...(extra.url ? { url: extra.url } : {}),
     ...(extra.method ? { method: extra.method } : {}),
-    ...(extra.requiredGrants ?? row.grants ? { requiredGrants: extra.requiredGrants ?? row.grants ?? [] } : {}),
+    ...(effectiveGrants !== undefined ? { requiredGrants: effectiveGrants } : {}),
     ...(extra.requiresApproval !== undefined
       ? { requiresApproval: extra.requiresApproval as never }
       : policy.requiresApproval !== undefined
@@ -428,12 +554,36 @@ export async function loadTools(
   config: AgentVersionConfig,
   agentVersionId?: string,
   mcp?: McpConnectionService,
-  options: { sandboxIsolation?: boolean } = {},
+  options: { sandboxIsolation?: boolean; displays?: McpDisplays } = {},
 ): Promise<LoadedTools> {
   const sandboxIsolation = options.sandboxIsolation === true;
   const alwaysByName = new Map<string, ToolConfig>();
   const catalogByName = new Map<string, ToolConfig>();
   const closers: Array<() => Promise<void>> = [];
+  const insertTool = (
+    targetMap: Map<string, ToolConfig>,
+    otherMap: Map<string, ToolConfig>,
+    resolvedTool: ToolConfig,
+  ): void => {
+    const existing = targetMap.get(resolvedTool.name) ?? otherMap.get(resolvedTool.name);
+    if (existing) {
+      if (!areIdenticalToolBindings(existing, resolvedTool)) {
+        throw new McpToolNameConflictError([
+          {
+            normalizedName: resolvedTool.name,
+            identities: [
+              ...new Set([
+                describeToolIdentity(existing),
+                describeToolIdentity(resolvedTool),
+              ]),
+            ].sort(),
+          },
+        ]);
+      }
+      return;
+    }
+    targetMap.set(resolvedTool.name, resolvedTool);
+  };
   const add = async (rawTool: ToolConfig): Promise<void> => {
     // Sandbox evaluation runs never resolve managed HTTP connections, MCP
     // transports or credentials for tools outside the local-safe allowlist.
@@ -444,16 +594,20 @@ export async function loadTools(
         ? await mcp.resolveToolConfig(tenantId, tool)
         : { close: async () => undefined };
     try {
-      const loaded = await mcpTools(tool, undefined, resolved.transport, resolved.connectionName);
+      const loaded = await mcpTools(
+        tool,
+        undefined,
+        resolved,
+        options.displays,
+        config.contextPolicy?.maxToolResultTokens,
+      );
       for (const resolvedTool of loaded.always) {
         if (sandboxIsolation && !isToolSandboxSafe(resolvedTool)) continue;
-        alwaysByName.set(resolvedTool.name, resolvedTool);
+        insertTool(alwaysByName, catalogByName, resolvedTool);
       }
       for (const resolvedTool of loaded.catalog) {
         if (sandboxIsolation && !isToolSandboxSafe(resolvedTool)) continue;
-        if (!alwaysByName.has(resolvedTool.name)) {
-          catalogByName.set(resolvedTool.name, resolvedTool);
-        }
+        insertTool(catalogByName, alwaysByName, resolvedTool);
       }
     } catch (error) {
       await resolved.close();
@@ -477,6 +631,31 @@ export async function loadTools(
       }
       catalogByName.clear();
     }
+    const reserved: Array<{ name: string; identity: string }> = [];
+    for (const builtinId of config.builtinTools ?? []) {
+      const name = builtinId === "system_health" ? "kasitek_service_health" : builtinId;
+      reserved.push({ name, identity: `builtin:${name}` });
+    }
+    if (config.knowledgeBaseIds?.length) {
+      reserved.push({ name: "search_knowledge", identity: "builtin:search_knowledge" });
+    }
+    for (const delegate of config.delegates ?? []) {
+      const name = delegate.name ?? `delegate_${delegate.agentId.replace(/[^a-zA-Z0-9_]/g, "_")}`;
+      reserved.push({ name, identity: `delegate:${name}` });
+    }
+    if (catalogByName.size > 0) {
+      reserved.push({ name: "search_tools", identity: "builtin:search_tools" });
+    }
+    if (reserved.length > 0) {
+      assertNoToolNameConflicts(
+        [...alwaysByName.values(), ...catalogByName.values()].map((tool) => ({
+          name: tool.name,
+          identity: describeToolIdentity(tool),
+          binding: tool,
+        })),
+        reserved,
+      );
+    }
     return {
       always: [...alwaysByName.values()],
       catalog: [...catalogByName.values()],
@@ -486,43 +665,48 @@ export async function loadTools(
     };
   };
 
-  for (const tool of config.tools ?? []) {
-    await add(tool);
-  }
-  if (agentVersionId) {
-    const bound = await db.query<ToolRow>(
-      `select t.name, t.kind, tv.schema, tv.config, tv.id as tool_version_id, t.http_connection_id,
-         avt.grants, avt.policy
-       from agent_version_tools avt
-       join tools t on t.id = avt.tool_id
-       join tool_versions tv on tv.id = avt.tool_version_id
-       where avt.version_id = $1 and t.tenant_id = $2`,
-      [agentVersionId, tenantId],
+  try {
+    for (const tool of config.tools ?? []) {
+      await add(tool);
+    }
+    if (agentVersionId) {
+      const bound = await db.query<ToolRow>(
+        `select t.name, t.kind, tv.schema, tv.config, tv.id as tool_version_id, t.http_connection_id,
+           avt.grants, avt.policy
+         from agent_version_tools avt
+         join tools t on t.id = avt.tool_id
+         join tool_versions tv on tv.id = avt.tool_version_id
+         where avt.version_id = $1 and t.tenant_id = $2`,
+        [agentVersionId, tenantId],
+      );
+      for (const row of bound) {
+        const tool = await toolFromRow(db, tenantId, row, { sandboxIsolation });
+        if (tool) await add(tool);
+      }
+      if (bound.length > 0) {
+        return finish();
+      }
+    }
+    if (!config.toolIds?.length) {
+      return finish();
+    }
+    const rows = await db.query<ToolRow>(
+      `select t.name, t.kind, tv.schema, tv.config, tv.id as tool_version_id, t.http_connection_id
+       from tools t
+       join tool_versions tv on tv.tool_id = t.id
+       where t.tenant_id = $1 and t.id = any($2::text[])
+         and tv.version = (select max(version) from tool_versions where tool_id = t.id)`,
+      [tenantId, config.toolIds],
     );
-    for (const row of bound) {
+    for (const row of rows) {
       const tool = await toolFromRow(db, tenantId, row, { sandboxIsolation });
       if (tool) await add(tool);
     }
-    if (bound.length > 0) {
-      return finish();
-    }
-  }
-  if (!config.toolIds?.length) {
     return finish();
+  } catch (error) {
+    await Promise.allSettled(closers.map((close) => close()));
+    throw error;
   }
-  const rows = await db.query<ToolRow>(
-    `select t.name, t.kind, tv.schema, tv.config, tv.id as tool_version_id, t.http_connection_id
-     from tools t
-     join tool_versions tv on tv.tool_id = t.id
-     where t.tenant_id = $1 and t.id = any($2::text[])
-       and tv.version = (select max(version) from tool_versions where tool_id = t.id)`,
-    [tenantId, config.toolIds],
-  );
-  for (const row of rows) {
-    const tool = await toolFromRow(db, tenantId, row, { sandboxIsolation });
-    if (tool) await add(tool);
-  }
-  return finish();
 }
 
 async function checkEngineHealth(config: ServerConfig, tenantId: string): Promise<JsonObject> {
@@ -1303,6 +1487,7 @@ export class LocalRunExecutor implements RunExecutor {
       });
     };
 
+    const displays: McpDisplays = new Map();
     try {
       const loadedTools = await loadTools(
         db,
@@ -1310,7 +1495,7 @@ export class LocalRunExecutor implements RunExecutor {
         version.config,
         run.agent_version_id,
         this.options.mcp,
-        { sandboxIsolation: evaluationIsolated },
+        { sandboxIsolation: evaluationIsolated, displays },
       );
       toolClosers.push(loadedTools.close);
       const effectiveTools = evaluationIsolated
@@ -1410,7 +1595,7 @@ export class LocalRunExecutor implements RunExecutor {
           target.config,
           target.versionId,
           this.options.mcp,
-          { sandboxIsolation: evaluationIsolated },
+          { sandboxIsolation: evaluationIsolated, displays },
         );
         toolClosers.push(loadedTargetTools.close);
         const targetTools = evaluationIsolated
@@ -1542,6 +1727,14 @@ export class LocalRunExecutor implements RunExecutor {
           );
         }
         let publicEvent = toPublicRunEvent(event);
+        if (event.type === "tool.completed") {
+          const key = displayKey(event.runId, event.callId);
+          const content = displays.get(key);
+          displays.delete(key);
+          if (publicEvent && !event.isError && content !== undefined) {
+            publicEvent = Object.assign({}, publicEvent, { content });
+          }
+        }
         if (
           !evaluationIsolated &&
           publicEvent &&
@@ -1748,8 +1941,12 @@ export class LocalRunExecutor implements RunExecutor {
         this.options.logger?.info({ runId }, "run.aborted");
         return;
       }
-      const message = error instanceof Error ? error.message : String(error);
-      const mcpAuth = error instanceof McpAuthRequired;
+      const message = redactSecrets(error instanceof Error ? error.message : String(error));
+      const mcpError = error instanceof McpError ? error : undefined;
+      const mcpConnectionId =
+        error instanceof McpAuthRequired || error instanceof McpDiscoveryRequired
+          ? error.connectionId
+          : undefined;
       const providerError = error instanceof ProviderError ? error : undefined;
       const providerFailureCategory = providerError
         ? (typeof providerError.details.category === "string"
@@ -1764,9 +1961,9 @@ export class LocalRunExecutor implements RunExecutor {
         [
           runId,
           JSON.stringify({
-            code: providerError?.code ?? (mcpAuth ? "MCP_AUTH_REQUIRED" : "EXECUTION_FAILED"),
+            code: providerError?.code ?? mcpError?.code ?? "EXECUTION_FAILED",
             message,
-            ...(mcpAuth && error.connectionId ? { connectionId: error.connectionId } : {}),
+            ...(mcpConnectionId ? { connectionId: mcpConnectionId } : {}),
             ...(providerError
               ? {
                   failureCategory: providerFailureCategory ?? providerError.code.toLowerCase(),
@@ -1788,7 +1985,9 @@ export class LocalRunExecutor implements RunExecutor {
                 ? { connectionId: providerError.details.connectionId }
                 : {}),
             }
-          : {}),
+          : mcpError
+            ? { code: mcpError.code }
+            : {}),
       }, claim);
     } finally {
       flushStreamText();

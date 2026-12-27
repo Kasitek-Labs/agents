@@ -1,5 +1,7 @@
 import type { JsonObject, JsonSchema, ToolRisk } from "@kasitek/runtime";
 
+import type { McpSdkTransport } from "./transport.js";
+
 export type McpAuthType = "none" | "bearer" | "oauth";
 export type McpConnectionStatus = "pending" | "connected" | "needs_auth" | "error" | "disabled";
 export type McpTransportType = "streamable_http" | "sse";
@@ -42,6 +44,30 @@ export interface McpConnectionToolRow {
 
 export type McpDiscoverySnapshotStatus = "staged" | "accepted" | "rejected" | "superseded";
 
+export interface McpToolExecution {
+  taskSupport?: "optional" | "required" | "forbidden";
+}
+
+export type McpToolRetryMode = "manual" | "deduplicated" | "read_only";
+
+export interface McpRetryPolicy {
+  /** Default trusted retry mode for tools on this connection. Defaults to "manual" (fail-safe). */
+  defaultMode?: McpToolRetryMode;
+  /** Explicit per-MCP-tool-name trusted retry modes (keyed by original MCP tool name). */
+  tools?: Record<string, McpToolRetryMode>;
+  /** Documented evidence establishing provider deduplication or read-only safety. */
+  evidence?: string;
+}
+
+export interface McpResolvedToolConfig {
+  transport?: McpSdkTransport;
+  connectionName?: string;
+  acceptedTools?: readonly McpToolDescriptor[];
+  connectionRisk?: ToolRisk;
+  retryPolicy?: McpRetryPolicy;
+  close: () => Promise<void>;
+}
+
 export interface McpDiscoveredTool {
   name: string;
   title: string | null;
@@ -50,6 +76,7 @@ export interface McpDiscoveredTool {
   outputSchema: JsonSchema | null;
   annotations: JsonObject;
   securitySchemes: JsonObject[];
+  execution?: McpToolExecution | null;
   digest: string;
   effect: string;
 }
@@ -173,6 +200,8 @@ export interface McpConnectionInput {
   includeTools?: string[];
   /** Default risk class for every discovered tool on this connection. */
   risk?: ToolRisk;
+  /** Trusted retry policy for tools on this connection. */
+  retryPolicy?: McpRetryPolicy;
 }
 
 export type McpOAuthClientSource = "workspace" | "deployment";
@@ -217,6 +246,8 @@ export interface McpConnectionPatch {
   includeTools?: string[];
   /** Default risk class for every discovered tool on this connection. */
   risk?: ToolRisk;
+  /** Trusted retry policy for tools on this connection. */
+  retryPolicy?: McpRetryPolicy;
 }
 
 export interface McpOAuthStartResult {
@@ -262,4 +293,5 @@ export interface McpToolDescriptor {
   outputSchema?: JsonSchema;
   annotations?: JsonObject;
   securitySchemes?: JsonObject[];
+  execution?: McpToolExecution;
 }

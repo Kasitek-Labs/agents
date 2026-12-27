@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { auth as oauthAuth } from "@modelcontextprotocol/sdk/client/auth.js";
-import type { JsonObject, JsonSchema } from "@kasitek/runtime";
+import type { JsonObject, JsonSchema, ToolRisk } from "@kasitek/runtime";
 import type { Database } from "../../../db/src/db.js";
 import type { ToolConfig } from "../../../contracts/src/types.js";
 import type { ServerConfig } from "../config.js";
@@ -22,6 +22,7 @@ import {
   McpConnectionDisabled,
   McpConnectionLimit,
   McpDiscoveryError,
+  McpDiscoveryRequired,
   McpError,
 } from "./errors.js";
 import { McpOAuthProvider, mcpClientMetadataUrl, mcpOAuthCallbackUrl } from "./oauth-provider.js";
@@ -49,7 +50,11 @@ import type {
   McpOAuthStartResult,
   McpPreflightBlocker,
   McpResolvedOAuthApp,
+  McpResolvedToolConfig,
+  McpRetryPolicy,
   McpToolDescriptor,
+  McpToolExecution,
+  McpToolRetryMode,
   McpTransportType,
 } from "./types.js";
 import { assertMcpUrlAllowed, createGuardedFetch } from "./url.js";
@@ -85,6 +90,77 @@ interface McpHealth {
 }
 
 const EMPTY_SCHEMA: JsonSchema = { type: "object", properties: {} };
+
+const VALID_RETRY_MODES = new Set<McpToolRetryMode>(["manual", "deduplicated", "read_only"]);
+const ALLOWED_RETRY_POLICY_KEYS = new Set(["defaultMode", "tools", "evidence"]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validateRetryPolicy(raw: unknown): McpRetryPolicy | undefined {
+  if (raw === undefined) return undefined;
+  if (!isPlainObject(raw)) {
+    throw new McpError("MCP_INVALID_RETRY_POLICY", "retryPolicy must be a plain object", 400);
+  }
+  for (const key of Object.keys(raw)) {
+    if (!ALLOWED_RETRY_POLICY_KEYS.has(key)) {
+      throw new McpError("MCP_INVALID_RETRY_POLICY", `Unknown retryPolicy field: ${key}`, 400);
+    }
+  }
+  const policy: McpRetryPolicy = {};
+  if (raw.defaultMode !== undefined) {
+    if (typeof raw.defaultMode !== "string" || !VALID_RETRY_MODES.has(raw.defaultMode as McpToolRetryMode)) {
+      throw new McpError(
+        "MCP_INVALID_RETRY_POLICY",
+        `Invalid retryPolicy.defaultMode: ${String(raw.defaultMode)}`,
+        400,
+      );
+    }
+    policy.defaultMode = raw.defaultMode as McpToolRetryMode;
+  }
+  if (raw.tools !== undefined) {
+    if (!isPlainObject(raw.tools)) {
+      throw new McpError(
+        "MCP_INVALID_RETRY_POLICY",
+        "retryPolicy.tools must be a plain object mapping tool names to retry modes",
+        400,
+      );
+    }
+    const tools: Record<string, McpToolRetryMode> = {};
+    for (const [toolName, mode] of Object.entries(raw.tools)) {
+      if (typeof mode !== "string" || !VALID_RETRY_MODES.has(mode as McpToolRetryMode)) {
+        throw new McpError(
+          "MCP_INVALID_RETRY_POLICY",
+          `Invalid retryPolicy.tools["${toolName}"]: ${String(mode)}`,
+          400,
+        );
+      }
+      tools[toolName] = mode as McpToolRetryMode;
+    }
+    policy.tools = tools;
+  }
+  if (raw.evidence !== undefined) {
+    if (typeof raw.evidence !== "string" || raw.evidence.length > 500) {
+      throw new McpError(
+        "MCP_INVALID_RETRY_POLICY",
+        "retryPolicy.evidence must be a string of at most 500 characters",
+        400,
+      );
+    }
+    policy.evidence = raw.evidence;
+  }
+  return policy;
+}
+
+function extractRetryPolicy(value: unknown): McpRetryPolicy | undefined {
+  if (value === undefined || value === null) return undefined;
+  try {
+    return validateRetryPolicy(value);
+  } catch {
+    return undefined;
+  }
+}
 
 function connectionSlug(name: string): string {
   const slug = name
@@ -209,6 +285,7 @@ function toolDigest(tool: {
   outputSchema?: unknown;
   annotations?: unknown;
   securitySchemes?: unknown;
+  execution?: McpToolExecution | null;
 }): string {
   return createHash("sha256")
     .update(
@@ -220,6 +297,7 @@ function toolDigest(tool: {
         outputSchema: tool.outputSchema ?? null,
         annotations: tool.annotations ?? {},
         securitySchemes: tool.securitySchemes ?? [],
+        ...(tool.execution ? { execution: tool.execution } : {}),
       }),
     )
     .digest("hex");
@@ -241,6 +319,7 @@ function discoveredTool(tool: McpToolDescriptor): McpDiscoveredTool {
     outputSchema: tool.outputSchema ?? null,
     annotations: tool.annotations ?? {},
     securitySchemes: tool.securitySchemes ?? [],
+    ...(tool.execution ? { execution: tool.execution } : {}),
   };
   return { ...descriptor, digest: toolDigest(descriptor), effect: toolEffect(tool) };
 }
@@ -604,6 +683,7 @@ export class McpConnectionService {
     const transport: McpTransportType =
       input.transport ?? (serverUrl.toLowerCase().endsWith("/sse") ? "sse" : "streamable_http");
     const iconData = validateIcon(input.iconData);
+    const retryPolicy = validateRetryPolicy(input.retryPolicy);
     const requestedScope = input.scope?.trim();
     if (entry && requestedScope) {
       throw new McpError(
@@ -619,8 +699,9 @@ export class McpConnectionService {
     const authConfig: JsonObject = {
       ...(scope ? { scope } : {}),
       ...(entry ? { registration: entry.registration } : {}),
-      ...(input.includeTools?.length ? { includeTools: input.includeTools } : {}),
+      ...(input.includeTools !== undefined ? { includeTools: [...input.includeTools] } : {}),
       ...(input.risk ? { risk: input.risk } : {}),
+      ...(retryPolicy ? { retryPolicy: retryPolicy as unknown as JsonObject } : {}),
       ...(Object.keys(headers).length > 0 ? { headerNames: Object.keys(headers) } : {}),
     };
     const id = randomUUID();
@@ -665,12 +746,15 @@ export class McpConnectionService {
     }
     const authConfig = asAuthConfig(row.auth_config);
     if (patch.includeTools !== undefined) {
-      if (patch.includeTools.length > 0) authConfig.includeTools = patch.includeTools;
-      else delete authConfig.includeTools;
+      authConfig.includeTools = [...patch.includeTools];
     }
     if (patch.risk !== undefined) {
       if (patch.risk) authConfig.risk = patch.risk;
       else delete authConfig.risk;
+    }
+    if (patch.retryPolicy !== undefined) {
+      const retryPolicy = validateRetryPolicy(patch.retryPolicy);
+      if (retryPolicy) authConfig.retryPolicy = retryPolicy as unknown as JsonObject;
     }
     await this.db.query(
       `update mcp_connections
@@ -726,13 +810,17 @@ export class McpConnectionService {
       // so newly discovered tools remain unavailable and failed expansion
       // cannot silently widen existing grants.
       const staged = await this.stageSnapshot(row, tools, principalId);
-      const accepted = await this.acceptedSnapshot(row.id);
+      const accepted = await this.acceptedSnapshot(row.tenant_id, row.id);
       const acceptedTools = await this.db.query<McpConnectionToolRow>(
         `select * from mcp_connection_tools where connection_id = $1`,
         [row.id],
       );
       if (!accepted && acceptedTools.length === 0) {
-        await this.applySnapshot(row, String(staged.id), undefined, principalId);
+        const initialAuthConfig = asAuthConfig(row.auth_config);
+        const initialInclude = Array.isArray(initialAuthConfig.includeTools)
+          ? initialAuthConfig.includeTools.filter((item): item is string => typeof item === "string")
+          : undefined;
+        await this.applySnapshot(row, String(staged.id), initialInclude, principalId);
       }
       await this.setStatus(tenantId, id, "connected", null);
       return (await this.get(tenantId, id))!;
@@ -756,8 +844,8 @@ export class McpConnectionService {
   async getDiscoveryState(tenantId: string, id: string): Promise<McpDiscoveryState | undefined> {
     const row = await this.getRow(tenantId, id);
     if (!row) return undefined;
-    const accepted = await this.acceptedSnapshot(id);
-    const pending = await this.stagedSnapshot(id);
+    const accepted = await this.acceptedSnapshot(tenantId, id);
+    const pending = await this.stagedSnapshot(tenantId, id);
     return {
       accepted: accepted ? this.snapshotView(accepted) : null,
       pending: pending ? this.snapshotView(pending) : null,
@@ -780,7 +868,7 @@ export class McpConnectionService {
             `select * from mcp_discovery_snapshots where id = $1 and tenant_id = $2 and connection_id = $3`,
             [input.snapshotId, tenantId, id],
           )
-        : await this.stagedSnapshot(id)) ?? undefined;
+        : await this.stagedSnapshot(tenantId, id)) ?? undefined;
     if (!staged || staged.status !== "staged") {
       throw new McpError("MCP_DISCOVERY_NOT_PENDING", "No staged discovery snapshot is pending acceptance", 409);
     }
@@ -804,7 +892,7 @@ export class McpConnectionService {
             `select * from mcp_discovery_snapshots where id = $1 and tenant_id = $2 and connection_id = $3`,
             [input.snapshotId, tenantId, id],
           )
-        : await this.stagedSnapshot(id)) ?? undefined;
+        : await this.stagedSnapshot(tenantId, id)) ?? undefined;
     if (!staged || staged.status !== "staged") {
       throw new McpError("MCP_DISCOVERY_NOT_PENDING", "No staged discovery snapshot is pending review", 409);
     }
@@ -846,7 +934,7 @@ export class McpConnectionService {
         [tool.connection_id],
       );
       const acceptedNames = new Set(acceptedRows.map((entry) => entry.name));
-      const hasAcceptedSnapshot = (await this.acceptedSnapshot(tool.connection_id)) !== undefined;
+      const hasAcceptedSnapshot = (await this.acceptedSnapshot(tenantId, tool.connection_id)) !== undefined;
       if (hasAcceptedSnapshot) {
         for (const name of explicitNames) {
           if (!acceptedNames.has(name)) {
@@ -854,7 +942,7 @@ export class McpConnectionService {
           }
         }
       }
-      const staged = await this.stagedSnapshot(tool.connection_id);
+      const staged = await this.stagedSnapshot(tenantId, tool.connection_id);
       if (staged) {
         const view = this.snapshotView(staged);
         for (const entry of view.diff.removed) {
@@ -904,18 +992,24 @@ export class McpConnectionService {
     };
   }
 
-  private async acceptedSnapshot(connectionId: string): Promise<Record<string, unknown> | undefined> {
+  private async acceptedSnapshot(
+    tenantId: string,
+    connectionId: string,
+  ): Promise<Record<string, unknown> | undefined> {
     return this.db.one(
-      `select * from mcp_discovery_snapshots where connection_id = $1 and status = 'accepted'`,
-      [connectionId],
+      `select * from mcp_discovery_snapshots where tenant_id = $1 and connection_id = $2 and status = 'accepted'`,
+      [tenantId, connectionId],
     );
   }
 
-  private async stagedSnapshot(connectionId: string): Promise<Record<string, unknown> | undefined> {
+  private async stagedSnapshot(
+    tenantId: string,
+    connectionId: string,
+  ): Promise<Record<string, unknown> | undefined> {
     return this.db.one(
-      `select * from mcp_discovery_snapshots where connection_id = $1 and status = 'staged'
+      `select * from mcp_discovery_snapshots where tenant_id = $1 and connection_id = $2 and status = 'staged'
        order by created_at desc limit 1`,
-      [connectionId],
+      [tenantId, connectionId],
     );
   }
 
@@ -957,8 +1051,18 @@ export class McpConnectionService {
       `select * from mcp_connection_tools where connection_id = $1 order by name asc`,
       [row.id],
     );
+    const acceptedSnapshot = await this.acceptedSnapshot(row.tenant_id, row.id);
+    const acceptedExecutionByName = new Map<string, McpToolExecution>();
+    if (acceptedSnapshot && Array.isArray(acceptedSnapshot.tools)) {
+      for (const entry of acceptedSnapshot.tools as McpDiscoveredTool[]) {
+        if (entry && typeof entry.name === "string" && entry.execution) {
+          acceptedExecutionByName.set(entry.name, entry.execution);
+        }
+      }
+    }
     const previous = new Map<string, McpDiscoveredTool>();
     for (const accepted of acceptedRows) {
+      const execution = acceptedExecutionByName.get(accepted.name);
       const descriptor: McpDiscoveredTool = {
         name: accepted.name,
         title: accepted.title,
@@ -967,6 +1071,7 @@ export class McpConnectionService {
         outputSchema: accepted.output_schema,
         annotations: accepted.annotations,
         securitySchemes: accepted.security_schemes,
+        ...(execution ? { execution } : {}),
         digest:
           accepted.digest ??
           toolDigest({
@@ -977,6 +1082,7 @@ export class McpConnectionService {
             outputSchema: accepted.output_schema,
             annotations: accepted.annotations,
             securitySchemes: accepted.security_schemes,
+            ...(execution ? { execution } : {}),
           }),
         effect: accepted.effect ?? toolEffect({
           name: accepted.name,
@@ -1038,8 +1144,8 @@ export class McpConnectionService {
     return this.db.tx(async (client) => {
       await client.query(
         `update mcp_discovery_snapshots set status = 'superseded'
-         where connection_id = $1 and status = 'staged'`,
-        [row.id],
+         where tenant_id = $1 and connection_id = $2 and status = 'staged'`,
+        [row.tenant_id, row.id],
       );
       const inserted = await client.query<Record<string, unknown>>(
         `insert into mcp_discovery_snapshots(
@@ -1079,18 +1185,51 @@ export class McpConnectionService {
       }
       const stagedTools = (Array.isArray(snapshot.tools) ? snapshot.tools : []) as McpDiscoveredTool[];
       const stagedNames = new Set(stagedTools.map((tool) => tool.name));
-      const selected = names ? new Set(names) : new Set(stagedNames);
+      const selected = names !== undefined ? new Set(names) : new Set(stagedNames);
+
+      const executionByName = new Map<string, McpToolExecution>();
+      const prevAccepted = await client.query<{ tools: unknown }>(
+        `select tools from mcp_discovery_snapshots
+         where tenant_id = $1 and connection_id = $2 and status = 'accepted'
+         for update`,
+        [row.tenant_id, row.id],
+      );
+      for (const prev of prevAccepted.rows) {
+        if (Array.isArray(prev.tools)) {
+          for (const entry of prev.tools as McpDiscoveredTool[]) {
+            if (entry && typeof entry.name === "string" && entry.execution) {
+              executionByName.set(entry.name, entry.execution);
+            }
+          }
+        }
+      }
+      for (const tool of stagedTools) {
+        if (selected.has(tool.name)) {
+          if (tool.execution) {
+            executionByName.set(tool.name, tool.execution);
+          } else {
+            executionByName.delete(tool.name);
+          }
+        }
+      }
 
       await client.query(
         `update mcp_discovery_snapshots set status = 'superseded'
-         where connection_id = $1 and status = 'accepted'`,
-        [row.id],
+         where tenant_id = $1 and connection_id = $2 and status = 'accepted'`,
+        [row.tenant_id, row.id],
       );
       // Removals always apply: the server no longer offers those tools.
-      await client.query(
-        `delete from mcp_connection_tools where connection_id = $1 and name <> all($2::text[])`,
-        [row.id, [...stagedNames]],
-      );
+      if (stagedNames.size === 0) {
+        await client.query(
+          `delete from mcp_connection_tools where connection_id = $1`,
+          [row.id],
+        );
+      } else {
+        await client.query(
+          `delete from mcp_connection_tools where connection_id = $1 and name <> all($2::text[])`,
+          [row.id, [...stagedNames]],
+        );
+      }
       for (const tool of stagedTools) {
         if (!selected.has(tool.name)) continue;
         await client.query(
@@ -1132,17 +1271,21 @@ export class McpConnectionService {
           `select * from mcp_connection_tools where connection_id = $1 order by name asc`,
           [row.id],
         )
-      ).rows.map((entry) => ({
-        name: entry.name,
-        title: entry.title,
-        description: entry.description,
-        inputSchema: entry.input_schema,
-        outputSchema: entry.output_schema,
-        annotations: entry.annotations,
-        securitySchemes: entry.security_schemes,
-        digest: entry.digest,
-        effect: entry.effect,
-      }));
+      ).rows.map((entry) => {
+        const execution = executionByName.get(entry.name);
+        return {
+          name: entry.name,
+          title: entry.title,
+          description: entry.description,
+          inputSchema: entry.input_schema,
+          outputSchema: entry.output_schema,
+          annotations: entry.annotations,
+          securitySchemes: entry.security_schemes,
+          ...(execution ? { execution } : {}),
+          digest: entry.digest,
+          effect: entry.effect,
+        };
+      });
       const updated = await client.query<Record<string, unknown>>(
         `update mcp_discovery_snapshots
          set status = 'accepted', accepted_by = $2, accepted_at = now(), accepted_names = $3::jsonb,
@@ -1445,6 +1588,53 @@ export class McpConnectionService {
     return { status: failing > 0 ? "degraded" : "ok", connections, failing };
   }
 
+  private async loadAcceptedToolDescriptors(
+    tenantId: string,
+    row: McpConnectionRow,
+  ): Promise<McpToolDescriptor[]> {
+    const accepted = await this.acceptedSnapshot(tenantId, row.id);
+    if (!accepted) {
+      if (row.status === "needs_auth") {
+        throw new McpAuthRequired(
+          "This MCP connection needs to be authorized before it can be used",
+          row.id,
+        );
+      }
+      throw new McpDiscoveryRequired(undefined, row.id);
+    }
+    const rows = await this.db.query<McpConnectionToolRow>(
+      `select * from mcp_connection_tools where connection_id = $1 order by name asc`,
+      [row.id],
+    );
+    const executionByName = new Map<string, McpToolExecution>();
+    if (Array.isArray(accepted.tools)) {
+      for (const entry of accepted.tools as McpDiscoveredTool[]) {
+        if (entry && typeof entry.name === "string" && entry.execution) {
+          executionByName.set(entry.name, entry.execution);
+        }
+      }
+    }
+    const authConfig = asAuthConfig(row.auth_config);
+    const allowSet = Array.isArray(authConfig.includeTools)
+      ? new Set(authConfig.includeTools.filter((item): item is string => typeof item === "string"))
+      : undefined;
+    return rows
+      .filter((entry) => !allowSet || allowSet.has(entry.name))
+      .map((entry) => {
+        const execution = executionByName.get(entry.name);
+        return {
+          name: entry.name,
+          ...(entry.title != null ? { title: entry.title } : {}),
+          ...(entry.description != null ? { description: entry.description } : {}),
+          inputSchema: entry.input_schema,
+          ...(entry.output_schema != null ? { outputSchema: entry.output_schema } : {}),
+          ...(entry.annotations ? { annotations: entry.annotations } : {}),
+          ...(entry.security_schemes ? { securitySchemes: entry.security_schemes } : {}),
+          ...(execution ? { execution } : {}),
+        };
+      });
+  }
+
   async resolveToolTransport(
     tenantId: string,
     connectionId: string,
@@ -1452,7 +1642,18 @@ export class McpConnectionService {
     const row = await this.getRow(tenantId, connectionId);
     if (!row) throw new McpError("MCP_NOT_FOUND", "MCP connection not found", 404);
     if (row.status === "disabled") throw new McpConnectionDisabled();
-    const transport = await this.transportFor(row, { mode: "run" });
+    let knownTools: McpToolDescriptor[] | undefined;
+    try {
+      knownTools = await this.loadAcceptedToolDescriptors(tenantId, row);
+    } catch (error) {
+      if (!(error instanceof McpDiscoveryRequired) && !(error instanceof McpAuthRequired)) {
+        throw error;
+      }
+    }
+    const transport = await this.transportFor(row, {
+      mode: "run",
+      ...(knownTools ? { knownTools } : {}),
+    });
     return { transport, connectionName: row.name, close: () => transport.close() };
   }
 
@@ -1474,15 +1675,26 @@ export class McpConnectionService {
   async resolveToolConfig(
     tenantId: string,
     tool: ToolConfig,
-  ): Promise<{ transport?: McpSdkTransport; connectionName?: string; close: () => Promise<void> }> {
+  ): Promise<McpResolvedToolConfig> {
     if (tool.kind !== "mcp") return { close: async () => undefined };
     const mcp = tool.mcp as { connectionId?: string } | undefined;
     if (!mcp?.connectionId) return { close: async () => undefined };
-    const resolved = await this.resolveToolTransport(tenantId, mcp.connectionId);
+    const row = await this.getRow(tenantId, mcp.connectionId);
+    if (!row) throw new McpError("MCP_NOT_FOUND", "MCP connection not found", 404);
+    if (row.status === "disabled") throw new McpConnectionDisabled();
+    const acceptedTools = await this.loadAcceptedToolDescriptors(tenantId, row);
+    const transport = await this.transportFor(row, { mode: "run", knownTools: acceptedTools });
+    const authConfig = asAuthConfig(row.auth_config);
+    const connectionRisk =
+      typeof authConfig.risk === "string" ? (authConfig.risk as ToolRisk) : undefined;
+    const retryPolicy = extractRetryPolicy(authConfig.retryPolicy);
     return {
-      transport: resolved.transport,
-      connectionName: resolved.connectionName,
-      close: resolved.close,
+      transport,
+      connectionName: row.name,
+      acceptedTools,
+      ...(connectionRisk ? { connectionRisk } : {}),
+      ...(retryPolicy ? { retryPolicy } : {}),
+      close: () => transport.close(),
     };
   }
 
@@ -1594,7 +1806,12 @@ export class McpConnectionService {
 
   private async transportFor(
     row: McpConnectionRow,
-    options: { mode?: "interactive" | "run"; state?: string; principalId?: string } = {},
+    options: {
+      mode?: "interactive" | "run";
+      state?: string;
+      principalId?: string;
+      knownTools?: readonly McpToolDescriptor[];
+    } = {},
   ): Promise<McpSdkTransport> {
     const current = await this.refreshIfNeeded(row);
     const credentials = decryptMcpCredentials(this.secret, current.encrypted_credentials);
@@ -1632,6 +1849,7 @@ export class McpConnectionService {
       timeoutMs: this.cfg.requestTimeoutMs,
       cacheTtlMs: this.cfg.discoveryCacheTtlMs,
       ...(this.tracer ? { tracer: this.tracer } : {}),
+      ...(options.knownTools ? { knownTools: options.knownTools } : {}),
     });
   }
 
@@ -1747,6 +1965,7 @@ export class McpConnectionService {
       ? authConfig.includeTools.filter((item): item is string => typeof item === "string")
       : undefined;
     const risk = typeof authConfig.risk === "string" ? authConfig.risk : undefined;
+    const retryPolicy = extractRetryPolicy(authConfig.retryPolicy);
     const slug = connectionSlug(connection.name);
     const toolName = await this.uniqueToolName(tenantId, `mcp_${slug}`, connection.id);
     const prefix = `${toolName}__`;
@@ -1756,10 +1975,10 @@ export class McpConnectionService {
       ...(risk ? { risk } : {}),
       mcp: {
         connectionId: connection.id,
-        serverUrl: connection.server_url,
         transport: connection.transport,
         prefix,
-        ...(includeTools?.length ? { includeTools } : {}),
+        ...(includeTools !== undefined ? { includeTools } : {}),
+        ...(retryPolicy ? { retryPolicy: retryPolicy as unknown as JsonObject } : {}),
       },
     };
     const configHash = hashToolConfig(EMPTY_SCHEMA, toolConfig);

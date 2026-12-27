@@ -168,14 +168,7 @@ Mock Compose smoke (mock MCP + OAuth provider):
 pnpm smoke:mcp
 ```
 
-Legacy MCP tool migration:
-
-```bash
-pnpm migrate:mcp
-pnpm rollback:mcp
-```
-
-The migration moves static MCP headers into encrypted connection credentials. The rollback restores legacy tool configs and is intended only for migration rollback.
+MCP tools require a managed connection. Recreate URL-only tools through Connections and rebind affected agents before rollout.
 
 ## Backup/restore
 
@@ -211,8 +204,6 @@ If the client `pg_dump` is older than the server, set `PG_DUMP=/usr/lib/postgres
 - [ ] `PUBLIC_BASE_URL` is HTTPS and the OAuth callback is registered with every provider.
 - [ ] `MCP_ALLOW_PRIVATE_URLS=false` in production.
 - [ ] Migrations `0018`, `0019` and `0074` are applied.
-- [ ] `pnpm migrate:mcp` has been run and reports the expected legacy tool count.
-- [ ] `pnpm rollback:mcp` has been rehearsed on a database copy.
 - [ ] Legacy per-connection OAuth client cleanup `--dry-run` and `--execute` ran under OAuth quiescence and a repeat run was a no-op.
 - [ ] Deployment OAuth apps are identical on all API/worker processes and required connections were reconnected after client ID changes.
 - [ ] Mock MCP/OAuth smoke and load tests pass in the target environment.

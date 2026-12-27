@@ -385,12 +385,14 @@ export async function preflightAgentDefinition(
   for (const [index, tool] of (cfg.tools ?? []).entries()) {
     const name = String(tool.name ?? "");
     await resolveTool(name, typeof tool.kind === "string" ? tool.kind : undefined, `/config/tools/${index}/name`);
-    const connectionId =
-      typeof tool.connectionId === "string"
-        ? tool.connectionId
-        : isRecord(tool.mcp) && typeof tool.mcp.connectionId === "string"
-          ? tool.mcp.connectionId
-          : undefined;
+    const mcpId = isRecord(tool.mcp) && typeof tool.mcp.connectionId === "string"
+      ? tool.mcp.connectionId : undefined;
+    const connectionId = tool.kind === "mcp" ? mcpId
+      : typeof tool.connectionId === "string" ? tool.connectionId : undefined;
+    if (tool.kind === "mcp" && !connectionId) {
+      block(`/config/tools/${index}/mcp`, "CONNECTION_NOT_FOUND", "MCP tools require a managed connection", "Select a managed MCP connection.");
+      continue;
+    }
     if (!connectionId) continue;
     if (tool.kind === "mcp") {
       const row = await db.one<{ id: string; status: string }>(
@@ -406,6 +408,19 @@ export async function preflightAgentDefinition(
           block(`/config/tools/${index}/connectionId`, "CONNECTION_DISABLED", "MCP connection is disabled", "Re-enable the connection, then rediscover its tools.");
         } else if (row.status !== "connected") {
           block(`/config/tools/${index}/connectionId`, "CONNECTION_NOT_CONNECTED", `MCP connection status is "${row.status}"`, "Reconnect and rediscover the MCP connection before deploying.");
+        } else {
+          const accepted = await db.one<{ id: string }>(
+            `select id from mcp_discovery_snapshots where tenant_id = $1 and connection_id = $2 and status = 'accepted'`,
+            [scope.tenantId, row.id],
+          );
+          if (!accepted) {
+            block(
+              `/config/tools/${index}/connectionId`,
+              "MCP_DISCOVERY_REQUIRED",
+              "MCP connection has no accepted tool snapshot",
+              "Run discovery and accept tools on this MCP connection before deploying.",
+            );
+          }
         }
       }
     } else {
