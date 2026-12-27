@@ -9,6 +9,7 @@ import type { ServerConfig } from "../packages/core/src/config.js";
 import {
   McpDiscoveryRequired,
   McpToolNameConflictError,
+  areIdenticalToolBindings,
   createMcpConnectionService,
 } from "../packages/core/src/mcp/index.js";
 import { loadTools } from "../packages/core/src/executor.js";
@@ -648,5 +649,72 @@ describe("MCP tool identity and collision detection (#179 §4)", () => {
         service,
       ),
     ).rejects.toMatchObject({ code: "MCP_TOOL_NAME_CONFLICT" });
+  });
+
+  it("normalizes undefined and empty requiredGrants when deduplicating mirrored inline tools", async () => {
+    const base = {
+      name: "charge",
+      kind: "echo",
+      inputSchema: { type: "object", properties: { amount: { type: "number" } } },
+    };
+    expect(areIdenticalToolBindings(base, { ...base, requiredGrants: [] })).toBe(true);
+    expect(areIdenticalToolBindings({ ...base, requiredGrants: [] }, base)).toBe(true);
+    expect(
+      areIdenticalToolBindings(base, { ...base, requiredGrants: ["tools:write"] }),
+    ).toBe(false);
+
+    const created = await api("POST", "/v1/agents", {
+      name: "mirrored-inline-tool-agent",
+      config: {
+        instructions: "Use echo.",
+        model: { model: "scripted" },
+        tools: [
+          {
+            name: "charge",
+            description: "Echo charge",
+            kind: "echo",
+            inputSchema: { type: "object", properties: { amount: { type: "number" } } },
+          },
+        ],
+      },
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(200);
+    const versionId = created.body.versionId as string;
+    const agentVersion = await db.one<{ config: AgentVersionConfig }>(
+      `select config from agent_versions where id = $1`,
+      [versionId],
+    );
+    expect(agentVersion).toBeTruthy();
+
+    const loaded = await loadTools(db, "tenant-a", agentVersion!.config, versionId);
+    try {
+      expect(loaded.always.map((tool) => tool.name)).toEqual(["charge"]);
+      expect(loaded.always[0]?.requiredGrants).toBeUndefined();
+    } finally {
+      await loaded.close();
+    }
+
+    const deployed = await api("POST", `/v1/agents/${created.body.id}/deploy`, {});
+    expect(deployed.status).toBe(200);
+    const session = await api("POST", "/v1/sessions", { deploymentId: deployed.body.id });
+    expect(session.status).toBe(200);
+
+    await app.close();
+    app = buildApp({
+      db,
+      config,
+      modelFactory: () =>
+        createScriptedModelAdapter([
+          { toolCalls: [{ callId: "c1", name: "charge", arguments: { amount: 5 } }] },
+          { content: "charged ok" },
+        ]),
+    });
+    await app.ready();
+
+    const message = await api("POST", `/v1/sessions/${session.body.id}/messages`, {
+      content: "charge 5",
+    });
+    expect(message.status, JSON.stringify(message.body)).toBe(200);
+    expect(message.body.status).toBe("completed");
   });
 });

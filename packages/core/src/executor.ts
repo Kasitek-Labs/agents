@@ -470,6 +470,12 @@ async function toolFromRow(
     annotations?: ToolConfig["annotations"];
   };
   const policy = (row.policy ?? {}) as { requiresApproval?: boolean; timeoutMs?: number };
+  const effectiveGrants =
+    extra.requiredGrants !== undefined
+      ? extra.requiredGrants
+      : row.grants && row.grants.length > 0
+        ? row.grants
+        : undefined;
   const base: ToolConfig = {
     name: row.name,
     description: extra.description ?? `Call the ${row.name} tool with the provided arguments.`,
@@ -483,7 +489,7 @@ async function toolFromRow(
     ...(extra.annotations ? { annotations: extra.annotations } : {}),
     ...(extra.url ? { url: extra.url } : {}),
     ...(extra.method ? { method: extra.method } : {}),
-    ...(extra.requiredGrants ?? row.grants ? { requiredGrants: extra.requiredGrants ?? row.grants ?? [] } : {}),
+    ...(effectiveGrants !== undefined ? { requiredGrants: effectiveGrants } : {}),
     ...(extra.requiresApproval !== undefined
       ? { requiresApproval: extra.requiresApproval as never }
       : policy.requiresApproval !== undefined

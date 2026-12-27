@@ -89,8 +89,8 @@ export function areIdenticalToolBindings(
   a: ToolBindingLike,
   b: ToolBindingLike,
 ): boolean {
-  const grantsA = a.requiredGrants ? [...a.requiredGrants].sort() : null;
-  const grantsB = b.requiredGrants ? [...b.requiredGrants].sort() : null;
+  const grantsA = a.requiredGrants?.length ? [...a.requiredGrants].sort() : [];
+  const grantsB = b.requiredGrants?.length ? [...b.requiredGrants].sort() : [];
   return (
     a.kind === b.kind &&
     a.source === b.source &&
