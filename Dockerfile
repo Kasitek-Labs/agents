@@ -8,6 +8,7 @@ COPY package.json pnpm-lock.yaml tsconfig.json /app/
 COPY apps /app/apps
 COPY packages /app/packages
 COPY scripts /app/scripts
+COPY vendor /app/vendor
 RUN pnpm install --frozen-lockfile && pnpm build
 
 FROM ${NODE_IMAGE} AS runtime
