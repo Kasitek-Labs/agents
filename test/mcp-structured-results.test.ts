@@ -419,6 +419,9 @@ describe("MCP structured result transport", () => {
       resolveToolConfig: async () => ({
         transport: fakeTransport,
         connectionName: "Fake MCP",
+        acceptedTools: [
+          { name: "typed", inputSchema: { type: "object", properties: {} }, outputSchema },
+        ],
         close: async () => undefined,
       }),
     } as unknown as McpConnectionService;

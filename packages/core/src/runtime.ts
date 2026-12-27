@@ -25,7 +25,12 @@ import {
 import { createHmac } from "node:crypto";
 import type { ServerConfig } from "./config.js";
 import { createResilientModelProvider } from "./resilience.js";
-import { assertSafeToolUrl } from "./security.js";
+import { assertSafeToolUrl, redactSecrets } from "./security.js";
+import { McpToolNameConflictError } from "./mcp/errors.js";
+import {
+  areIdenticalToolBindings,
+  describeToolIdentity,
+} from "./mcp/tool-identity.js";
 import { ToolEffectReconciliationRequiredError, type ToolEffectStore } from "./tool-effects.js";
 import type { AgentVersionConfig, DelegateConfig, ToolConfig } from "../../contracts/src/types.js";
 import type { CitationMode } from "./knowledge/contracts.js";
@@ -158,7 +163,10 @@ export function toolDefinition(
         return output;
       }
       const key = ctx.idempotencyKey ?? `${ctx.runId}:${ctx.callId}`;
-      const contract = tool.retry?.mode === "manual" ? "manual" : "deduplicated";
+      const contract =
+        tool.retry?.mode === "manual" || tool.retry?.mode === "none"
+          ? "manual"
+          : "deduplicated";
       const claim = await effectStore.begin(tool.name, key, args as JsonValue, {
         contract,
         providerKey: key,
@@ -176,16 +184,12 @@ export function toolDefinition(
       } catch (error) {
         const definitive =
           Boolean(error && typeof error === "object" && (error as { definitive?: boolean }).definitive === true);
-        const state = await effectStore.fail(tool.name, key, error instanceof Error ? error.message : String(error), {
+        const safeMessage = redactSecrets(error instanceof Error ? error.message : String(error));
+        const state = await effectStore.fail(tool.name, key, safeMessage, {
           uncertain: contract === "manual" && !definitive,
         });
         if (state === "reconciliation_required") {
-          throw new ToolEffectReconciliationRequiredError(
-            tool.name,
-            key,
-            error instanceof Error ? error.message : String(error),
-            key,
-          );
+          throw new ToolEffectReconciliationRequiredError(tool.name, key, safeMessage, key);
         }
         throw error;
       } finally {
@@ -341,13 +345,50 @@ export function buildAgentDefinition(
   /** Resolved per run by the executor for user-facing chat only. */
   conversational = false,
 ): AgentDefinition {
-  const definitions: ToolDefinition[] = tools.map((tool) => toolDefinition(tool, effectStore, knowledgeOptions?.onExternalCost, knowledgeOptions?.invokeFrontendTool, knowledgeOptions?.requestInteraction));
-  const catalogDefinitions: ToolDefinition[] = catalog.map((tool) => toolDefinition(tool, effectStore, knowledgeOptions?.onExternalCost, knowledgeOptions?.invokeFrontendTool, knowledgeOptions?.requestInteraction));
-  if (
-    knowledgeOptions?.knowledge &&
-    !definitions.some((definition) => definition.name === "search_knowledge")
-  ) {
-    definitions.push(
+  const addChecked = (
+    list: ToolDefinition[],
+    tool: ToolDefinition,
+    allowSameIdentity = false,
+  ): void => {
+    const existing = list.find((entry) => entry.name === tool.name);
+    if (existing) {
+      const identical =
+        areIdenticalToolBindings(existing, tool) ||
+        (allowSameIdentity && describeToolIdentity(existing) === describeToolIdentity(tool));
+      if (!identical) {
+        throw new McpToolNameConflictError([
+          {
+            normalizedName: tool.name,
+            identities: [
+              ...new Set([
+                describeToolIdentity(existing),
+                describeToolIdentity(tool),
+              ]),
+            ].sort(),
+          },
+        ]);
+      }
+      return;
+    }
+    list.push(tool);
+  };
+  const definitions: ToolDefinition[] = [];
+  for (const tool of tools) {
+    addChecked(
+      definitions,
+      toolDefinition(tool, effectStore, knowledgeOptions?.onExternalCost, knowledgeOptions?.invokeFrontendTool, knowledgeOptions?.requestInteraction),
+    );
+  }
+  const catalogDefinitions: ToolDefinition[] = [];
+  for (const tool of catalog) {
+    addChecked(
+      catalogDefinitions,
+      toolDefinition(tool, effectStore, knowledgeOptions?.onExternalCost, knowledgeOptions?.invokeFrontendTool, knowledgeOptions?.requestInteraction),
+    );
+  }
+  if (knowledgeOptions?.knowledge) {
+    addChecked(
+      definitions,
       {
         ...createKnowledgeSearchTool(knowledgeOptions.knowledge, {
           ...(knowledgeOptions.knowledgeLimit !== undefined
@@ -361,6 +402,7 @@ export function buildAgentDefinition(
         risk: "read",
         displayName: "Search knowledge",
       },
+      true,
     );
   }
   const webToolDefinitions: ToolDefinition[] = [];
@@ -371,39 +413,41 @@ export function buildAgentDefinition(
       config.webSearchProvider,
     );
     for (const tool of webTools) {
-      if (config.builtinTools?.includes(tool.name) && !definitions.some((entry) => entry.name === tool.name)) {
-        definitions.push(tool);
+      if (config.builtinTools?.includes(tool.name)) {
+        addChecked(definitions, tool, true);
         webToolDefinitions.push(tool);
       }
     }
   }
   for (const tool of createUtilityBuiltinTools()) {
-    if (
-      config.builtinTools?.includes(tool.name) &&
-      !definitions.some((entry) => entry.name === tool.name)
-    ) {
-      definitions.push(tool);
+    if (config.builtinTools?.includes(tool.name)) {
+      addChecked(definitions, tool, true);
     }
   }
   const systemHealth = knowledgeOptions?.systemHealth;
   if (config.builtinTools?.includes("system_health") && systemHealth) {
-    definitions.push({
-      name: "kasitek_service_health",
-      description:
-        "Checks the live health of the Kasitek agent server, database, execution engine, and MCP connections. Use only for Kasitek infrastructure health. Do not use for Linear project, issue, or document status.",
-      source: "builtin",
-      risk: "read",
-      displayName: "Kasitek service health",
-      inputSchema: { type: "object", properties: {}, additionalProperties: false },
-      async execute(_args, ctx) {
-        return systemHealth.check(ctx.identity);
+    addChecked(
+      definitions,
+      {
+        name: "kasitek_service_health",
+        description:
+          "Checks the live health of the Kasitek agent server, database, execution engine, and MCP connections. Use only for Kasitek infrastructure health. Do not use for Linear project, issue, or document status.",
+        source: "builtin",
+        risk: "read",
+        displayName: "Kasitek service health",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+        async execute(_args, ctx) {
+          return systemHealth.check(ctx.identity);
+        },
       },
-    });
+      true,
+    );
   }
   if (sessionPort) {
     for (const delegate of delegates) {
       if (delegate.mode === "session") {
-        definitions.push(
+        addChecked(
+          definitions,
           createDelegateTool({
             port: sessionPort,
             agentId: delegate.agentId,
@@ -411,11 +455,13 @@ export function buildAgentDefinition(
             ...(delegate.description ? { description: delegate.description } : {}),
             ...(delegate.context ? { context: delegate.context } : {}),
           }),
+          true,
         );
       } else {
         const delegateName =
           delegate.name ?? `delegate_${delegate.agentId.replace(/[^a-zA-Z0-9_]/g, "_")}`;
-        definitions.push(
+        addChecked(
+          definitions,
           createSessionTaskTool({
             port: sessionPort,
             agentId: delegate.agentId,
@@ -423,7 +469,42 @@ export function buildAgentDefinition(
             ...(delegate.description ? { description: delegate.description } : {}),
             ...(delegate.context ? { context: delegate.context } : {}),
           }),
+          true,
         );
+      }
+    }
+  }
+  const finalCatalog: ToolDefinition[] = [...catalogDefinitions];
+  for (const webTool of webToolDefinitions) {
+    addChecked(finalCatalog, webTool, true);
+  }
+  for (const catalogTool of finalCatalog) {
+    const existing = definitions.find((entry) => entry.name === catalogTool.name);
+    if (existing && !areIdenticalToolBindings(existing, catalogTool)) {
+      throw new McpToolNameConflictError([
+        {
+          normalizedName: catalogTool.name,
+          identities: [
+            ...new Set([
+              describeToolIdentity(existing),
+              describeToolIdentity(catalogTool),
+            ]),
+          ].sort(),
+        },
+      ]);
+    }
+  }
+  if (finalCatalog.length > 0) {
+    for (const entry of [...definitions, ...finalCatalog]) {
+      if (entry.name === "search_tools") {
+        throw new McpToolNameConflictError([
+          {
+            normalizedName: "search_tools",
+            identities: [
+              ...new Set(["builtin:search_tools", describeToolIdentity(entry)]),
+            ].sort(),
+          },
+        ]);
       }
     }
   }
@@ -447,9 +528,7 @@ export function buildAgentDefinition(
     ...(config.tuning ? { tuning: config.tuning } : {}),
     model: config.model,
     tools: definitions,
-    ...(catalogDefinitions.length > 0 || webToolDefinitions.length > 0
-      ? { toolCatalog: [...catalogDefinitions, ...webToolDefinitions] }
-      : {}),
+    ...(finalCatalog.length > 0 ? { toolCatalog: finalCatalog } : {}),
     ...(config.approvalPolicy ? { approvalPolicy: config.approvalPolicy } : {}),
     ...(runtimeContext ?? config.contextPolicy
       ? { context: runtimeContext ?? config.contextPolicy }

@@ -5,6 +5,7 @@ export * from "./oauth-apps.js";
 export * from "./oauth-cleanup.js";
 export * from "./oauth-provider.js";
 export * from "./service.js";
+export * from "./tool-identity.js";
 export * from "./transport.js";
 export * from "./types.js";
 export * from "./url.js";

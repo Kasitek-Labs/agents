@@ -600,6 +600,11 @@ const toolSchema = z.object({
     includeTools: z.array(z.string()).optional(),
     requiredGrants: z.array(z.string()).optional(),
     requiresApproval: z.boolean().optional(),
+    retryPolicy: z.object({
+      defaultMode: z.enum(["manual", "deduplicated", "read_only"]).optional(),
+      tools: z.record(z.string(), z.enum(["manual", "deduplicated", "read_only"])).optional(),
+      evidence: z.string().max(500).optional(),
+    }).strict().optional(),
   }).strict().optional(),
 }).passthrough().refine(tool => tool.kind !== "mcp" || !!tool.mcp, {
   message: "MCP tools require a managed connection",

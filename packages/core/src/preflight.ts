@@ -408,6 +408,19 @@ export async function preflightAgentDefinition(
           block(`/config/tools/${index}/connectionId`, "CONNECTION_DISABLED", "MCP connection is disabled", "Re-enable the connection, then rediscover its tools.");
         } else if (row.status !== "connected") {
           block(`/config/tools/${index}/connectionId`, "CONNECTION_NOT_CONNECTED", `MCP connection status is "${row.status}"`, "Reconnect and rediscover the MCP connection before deploying.");
+        } else {
+          const accepted = await db.one<{ id: string }>(
+            `select id from mcp_discovery_snapshots where tenant_id = $1 and connection_id = $2 and status = 'accepted'`,
+            [scope.tenantId, row.id],
+          );
+          if (!accepted) {
+            block(
+              `/config/tools/${index}/connectionId`,
+              "MCP_DISCOVERY_REQUIRED",
+              "MCP connection has no accepted tool snapshot",
+              "Run discovery and accept tools on this MCP connection before deploying.",
+            );
+          }
         }
       }
     } else {

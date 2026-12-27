@@ -34,6 +34,8 @@ export interface McpSdkTransportOptions {
   maxDiscoveryResponseBytes?: number;
   /** Total wall-clock deadline for one complete discovery, including connect. Defaults to timeoutMs. */
   discoveryDeadlineMs?: number;
+  /** Pre-loaded accepted tool metadata (e.g., from mcp_discovery_snapshots). */
+  knownTools?: readonly McpToolDescriptor[];
 }
 
 /**
@@ -393,6 +395,10 @@ export class McpSdkTransport implements McpClientTransport {
     } catch (error) {
       await client.close().catch(() => undefined);
       throw this.mapError(error);
+    }
+    if (this.options.knownTools?.length && !this.lastCompleteDiscovery) {
+      this.cacheSdkToolMetadata(client, this.options.knownTools as unknown as readonly SdkTool[]);
+      this.lastCompleteDiscovery = { rawTools: this.options.knownTools as unknown as readonly SdkTool[] };
     }
     this.client = client;
     return client;
