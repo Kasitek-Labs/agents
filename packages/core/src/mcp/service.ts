@@ -1756,7 +1756,6 @@ export class McpConnectionService {
       ...(risk ? { risk } : {}),
       mcp: {
         connectionId: connection.id,
-        serverUrl: connection.server_url,
         transport: connection.transport,
         prefix,
         ...(includeTools?.length ? { includeTools } : {}),

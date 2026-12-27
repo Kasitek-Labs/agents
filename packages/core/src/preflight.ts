@@ -385,12 +385,14 @@ export async function preflightAgentDefinition(
   for (const [index, tool] of (cfg.tools ?? []).entries()) {
     const name = String(tool.name ?? "");
     await resolveTool(name, typeof tool.kind === "string" ? tool.kind : undefined, `/config/tools/${index}/name`);
-    const connectionId =
-      typeof tool.connectionId === "string"
-        ? tool.connectionId
-        : isRecord(tool.mcp) && typeof tool.mcp.connectionId === "string"
-          ? tool.mcp.connectionId
-          : undefined;
+    const mcpId = isRecord(tool.mcp) && typeof tool.mcp.connectionId === "string"
+      ? tool.mcp.connectionId : undefined;
+    const connectionId = tool.kind === "mcp" ? mcpId
+      : typeof tool.connectionId === "string" ? tool.connectionId : undefined;
+    if (tool.kind === "mcp" && !connectionId) {
+      block(`/config/tools/${index}/mcp`, "CONNECTION_NOT_FOUND", "MCP tools require a managed connection", "Select a managed MCP connection.");
+      continue;
+    }
     if (!connectionId) continue;
     if (tool.kind === "mcp") {
       const row = await db.one<{ id: string; status: string }>(

@@ -1,5 +1,4 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createDatabase, migrate, resetDatabase, type Database } from "../packages/db/src/db.js";
 import { seedIdentity } from "../packages/core/src/auth.js";
@@ -11,9 +10,7 @@ import {
   McpSdkTransport,
   catalogueVerification,
   assertMcpUrlAllowed,
-  backfillLegacyMcpTools,
   decryptMcpCredentials,
-  rollbackMigratedMcpConnections,
   createMcpConnectionService,
   createGuardedFetch,
   isPrivateAddress,
@@ -500,70 +497,6 @@ describe("MCP connection service", () => {
     } finally {
       await app.close();
     }
-  });
-
-  it("backfills legacy MCP tools into encrypted connections", async () => {
-    const toolId = randomUUID();
-    const versionId = randomUUID();
-    const legacyConfig = {
-      description: "Legacy MCP",
-      mcp: {
-        serverUrl,
-        prefix: "legacy_",
-        headers: { Authorization: "Bearer legacy-secret" },
-      },
-    };
-    await db.query(
-      `insert into tools(id, tenant_id, name, kind, schema, config)
-       values ($1, $2, $3, 'mcp', $4::jsonb, $5::jsonb)`,
-      [toolId, "tenant-a", "legacy-mcp", JSON.stringify({ type: "object" }), JSON.stringify(legacyConfig)],
-    );
-    await db.query(
-      `insert into tool_versions(id, tool_id, version, schema, config, config_hash)
-       values ($1, $2, 1, $3::jsonb, $4::jsonb, $5)`,
-      [
-        versionId,
-        toolId,
-        JSON.stringify({ type: "object" }),
-        JSON.stringify(legacyConfig),
-        "legacy-hash",
-      ],
-    );
-    const result = await backfillLegacyMcpTools(db, config);
-    expect(result.migrated).toBe(1);
-    const connection = await db.one<{ id: string; auth_type: string; encrypted_credentials: string }>(
-      `select id, auth_type, encrypted_credentials from mcp_connections where tenant_id = $1 and name = 'legacy-mcp'`,
-      ["tenant-a"],
-    );
-    expect(connection?.auth_type).toBe("bearer");
-    const credentials = decryptMcpCredentials(secretsKeyFor(config), connection?.encrypted_credentials);
-    expect(credentials.headers?.Authorization).toBe("Bearer legacy-secret");
-
-    const tool = await db.one<{ connection_id: string; config: Record<string, unknown> }>(
-      `select connection_id, config from tools where id = $1`,
-      [toolId],
-    );
-    expect(tool?.connection_id).toBe(connection?.id);
-    expect((tool?.config.mcp as Record<string, unknown>).connectionId).toBe(connection?.id);
-    expect((tool?.config.mcp as Record<string, unknown>).headers).toBeUndefined();
-    const version = await db.one<{ config: Record<string, unknown> }>(
-      `select config from tool_versions where id = $1`,
-      [versionId],
-    );
-    expect((version?.config.mcp as Record<string, unknown>).connectionId).toBe(connection?.id);
-    expect((version?.config.mcp as Record<string, unknown>).headers).toBeUndefined();
-
-    const rollback = await rollbackMigratedMcpConnections(db, config);
-    expect(rollback.rolledBack).toBe(1);
-    const restored = await db.one<{ connection_id: string | null; config: Record<string, unknown> }>(
-      `select connection_id, config from tools where id = $1`,
-      [toolId],
-    );
-    expect(restored?.connection_id).toBeNull();
-    expect((restored?.config.mcp as Record<string, unknown>).headers).toEqual({
-      Authorization: "Bearer legacy-secret",
-    });
-    expect(await db.one(`select 1 from mcp_connections where id = $1`, [connection?.id])).toBeUndefined();
   });
 
   it("sends encrypted bearer credentials and never returns them", async () => {

@@ -223,49 +223,46 @@ async function mcpTools(
 ): Promise<{ always: ToolConfig[]; catalog: ToolConfig[] }> {
   if (tool.kind !== "mcp") return { always: [tool], catalog: [] };
   const mcp = tool.mcp as {
-    serverUrl?: string;
     connectionId?: string;
-    headers?: Record<string, string>;
     prefix?: string;
     includeTools?: string[];
     requiredGrants?: string[];
     requiresApproval?: boolean;
   } | undefined;
-  if (!mcp?.serverUrl) return { always: [], catalog: [] };
+  if (!mcp?.connectionId || !transport) {
+    throw new Error("MCP tools require a managed connection. Select a connection and rediscover its tools.");
+  }
   // Runtime's MCP adapter does not carry outputSchema onto ToolDefinition yet.
   // Capture it from the complete descriptor list so Runtime still validates
   // structured results, including tools returned before the last list page.
   const outputSchemas = new Map<string, JsonSchema>();
-  const observedTransport: McpClientTransport | undefined = transport
-    ? {
-        listTools: async (signal) => {
-          const descriptors = await transport.listTools(signal);
-          for (const descriptor of descriptors) {
-            const outputSchema = (descriptor as { name: string; outputSchema?: unknown }).outputSchema;
-            if (outputSchema && typeof outputSchema === "object") {
-              outputSchemas.set(descriptor.name, outputSchema as JsonSchema);
-            }
-          }
-          return descriptors;
-        },
-        async callTool(name, args, signal, meta) {
-          const result = await transport.callTool(name, args, signal, meta);
-          const key = mcpCall.getStore();
-          if (key && displays && !result.isError && result.structuredContent !== undefined) {
-            const display = redactSecrets(JSON.stringify(result.content));
-            const limit = Math.max(128, maxTokens * 3);
-            displays.set(key, display.length <= limit
-              ? JSON.parse(display)
-              : { truncated: true, preview: display.slice(0, limit) });
-          }
-          return result;
-        },
+  const observedTransport: McpClientTransport = {
+    listTools: async (signal) => {
+      const descriptors = await transport.listTools(signal);
+      for (const descriptor of descriptors) {
+        const outputSchema = (descriptor as { name: string; outputSchema?: unknown }).outputSchema;
+        if (outputSchema && typeof outputSchema === "object") {
+          outputSchemas.set(descriptor.name, outputSchema as JsonSchema);
+        }
       }
-    : undefined;
+      return descriptors;
+    },
+    async callTool(name, args, signal, meta) {
+      const result = await transport.callTool(name, args, signal, meta);
+      const key = mcpCall.getStore();
+      if (key && displays && !result.isError && result.structuredContent !== undefined) {
+        const display = redactSecrets(JSON.stringify(result.content));
+        const limit = Math.max(128, maxTokens * 3);
+        displays.set(key, display.length <= limit
+          ? JSON.parse(display)
+          : { truncated: true, preview: display.slice(0, limit) });
+      }
+      return result;
+    },
+  };
   const adapter = createMcpToolAdapter({
-    ...(observedTransport ? { transport: observedTransport } : { serverUrl: mcp.serverUrl }),
+    transport: observedTransport,
     ...(serverName ? { serverName } : {}),
-    ...(!transport && mcp.headers ? { headers: mcp.headers } : {}),
     ...(mcp.prefix ? { toolPrefix: mcp.prefix } : {}),
     ...(mcp.includeTools ? { includeTools: mcp.includeTools } : {}),
     ...(tool.requiredGrants ?? fallbackGrants ?? mcp.requiredGrants

@@ -594,7 +594,16 @@ const toolSchema = z.object({
   requiresApproval: z.boolean().optional(),
   timeoutMs: z.number().positive().optional(),
   secretRef: z.string().optional(),
-}).passthrough();
+  mcp: z.object({
+    connectionId: z.string().trim().min(1, "MCP tools require a managed connection"),
+    prefix: z.string().optional(),
+    includeTools: z.array(z.string()).optional(),
+    requiredGrants: z.array(z.string()).optional(),
+    requiresApproval: z.boolean().optional(),
+  }).strict().optional(),
+}).passthrough().refine(tool => tool.kind !== "mcp" || !!tool.mcp, {
+  message: "MCP tools require a managed connection",
+});
 
 const sessionPolicySchema = z.object({
   maxDepth: z.number().int().positive().optional(),
@@ -13802,6 +13811,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     allowedHosts?: unknown;
     idempotencyHeader?: unknown;
   }): Promise<{ config: Record<string, unknown>; httpConnectionId: string | null }> => {
+    if (input.kind === "mcp") {
+      throw new ApiHttpError(400, "MCP_CONNECTION_REQUIRED", "Manage MCP tools through /v1/mcp/connections.");
+    }
     const config: Record<string, unknown> = { ...(input.config ?? {}) };
     const connectionId =
       typeof input.connectionId === "string" && input.connectionId.trim()

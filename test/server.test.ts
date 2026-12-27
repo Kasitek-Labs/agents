@@ -934,38 +934,99 @@ describe("agent server", () => {
     expect(tree.body.sessions.some((entry: { sessionId: string }) => entry.sessionId === session.body.sessionId)).toBe(true);
   });
 
-  it("discovers and invokes MCP tools", async () => {
-    const mcp = createServer((req, res) => {
+  const mcpConfig = {
+    mcp: {
+      enabled: true, catalogueEnabled: true, allowPrivateUrls: true,
+      requestTimeoutMs: 5000, maxConnectionsPerTenant: 10, discoveryCacheTtlMs: 60000,
+    },
+  };
+
+  async function registerMcp(port: number): Promise<string> {
+    const created = await request("POST", "/v1/mcp/connections", {
+      name: "Fixture", serverUrl: `http://127.0.0.1:${port}`, authType: "none",
+    });
+    expect(created.body.connection?.status).toBe("connected");
+    return created.body.connection.id;
+  }
+
+  function managedMcpFixture(handle: (
+    rpc: { id: number; method: string; params?: { name?: string; arguments?: unknown } },
+    res: import("node:http").ServerResponse,
+  ) => void) {
+    return createServer(async (req, res) => {
+      if (req.method !== "POST") {
+        res.writeHead(405).end();
+        return;
+      }
       let body = "";
-      req.on("data", (chunk) => { body += chunk; });
-      req.on("end", () => {
-        const rpc = JSON.parse(body) as { id: number; method: string; params?: { name?: string; arguments?: unknown } };
-        res.setHeader("content-type", "application/json");
-        if (rpc.method === "tools/list") {
-          res.end(JSON.stringify({
-            jsonrpc: "2.0",
-            id: rpc.id,
-            result: {
-              tools: [{
-                name: "echo",
-                description: "MCP echo",
-                inputSchema: { type: "object", properties: { value: { type: "string" } } },
-              }],
-            },
-          }));
-          return;
-        }
-        if (rpc.method === "tools/call") {
-          res.end(JSON.stringify({
-            jsonrpc: "2.0",
-            id: rpc.id,
-            result: { content: { echoed: rpc.params?.arguments } },
-          }));
-          return;
-        }
-        res.statusCode = 404;
-        res.end("{}");
+      for await (const chunk of req) body += chunk;
+      const rpc = JSON.parse(body);
+      res.setHeader("content-type", "application/json");
+      if (rpc.method === "initialize") {
+        res.end(JSON.stringify({
+          jsonrpc: "2.0", id: rpc.id,
+          result: {
+            protocolVersion: rpc.params.protocolVersion, capabilities: { tools: {} },
+            serverInfo: { name: "fixture", version: "1" },
+          },
+        }));
+      } else if (rpc.method === "notifications/initialized") {
+        res.writeHead(202).end();
+      } else {
+        handle(rpc, res);
+      }
+    });
+  }
+
+  it("rejects inline MCP URLs and headers before saving an agent", async () => {
+    await start([]);
+    const inline = await request("POST", "/v1/tools", {
+      kind: "mcp", name: "inline", inputSchema: {},
+      config: { mcp: { serverUrl: "https://example.invalid/mcp" } },
+    });
+    expect(inline.status).toBe(400);
+    expect(inline.body.error.code).toBe("MCP_CONNECTION_REQUIRED");
+    for (const mcp of [
+      { serverUrl: "https://example.invalid/mcp" },
+      { connectionId: "managed", headers: { Authorization: "fixture" } },
+    ]) {
+      const result = await request("POST", "/v1/agents", {
+        name: "inline-mcp",
+        config: {
+          instructions: "Use MCP.", model: { model: "scripted" },
+          tools: [{ kind: "mcp", name: "fixture", description: "Fixture", inputSchema: {}, mcp }],
+        },
       });
+      expect(result.body.error?.code).toBe("INVALID_AGENT");
+    }
+  });
+
+  it("discovers and invokes MCP tools", async () => {
+    const mcp = managedMcpFixture((rpc, res) => {
+      if (rpc.method === "tools/list") {
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            tools: [{
+              name: "echo",
+              description: "MCP echo",
+              inputSchema: { type: "object", properties: { value: { type: "string" } } },
+            }],
+          },
+        }));
+        return;
+      }
+      if (rpc.method === "tools/call") {
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: { content: [{ type: "text", text: JSON.stringify({ echoed: rpc.params?.arguments }) }] },
+        }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
     });
     await new Promise<void>((resolve) => mcp.listen(0, "127.0.0.1", resolve));
     const address = mcp.address() as { port: number };
@@ -981,7 +1042,8 @@ describe("agent server", () => {
           ],
         },
         { content: "mcp finished" },
-      ]);
+      ], mcpConfig);
+      const connectionId = await registerMcp(address.port);
       const { deploymentId } = await createAgent("mcp-agent", {
         instructions: "Use MCP.",
         model: { model: "scripted" },
@@ -990,7 +1052,7 @@ describe("agent server", () => {
           description: "MCP server",
           kind: "mcp",
           inputSchema: { type: "object" },
-          mcp: { serverUrl: `http://127.0.0.1:${address.port}`, prefix: "mcp_" },
+          mcp: { connectionId, prefix: "mcp_" },
         }],
       });
       const conversationId = await createConversation(deploymentId);
@@ -1007,43 +1069,33 @@ describe("agent server", () => {
 
   it("requires approval for an MCP delete tool and resumes it", async () => {
     const calls: Array<{ name: string; arguments: unknown }> = [];
-    const mcp = createServer((req, res) => {
-      let body = "";
-      req.on("data", (chunk) => { body += chunk; });
-      req.on("end", () => {
-        const rpc = JSON.parse(body) as {
-          id: number;
-          method: string;
-          params?: { name?: string; arguments?: unknown };
-        };
-        res.setHeader("content-type", "application/json");
-        if (rpc.method === "tools/list") {
-          res.end(JSON.stringify({
-            jsonrpc: "2.0",
-            id: rpc.id,
-            result: {
-              tools: [{
-                name: "delete_record",
-                description: "Delete a record",
-                inputSchema: { type: "object", properties: { id: { type: "string" } } },
-                annotations: { destructiveHint: true },
-              }],
-            },
-          }));
-          return;
-        }
-        if (rpc.method === "tools/call") {
-          calls.push({ name: rpc.params?.name ?? "", arguments: rpc.params?.arguments });
-          res.end(JSON.stringify({
-            jsonrpc: "2.0",
-            id: rpc.id,
-            result: { content: { deleted: true } },
-          }));
-          return;
-        }
-        res.statusCode = 404;
-        res.end("{}");
-      });
+    const mcp = managedMcpFixture((rpc, res) => {
+      if (rpc.method === "tools/list") {
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            tools: [{
+              name: "delete_record",
+              description: "Delete a record",
+              inputSchema: { type: "object", properties: { id: { type: "string" } } },
+              annotations: { destructiveHint: true },
+            }],
+          },
+        }));
+        return;
+      }
+      if (rpc.method === "tools/call") {
+        calls.push({ name: rpc.params?.name ?? "", arguments: rpc.params?.arguments });
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: { content: [{ type: "text", text: JSON.stringify({ deleted: true }) }] },
+        }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
     });
     await new Promise<void>((resolve) => mcp.listen(0, "127.0.0.1", resolve));
     const address = mcp.address() as { port: number };
@@ -1055,7 +1107,8 @@ describe("agent server", () => {
           ],
         },
         { content: "mcp approval done" },
-      ]);
+      ], mcpConfig);
+      const connectionId = await registerMcp(address.port);
       const { deploymentId } = await createAgent("mcp-approval-agent", {
         instructions: "Use MCP.",
         model: { model: "scripted" },
@@ -1065,7 +1118,7 @@ describe("agent server", () => {
           description: "MCP server",
           kind: "mcp",
           inputSchema: { type: "object" },
-          mcp: { serverUrl: `http://127.0.0.1:${address.port}`, prefix: "mcp_" },
+          mcp: { connectionId, prefix: "mcp_" },
         }],
       });
       const conversationId = await createConversation(deploymentId);
@@ -1103,40 +1156,34 @@ describe("agent server", () => {
   });
 
   it("returns MCP validation errors to the model", async () => {
-    const mcp = createServer((req, res) => {
-      let body = "";
-      req.on("data", (chunk) => { body += chunk; });
-      req.on("end", () => {
-        const rpc = JSON.parse(body) as { id: number; method: string };
-        res.setHeader("content-type", "application/json");
-        if (rpc.method === "tools/list") {
-          res.end(JSON.stringify({
-            jsonrpc: "2.0",
-            id: rpc.id,
-            result: {
-              tools: [{
-                name: "echo",
-                description: "MCP echo",
-                inputSchema: { type: "object", properties: { limit: { type: "number" } } },
-              }],
-            },
-          }));
-          return;
-        }
-        if (rpc.method === "tools/call") {
-          res.end(JSON.stringify({
-            jsonrpc: "2.0",
-            id: rpc.id,
-            result: {
-              content: [{ type: "text", text: "limit must be <= 50" }],
-              isError: true,
-            },
-          }));
-          return;
-        }
-        res.statusCode = 404;
-        res.end("{}");
-      });
+    const mcp = managedMcpFixture((rpc, res) => {
+      if (rpc.method === "tools/list") {
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            tools: [{
+              name: "echo",
+              description: "MCP echo",
+              inputSchema: { type: "object", properties: { limit: { type: "number" } } },
+            }],
+          },
+        }));
+        return;
+      }
+      if (rpc.method === "tools/call") {
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            content: [{ type: "text", text: "limit must be <= 50" }],
+            isError: true,
+          },
+        }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
     });
     await new Promise<void>((resolve) => mcp.listen(0, "127.0.0.1", resolve));
     const address = mcp.address() as { port: number };
@@ -1152,7 +1199,8 @@ describe("agent server", () => {
           ],
         },
         { content: "recovered" },
-      ]);
+      ], mcpConfig);
+      const connectionId = await registerMcp(address.port);
       const { deploymentId } = await createAgent("mcp-error-agent", {
         instructions: "Use MCP.",
         model: { model: "scripted" },
@@ -1161,7 +1209,7 @@ describe("agent server", () => {
           description: "MCP server",
           kind: "mcp",
           inputSchema: { type: "object" },
-          mcp: { serverUrl: `http://127.0.0.1:${address.port}`, prefix: "mcp_" },
+          mcp: { connectionId, prefix: "mcp_" },
         }],
       });
       const conversationId = await createConversation(deploymentId);
@@ -1179,37 +1227,31 @@ describe("agent server", () => {
   });
 
   it("loads large MCP catalogs through search_tools", async () => {
-    const mcp = createServer((req, res) => {
-      let body = "";
-      req.on("data", (chunk) => { body += chunk; });
-      req.on("end", () => {
-        const rpc = JSON.parse(body) as { id: number; method: string; params?: { name?: string; arguments?: unknown } };
-        res.setHeader("content-type", "application/json");
-        if (rpc.method === "tools/list") {
-          res.end(JSON.stringify({
-            jsonrpc: "2.0",
-            id: rpc.id,
-            result: {
-              tools: Array.from({ length: 12 }, (_, index) => ({
-                name: `echo_${index}`,
-                description: `MCP echo ${index}`,
-                inputSchema: { type: "object", properties: { value: { type: "string" } } },
-              })),
-            },
-          }));
-          return;
-        }
-        if (rpc.method === "tools/call") {
-          res.end(JSON.stringify({
-            jsonrpc: "2.0",
-            id: rpc.id,
-            result: { content: { tool: rpc.params?.name, echoed: rpc.params?.arguments } },
-          }));
-          return;
-        }
-        res.statusCode = 404;
-        res.end("{}");
-      });
+    const mcp = managedMcpFixture((rpc, res) => {
+      if (rpc.method === "tools/list") {
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            tools: Array.from({ length: 12 }, (_, index) => ({
+              name: `echo_${index}`,
+              description: `MCP echo ${index}`,
+              inputSchema: { type: "object", properties: { value: { type: "string" } } },
+            })),
+          },
+        }));
+        return;
+      }
+      if (rpc.method === "tools/call") {
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: { content: [{ type: "text", text: JSON.stringify({ tool: rpc.params?.name, echoed: rpc.params?.arguments }) }] },
+        }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
     });
     await new Promise<void>((resolve) => mcp.listen(0, "127.0.0.1", resolve));
     const address = mcp.address() as { port: number };
@@ -1234,7 +1276,8 @@ describe("agent server", () => {
           ],
         },
         { content: "catalog finished" },
-      ]);
+      ], mcpConfig);
+      const connectionId = await registerMcp(address.port);
       const { deploymentId } = await createAgent("mcp-catalog-agent", {
         instructions: "Use MCP.",
         model: { model: "scripted" },
@@ -1243,7 +1286,7 @@ describe("agent server", () => {
           description: "MCP server",
           kind: "mcp",
           inputSchema: { type: "object" },
-          mcp: { serverUrl: `http://127.0.0.1:${address.port}`, prefix: "mcp_" },
+          mcp: { connectionId, prefix: "mcp_" },
         }],
       });
       const conversationId = await createConversation(deploymentId);
@@ -1265,38 +1308,32 @@ describe("agent server", () => {
 
   it("suspends and resumes approval for a catalog-loaded MCP tool", async () => {
     let calls = 0;
-    const mcp = createServer((req, res) => {
-      let body = "";
-      req.on("data", (chunk) => { body += chunk; });
-      req.on("end", () => {
-        const rpc = JSON.parse(body) as { id: number; method: string; params?: { name?: string; arguments?: unknown } };
-        res.setHeader("content-type", "application/json");
-        if (rpc.method === "tools/list") {
-          res.end(JSON.stringify({
-            jsonrpc: "2.0",
-            id: rpc.id,
-            result: {
-              tools: Array.from({ length: 12 }, (_, index) => ({
-                name: `echo_${index}`,
-                description: `MCP echo ${index}`,
-                inputSchema: { type: "object", properties: { value: { type: "string" } } },
-              })),
-            },
-          }));
-          return;
-        }
-        if (rpc.method === "tools/call") {
-          calls += 1;
-          res.end(JSON.stringify({
-            jsonrpc: "2.0",
-            id: rpc.id,
-            result: { content: { tool: rpc.params?.name, echoed: rpc.params?.arguments } },
-          }));
-          return;
-        }
-        res.statusCode = 404;
-        res.end("{}");
-      });
+    const mcp = managedMcpFixture((rpc, res) => {
+      if (rpc.method === "tools/list") {
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            tools: Array.from({ length: 12 }, (_, index) => ({
+              name: `echo_${index}`,
+              description: `MCP echo ${index}`,
+              inputSchema: { type: "object", properties: { value: { type: "string" } } },
+            })),
+          },
+        }));
+        return;
+      }
+      if (rpc.method === "tools/call") {
+        calls += 1;
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: { content: [{ type: "text", text: JSON.stringify({ tool: rpc.params?.name, echoed: rpc.params?.arguments }) }] },
+        }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
     });
     await new Promise<void>((resolve) => mcp.listen(0, "127.0.0.1", resolve));
     const address = mcp.address() as { port: number };
@@ -1321,7 +1358,8 @@ describe("agent server", () => {
           ],
         },
         { content: "catalog approval finished" },
-      ]);
+      ], mcpConfig);
+      const connectionId = await registerMcp(address.port);
       const { deploymentId } = await createAgent("mcp-approval-agent", {
         instructions: "Use MCP.",
         model: { model: "scripted" },
@@ -1331,7 +1369,7 @@ describe("agent server", () => {
           kind: "mcp",
           inputSchema: { type: "object" },
           requiresApproval: true,
-          mcp: { serverUrl: `http://127.0.0.1:${address.port}`, prefix: "mcp_" },
+          mcp: { connectionId, prefix: "mcp_" },
         }],
       });
       const conversationId = await createConversation(deploymentId);

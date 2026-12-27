@@ -435,7 +435,6 @@ describe("MCP structured result transport", () => {
             inputSchema: { type: "object", properties: {} },
             kind: "mcp",
             mcp: {
-              serverUrl: "http://example.invalid/mcp",
               connectionId: "fake-connection",
               prefix: "fake__",
             },
