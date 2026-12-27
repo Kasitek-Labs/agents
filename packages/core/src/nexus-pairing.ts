@@ -34,6 +34,10 @@ function permissionAllowed(grants: readonly string[], required: string): boolean
 export const PAIRING_CODE_TTL_SECONDS = 300;
 export const PAIRING_TOKEN_MAX_TTL_SECONDS = 300;
 export const PAIRING_GRANT_TTL_SECONDS = 300;
+export const ENROLLMENT_TOKEN_TTL_SECONDS = 300;
+export const ENROLLMENT_PROTOCOL_VERSION = "1.0";
+export const ENROLLMENT_CLAIM_TYPE = "nexus-enrollment-claim";
+export const ENROLLMENT_CLAIM_JWT_TYP = "nexus-enrollment-claim+jwt";
 export const DPOP_PROOF_MAX_AGE_SECONDS = 60;
 export const NEXUS_PRODUCT = "nexus";
 
@@ -140,6 +144,8 @@ export interface PairingRow {
   activated_at: Date | string | null;
   revoked_at: Date | string | null;
   revoked_reason: string | null;
+  enrollment_id: string | null;
+  enrollment_token_hash: string | null;
 }
 
 interface ServerIdentityRow {
@@ -191,6 +197,55 @@ function isLoopbackHostname(hostname: string): boolean {
   if (host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
   if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
   return false;
+}
+
+/** Return true when a browser Origin header identifies a loopback origin. */
+export function isLoopbackOrigin(raw: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+  if (url.username || url.password || url.search || url.hash) return false;
+  if (url.pathname !== "/" && url.pathname !== "") return false;
+  return url.origin === raw && isLoopbackHostname(url.hostname);
+}
+
+function sanitizeSecretMessage(message: string, secret: string): string {
+  const cleaned = secret ? message.split(secret).join("[REDACTED]") : message;
+  return cleaned.slice(0, 240);
+}
+
+function validateHttpsOrLoopbackUrl(raw: unknown, code: string, label: string): URL {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new PairingError(400, code, `${label} must be a valid URL`);
+  }
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    throw new PairingError(400, code, `${label} must be a valid URL`);
+  }
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopbackHostname(url.hostname))) {
+    throw new PairingError(400, code, `${label} must use https, or http on loopback`);
+  }
+  if (url.username || url.password) {
+    throw new PairingError(400, code, `${label} must not include credentials`);
+  }
+  return url;
+}
+
+function validateEnrollmentToken(raw: unknown): string {
+  if (typeof raw !== "string") {
+    throw new PairingError(400, "INVALID_ENROLLMENT_TOKEN", "Enrollment token is required");
+  }
+  const token = raw.trim();
+  if (!token.startsWith("nxe_") || token.length < 8 || token.length > 512 || /\s/.test(token)) {
+    throw new PairingError(400, "INVALID_ENROLLMENT_TOKEN", "Enrollment token must be a valid nxe_ token");
+  }
+  return token;
 }
 
 /** Validate an exact Cloud issuer origin. HTTPS, or loopback HTTP for local development. */
@@ -282,11 +337,11 @@ function validateCloudIssuerUrlForFetch(issuer: string): URL {
   return new URL(normalized);
 }
 
-export async function fetchCloudJwks(issuer: string, fetchImpl: FetchImpl = fetch): Promise<JWK[]> {
-  const url = validateCloudIssuerUrlForFetch(issuer);
+async function fetchCloudJwksFromUri(jwksUri: string, fetchImpl: FetchImpl = fetch): Promise<JWK[]> {
+  const url = validateHttpsOrLoopbackUrl(jwksUri, "CLOUD_KEYS_UNAVAILABLE", "Cloud JWKS URL");
   let response: Response;
   try {
-    response = await fetchImpl(`${url.origin}/.well-known/nexus/jwks.json`, {
+    response = await fetchImpl(url.toString(), {
       method: "GET",
       headers: { accept: "application/json" },
       redirect: "error",
@@ -313,6 +368,124 @@ export async function fetchCloudJwks(issuer: string, fetchImpl: FetchImpl = fetc
   return keys
     .filter((entry): entry is JWK => Boolean(entry) && typeof entry === "object" && (entry as { kty?: unknown }).kty === "EC")
     .map((entry) => entry as JWK);
+}
+
+export async function fetchCloudJwks(issuer: string, fetchImpl: FetchImpl = fetch): Promise<JWK[]> {
+  const url = validateCloudIssuerUrlForFetch(issuer);
+  return fetchCloudJwksFromUri(`${url.origin}/.well-known/nexus/jwks.json`, fetchImpl);
+}
+
+export interface CloudDiscoveryConfiguration {
+  issuer: string;
+  jwks_uri: string;
+  product: "nexus";
+  pairing_token_ttl_seconds: number;
+  enrollment_protocol_version: "1.0";
+  enrollment_inspect_url: string;
+  enrollment_claim_url: string;
+  enrollment_token_ttl_seconds: number;
+}
+
+export async function fetchCloudConfiguration(
+  cloudIssuer: string,
+  fetchImpl: FetchImpl = fetch,
+): Promise<CloudDiscoveryConfiguration> {
+  const normalizedIssuer = validateCloudIssuer(cloudIssuer);
+  let response: Response;
+  try {
+    response = await fetchImpl(`${normalizedIssuer}/.well-known/nexus/configuration`, {
+      method: "GET",
+      headers: { accept: "application/json" },
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch {
+    throw new PairingError(503, "CLOUD_DISCOVERY_UNAVAILABLE", "Could not load Cloud discovery configuration");
+  }
+  if (!response.ok) {
+    throw new PairingError(503, "CLOUD_DISCOVERY_UNAVAILABLE", "Cloud discovery configuration is unavailable");
+  }
+  let raw: unknown;
+  try {
+    raw = await response.json();
+  } catch {
+    throw new PairingError(503, "CLOUD_DISCOVERY_UNAVAILABLE", "Cloud discovery configuration is invalid JSON");
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new PairingError(400, "INVALID_CLOUD_CONFIGURATION", "Cloud discovery configuration must be an object");
+  }
+  const data = raw as Record<string, unknown>;
+  if (data.product !== NEXUS_PRODUCT) {
+    throw new PairingError(400, "INVALID_PRODUCT", "Cloud discovery product must be nexus");
+  }
+  if (typeof data.issuer !== "string" || validateCloudIssuer(data.issuer) !== normalizedIssuer) {
+    throw new PairingError(400, "ISSUER_MISMATCH", "Cloud discovery issuer does not match the requested issuer");
+  }
+  const jwksUrl = validateHttpsOrLoopbackUrl(data.jwks_uri, "INVALID_CLOUD_CONFIGURATION", "jwks_uri");
+  if (jwksUrl.origin !== normalizedIssuer) {
+    throw new PairingError(400, "INVALID_CLOUD_CONFIGURATION", "jwks_uri must share the Cloud issuer origin");
+  }
+  if (data.enrollment_protocol_version !== ENROLLMENT_PROTOCOL_VERSION) {
+    throw new PairingError(
+      400,
+      "UNSUPPORTED_ENROLLMENT_PROTOCOL",
+      `Unsupported enrollment protocol version: ${String(data.enrollment_protocol_version)}`,
+    );
+  }
+  const inspectUrl = validateHttpsOrLoopbackUrl(
+    data.enrollment_inspect_url,
+    "INVALID_CLOUD_CONFIGURATION",
+    "enrollment_inspect_url",
+  );
+  if (inspectUrl.origin !== normalizedIssuer || inspectUrl.search || inspectUrl.hash) {
+    throw new PairingError(
+      400,
+      "INVALID_CLOUD_CONFIGURATION",
+      "enrollment_inspect_url must share the Cloud issuer origin without query or fragment",
+    );
+  }
+  const claimUrl = validateHttpsOrLoopbackUrl(
+    data.enrollment_claim_url,
+    "INVALID_CLOUD_CONFIGURATION",
+    "enrollment_claim_url",
+  );
+  if (claimUrl.origin !== normalizedIssuer || claimUrl.search || claimUrl.hash) {
+    throw new PairingError(
+      400,
+      "INVALID_CLOUD_CONFIGURATION",
+      "enrollment_claim_url must share the Cloud issuer origin without query or fragment",
+    );
+  }
+  const pairingTtl =
+    typeof data.pairing_token_ttl_seconds === "number" &&
+    Number.isFinite(data.pairing_token_ttl_seconds) &&
+    data.pairing_token_ttl_seconds > 0 &&
+    data.pairing_token_ttl_seconds <= PAIRING_TOKEN_MAX_TTL_SECONDS
+      ? data.pairing_token_ttl_seconds
+      : null;
+  if (pairingTtl === null) {
+    throw new PairingError(400, "INVALID_CLOUD_CONFIGURATION", "pairing_token_ttl_seconds is invalid");
+  }
+  const enrollmentTtl =
+    typeof data.enrollment_token_ttl_seconds === "number" &&
+    Number.isFinite(data.enrollment_token_ttl_seconds) &&
+    data.enrollment_token_ttl_seconds > 0 &&
+    data.enrollment_token_ttl_seconds <= ENROLLMENT_TOKEN_TTL_SECONDS
+      ? data.enrollment_token_ttl_seconds
+      : null;
+  if (enrollmentTtl === null) {
+    throw new PairingError(400, "INVALID_CLOUD_CONFIGURATION", "enrollment_token_ttl_seconds is invalid");
+  }
+  return {
+    issuer: normalizedIssuer,
+    jwks_uri: jwksUrl.toString(),
+    product: NEXUS_PRODUCT,
+    pairing_token_ttl_seconds: pairingTtl,
+    enrollment_protocol_version: ENROLLMENT_PROTOCOL_VERSION,
+    enrollment_inspect_url: inspectUrl.toString(),
+    enrollment_claim_url: claimUrl.toString(),
+    enrollment_token_ttl_seconds: enrollmentTtl,
+  };
 }
 
 function parsePinnedJwks(value: unknown): JWK[] {
@@ -452,6 +625,7 @@ export interface PairingView {
   serverOrigin: string;
   permissionCeiling: string[];
   status: "pending" | "active" | "revoked";
+  enrollmentId: string | null;
   codeExpiresAt: string | null;
   createdAt: string;
   activatedAt: string | null;
@@ -469,11 +643,44 @@ function pairingView(row: PairingRow): PairingView {
     serverOrigin: row.server_origin,
     permissionCeiling: parseStoredPermissions(row.permission_ceiling),
     status: row.status,
+    enrollmentId: row.enrollment_id,
     codeExpiresAt: asIso(row.code_expires_at),
     createdAt: asIso(row.created_at)!,
     activatedAt: asIso(row.activated_at),
     revokedAt: asIso(row.revoked_at),
     revokedReason: row.revoked_reason,
+  };
+}
+
+export interface PairingCapabilitiesResponse {
+  product: "nexus";
+  protocolVersion: "1.0";
+  modes: ["enrollment", "code"];
+  enrollmentSupported: true;
+  interactiveApprovalSupported: false;
+  serverId: string;
+  serverOrigin: string | null;
+  keyThumbprint: string;
+  permissionPresets: ["readonly", "operator", "full"];
+}
+
+export async function getPairingCapabilities(
+  db: Database,
+  config: ServerConfig,
+): Promise<PairingCapabilitiesResponse> {
+  const identity = await loadServerIdentity(db, config);
+  const keyThumbprint = await calculateJwkThumbprint(encodeJwkForHeader(identity.publicJwk), "sha256");
+  const serverOrigin = config.publicBaseUrl ? normalizeServerOrigin(config.publicBaseUrl) : null;
+  return {
+    product: NEXUS_PRODUCT,
+    protocolVersion: ENROLLMENT_PROTOCOL_VERSION,
+    modes: ["enrollment", "code"],
+    enrollmentSupported: true,
+    interactiveApprovalSupported: false,
+    serverId: identity.serverId,
+    serverOrigin,
+    keyThumbprint,
+    permissionPresets: ["readonly", "operator", "full"],
   };
 }
 
@@ -1108,6 +1315,800 @@ export async function completePairing(
     { cloudIssuer: row.cloud_issuer, cloudWorkspaceId: row.cloud_workspace_id, subject },
   );
   return { receipt, pairingId: consumed.id };
+}
+
+export interface InspectedCloudEnrollment {
+  enrollmentId: string;
+  product: "nexus";
+  issuer: string;
+  workspaceId: string;
+  workspaceName: string;
+  name: string;
+  routingMode: "proxy" | "direct";
+  expectedServerUrl: string | null;
+  requestedPermissions: string[];
+  expiresAt: string;
+  approvalUrl: string;
+}
+
+async function readCloudError(
+  response: Response,
+  secret: string,
+  fallbackCode: string,
+  fallbackMessage: string,
+): Promise<PairingError> {
+  let payload: unknown;
+  try {
+    const text = await response.text();
+    payload = text ? JSON.parse(text) : null;
+  } catch {
+    payload = null;
+  }
+  const err =
+    payload && typeof payload === "object"
+      ? (payload as { error?: { code?: unknown; message?: unknown } }).error
+      : undefined;
+  const status = [400, 401, 403, 404, 409, 410, 429].includes(response.status) ? response.status : 502;
+  const code =
+    typeof err?.code === "string" && /^[A-Z0-9_]{2,64}$/.test(err.code) ? err.code : fallbackCode;
+  const rawMessage = typeof err?.message === "string" && err.message.trim() ? err.message : fallbackMessage;
+  return new PairingError(status, code, sanitizeSecretMessage(rawMessage, secret));
+}
+
+async function inspectEnrollmentWithDiscovery(input: {
+  cloudIssuer: string;
+  token: string;
+  fetchImpl: FetchImpl;
+}): Promise<{ discovery: CloudDiscoveryConfiguration; enrollment: InspectedCloudEnrollment }> {
+  const discovery = await fetchCloudConfiguration(input.cloudIssuer, input.fetchImpl);
+  let response: Response;
+  try {
+    response = await input.fetchImpl(discovery.enrollment_inspect_url, {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ token: input.token }),
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch {
+    throw new PairingError(503, "CLOUD_ENROLLMENT_UNAVAILABLE", "Could not reach Cloud enrollment inspect endpoint");
+  }
+  if (!response.ok) {
+    throw await readCloudError(
+      response,
+      input.token,
+      "CLOUD_ENROLLMENT_REJECTED",
+      "Cloud enrollment inspect request failed",
+    );
+  }
+  let raw: unknown;
+  try {
+    raw = await response.json();
+  } catch {
+    throw new PairingError(502, "CLOUD_ENROLLMENT_INVALID", "Cloud enrollment inspect response is invalid JSON");
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new PairingError(502, "CLOUD_ENROLLMENT_INVALID", "Cloud enrollment inspect response must be an object");
+  }
+  const data = raw as Record<string, unknown>;
+  if (data.product !== NEXUS_PRODUCT) {
+    throw new PairingError(400, "INVALID_PRODUCT", "Cloud enrollment product must be nexus");
+  }
+  if (typeof data.issuer !== "string" || validateCloudIssuer(data.issuer) !== discovery.issuer) {
+    throw new PairingError(400, "ISSUER_MISMATCH", "Cloud enrollment issuer does not match discovery issuer");
+  }
+  if (typeof data.enrollmentId !== "string" || !data.enrollmentId.trim() || data.enrollmentId.length > 200) {
+    throw new PairingError(502, "CLOUD_ENROLLMENT_INVALID", "Cloud enrollment response is missing enrollmentId");
+  }
+  if (typeof data.workspaceId !== "string" || !data.workspaceId.trim() || data.workspaceId.length > 200) {
+    throw new PairingError(502, "CLOUD_ENROLLMENT_INVALID", "Cloud enrollment response is missing workspaceId");
+  }
+  if (typeof data.workspaceName !== "string") {
+    throw new PairingError(502, "CLOUD_ENROLLMENT_INVALID", "Cloud enrollment response is missing workspaceName");
+  }
+  if (typeof data.name !== "string") {
+    throw new PairingError(502, "CLOUD_ENROLLMENT_INVALID", "Cloud enrollment response is missing name");
+  }
+  if (data.routingMode !== "proxy" && data.routingMode !== "direct") {
+    throw new PairingError(502, "CLOUD_ENROLLMENT_INVALID", "Cloud enrollment routingMode is invalid");
+  }
+  let expectedServerUrl: string | null = null;
+  if (data.expectedServerUrl !== null && data.expectedServerUrl !== undefined) {
+    if (typeof data.expectedServerUrl !== "string") {
+      throw new PairingError(502, "CLOUD_ENROLLMENT_INVALID", "Cloud enrollment expectedServerUrl is invalid");
+    }
+    expectedServerUrl = normalizeServerOrigin(data.expectedServerUrl);
+  }
+  const requestedPermissions = validatePermissionList(data.requestedPermissions);
+  if (typeof data.expiresAt !== "string" || !Number.isFinite(Date.parse(data.expiresAt))) {
+    throw new PairingError(502, "CLOUD_ENROLLMENT_INVALID", "Cloud enrollment expiresAt is invalid");
+  }
+  if (Date.parse(data.expiresAt) <= Date.now()) {
+    throw new PairingError(410, "ENROLLMENT_EXPIRED", "Enrollment token has expired");
+  }
+  const approvalUrl = validateHttpsOrLoopbackUrl(
+    data.approvalUrl,
+    "CLOUD_ENROLLMENT_INVALID",
+    "approvalUrl",
+  ).toString();
+  return {
+    discovery,
+    enrollment: {
+      enrollmentId: data.enrollmentId.trim(),
+      product: NEXUS_PRODUCT,
+      issuer: discovery.issuer,
+      workspaceId: data.workspaceId.trim(),
+      workspaceName: data.workspaceName,
+      name: data.name,
+      routingMode: data.routingMode,
+      expectedServerUrl,
+      requestedPermissions,
+      expiresAt: new Date(data.expiresAt).toISOString(),
+      approvalUrl,
+    },
+  };
+}
+
+export async function inspectCloudEnrollment(input: {
+  cloudIssuer: string;
+  token: string;
+  fetchImpl?: FetchImpl;
+}): Promise<InspectedCloudEnrollment> {
+  const token = validateEnrollmentToken(input.token);
+  const { enrollment } = await inspectEnrollmentWithDiscovery({
+    cloudIssuer: input.cloudIssuer,
+    token,
+    fetchImpl: input.fetchImpl ?? fetch,
+  });
+  return enrollment;
+}
+
+export interface EnrollWithCloudInput {
+  cloudIssuer: unknown;
+  token: unknown;
+  inspectOnly?: unknown;
+  serverOrigin?: unknown;
+  preset?: unknown;
+  permissions?: unknown;
+}
+
+export interface EnrollmentInspectResult extends InspectedCloudEnrollment {
+  status: "inspected";
+  serverId: string;
+  serverOrigin: string | null;
+  keyThumbprint: string;
+}
+
+export interface EnrollmentClaimResult {
+  enrollmentId: string;
+  status: "awaiting_confirmation";
+  pairingId: string;
+  serverId: string;
+  serverOrigin: string;
+  cloudIssuer: string;
+  workspaceId: string;
+  workspaceName: string;
+  name: string;
+  approvedPermissions: string[];
+  approvalUrl: string;
+  expiresAt: string;
+  reused: boolean;
+}
+
+function resolveApprovedPermissions(
+  requestedPermissions: readonly string[],
+  input: { preset?: unknown; permissions?: unknown },
+): string[] {
+  if (input.preset !== undefined && input.preset !== null && input.permissions !== undefined && input.permissions !== null) {
+    throw new PairingError(400, "INVALID_PERMISSIONS", "Specify either preset or permissions, not both");
+  }
+  let selected: string[];
+  if (input.permissions !== undefined && input.permissions !== null) {
+    selected = validatePermissionList(input.permissions);
+  } else if (input.preset !== undefined && input.preset !== null) {
+    if (
+      typeof input.preset !== "string" ||
+      !Object.prototype.hasOwnProperty.call(PAIRING_PERMISSION_PRESETS, input.preset)
+    ) {
+      throw new PairingError(
+        400,
+        "INVALID_PRESET",
+        `Preset must be one of: ${Object.keys(PAIRING_PERMISSION_PRESETS).join(", ")}`,
+      );
+    }
+    selected = [...PAIRING_PERMISSION_PRESETS[input.preset as keyof typeof PAIRING_PERMISSION_PRESETS]];
+  } else {
+    selected = [...requestedPermissions];
+  }
+  const approved = intersectPermissions(selected, requestedPermissions);
+  if (approved.length === 0) {
+    throw new PairingError(
+      400,
+      "INVALID_PERMISSIONS",
+      "Approved permissions have no overlap with requested enrollment permissions",
+    );
+  }
+  return approved;
+}
+
+function isTerminalClaimStatus(statusCode: number): boolean {
+  return statusCode === 400 || statusCode === 401 || statusCode === 403 || statusCode === 404 || statusCode === 409 || statusCode === 410;
+}
+
+export async function enrollWithCloud(
+  db: Database,
+  config: ServerConfig,
+  auth: { tenantId: string; principalId: string },
+  input: EnrollWithCloudInput,
+  deps: { fetchImpl?: FetchImpl } = {},
+): Promise<EnrollmentInspectResult | EnrollmentClaimResult> {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  if (typeof input.cloudIssuer !== "string") {
+    throw new PairingError(400, "INVALID_CLOUD_ISSUER", "cloudIssuer is required");
+  }
+  const normalizedIssuer = validateCloudIssuer(input.cloudIssuer);
+  const token = validateEnrollmentToken(input.token);
+  const tokenHash = sha256Hex(token);
+  const { discovery, enrollment } = await inspectEnrollmentWithDiscovery({
+    cloudIssuer: normalizedIssuer,
+    token,
+    fetchImpl,
+  });
+  const identity = await loadServerIdentity(db, config);
+  const keyThumbprint = await calculateJwkThumbprint(encodeJwkForHeader(identity.publicJwk), "sha256");
+
+  const hasExplicitServerOrigin =
+    input.serverOrigin !== undefined && input.serverOrigin !== null && input.serverOrigin !== "";
+  if (hasExplicitServerOrigin && typeof input.serverOrigin !== "string") {
+    throw new PairingError(400, "INVALID_SERVER_URL", "serverOrigin must be a valid URL");
+  }
+  const rawServerOrigin = hasExplicitServerOrigin ? (input.serverOrigin as string) : config.publicBaseUrl;
+
+  if (input.inspectOnly === true) {
+    const resolvedInspectOrigin = rawServerOrigin ? normalizeServerOrigin(rawServerOrigin) : null;
+    return {
+      ...enrollment,
+      status: "inspected",
+      serverId: identity.serverId,
+      serverOrigin: resolvedInspectOrigin,
+      keyThumbprint,
+    };
+  }
+
+  if (!rawServerOrigin) {
+    throw new PairingError(
+      400,
+      "SERVER_URL_REQUIRED",
+      "A server URL is required (provide serverOrigin or configure PUBLIC_BASE_URL)",
+    );
+  }
+  const serverOrigin = normalizeServerOrigin(rawServerOrigin);
+  if (config.publicBaseUrl) {
+    const configured = normalizeServerOrigin(config.publicBaseUrl);
+    if (configured !== serverOrigin) {
+      throw new PairingError(
+        400,
+        "SERVER_URL_MISMATCH",
+        "serverOrigin must match the configured PUBLIC_BASE_URL origin",
+      );
+    }
+  }
+  if (enrollment.expectedServerUrl !== null && enrollment.expectedServerUrl !== serverOrigin) {
+    throw new PairingError(
+      400,
+      "SERVER_URL_MISMATCH",
+      "serverOrigin must match the Cloud enrollment expectedServerUrl",
+    );
+  }
+
+  const approvedPermissions = resolveApprovedPermissions(enrollment.requestedPermissions, input);
+  const cloudJwks = await fetchCloudJwksFromUri(discovery.jwks_uri, fetchImpl);
+
+  const existingBeforeInsert = await db.one<PairingRow>(
+    `select * from nexus_pairings where enrollment_id = $1`,
+    [enrollment.enrollmentId],
+  );
+  let row: PairingRow;
+  let createdNewRow = false;
+
+  const assertReusablePending = (candidate: PairingRow): void => {
+    if (candidate.status === "active") {
+      throw new PairingError(409, "ENROLLMENT_ALREADY_ACTIVE", "This enrollment is already active");
+    }
+    if (candidate.status === "revoked") {
+      throw new PairingError(409, "ENROLLMENT_REVOKED", "This enrollment has been revoked");
+    }
+    if (
+      candidate.tenant_id !== auth.tenantId ||
+      candidate.cloud_issuer !== discovery.issuer ||
+      candidate.cloud_workspace_id !== enrollment.workspaceId ||
+      candidate.server_id !== identity.serverId ||
+      candidate.server_origin !== serverOrigin ||
+      candidate.product !== NEXUS_PRODUCT
+    ) {
+      throw new PairingError(409, "ENROLLMENT_MISMATCH", "Existing enrollment row does not match this request");
+    }
+    if (candidate.enrollment_token_hash !== tokenHash) {
+      throw new PairingError(409, "ENROLLMENT_TOKEN_MISMATCH", "Enrollment token does not match the pending enrollment");
+    }
+  };
+
+  if (existingBeforeInsert) {
+    assertReusablePending(existingBeforeInsert);
+    const updated = await db.one<PairingRow>(
+      `update nexus_pairings
+       set permission_ceiling = $2::jsonb,
+           code_expires_at = $3,
+           cloud_jwks = $4::jsonb,
+           cloud_jwks_fetched_at = now()
+       where id = $1 and status = 'pending'
+       returning *`,
+      [
+        existingBeforeInsert.id,
+        JSON.stringify(approvedPermissions),
+        new Date(enrollment.expiresAt),
+        JSON.stringify(cloudJwks),
+      ],
+    );
+    if (!updated) {
+      throw new PairingError(409, "ENROLLMENT_CONFLICT", "Enrollment state changed during claim");
+    }
+    row = updated;
+  } else {
+    const pairingId = `pair_${randomUUID()}`;
+    const inserted = await db.one<PairingRow>(
+      `insert into nexus_pairings(
+         id, tenant_id, server_id, cloud_issuer, cloud_workspace_id, product, server_origin,
+         permission_ceiling, status, code_hash, code_expires_at, cloud_jwks, cloud_jwks_fetched_at,
+         approved_by_principal_id, enrollment_id, enrollment_token_hash
+       ) values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'pending', null, $9, $10::jsonb, now(), $11, $12, $13)
+       on conflict (enrollment_id) where enrollment_id is not null do nothing
+       returning *`,
+      [
+        pairingId,
+        auth.tenantId,
+        identity.serverId,
+        discovery.issuer,
+        enrollment.workspaceId,
+        NEXUS_PRODUCT,
+        serverOrigin,
+        JSON.stringify(approvedPermissions),
+        new Date(enrollment.expiresAt),
+        JSON.stringify(cloudJwks),
+        auth.principalId,
+        enrollment.enrollmentId,
+        tokenHash,
+      ],
+    );
+    if (inserted) {
+      row = inserted;
+      createdNewRow = true;
+    } else {
+      const raced = await db.one<PairingRow>(
+        `select * from nexus_pairings where enrollment_id = $1`,
+        [enrollment.enrollmentId],
+      );
+      if (!raced) {
+        throw new PairingError(409, "ENROLLMENT_CONFLICT", "Enrollment row could not be created or loaded");
+      }
+      assertReusablePending(raced);
+      row = raced;
+    }
+  }
+
+  const iat = nowSeconds();
+  const serverVersion = config.serverVersion ?? process.env.npm_package_version ?? "0.0.0";
+  const claimJwt = await signServerJwt(
+    identity,
+    {
+      type: ENROLLMENT_CLAIM_TYPE,
+      product: NEXUS_PRODUCT,
+      iss: identity.serverId,
+      sub: enrollment.enrollmentId,
+      aud: discovery.issuer,
+      server_id: identity.serverId,
+      server_origin: serverOrigin,
+      key_thumbprint: keyThumbprint,
+      pairing_id: row.id,
+      approved_permissions: approvedPermissions,
+      server_version: serverVersion,
+      capabilities: {
+        protocolVersion: ENROLLMENT_PROTOCOL_VERSION,
+        modes: ["enrollment", "code"],
+      },
+      iat,
+      exp: iat + ENROLLMENT_TOKEN_TTL_SECONDS,
+      jti: randomUUID(),
+    },
+    ENROLLMENT_CLAIM_JWT_TYP,
+  );
+
+  const cleanupCreatedPending = async (): Promise<void> => {
+    if (!createdNewRow) return;
+    await db
+      .query(`delete from nexus_pairings where id = $1 and status = 'pending'`, [row.id])
+      .catch(() => undefined);
+  };
+
+  let response: Response;
+  try {
+    response = await fetchImpl(discovery.enrollment_claim_url, {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ token, claimJwt }),
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch {
+    throw new PairingError(503, "CLOUD_ENROLLMENT_UNAVAILABLE", "Could not reach Cloud enrollment claim endpoint");
+  }
+  if (!response.ok) {
+    const error = await readCloudError(
+      response,
+      token,
+      "CLOUD_ENROLLMENT_CLAIM_REJECTED",
+      "Cloud enrollment claim request failed",
+    );
+    if (isTerminalClaimStatus(error.statusCode)) {
+      await cleanupCreatedPending();
+    }
+    throw error;
+  }
+
+  let raw: unknown;
+  try {
+    raw = await response.json();
+  } catch {
+    throw new PairingError(502, "CLOUD_ENROLLMENT_INVALID", "Cloud enrollment claim response is invalid JSON");
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new PairingError(502, "CLOUD_ENROLLMENT_INVALID", "Cloud enrollment claim response must be an object");
+  }
+  const data = raw as Record<string, unknown>;
+  if (data.product !== undefined && data.product !== NEXUS_PRODUCT) {
+    await cleanupCreatedPending();
+    throw new PairingError(400, "INVALID_PRODUCT", "Cloud enrollment claim product must be nexus");
+  }
+  if (data.enrollmentId !== enrollment.enrollmentId) {
+    throw new PairingError(502, "CLOUD_ENROLLMENT_INVALID", "Cloud enrollment claim enrollmentId mismatch");
+  }
+  if (data.status !== "awaiting_confirmation") {
+    throw new PairingError(502, "CLOUD_ENROLLMENT_INVALID", "Cloud enrollment claim status is invalid");
+  }
+  if (data.pairingId !== row.id) {
+    throw new PairingError(502, "CLOUD_ENROLLMENT_INVALID", "Cloud enrollment claim pairingId mismatch");
+  }
+  const approvalUrl = validateHttpsOrLoopbackUrl(
+    data.approvalUrl,
+    "CLOUD_ENROLLMENT_INVALID",
+    "approvalUrl",
+  ).toString();
+  if (typeof data.expiresAt !== "string" || !Number.isFinite(Date.parse(data.expiresAt))) {
+    throw new PairingError(502, "CLOUD_ENROLLMENT_INVALID", "Cloud enrollment claim expiresAt is invalid");
+  }
+  const expiresAt = new Date(data.expiresAt).toISOString();
+
+  await auditPairing(db, auth, "nexus.enrollment.claimed", row.id, {
+    enrollmentId: enrollment.enrollmentId,
+    cloudIssuer: discovery.issuer,
+    cloudWorkspaceId: enrollment.workspaceId,
+    approvedPermissions,
+    expiresAt,
+    reused: !createdNewRow,
+  });
+
+  return {
+    enrollmentId: enrollment.enrollmentId,
+    status: "awaiting_confirmation",
+    pairingId: row.id,
+    serverId: identity.serverId,
+    serverOrigin,
+    cloudIssuer: discovery.issuer,
+    workspaceId: enrollment.workspaceId,
+    workspaceName: enrollment.workspaceName,
+    name: enrollment.name,
+    approvedPermissions,
+    approvalUrl,
+    expiresAt,
+    reused: !createdNewRow,
+  };
+}
+
+export async function activateEnrollmentPairing(
+  db: Database,
+  config: ServerConfig,
+  input: {
+    enrollmentId: unknown;
+    pairingId: unknown;
+    authorization: string | undefined;
+    dpop: string | undefined;
+    method: string;
+    path: string;
+    fetchImpl?: FetchImpl;
+  },
+): Promise<{
+  receipt: string;
+  pairing: {
+    id: string;
+    serverId: string;
+    serverOrigin: string;
+    permissions: string[];
+    permissionCeiling: string[];
+    status: "active";
+  };
+}> {
+  const fetchImpl = input.fetchImpl ?? fetch;
+  if (typeof input.enrollmentId !== "string" || !input.enrollmentId.trim()) {
+    throw new PairingError(400, "INVALID_ENROLLMENT", "enrollmentId is required");
+  }
+  if (typeof input.pairingId !== "string" || !input.pairingId.trim()) {
+    throw new PairingError(400, "INVALID_ENROLLMENT", "pairingId is required");
+  }
+  const enrollmentId = input.enrollmentId.trim();
+  const pairingId = input.pairingId.trim();
+
+  const authorization = input.authorization?.trim() ?? "";
+  if (!authorization.startsWith("DPoP ")) {
+    throw new PairingError(401, "DPOP_REQUIRED", "A DPoP-bound pairing grant is required");
+  }
+  const grant = authorization.slice("DPoP ".length).trim();
+  if (!grant) {
+    throw new PairingError(401, "DPOP_REQUIRED", "A pairing grant is required");
+  }
+
+  const row = await db.one<PairingRow>(
+    `select * from nexus_pairings where id = $1 and enrollment_id = $2`,
+    [pairingId, enrollmentId],
+  );
+  if (!row) {
+    throw new PairingError(404, "ENROLLMENT_NOT_FOUND", "Enrollment pairing was not found");
+  }
+  if (row.product !== NEXUS_PRODUCT) {
+    throw new PairingError(403, "INVALID_PRODUCT", "Enrollment pairing product must be nexus");
+  }
+  if (row.status === "revoked") {
+    throw new PairingError(403, "PAIRING_REVOKED", "Enrollment pairing has been revoked");
+  }
+
+  const identity = await loadServerIdentity(db, config);
+  if (identity.serverId !== row.server_id) {
+    throw new PairingError(409, "PAIRING_SERVER_MISMATCH", "Enrollment pairing belongs to another server identity");
+  }
+
+  const key = await resolveCloudVerificationKey(db, row, grant, fetchImpl);
+  let payload: CloudTokenClaims;
+  try {
+    const result = await jwtVerify(grant, key, {
+      algorithms: ["ES256"],
+      issuer: row.cloud_issuer,
+      audience: row.server_origin,
+      clockTolerance: 2,
+    });
+    payload = result.payload as CloudTokenClaims;
+  } catch {
+    throw new PairingError(401, "PAIRING_TOKEN_INVALID", "Cloud pairing grant signature or claims are invalid");
+  }
+  if (payload.type !== GRANT_TYPE) {
+    throw new PairingError(401, "PAIRING_TOKEN_INVALID", "Cloud pairing grant type is invalid");
+  }
+  if (payload.product !== NEXUS_PRODUCT) {
+    throw new PairingError(401, "PAIRING_TOKEN_INVALID", "Cloud pairing grant product mismatch");
+  }
+  const iat = typeof payload.iat === "number" ? payload.iat : null;
+  const exp = typeof payload.exp === "number" ? payload.exp : null;
+  const now = nowSeconds();
+  if (iat === null || exp === null || iat > now + 5 || exp <= now || exp - iat > PAIRING_GRANT_TTL_SECONDS) {
+    throw new PairingError(401, "PAIRING_TOKEN_EXPIRED", "Cloud pairing grant lifetime is invalid or expired");
+  }
+  if (typeof payload.jti !== "string" || !payload.jti) {
+    throw new PairingError(401, "PAIRING_TOKEN_INVALID", "Cloud pairing grant jti is missing");
+  }
+  if (payload.sub !== identity.serverId) {
+    throw new PairingError(403, "PAIRING_SERVER_MISMATCH", "Cloud pairing grant subject does not match serverId");
+  }
+  if (payload.workspace_id !== row.cloud_workspace_id) {
+    throw new PairingError(403, "WORKSPACE_MISMATCH", "Cloud pairing grant is bound to another workspace");
+  }
+  if (payload.pairing_id !== row.id) {
+    throw new PairingError(403, "PAIRING_MISMATCH", "Cloud pairing grant is bound to another pairing");
+  }
+  if (payload.enrollment_id !== enrollmentId) {
+    throw new PairingError(403, "ENROLLMENT_MISMATCH", "Cloud pairing grant is bound to another enrollment");
+  }
+
+  const jkt = requireJkt(payload);
+  await verifyDpopProof({
+    db,
+    proof: input.dpop,
+    method: input.method,
+    htu: `${row.server_origin}${input.path}`,
+    accessToken: grant,
+    expectedJkt: jkt,
+  });
+
+  const permissions = validatePermissionList(payload.permissions);
+  const ceiling = parseStoredPermissions(row.permission_ceiling);
+  if (permissions.some((entry) => !ceiling.includes(entry))) {
+    throw new PairingError(403, "PERMISSION_CEILING_EXCEEDED", "Cloud pairing grant exceeds the local permission ceiling");
+  }
+
+  let activeRow: PairingRow = row;
+  let activatedNow = false;
+  if (row.status === "pending") {
+    const result = await db.tx(async (client) => {
+      const previous = await client.query<{ id: string }>(
+        `select id from nexus_pairings
+         where tenant_id = $1 and cloud_issuer = $2 and cloud_workspace_id = $3
+           and status = 'active' and id <> $4
+         for update`,
+        [row.tenant_id, row.cloud_issuer, row.cloud_workspace_id, row.id],
+      );
+      for (const prior of previous.rows) {
+        await client.query(
+          `update nexus_pairings
+           set status = 'revoked', revoked_at = coalesce(revoked_at, now()),
+               revoked_reason = coalesce(revoked_reason, 'rotated')
+           where id = $1`,
+          [prior.id],
+        );
+        await client.query(
+          `update nexus_pairing_identities
+           set status = 'revoked', revoked_at = coalesce(revoked_at, now())
+           where pairing_id = $1`,
+          [prior.id],
+        );
+      }
+      const updated = await client.query<PairingRow>(
+        `update nexus_pairings
+         set status = 'active', activated_at = coalesce(activated_at, now())
+         where id = $1 and enrollment_id = $2 and status = 'pending'
+         returning *`,
+        [row.id, enrollmentId],
+      );
+      return updated.rows[0] ?? null;
+    });
+    if (result) {
+      activeRow = result;
+      activatedNow = true;
+    } else {
+      const reloaded = await db.one<PairingRow>(
+        `select * from nexus_pairings where id = $1 and enrollment_id = $2`,
+        [pairingId, enrollmentId],
+      );
+      if (
+        !reloaded ||
+        reloaded.status !== "active" ||
+        reloaded.cloud_issuer !== row.cloud_issuer ||
+        reloaded.cloud_workspace_id !== row.cloud_workspace_id
+      ) {
+        throw new PairingError(409, "ENROLLMENT_CONFLICT", "Enrollment pairing could not be activated");
+      }
+      activeRow = reloaded;
+    }
+  }
+
+  await ensureTenantDefaultScope(db, activeRow.tenant_id);
+  const completedAt = asIso(activeRow.activated_at) ?? new Date().toISOString();
+  const receipt = await signServerJwt(
+    identity,
+    {
+      iss: identity.serverId,
+      aud: activeRow.cloud_issuer,
+      type: RECEIPT_TYPE,
+      product: NEXUS_PRODUCT,
+      enrollment_id: enrollmentId,
+      pairing_id: activeRow.id,
+      workspace_id: activeRow.cloud_workspace_id,
+      server_id: identity.serverId,
+      server_origin: activeRow.server_origin,
+      cloud_issuer: activeRow.cloud_issuer,
+      permission_ceiling: ceiling,
+      grant_jti: payload.jti,
+      pairingId: activeRow.id,
+      serverId: identity.serverId,
+      serverOrigin: activeRow.server_origin,
+      cloudIssuer: activeRow.cloud_issuer,
+      cloudWorkspaceId: activeRow.cloud_workspace_id,
+      permissionCeiling: ceiling,
+      permissions,
+      grantJti: payload.jti,
+      completedAt,
+      serverVersion: config.serverVersion ?? process.env.npm_package_version ?? "0.0.0",
+      resourceKinds: [
+        "project",
+        "environment",
+        "agent",
+        "deployment",
+        "tool",
+        "knowledge_base",
+        "mcp_connection",
+        "session",
+        "run",
+      ],
+      iat: nowSeconds(),
+      exp: nowSeconds() + 600,
+      jti: randomUUID(),
+    },
+    "JWT",
+  );
+
+  if (activatedNow) {
+    await auditPairing(
+      db,
+      { tenantId: activeRow.tenant_id, principalId: `cloud:${String(payload.sub)}` },
+      "nexus.enrollment.activated",
+      activeRow.id,
+      {
+        enrollmentId,
+        cloudIssuer: activeRow.cloud_issuer,
+        cloudWorkspaceId: activeRow.cloud_workspace_id,
+        permissions,
+      },
+    );
+  }
+
+  return {
+    receipt,
+    pairing: {
+      id: activeRow.id,
+      serverId: identity.serverId,
+      serverOrigin: activeRow.server_origin,
+      permissions,
+      permissionCeiling: ceiling,
+      status: "active",
+    },
+  };
+}
+
+export async function runStartupEnrollment(
+  db: Database,
+  config: ServerConfig,
+  deps: { fetchImpl?: FetchImpl } = {},
+): Promise<
+  | { status: "skipped"; reason: "not_configured" }
+  | { status: "skipped"; reason: "already_enrolled"; pairingId: string; enrollmentId: string | null; pairingStatus: "pending" | "active" }
+  | { status: "claimed"; result: EnrollmentClaimResult }
+> {
+  const enrollment = config.enrollment;
+  if (!enrollment?.token || !enrollment?.issuer) {
+    return { status: "skipped", reason: "not_configured" };
+  }
+  const tokenHash = sha256Hex(enrollment.token.trim());
+  const existing = await db.one<{ id: string; enrollment_id: string | null; status: "pending" | "active" }>(
+    `select id, enrollment_id, status
+     from nexus_pairings
+     where enrollment_token_hash = $1 and status in ('pending', 'active')
+     limit 1`,
+    [tokenHash],
+  );
+  if (existing) {
+    return {
+      status: "skipped",
+      reason: "already_enrolled",
+      pairingId: existing.id,
+      enrollmentId: existing.enrollment_id,
+      pairingStatus: existing.status,
+    };
+  }
+  const result = (await enrollWithCloud(
+    db,
+    config,
+    { tenantId: config.tenantId, principalId: config.principalId },
+    {
+      cloudIssuer: enrollment.issuer,
+      token: enrollment.token,
+      ...(enrollment.preset ? { preset: enrollment.preset } : {}),
+      ...(enrollment.permissions ? { permissions: enrollment.permissions } : {}),
+    },
+    deps,
+  )) as EnrollmentClaimResult;
+  return { status: "claimed", result };
 }
 
 export async function listPairings(db: Database, tenantId: string): Promise<PairingView[]> {

@@ -1,11 +1,14 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
 import { createServer, type Server } from "node:http";
+import { promisify } from "node:util";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import {
   SignJWT,
   calculateJwkThumbprint,
   decodeJwt,
+  decodeProtectedHeader,
   exportJWK,
   generateKeyPair,
   importJWK,
@@ -15,12 +18,15 @@ import {
 import { buildApp } from "../apps/api/src/app.js";
 import { createDatabase, migrate, resetDatabase, type Database } from "../packages/db/src/db.js";
 import { seedIdentity } from "../packages/core/src/auth.js";
-import type { ServerConfig } from "../packages/core/src/config.js";
+import { configFromEnv, type ServerConfig } from "../packages/core/src/config.js";
 import {
   NEXUS_PAIRING_PERMISSIONS,
   PAIRING_PERMISSION_PRESETS,
+  runStartupEnrollment,
 } from "../packages/core/src/nexus-pairing.js";
 import { createScriptedModelAdapter } from "@kasitek/runtime";
+
+const execFileAsync = promisify(execFile);
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) throw new Error("DATABASE_URL is required for Nexus pairing tests");
@@ -1220,5 +1226,948 @@ describe("Nexus Agent Server pairing", () => {
       payload: {},
     });
     expect(replay.statusCode).toBe(403);
+  });
+});
+
+describe("Nexus cloud-initiated server enrollment", () => {
+  interface EnrollmentRecord {
+    enrollmentId: string;
+    token: string;
+    product: string;
+    workspaceId: string;
+    workspaceName: string;
+    name: string;
+    routingMode: "proxy" | "direct";
+    expectedServerUrl: string | null;
+    requestedPermissions: string[];
+    expiresAt: string;
+    approvalUrl: string;
+    lastClaimJwt?: string;
+    lastClaimBody?: Record<string, unknown>;
+  }
+
+  let enrollCloudServer: Server;
+  let enrollIssuer = "";
+  let enrollKey: CloudKey;
+  let enrollJwks: { keys: JWK[] };
+  let discoveryOverride: Record<string, unknown> | null = null;
+  let inspectOverride: ((body: Record<string, unknown>) => { status: number; body: Record<string, unknown> }) | null = null;
+  let claimOverride: ((body: Record<string, unknown>) => { status: number; body: Record<string, unknown> }) | null = null;
+  let inspectCalls = 0;
+  let claimCalls = 0;
+  let enrollments = new Map<string, EnrollmentRecord>();
+
+  function sha256Hex(value: string): string {
+    return createHash("sha256").update(value).digest("hex");
+  }
+
+  function makeEnrollment(overrides: Partial<EnrollmentRecord> = {}): EnrollmentRecord {
+    const enrollmentId = overrides.enrollmentId ?? randomUUID();
+    const record: EnrollmentRecord = {
+      enrollmentId,
+      token: overrides.token ?? `nxe_${randomBytes(32).toString("base64url")}`,
+      product: overrides.product ?? "nexus",
+      workspaceId: overrides.workspaceId ?? randomUUID(),
+      workspaceName: overrides.workspaceName ?? "Acme Workspace",
+      name: overrides.name ?? "Local Dev Server",
+      routingMode: overrides.routingMode ?? "direct",
+      expectedServerUrl: overrides.expectedServerUrl ?? "http://127.0.0.1:3100",
+      requestedPermissions: overrides.requestedPermissions ?? ["agents:read", "runs:read", "agents:write"],
+      expiresAt: overrides.expiresAt ?? new Date(Date.now() + 300_000).toISOString(),
+      approvalUrl:
+        overrides.approvalUrl ?? `${enrollIssuer}/settings/connections/new?enrollment=${enrollmentId}`,
+    };
+    enrollments.set(record.token, record);
+    return record;
+  }
+
+  async function readJsonBody(request: import("node:http").IncomingMessage): Promise<Record<string, unknown>> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    const text = Buffer.concat(chunks).toString("utf8");
+    return text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  }
+
+  async function signEnrollGrant(input: {
+    enrollment: EnrollmentRecord;
+    pairingId: string;
+    serverId: string;
+    serverOrigin: string;
+    browserKey: BrowserKey;
+    permissions?: string[];
+    workspaceId?: string;
+    enrollmentId?: string;
+    pairingIdClaim?: string;
+    product?: string;
+    aud?: string;
+    sub?: string;
+    issuer?: string;
+    key?: CloudKey;
+    expiresInSeconds?: number;
+    iatOffset?: number;
+  }): Promise<string> {
+    return signCloudToken(
+      {
+        type: "nexus-pairing-grant",
+        product: input.product ?? "nexus",
+        aud: input.aud ?? input.serverOrigin,
+        sub: input.sub ?? input.serverId,
+        workspace_id: input.workspaceId ?? input.enrollment.workspaceId,
+        pairing_id: input.pairingIdClaim ?? input.pairingId,
+        enrollment_id: input.enrollmentId ?? input.enrollment.enrollmentId,
+        permissions: input.permissions ?? input.enrollment.requestedPermissions,
+        cnf: { jkt: input.browserKey.jkt },
+      },
+      {
+        issuer: input.issuer ?? enrollIssuer,
+        key: input.key ?? enrollKey,
+        ...(input.expiresInSeconds !== undefined ? { expiresInSeconds: input.expiresInSeconds } : {}),
+        ...(input.iatOffset !== undefined ? { iatOffset: input.iatOffset } : {}),
+      },
+    );
+  }
+
+  async function activateEnrollment(input: {
+    enrollmentId: string;
+    pairingId: string;
+    grant: string;
+    browserKey: BrowserKey;
+    proof?: string;
+    headers?: Record<string, string>;
+    targetApp?: FastifyInstance;
+  }) {
+    const target = input.targetApp ?? app;
+    const path = "/v1/pairing/enroll/activate";
+    const proof =
+      input.proof ??
+      (await dpopProof(input.browserKey, {
+        method: "POST",
+        url: `http://127.0.0.1:3100${path}`,
+        token: input.grant,
+      }));
+    return target.inject({
+      method: "POST",
+      url: path,
+      headers: {
+        authorization: `DPoP ${input.grant}`,
+        dpop: proof,
+        ...(input.headers ?? {}),
+      },
+      payload: { enrollmentId: input.enrollmentId, pairingId: input.pairingId },
+    });
+  }
+
+  beforeAll(async () => {
+    enrollKey = await makeCloudKey();
+    enrollJwks = { keys: [{ ...enrollKey.publicJwk, kid: enrollKey.kid, alg: "ES256", use: "sig" }] };
+    enrollCloudServer = createServer(async (request, response) => {
+      const path = (request.url ?? "").split("?")[0];
+      if (request.method === "GET" && path === "/.well-known/nexus/configuration") {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(
+          JSON.stringify(
+            discoveryOverride ?? {
+              issuer: enrollIssuer,
+              jwks_uri: `${enrollIssuer}/.well-known/nexus/jwks.json`,
+              product: "nexus",
+              pairing_token_ttl_seconds: 300,
+              enrollment_protocol_version: "1.0",
+              enrollment_inspect_url: `${enrollIssuer}/v1/enrollments/inspect`,
+              enrollment_claim_url: `${enrollIssuer}/v1/enrollments/claim`,
+              enrollment_token_ttl_seconds: 300,
+            },
+          ),
+        );
+        return;
+      }
+      if (request.method === "GET" && path === "/.well-known/nexus/jwks.json") {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify(enrollJwks));
+        return;
+      }
+      if (request.method === "POST" && path === "/v1/enrollments/inspect") {
+        inspectCalls += 1;
+        const body = await readJsonBody(request);
+        if (inspectOverride) {
+          const out = inspectOverride(body);
+          response.writeHead(out.status, { "content-type": "application/json" });
+          response.end(JSON.stringify(out.body));
+          return;
+        }
+        const record = typeof body.token === "string" ? enrollments.get(body.token) : undefined;
+        if (!record) {
+          response.writeHead(404, { "content-type": "application/json" });
+          response.end(JSON.stringify({ error: { code: "ENROLLMENT_NOT_FOUND", message: "Not found" } }));
+          return;
+        }
+        if (Date.parse(record.expiresAt) <= Date.now()) {
+          response.writeHead(410, { "content-type": "application/json" });
+          response.end(JSON.stringify({ error: { code: "ENROLLMENT_EXPIRED", message: "Expired" } }));
+          return;
+        }
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(
+          JSON.stringify({
+            enrollmentId: record.enrollmentId,
+            product: record.product,
+            issuer: enrollIssuer,
+            workspaceId: record.workspaceId,
+            workspaceName: record.workspaceName,
+            name: record.name,
+            routingMode: record.routingMode,
+            expectedServerUrl: record.expectedServerUrl,
+            requestedPermissions: record.requestedPermissions,
+            expiresAt: record.expiresAt,
+            approvalUrl: record.approvalUrl,
+          }),
+        );
+        return;
+      }
+      if (request.method === "POST" && path === "/v1/enrollments/claim") {
+        claimCalls += 1;
+        const body = await readJsonBody(request);
+        if (claimOverride) {
+          const out = claimOverride(body);
+          response.writeHead(out.status, { "content-type": "application/json" });
+          response.end(JSON.stringify(out.body));
+          return;
+        }
+        const record = typeof body.token === "string" ? enrollments.get(body.token) : undefined;
+        if (!record) {
+          response.writeHead(404, { "content-type": "application/json" });
+          response.end(JSON.stringify({ error: { code: "ENROLLMENT_NOT_FOUND", message: "Not found" } }));
+          return;
+        }
+        const claimJwt = String(body.claimJwt ?? "");
+        const header = decodeProtectedHeader(claimJwt) as { alg?: string; typ?: string; jwk?: JWK };
+        if (header.alg !== "ES256" || header.typ !== "nexus-enrollment-claim+jwt" || !header.jwk) {
+          response.writeHead(400, { "content-type": "application/json" });
+          response.end(JSON.stringify({ error: { code: "INVALID_CLAIM", message: "Bad header" } }));
+          return;
+        }
+        const key = await importJWK(header.jwk, "ES256");
+        const verified = await compactVerify(claimJwt, key);
+        const payload = JSON.parse(new TextDecoder().decode(verified.payload)) as Record<string, unknown>;
+        record.lastClaimJwt = claimJwt;
+        record.lastClaimBody = payload;
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(
+          JSON.stringify({
+            enrollmentId: record.enrollmentId,
+            status: "awaiting_confirmation",
+            pairingId: payload.pairing_id,
+            approvalUrl: record.approvalUrl,
+            expiresAt: record.expiresAt,
+          }),
+        );
+        return;
+      }
+      response.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => enrollCloudServer.listen(0, "127.0.0.1", resolve));
+    const address = enrollCloudServer.address();
+    if (!address || typeof address === "string") throw new Error("test enrollment cloud server has no port");
+    enrollIssuer = `http://127.0.0.1:${address.port}`;
+  });
+
+  beforeEach(() => {
+    discoveryOverride = null;
+    inspectOverride = null;
+    claimOverride = null;
+    inspectCalls = 0;
+    claimCalls = 0;
+    enrollments = new Map();
+    enrollJwks = { keys: [{ ...enrollKey.publicJwk, kid: enrollKey.kid, alg: "ES256", use: "sig" }] };
+  });
+
+  afterAll(async () => {
+    if (enrollCloudServer) await new Promise<void>((resolve) => enrollCloudServer.close(() => resolve()));
+  });
+
+  it("advertises unauthenticated server capabilities with loopback CORS", async () => {
+    const preflight = await app.inject({
+      method: "OPTIONS",
+      url: "/v1/pairing/capabilities",
+      headers: {
+        origin: "http://localhost:5173",
+        "access-control-request-method": "GET",
+      },
+    });
+    expect(preflight.statusCode).toBe(204);
+    expect(preflight.headers["access-control-allow-origin"]).toBe("http://localhost:5173");
+    expect(preflight.headers.vary).toContain("Origin");
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/v1/pairing/capabilities",
+      headers: { origin: "http://localhost:5173" },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["access-control-allow-origin"]).toBe("http://localhost:5173");
+    expect(response.headers.vary).toContain("Origin");
+    const caps = response.json();
+    expect(caps).toEqual({
+      product: "nexus",
+      protocolVersion: "1.0",
+      modes: ["enrollment", "code"],
+      enrollmentSupported: true,
+      interactiveApprovalSupported: false,
+      serverId,
+      serverOrigin: null,
+      keyThumbprint: expect.any(String),
+      permissionPresets: ["readonly", "operator", "full"],
+    });
+
+    const deniedCors = await app.inject({
+      method: "GET",
+      url: "/v1/pairing/capabilities",
+      headers: { origin: "https://evil.example" },
+    });
+    expect(deniedCors.statusCode).toBe(200);
+    expect(deniedCors.headers["access-control-allow-origin"]).toBeUndefined();
+
+    // Server with configured publicBaseUrl reports normalized origin.
+    const publicApp = buildApp({
+      db,
+      config: { ...config(), publicBaseUrl: "https://agents.example.com/" },
+      modelFactory: () => createScriptedModelAdapter([]),
+    });
+    await publicApp.ready();
+    try {
+      const publicCaps = await publicApp.inject({ method: "GET", url: "/v1/pairing/capabilities" });
+      expect(publicCaps.statusCode).toBe(200);
+      expect(publicCaps.json().serverOrigin).toBe("https://agents.example.com");
+      expect(publicCaps.json().serverId).toBe(serverId);
+      expect(publicCaps.json().keyThumbprint).toBe(caps.keyThumbprint);
+    } finally {
+      await publicApp.close();
+    }
+  });
+
+  it("completes inspect, claim, activate, delegated /v1/agents access, restart persistence, and revocation", async () => {
+    const enrollment = makeEnrollment({
+      requestedPermissions: ["agents:read", "runs:read", "agents:write"],
+    });
+
+    // Non-admin is denied.
+    const denied = await app.inject({
+      method: "POST",
+      url: "/v1/pairing/enroll",
+      headers: { authorization: "Bearer user-key" },
+      payload: { cloudIssuer: enrollIssuer, token: enrollment.token, serverOrigin: "http://127.0.0.1:3100" },
+    });
+    expect(denied.statusCode).toBe(403);
+
+    // Inspect-only does not require serverOrigin and creates no DB row.
+    const inspectRes = await app.inject({
+      method: "POST",
+      url: "/v1/pairing/enroll",
+      headers: adminHeaders,
+      payload: { cloudIssuer: enrollIssuer, token: enrollment.token, inspectOnly: true },
+    });
+    expect(inspectRes.statusCode).toBe(200);
+    expect(inspectRes.json().enrollmentId).toBe(enrollment.enrollmentId);
+    expect(inspectRes.json().workspaceName).toBe("Acme Workspace");
+    expect(inspectRes.json().product).toBe("nexus");
+    expect(inspectRes.json().requestedPermissions).toEqual(["agents:read", "runs:read", "agents:write"]);
+    expect(await db.one(`select id from nexus_pairings where enrollment_id = $1`, [enrollment.enrollmentId])).toBeUndefined();
+
+    // Missing serverOrigin and missing config.publicBaseUrl fails clearly with SERVER_URL_REQUIRED.
+    const missingUrl = await app.inject({
+      method: "POST",
+      url: "/v1/pairing/enroll",
+      headers: adminHeaders,
+      payload: { cloudIssuer: enrollIssuer, token: enrollment.token },
+    });
+    expect(missingUrl.statusCode).toBe(400);
+    expect(missingUrl.json().error.code).toBe("SERVER_URL_REQUIRED");
+
+    // Claim with preset narrowing approved permissions (operator excludes nothing here; readonly narrows to agents:read, runs:read).
+    const claimRes = await app.inject({
+      method: "POST",
+      url: "/v1/pairing/enroll",
+      headers: adminHeaders,
+      payload: {
+        cloudIssuer: enrollIssuer,
+        token: enrollment.token,
+        serverOrigin: "http://127.0.0.1:3100",
+        preset: "readonly",
+      },
+    });
+    expect(claimRes.statusCode).toBe(200);
+    const claimed = claimRes.json();
+    expect(claimed.enrollmentId).toBe(enrollment.enrollmentId);
+    expect(claimed.status).toBe("awaiting_confirmation");
+    expect(claimed.approvedPermissions).toEqual(["agents:read", "runs:read"]);
+    expect(claimed.approvalUrl).toBe(enrollment.approvalUrl);
+    expect(JSON.stringify(claimed)).not.toContain(enrollment.token);
+
+    // Verify exact Contract 1 claimJwt header & payload.
+    expect(enrollment.lastClaimJwt).toBeTruthy();
+    const claimHeader = decodeProtectedHeader(enrollment.lastClaimJwt!);
+    expect(claimHeader.alg).toBe("ES256");
+    expect(claimHeader.typ).toBe("nexus-enrollment-claim+jwt");
+    expect(claimHeader.kid).toBeTruthy();
+    expect((claimHeader.jwk as JWK).d).toBeUndefined();
+    const claimPayload = enrollment.lastClaimBody!;
+    expect(claimPayload.type).toBe("nexus-enrollment-claim");
+    expect(claimPayload.product).toBe("nexus");
+    expect(claimPayload.iss).toBe(serverId);
+    expect(claimPayload.sub).toBe(enrollment.enrollmentId);
+    expect(claimPayload.aud).toBe(enrollIssuer);
+    expect(claimPayload.server_id).toBe(serverId);
+    expect(claimPayload.server_origin).toBe("http://127.0.0.1:3100");
+    expect(claimPayload.key_thumbprint).toBe(await calculateJwkThumbprint(claimHeader.jwk as JWK, "sha256"));
+    expect(claimPayload.pairing_id).toBe(claimed.pairingId);
+    expect(claimPayload.approved_permissions).toEqual(["agents:read", "runs:read"]);
+    expect(typeof claimPayload.server_version).toBe("string");
+    expect(claimPayload.capabilities).toEqual({ protocolVersion: "1.0", modes: ["enrollment", "code"] });
+    expect(Number(claimPayload.exp) - Number(claimPayload.iat)).toBe(300);
+    expect(typeof claimPayload.jti).toBe("string");
+
+    // DB stores only SHA-256 hash, never plaintext token.
+    const dbRow = await db.one<{ enrollment_id: string; enrollment_token_hash: string; status: string }>(
+      `select enrollment_id, enrollment_token_hash, status from nexus_pairings where id = $1`,
+      [claimed.pairingId],
+    );
+    expect(dbRow?.enrollment_id).toBe(enrollment.enrollmentId);
+    expect(dbRow?.enrollment_token_hash).toBe(sha256Hex(enrollment.token));
+    expect(dbRow?.status).toBe("pending");
+    expect(JSON.stringify(dbRow)).not.toContain(enrollment.token);
+
+    // Listing pairings never leaks token or token hash.
+    const listed = await app.inject({ method: "GET", url: "/v1/pairing", headers: adminHeaders });
+    expect(listed.statusCode).toBe(200);
+    expect(JSON.stringify(listed.json())).not.toContain(enrollment.token);
+    expect(JSON.stringify(listed.json())).not.toMatch(/enrollmentTokenHash|enrollment_token_hash/);
+
+    // CORS on activate allows loopback and pending cloud_issuer, rejects evil origin.
+    const preflightAllowed = await app.inject({
+      method: "OPTIONS",
+      url: "/v1/pairing/enroll/activate",
+      headers: {
+        origin: enrollIssuer,
+        "access-control-request-method": "POST",
+        "access-control-request-headers": "authorization, dpop, content-type",
+      },
+    });
+    expect(preflightAllowed.statusCode).toBe(204);
+    expect(preflightAllowed.headers["access-control-allow-origin"]).toBe(enrollIssuer);
+    const preflightDenied = await app.inject({
+      method: "OPTIONS",
+      url: "/v1/pairing/enroll/activate",
+      headers: {
+        origin: "https://evil.example",
+        "access-control-request-method": "POST",
+      },
+    });
+    expect(preflightDenied.headers["access-control-allow-origin"]).toBeUndefined();
+
+    // Activate with valid grantToken + DPoP proof.
+    const browser = await makeBrowserKey();
+    const grant = await signEnrollGrant({
+      enrollment,
+      pairingId: claimed.pairingId,
+      serverId,
+      serverOrigin: "http://127.0.0.1:3100",
+      browserKey: browser,
+      permissions: ["agents:read", "runs:read"],
+    });
+    const activateRes = await activateEnrollment({
+      enrollmentId: enrollment.enrollmentId,
+      pairingId: claimed.pairingId,
+      grant,
+      browserKey: browser,
+      headers: { origin: enrollIssuer },
+    });
+    expect(activateRes.statusCode, activateRes.body).toBe(200);
+    expect(activateRes.headers["access-control-allow-origin"]).toBe(enrollIssuer);
+    const activated = activateRes.json();
+    expect(activated.pairing).toEqual({
+      id: claimed.pairingId,
+      serverId,
+      serverOrigin: "http://127.0.0.1:3100",
+      permissions: ["agents:read", "runs:read"],
+      permissionCeiling: ["agents:read", "runs:read"],
+      status: "active",
+    });
+
+    // Verify signed receipt claims.
+    const receiptHeader = decodeProtectedHeader(activated.receipt) as { alg: string; jwk: JWK };
+    expect(receiptHeader.alg).toBe("ES256");
+    const receiptVerified = await compactVerify(activated.receipt, await importJWK(receiptHeader.jwk, "ES256"));
+    const receiptClaims = JSON.parse(new TextDecoder().decode(receiptVerified.payload)) as Record<string, unknown>;
+    expect(receiptClaims.type).toBe("nexus-pairing-receipt");
+    expect(receiptClaims.product).toBe("nexus");
+    expect(receiptClaims.enrollment_id).toBe(enrollment.enrollmentId);
+    expect(receiptClaims.pairing_id).toBe(claimed.pairingId);
+    expect(receiptClaims.workspace_id).toBe(enrollment.workspaceId);
+    expect(receiptClaims.server_id).toBe(serverId);
+    expect(receiptClaims.server_origin).toBe("http://127.0.0.1:3100");
+    expect(receiptClaims.grant_jti).toBe(decodeJwt(grant).jti);
+    expect(receiptClaims.permissions).toEqual(["agents:read", "runs:read"]);
+    expect(receiptClaims.permission_ceiling).toEqual(["agents:read", "runs:read"]);
+
+    // Idempotent activation retry with fresh DPoP proof returns 200 and a fresh receipt.
+    const retryActivate = await activateEnrollment({
+      enrollmentId: enrollment.enrollmentId,
+      pairingId: claimed.pairingId,
+      grant,
+      browserKey: browser,
+    });
+    expect(retryActivate.statusCode).toBe(200);
+    expect(retryActivate.json().pairing.status).toBe("active");
+    expect(retryActivate.json().receipt).not.toBe(activated.receipt);
+
+    // Replaying exact same DPoP proof fails with DPOP_REPLAY.
+    const replayProof = await dpopProof(browser, {
+      method: "POST",
+      url: "http://127.0.0.1:3100/v1/pairing/enroll/activate",
+      token: grant,
+    });
+    expect(
+      (await activateEnrollment({ enrollmentId: enrollment.enrollmentId, pairingId: claimed.pairingId, grant, browserKey: browser, proof: replayProof })).statusCode,
+    ).toBe(200);
+    const replayRes = await activateEnrollment({
+      enrollmentId: enrollment.enrollmentId,
+      pairingId: claimed.pairingId,
+      grant,
+      browserKey: browser,
+      proof: replayProof,
+    });
+    expect(replayRes.statusCode).toBe(401);
+    expect(replayRes.json().error.code).toBe("DPOP_REPLAY");
+
+    // Authenticated /v1/agents request succeeds after activation.
+    const delegatedToken = await signCloudToken(
+      {
+        type: "nexus-delegated-access",
+        token_use: "nexus-delegated-access",
+        aud: serverId,
+        sub: "enrolled-user-1",
+        workspace: enrollment.workspaceId,
+        pairing: claimed.pairingId,
+        product: "nexus",
+        permissions: ["agents:read"],
+        cnf: { jkt: browser.jkt },
+      },
+      { issuer: enrollIssuer, key: enrollKey },
+    );
+    const agentsRes = await pairedRequest(delegatedToken, browser, "GET", "/v1/agents");
+    expect(agentsRes.statusCode, agentsRes.body).toBe(200);
+
+    // Restart persistence: fresh app instance against the same DB retains serverId & active pairing.
+    const restartedApp = buildApp({
+      db,
+      config: config(),
+      modelFactory: () => createScriptedModelAdapter([]),
+    });
+    await restartedApp.ready();
+    try {
+      const capsAfterRestart = await restartedApp.inject({ method: "GET", url: "/v1/pairing/capabilities" });
+      expect(capsAfterRestart.statusCode).toBe(200);
+      expect(capsAfterRestart.json().serverId).toBe(serverId);
+      const proofAfterRestart = await dpopProof(browser, {
+        method: "GET",
+        url: "http://127.0.0.1:3100/v1/agents",
+        token: delegatedToken,
+      });
+      const agentsAfterRestart = await restartedApp.inject({
+        method: "GET",
+        url: "/v1/agents",
+        headers: { authorization: `DPoP ${delegatedToken}`, dpop: proofAfterRestart },
+      });
+      expect(agentsAfterRestart.statusCode).toBe(200);
+
+      // Revocation immediately prevents subsequent access.
+      const revokeRes = await restartedApp.inject({
+        method: "POST",
+        url: `/v1/pairing/${claimed.pairingId}/revoke`,
+        headers: adminHeaders,
+        payload: {},
+      });
+      expect(revokeRes.statusCode).toBe(200);
+      const proofAfterRevoke = await dpopProof(browser, {
+        method: "GET",
+        url: "http://127.0.0.1:3100/v1/agents",
+        token: delegatedToken,
+      });
+      const deniedAfterRevoke = await restartedApp.inject({
+        method: "GET",
+        url: "/v1/agents",
+        headers: { authorization: `DPoP ${delegatedToken}`, dpop: proofAfterRevoke },
+      });
+      expect(deniedAfterRevoke.statusCode).toBe(403);
+      expect(deniedAfterRevoke.json().error.code).toBe("PAIRING_REVOKED");
+    } finally {
+      await restartedApp.close();
+    }
+  });
+
+  it("handles idempotent pending claim retry and cleans up newly created rows on terminal failures", async () => {
+    const transient = makeEnrollment();
+    claimOverride = () => ({
+      status: 503,
+      body: { error: { code: "CLOUD_BUSY", message: `temporary failure ${transient.token}` } },
+    });
+    const firstAttempt = await app.inject({
+      method: "POST",
+      url: "/v1/pairing/enroll",
+      headers: adminHeaders,
+      payload: { cloudIssuer: enrollIssuer, token: transient.token, serverOrigin: "http://127.0.0.1:3100" },
+    });
+    expect(firstAttempt.statusCode).toBe(502);
+    expect(firstAttempt.body).not.toContain(transient.token);
+    const pendingRow = await db.one<{ id: string }>(
+      `select id from nexus_pairings where enrollment_id = $1`,
+      [transient.enrollmentId],
+    );
+    expect(pendingRow).toBeTruthy();
+
+    // Retry reuses the exact same pending row and pairing_id.
+    claimOverride = null;
+    const secondAttempt = await app.inject({
+      method: "POST",
+      url: "/v1/pairing/enroll",
+      headers: adminHeaders,
+      payload: { cloudIssuer: enrollIssuer, token: transient.token, serverOrigin: "http://127.0.0.1:3100" },
+    });
+    expect(secondAttempt.statusCode).toBe(200);
+    expect(secondAttempt.json().pairingId).toBe(pendingRow!.id);
+    expect(secondAttempt.json().reused).toBe(true);
+
+    // Terminal failures (409, 410, 401, 403) delete the newly created pending row and redact token.
+    for (const status of [409, 410, 401, 403]) {
+      const terminal = makeEnrollment();
+      claimOverride = () => ({
+        status,
+        body: { error: { code: `TERM_${status}`, message: `rejected ${terminal.token}` } },
+      });
+      const res = await app.inject({
+        method: "POST",
+        url: "/v1/pairing/enroll",
+        headers: adminHeaders,
+        payload: { cloudIssuer: enrollIssuer, token: terminal.token, serverOrigin: "http://127.0.0.1:3100" },
+      });
+      expect(res.statusCode).toBe(status);
+      expect(res.body).not.toContain(terminal.token);
+      expect(
+        await db.one(`select id from nexus_pairings where enrollment_id = $1`, [terminal.enrollmentId]),
+      ).toBeUndefined();
+    }
+  });
+
+  it("rejects expired tokens, wrong product, excessive permissions, wrong workspace, and identity mismatch", async () => {
+    // Wrong product in discovery.
+    const valid = makeEnrollment();
+    discoveryOverride = {
+      issuer: enrollIssuer,
+      jwks_uri: `${enrollIssuer}/.well-known/nexus/jwks.json`,
+      product: "spectra",
+      pairing_token_ttl_seconds: 300,
+      enrollment_protocol_version: "1.0",
+      enrollment_inspect_url: `${enrollIssuer}/v1/enrollments/inspect`,
+      enrollment_claim_url: `${enrollIssuer}/v1/enrollments/claim`,
+      enrollment_token_ttl_seconds: 300,
+    };
+    const badDiscovery = await app.inject({
+      method: "POST",
+      url: "/v1/pairing/enroll",
+      headers: adminHeaders,
+      payload: { cloudIssuer: enrollIssuer, token: valid.token, inspectOnly: true },
+    });
+    expect(badDiscovery.statusCode).toBe(400);
+    expect(badDiscovery.json().error.code).toBe("INVALID_PRODUCT");
+    discoveryOverride = null;
+
+    // Non-HTTPS non-loopback discovery URL.
+    discoveryOverride = {
+      issuer: enrollIssuer,
+      jwks_uri: `${enrollIssuer}/.well-known/nexus/jwks.json`,
+      product: "nexus",
+      pairing_token_ttl_seconds: 300,
+      enrollment_protocol_version: "1.0",
+      enrollment_inspect_url: "http://cloud.example.com/v1/enrollments/inspect",
+      enrollment_claim_url: `${enrollIssuer}/v1/enrollments/claim`,
+      enrollment_token_ttl_seconds: 300,
+    };
+    const insecureDiscovery = await app.inject({
+      method: "POST",
+      url: "/v1/pairing/enroll",
+      headers: adminHeaders,
+      payload: { cloudIssuer: enrollIssuer, token: valid.token, inspectOnly: true },
+    });
+    expect(insecureDiscovery.statusCode).toBe(400);
+    discoveryOverride = null;
+
+    // Wrong product in inspect.
+    const wrongProduct = makeEnrollment({ product: "spectra" });
+    const badInspect = await app.inject({
+      method: "POST",
+      url: "/v1/pairing/enroll",
+      headers: adminHeaders,
+      payload: { cloudIssuer: enrollIssuer, token: wrongProduct.token, inspectOnly: true },
+    });
+    expect(badInspect.statusCode).toBe(400);
+    expect(badInspect.json().error.code).toBe("INVALID_PRODUCT");
+
+    // Expired token.
+    const expired = makeEnrollment({ expiresAt: new Date(Date.now() - 10_000).toISOString() });
+    const expiredRes = await app.inject({
+      method: "POST",
+      url: "/v1/pairing/enroll",
+      headers: adminHeaders,
+      payload: { cloudIssuer: enrollIssuer, token: expired.token, inspectOnly: true },
+    });
+    expect(expiredRes.statusCode).toBe(410);
+    expect(expiredRes.body).not.toContain(expired.token);
+
+    // Claim valid enrollment, then reject bad activation grants.
+    const claimRes = await app.inject({
+      method: "POST",
+      url: "/v1/pairing/enroll",
+      headers: adminHeaders,
+      payload: {
+        cloudIssuer: enrollIssuer,
+        token: valid.token,
+        serverOrigin: "http://127.0.0.1:3100",
+        permissions: ["agents:read"],
+      },
+    });
+    expect(claimRes.statusCode).toBe(200);
+    const { pairingId: enrolledPairingId } = claimRes.json();
+    const browser = await makeBrowserKey();
+
+    const wrongProductGrant = await signEnrollGrant({
+      enrollment: valid,
+      pairingId: enrolledPairingId,
+      serverId,
+      serverOrigin: "http://127.0.0.1:3100",
+      browserKey: browser,
+      permissions: ["agents:read"],
+      product: "spectra",
+    });
+    expect((await activateEnrollment({ enrollmentId: valid.enrollmentId, pairingId: enrolledPairingId, grant: wrongProductGrant, browserKey: browser })).statusCode).toBe(401);
+
+    const excessivePerms = await signEnrollGrant({
+      enrollment: valid,
+      pairingId: enrolledPairingId,
+      serverId,
+      serverOrigin: "http://127.0.0.1:3100",
+      browserKey: browser,
+      permissions: ["agents:read", "agents:write"],
+    });
+    const excessiveRes = await activateEnrollment({
+      enrollmentId: valid.enrollmentId,
+      pairingId: enrolledPairingId,
+      grant: excessivePerms,
+      browserKey: browser,
+    });
+    expect(excessiveRes.statusCode).toBe(403);
+    expect(excessiveRes.json().error.code).toBe("PERMISSION_CEILING_EXCEEDED");
+
+    const wrongWorkspace = await signEnrollGrant({
+      enrollment: valid,
+      pairingId: enrolledPairingId,
+      serverId,
+      serverOrigin: "http://127.0.0.1:3100",
+      browserKey: browser,
+      permissions: ["agents:read"],
+      workspaceId: randomUUID(),
+    });
+    const wsRes = await activateEnrollment({
+      enrollmentId: valid.enrollmentId,
+      pairingId: enrolledPairingId,
+      grant: wrongWorkspace,
+      browserKey: browser,
+    });
+    expect(wsRes.statusCode).toBe(403);
+    expect(wsRes.json().error.code).toBe("WORKSPACE_MISMATCH");
+
+    const wrongIdentity = await signEnrollGrant({
+      enrollment: valid,
+      pairingId: enrolledPairingId,
+      serverId,
+      serverOrigin: "http://127.0.0.1:3100",
+      browserKey: browser,
+      permissions: ["agents:read"],
+      sub: "nxs_other_server",
+    });
+    const idRes = await activateEnrollment({
+      enrollmentId: valid.enrollmentId,
+      pairingId: enrolledPairingId,
+      grant: wrongIdentity,
+      browserKey: browser,
+    });
+    expect(idRes.statusCode).toBe(403);
+    expect(idRes.json().error.code).toBe("PAIRING_SERVER_MISMATCH");
+
+    const wrongAud = await signEnrollGrant({
+      enrollment: valid,
+      pairingId: enrolledPairingId,
+      serverId,
+      serverOrigin: "http://127.0.0.1:3100",
+      browserKey: browser,
+      permissions: ["agents:read"],
+      aud: "https://other-server.example",
+    });
+    expect((await activateEnrollment({ enrollmentId: valid.enrollmentId, pairingId: enrolledPairingId, grant: wrongAud, browserKey: browser })).statusCode).toBe(401);
+
+    const wrongEnrollmentClaim = await signEnrollGrant({
+      enrollment: valid,
+      pairingId: enrolledPairingId,
+      serverId,
+      serverOrigin: "http://127.0.0.1:3100",
+      browserKey: browser,
+      permissions: ["agents:read"],
+      enrollmentId: randomUUID(),
+    });
+    expect((await activateEnrollment({ enrollmentId: valid.enrollmentId, pairingId: enrolledPairingId, grant: wrongEnrollmentClaim, browserKey: browser })).statusCode).toBe(403);
+
+    // Server identity mismatch on row.
+    await db.query(`update nexus_pairings set server_id = 'nxs_different' where id = $1`, [enrolledPairingId]);
+    const validGrant = await signEnrollGrant({
+      enrollment: valid,
+      pairingId: enrolledPairingId,
+      serverId,
+      serverOrigin: "http://127.0.0.1:3100",
+      browserKey: browser,
+      permissions: ["agents:read"],
+    });
+    const rowMismatch = await activateEnrollment({
+      enrollmentId: valid.enrollmentId,
+      pairingId: enrolledPairingId,
+      grant: validGrant,
+      browserKey: browser,
+    });
+    expect(rowMismatch.statusCode).toBe(409);
+    expect(rowMismatch.json().error.code).toBe("PAIRING_SERVER_MISMATCH");
+  });
+
+  it("runs one-time startup enrollment idempotently and validates enrollment env config", async () => {
+    const enrollment = makeEnrollment();
+    const envConfig = configFromEnv({
+      DATABASE_URL: databaseUrl,
+      SERVER_TENANT_ID: "tenant-pairing",
+      SERVER_PRINCIPAL_ID: "principal-admin",
+      SECRETS_KEY: "test-secrets-key-with-at-least-32-chars",
+      PUBLIC_BASE_URL: "http://127.0.0.1:3100",
+      NEXUS_ENROLL_TOKEN: enrollment.token,
+      NEXUS_ENROLL_ISSUER: enrollIssuer,
+      NEXUS_ENROLL_PRESET: "readonly",
+    });
+    expect(envConfig.enrollment).toEqual({
+      token: enrollment.token,
+      issuer: enrollIssuer,
+      preset: "readonly",
+    });
+
+    // Rejects half-configured env without echoing token.
+    expect(() =>
+      configFromEnv({
+        DATABASE_URL: databaseUrl,
+        NEXUS_ENROLL_TOKEN: enrollment.token,
+      }),
+    ).toThrow(/NEXUS_ENROLL_TOKEN and NEXUS_ENROLL_ISSUER/);
+
+    const first = await runStartupEnrollment(db, envConfig);
+    expect(first.status).toBe("claimed");
+    expect(inspectCalls).toBe(1);
+    expect(claimCalls).toBe(1);
+
+    // Repeating while pending skips cleanly with no Cloud calls.
+    const second = await runStartupEnrollment(db, envConfig);
+    expect(second.status).toBe("skipped");
+    if (second.status === "skipped") {
+      expect(second.reason).toBe("already_enrolled");
+    }
+    expect(inspectCalls).toBe(1);
+    expect(claimCalls).toBe(1);
+
+    // Activate, then verify startup enrollment still skips cleanly.
+    const browser = await makeBrowserKey();
+    const pairingIdValue = first.status === "claimed" ? first.result.pairingId : "";
+    const grant = await signEnrollGrant({
+      enrollment,
+      pairingId: pairingIdValue,
+      serverId,
+      serverOrigin: "http://127.0.0.1:3100",
+      browserKey: browser,
+      permissions: ["agents:read", "runs:read"],
+    });
+    expect((await activateEnrollment({ enrollmentId: enrollment.enrollmentId, pairingId: pairingIdValue, grant, browserKey: browser })).statusCode).toBe(200);
+    const third = await runStartupEnrollment(db, envConfig);
+    expect(third.status).toBe("skipped");
+    expect(inspectCalls).toBe(1);
+    expect(claimCalls).toBe(1);
+  });
+
+  it("supports the pairing CLI enroll subcommand without leaking tokens", async () => {
+    const enrollment = makeEnrollment();
+    const listenUrl = await app.listen({ port: 0, host: "127.0.0.1" });
+
+    // Rejects passing token on argv without echoing it.
+    await expect(
+      execFileAsync(
+        process.execPath,
+        [
+          "--import",
+          "tsx",
+          "apps/api/src/pairing-cli.ts",
+          "enroll",
+          "--cloud-issuer",
+          enrollIssuer,
+          "--token",
+          enrollment.token,
+        ],
+        {
+          env: {
+            ...process.env,
+            AGENTS_API_URL: listenUrl,
+            AGENTS_ADMIN_API_KEY: "admin-key",
+          },
+        },
+      ),
+    ).rejects.toSatisfy((error: { stderr?: string; stdout?: string }) => {
+      const combined = `${error.stderr ?? ""}${error.stdout ?? ""}`;
+      return combined.includes("Never pass enrollment tokens on argv") && !combined.includes(enrollment.token);
+    });
+
+    const child = execFileAsync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "apps/api/src/pairing-cli.ts",
+        "enroll",
+        "--cloud-issuer",
+        enrollIssuer,
+        "--server-url",
+        "http://127.0.0.1:3100",
+        "--preset",
+        "readonly",
+        "--token-stdin",
+        "--yes",
+        "--json",
+      ],
+      {
+        env: {
+          ...process.env,
+          AGENTS_API_URL: listenUrl,
+          AGENTS_ADMIN_API_KEY: "admin-key",
+        },
+      },
+    );
+    child.child.stdin?.end(`${enrollment.token}\n`);
+    const { stdout, stderr } = await child;
+    expect(stdout).not.toContain(enrollment.token);
+    expect(stderr).not.toContain(enrollment.token);
+    const parsed = JSON.parse(stdout) as Record<string, unknown>;
+    expect(parsed.enrollmentId).toBe(enrollment.enrollmentId);
+    expect(parsed.status).toBe("awaiting_confirmation");
+    expect(parsed.approvedPermissions).toEqual(["agents:read", "runs:read"]);
+    expect(parsed.approvalUrl).toBe(enrollment.approvalUrl);
   });
 });

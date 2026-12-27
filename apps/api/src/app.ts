@@ -8,11 +8,15 @@ import type { ServerConfig } from "../../../packages/core/src/config.js";
 import { authenticate, hashApiKey, type AuthContext } from "../../../packages/core/src/auth.js";
 import {
   PairingError,
+  activateEnrollmentPairing,
   assertPairedRoutePermission,
   authenticatePairedRequest,
   completePairing,
   createPairingRequest,
+  enrollWithCloud,
+  getPairingCapabilities,
   inspectPairingCode,
+  isLoopbackOrigin,
   listPairings,
   pairedReauthorize,
   revokePairingByAdmin,
@@ -1215,23 +1219,59 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (!origin || !allowedCorsOrigins.has(origin)) return {};
     return { "access-control-allow-origin": origin, vary: "Origin" };
   };
-  if (allowedCorsOrigins.size > 0) {
-    app.addHook("onRequest", async (request, reply) => {
-      const origin = request.headers.origin;
-      if (!origin || !allowedCorsOrigins.has(origin)) return;
-      reply.header("access-control-allow-origin", origin);
-      reply.header("vary", "Origin");
-      if (request.method === "OPTIONS" && request.headers["access-control-request-method"]) {
-        reply.header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD");
-        reply.header(
-          "access-control-allow-headers",
-          "authorization, dpop, content-type, accept, x-project-id, x-environment-id, x-workspace-tenant-id, if-match, idempotency-key, last-event-id, x-csrf-token, x-requested-with",
-        );
-        reply.header("access-control-max-age", "600");
-        reply.code(204).send();
+  const pairingCorsPaths = new Set(["/v1/pairing/capabilities", "/v1/pairing/enroll/activate"]);
+  const hasPairingCloudOrigin = async (origin: string): Promise<boolean> => {
+    let normalized: string;
+    try {
+      const parsed = new URL(origin);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+      normalized = parsed.origin;
+    } catch {
+      return false;
+    }
+    const found = await deps.db
+      .one<{ ok: number }>(
+        `select 1 as ok from nexus_pairings where cloud_issuer = $1 and status in ('pending', 'active') limit 1`,
+        [normalized],
+      )
+      .catch(() => undefined);
+    return Boolean(found);
+  };
+  app.addHook("onRequest", async (request, reply) => {
+    const origin = request.headers.origin;
+    if (!origin) return;
+    const requestPath = request.url.split("?")[0] ?? request.url;
+    const isConfiguredCors = allowedCorsOrigins.has(origin);
+    let allowOrigin = isConfiguredCors;
+    let isPairingCorsOnly = false;
+    if (!allowOrigin && pairingCorsPaths.has(requestPath)) {
+      if (isLoopbackOrigin(origin) || (await hasPairingCloudOrigin(origin))) {
+        allowOrigin = true;
+        isPairingCorsOnly = true;
       }
-    });
-  }
+    }
+    if (!allowOrigin) return;
+    reply.header("access-control-allow-origin", origin);
+    reply.header("vary", "Origin");
+    if (request.method === "OPTIONS" && request.headers["access-control-request-method"]) {
+      reply.header(
+        "access-control-allow-methods",
+        isPairingCorsOnly
+          ? requestPath === "/v1/pairing/capabilities"
+            ? "GET, OPTIONS"
+            : "POST, OPTIONS"
+          : "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD",
+      );
+      reply.header(
+        "access-control-allow-headers",
+        isPairingCorsOnly
+          ? "authorization, dpop, content-type, accept"
+          : "authorization, dpop, content-type, accept, x-project-id, x-environment-id, x-workspace-tenant-id, if-match, idempotency-key, last-event-id, x-csrf-token, x-requested-with",
+      );
+      reply.header("access-control-max-age", "600");
+      reply.code(204).send();
+    }
+  });
   const activity = new ActivityStore(deps.db);
   const runActivity = new RunActivityStore(deps.db);
   const memoryClients = createAgentsMemoryClientFactory(deps.db);
@@ -2707,6 +2747,46 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     });
   });
 
+  app.get("/v1/pairing/capabilities", async (request) => {
+    pairingRateLimited(request, "capabilities");
+    return getPairingCapabilities(deps.db, deps.config);
+  });
+
+  app.post("/v1/pairing/enroll", async (request) => {
+    const auth = request.auth!;
+    requireAdmin(auth);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    return enrollWithCloud(
+      deps.db,
+      deps.config,
+      { tenantId: auth.tenantId, principalId: auth.principalId },
+      {
+        cloudIssuer: body.cloudIssuer,
+        token: body.token,
+        inspectOnly: body.inspectOnly,
+        serverOrigin: body.serverOrigin,
+        preset: body.preset,
+        permissions: body.permissions,
+      },
+      deps.pairingFetch ? { fetchImpl: deps.pairingFetch } : undefined,
+    );
+  });
+
+  app.post("/v1/pairing/enroll/activate", async (request) => {
+    pairingRateLimited(request, "enroll-activate");
+    const body = (request.body ?? {}) as { enrollmentId?: unknown; pairingId?: unknown };
+    const dpopHeader = request.headers.dpop;
+    return activateEnrollmentPairing(deps.db, deps.config, {
+      enrollmentId: body.enrollmentId,
+      pairingId: body.pairingId,
+      authorization: request.headers.authorization,
+      dpop: Array.isArray(dpopHeader) ? dpopHeader[0] : dpopHeader,
+      method: request.method,
+      path: request.url.split("?")[0] ?? request.url,
+      ...(deps.pairingFetch ? { fetchImpl: deps.pairingFetch } : {}),
+    });
+  });
+
   app.post("/v1/pairing/inspect", async (request) => {
     pairingRateLimited(request, "inspect");
     const body = (request.body ?? {}) as { code?: unknown };
@@ -2745,8 +2825,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (request.url.startsWith("/v1/client-portal/")) return;
     const pairingPath = request.url.split("?")[0] ?? request.url;
     if (
+      pairingPath === "/v1/pairing/capabilities" ||
       pairingPath === "/v1/pairing/inspect" ||
       pairingPath === "/v1/pairing/complete" ||
+      pairingPath === "/v1/pairing/enroll/activate" ||
       pairingPath === "/v1/pairing/revoke"
     ) {
       return;

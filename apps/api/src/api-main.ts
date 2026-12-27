@@ -10,6 +10,7 @@ import { tracerFromEnv } from "../../../packages/core/src/telemetry.js";
 import { createKnowledgeService } from "../../../packages/core/src/knowledge/index.js";
 import { createMcpConnectionService } from "../../../packages/core/src/mcp/index.js";
 import { heartbeatWorker, markWorkerStopped } from "../../../packages/core/src/operations.js";
+import { PairingError, runStartupEnrollment } from "../../../packages/core/src/nexus-pairing.js";
 import {
   ProductTelemetryClient,
   classifyModelFamily,
@@ -113,6 +114,47 @@ process.on("SIGTERM", close);
 await heartbeatApiWorker();
 await app.listen({ port: config.port, host: "0.0.0.0" });
 console.log(`agent-server api listening on :${config.port}`);
+if (config.enrollment) {
+  try {
+    const outcome = await runStartupEnrollment(db, config);
+    if (outcome.status === "skipped" && outcome.reason === "already_enrolled") {
+      console.log(
+        JSON.stringify({
+          level: "info",
+          msg: "nexus_enrollment_skipped",
+          reason: outcome.reason,
+          pairingId: outcome.pairingId,
+          enrollmentId: outcome.enrollmentId,
+          status: outcome.pairingStatus,
+        }),
+      );
+    } else if (outcome.status === "claimed") {
+      console.log(
+        JSON.stringify({
+          level: "info",
+          msg: "nexus_enrollment_claimed",
+          enrollmentId: outcome.result.enrollmentId,
+          pairingId: outcome.result.pairingId,
+          workspaceId: outcome.result.workspaceId,
+          approvalUrl: outcome.result.approvalUrl,
+          expiresAt: outcome.result.expiresAt,
+        }),
+      );
+    }
+  } catch (error) {
+    const secret = config.enrollment.token;
+    const rawMessage = error instanceof Error ? error.message : String(error);
+    const message = secret ? rawMessage.split(secret).join("[REDACTED]") : rawMessage;
+    console.error(
+      JSON.stringify({
+        level: "error",
+        msg: "nexus_enrollment_failed",
+        code: error instanceof PairingError ? error.code : "ENROLLMENT_FAILED",
+        message,
+      }),
+    );
+  }
+}
 const configuredProvider =
   config.model.mode === "deterministic"
     ? "none"
