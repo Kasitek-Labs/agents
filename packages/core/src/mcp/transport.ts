@@ -621,7 +621,7 @@ export class McpSdkTransport implements McpClientTransport {
       { capabilities: {} },
     );
     const url = new URL(this.options.serverUrl);
-    let transport: SSEClientTransport | StreamableHTTPClientTransport | undefined;
+    const transportRef: { current?: SSEClientTransport | StreamableHTTPClientTransport } = {};
 
     const abortForStreamOverflow = (overflow: McpResponseTooLargeError): void => {
       if (this.activeDiscovery && overflow.operation === "discovery") {
@@ -634,7 +634,7 @@ export class McpSdkTransport implements McpClientTransport {
       if (this.client === client) {
         this.client = undefined;
       }
-      void transport?.close().catch(() => undefined);
+      void transportRef.current?.close().catch(() => undefined);
       void client.close().catch(() => undefined);
     };
 
@@ -693,10 +693,11 @@ export class McpSdkTransport implements McpClientTransport {
       ...(this.options.headers ? { requestInit: { headers: this.options.headers } } : {}),
       redirectPolicy: "same-origin" as const,
     };
-    transport =
+    const transport =
       this.options.transport === "sse"
         ? new SSEClientTransport(url, common)
         : new StreamableHTTPClientTransport(url, common);
+    transportRef.current = transport;
     try {
       await client.connect(transport, {
         ...(signal ? { signal } : {}),
