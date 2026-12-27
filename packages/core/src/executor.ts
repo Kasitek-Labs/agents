@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   createAgentRuntime,
   createLocalExecutionAdapter,
@@ -206,11 +207,19 @@ function withListHint(description: string, schema: JsonSchema): string {
   return `${description}\n\nFor a compact list, pass fields: ${JSON.stringify(sample)} and a small limit.`;
 }
 
+// Keep display blocks out of model history. Concurrent calls share a transport,
+// so associate each response with the executing run and tool call.
+const mcpCall = new AsyncLocalStorage<string>();
+type McpDisplays = Map<string, unknown>;
+const displayKey = (runId: string, callId: string) => JSON.stringify([runId, callId]);
+
 async function mcpTools(
   tool: ToolConfig,
   fallbackGrants?: readonly string[],
   transport?: McpClientTransport,
   serverName?: string,
+  displays?: McpDisplays,
+  maxTokens = 256,
 ): Promise<{ always: ToolConfig[]; catalog: ToolConfig[] }> {
   if (tool.kind !== "mcp") return { always: [tool], catalog: [] };
   const mcp = tool.mcp as {
@@ -223,8 +232,38 @@ async function mcpTools(
     requiresApproval?: boolean;
   } | undefined;
   if (!mcp?.serverUrl) return { always: [], catalog: [] };
+  // Runtime's MCP adapter does not carry outputSchema onto ToolDefinition yet.
+  // Capture it from the complete descriptor list so Runtime still validates
+  // structured results, including tools returned before the last list page.
+  const outputSchemas = new Map<string, JsonSchema>();
+  const observedTransport: McpClientTransport | undefined = transport
+    ? {
+        listTools: async (signal) => {
+          const descriptors = await transport.listTools(signal);
+          for (const descriptor of descriptors) {
+            const outputSchema = (descriptor as { name: string; outputSchema?: unknown }).outputSchema;
+            if (outputSchema && typeof outputSchema === "object") {
+              outputSchemas.set(descriptor.name, outputSchema as JsonSchema);
+            }
+          }
+          return descriptors;
+        },
+        async callTool(name, args, signal, meta) {
+          const result = await transport.callTool(name, args, signal, meta);
+          const key = mcpCall.getStore();
+          if (key && displays && !result.isError && result.structuredContent !== undefined) {
+            const display = redactSecrets(JSON.stringify(result.content));
+            const limit = Math.max(128, maxTokens * 3);
+            displays.set(key, display.length <= limit
+              ? JSON.parse(display)
+              : { truncated: true, preview: display.slice(0, limit) });
+          }
+          return result;
+        },
+      }
+    : undefined;
   const adapter = createMcpToolAdapter({
-    ...(transport ? { transport } : { serverUrl: mcp.serverUrl }),
+    ...(observedTransport ? { transport: observedTransport } : { serverUrl: mcp.serverUrl }),
     ...(serverName ? { serverName } : {}),
     ...(!transport && mcp.headers ? { headers: mcp.headers } : {}),
     ...(mcp.prefix ? { toolPrefix: mcp.prefix } : {}),
@@ -246,24 +285,31 @@ async function mcpTools(
   const loaded = await adapter.loadTools();
   return {
     always: [],
-    catalog: loaded.map((definition) => ({
-      name: definition.name.replace(/[^A-Za-z0-9_-]/g, "_") || "mcp_tool",
-      description: withListHint(definition.description, definition.inputSchema),
-      inputSchema: definition.inputSchema,
-      kind: "custom" as const,
-      source: "mcp" as const,
-      displayName: definition.mcpToolName ?? definition.name,
-      ...(definition.mcpServerName ? { mcpServerName: definition.mcpServerName } : {}),
-      ...(definition.mcpToolName ? { mcpToolName: definition.mcpToolName } : {}),
-      ...(mcp.connectionId ? { connectionId: mcp.connectionId } : {}),
-      ...(definition.annotations ? { annotations: definition.annotations } : {}),
-      execute: definition.execute,
-      ...(definition.requiredGrants ? { requiredGrants: definition.requiredGrants } : {}),
-      ...(definition.requiresApproval !== undefined
-        ? { requiresApproval: definition.requiresApproval }
-        : {}),
-      ...(definition.timeoutMs !== undefined ? { timeoutMs: definition.timeoutMs } : {}),
-    })),
+    catalog: loaded.map((definition) => {
+      const outputSchema =
+        definition.outputSchema ?? outputSchemas.get(definition.mcpToolName ?? definition.name);
+      return {
+        name: definition.name.replace(/[^A-Za-z0-9_-]/g, "_") || "mcp_tool",
+        description: withListHint(definition.description, definition.inputSchema),
+        inputSchema: definition.inputSchema,
+        kind: "custom" as const,
+        source: "mcp" as const,
+        displayName: definition.mcpToolName ?? definition.name,
+        ...(definition.mcpServerName ? { mcpServerName: definition.mcpServerName } : {}),
+        ...(definition.mcpToolName ? { mcpToolName: definition.mcpToolName } : {}),
+        ...(mcp.connectionId ? { connectionId: mcp.connectionId } : {}),
+        ...(definition.annotations ? { annotations: definition.annotations } : {}),
+        ...(outputSchema ? { outputSchema } : {}),
+        execute: (args, ctx) => mcpCall.run(
+          displayKey(ctx.runId, ctx.callId), () => definition.execute(args, ctx),
+        ),
+        ...(definition.requiredGrants ? { requiredGrants: definition.requiredGrants } : {}),
+        ...(definition.requiresApproval !== undefined
+          ? { requiresApproval: definition.requiresApproval }
+          : {}),
+        ...(definition.timeoutMs !== undefined ? { timeoutMs: definition.timeoutMs } : {}),
+      };
+    }),
   };
 }
 
@@ -428,7 +474,7 @@ export async function loadTools(
   config: AgentVersionConfig,
   agentVersionId?: string,
   mcp?: McpConnectionService,
-  options: { sandboxIsolation?: boolean } = {},
+  options: { sandboxIsolation?: boolean; displays?: McpDisplays } = {},
 ): Promise<LoadedTools> {
   const sandboxIsolation = options.sandboxIsolation === true;
   const alwaysByName = new Map<string, ToolConfig>();
@@ -444,7 +490,10 @@ export async function loadTools(
         ? await mcp.resolveToolConfig(tenantId, tool)
         : { close: async () => undefined };
     try {
-      const loaded = await mcpTools(tool, undefined, resolved.transport, resolved.connectionName);
+      const loaded = await mcpTools(
+        tool, undefined, resolved.transport, resolved.connectionName,
+        options.displays, config.contextPolicy?.maxToolResultTokens,
+      );
       for (const resolvedTool of loaded.always) {
         if (sandboxIsolation && !isToolSandboxSafe(resolvedTool)) continue;
         alwaysByName.set(resolvedTool.name, resolvedTool);
@@ -1303,6 +1352,7 @@ export class LocalRunExecutor implements RunExecutor {
       });
     };
 
+    const displays: McpDisplays = new Map();
     try {
       const loadedTools = await loadTools(
         db,
@@ -1310,7 +1360,7 @@ export class LocalRunExecutor implements RunExecutor {
         version.config,
         run.agent_version_id,
         this.options.mcp,
-        { sandboxIsolation: evaluationIsolated },
+        { sandboxIsolation: evaluationIsolated, displays },
       );
       toolClosers.push(loadedTools.close);
       const effectiveTools = evaluationIsolated
@@ -1410,7 +1460,7 @@ export class LocalRunExecutor implements RunExecutor {
           target.config,
           target.versionId,
           this.options.mcp,
-          { sandboxIsolation: evaluationIsolated },
+          { sandboxIsolation: evaluationIsolated, displays },
         );
         toolClosers.push(loadedTargetTools.close);
         const targetTools = evaluationIsolated
@@ -1542,6 +1592,14 @@ export class LocalRunExecutor implements RunExecutor {
           );
         }
         let publicEvent = toPublicRunEvent(event);
+        if (event.type === "tool.completed") {
+          const key = displayKey(event.runId, event.callId);
+          const content = displays.get(key);
+          displays.delete(key);
+          if (publicEvent && !event.isError && content !== undefined) {
+            publicEvent = Object.assign({}, publicEvent, { content });
+          }
+        }
         if (
           !evaluationIsolated &&
           publicEvent &&

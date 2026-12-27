@@ -276,11 +276,14 @@ export class McpSdkTransport implements McpClientTransport {
         ...(result.isError !== undefined && result.isError !== null
           ? { isError: Boolean(result.isError) }
           : {}),
+        ...(result.structuredContent !== undefined
+          ? { structuredContent: result.structuredContent as JsonValue }
+          : {}),
       };
     } catch (error) {
       mcpToolMetrics.failures += 1;
       span?.setAttribute("outcome", "error");
-      span?.setAttribute("error", error instanceof Error ? error.message : String(error));
+      span?.setAttribute("error", error instanceof Error ? error.name : "MCPError");
       throw this.mapError(error);
     } finally {
       mcpToolMetrics.latencyMs += Date.now() - started;
