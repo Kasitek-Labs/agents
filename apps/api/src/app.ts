@@ -18,11 +18,19 @@ import {
   inspectPairingCode,
   isLoopbackOrigin,
   listPairings,
+  normalizeServerOrigin,
   pairedReauthorize,
   revokePairingByAdmin,
   revokePairingWithCloudGrant,
   rotateServerIdentityKey,
 } from "../../../packages/core/src/nexus-pairing.js";
+import { NexusBrowserApprovalService } from "../../../packages/core/src/nexus-browser-approval.js";
+import {
+  NEXUS_CONNECT_PATH,
+  nexusConnectHtml,
+  nexusConnectScript,
+  nexusConnectStyles,
+} from "./nexus-browser-approval-ui.js";
 import {
   evaluateEffectiveAccess,
   grantsSatisfy,
@@ -2762,6 +2770,97 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (result.allowed) return false;
     throw new PairingError(429, "RATE_LIMITED", "Too many pairing attempts");
   };
+
+  const nexusBrowserApproval = new NexusBrowserApprovalService(
+    deps.db,
+    deps.config,
+    deps.pairingFetch ? { fetchImpl: deps.pairingFetch } : {},
+  );
+  const nexusConnectOrigin = (request: FastifyRequest): string =>
+    normalizeServerOrigin(
+      deps.config.publicBaseUrl ?? `${request.protocol}://${request.headers.host ?? "127.0.0.1"}`,
+    );
+  const nexusConnectSameOrigin = (request: FastifyRequest): boolean => {
+    const expected = nexusConnectOrigin(request);
+    const origin = request.headers.origin;
+    if (origin && origin !== expected) return false;
+    const site = request.headers["sec-fetch-site"];
+    if (typeof site === "string" && site !== "same-origin" && site !== "none") return false;
+    return true;
+  };
+  const requireNexusConnectAdmin = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+  ): Promise<
+    | { session: { id: string; tenantId: string; principalId: string; role: "admin" | "user" } }
+    | { error: { error: { code: string; message: string; requestId: string } } }
+  > => {
+    const cookie = parseCookies(request.headers.cookie)[sessionCookieName()];
+    const session = cookie ? await uiSessions.verify(cookie) : undefined;
+    if (!session) {
+      return { error: uiError(reply, 401, "UNAUTHORIZED", "No active UI session") };
+    }
+    if (session.role !== "admin") {
+      return { error: uiError(reply, 403, "FORBIDDEN", "A local administrator session is required") };
+    }
+    const csrfToken = request.headers["x-csrf-token"];
+    if (typeof csrfToken !== "string" || !safeTokenEqual(csrfToken, session.csrfToken)) {
+      return { error: uiError(reply, 403, "CSRF_FAILED", "A valid CSRF token is required") };
+    }
+    if (!nexusConnectSameOrigin(request)) {
+      return { error: uiError(reply, 403, "ORIGIN_DENIED", "Request origin is not allowed") };
+    }
+    return { session };
+  };
+
+  app.get(NEXUS_CONNECT_PATH, async (_request, reply) => {
+    applyUiSecurityHeaders(reply);
+    reply.type("text/html; charset=utf-8");
+    return nexusConnectHtml;
+  });
+
+  app.get("/ui/nexus/connect.js", async (_request, reply) => {
+    applyUiSecurityHeaders(reply);
+    reply.type("application/javascript; charset=utf-8");
+    return nexusConnectScript;
+  });
+
+  app.get("/ui/nexus/connect.css", async (_request, reply) => {
+    applyUiSecurityHeaders(reply);
+    reply.type("text/css; charset=utf-8");
+    return nexusConnectStyles;
+  });
+
+  app.post("/ui/nexus/connect/inspect", async (request, reply) => {
+    const auth = await requireNexusConnectAdmin(request, reply);
+    if ("error" in auth) return auth.error;
+    pairingRateLimited(request, "ui-nexus-inspect");
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    return nexusBrowserApproval.inspect(auth.session, {
+      cloudIssuer: body.cloudIssuer,
+      token: body.token,
+      serverOrigin: nexusConnectOrigin(request),
+    });
+  });
+
+  app.post("/ui/nexus/connect/approve", async (request, reply) => {
+    const auth = await requireNexusConnectAdmin(request, reply);
+    if ("error" in auth) return auth.error;
+    pairingRateLimited(request, "ui-nexus-approve");
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    return nexusBrowserApproval.approve(auth.session, {
+      transactionId: body.transactionId,
+      permissions: body.permissions,
+    });
+  });
+
+  app.post("/ui/nexus/connect/deny", async (request, reply) => {
+    const auth = await requireNexusConnectAdmin(request, reply);
+    if ("error" in auth) return auth.error;
+    pairingRateLimited(request, "ui-nexus-deny");
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    return nexusBrowserApproval.deny(auth.session, { transactionId: body.transactionId });
+  });
 
   app.post("/v1/pairing/requests", async (request, reply) => {
     const auth = request.auth!;

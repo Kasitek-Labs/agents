@@ -657,7 +657,8 @@ export interface PairingCapabilitiesResponse {
   protocolVersion: "1.0";
   modes: ["enrollment", "code"];
   enrollmentSupported: true;
-  interactiveApprovalSupported: false;
+  interactiveApprovalSupported: true;
+  interactiveApprovalPath: string;
   serverId: string;
   serverOrigin: string | null;
   keyThumbprint: string;
@@ -676,7 +677,8 @@ export async function getPairingCapabilities(
     protocolVersion: ENROLLMENT_PROTOCOL_VERSION,
     modes: ["enrollment", "code"],
     enrollmentSupported: true,
-    interactiveApprovalSupported: false,
+    interactiveApprovalSupported: true,
+    interactiveApprovalPath: "/ui/nexus/connect",
     serverId: identity.serverId,
     serverOrigin,
     keyThumbprint,

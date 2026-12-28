@@ -50,8 +50,9 @@ docker exec -i -e NEXUS_ENROLL_TOKEN \
   no-echo TTY prompt; `--token` on argv is rejected.
 - `GET /v1/pairing/capabilities` (unauthenticated read-only discovery) advertises
   `product: "nexus"`, `protocolVersion: "1.0"`, `modes: ["enrollment", "code"]`,
-  `enrollmentSupported: true`, `interactiveApprovalSupported: false`, persistent
-  `serverId`, `serverOrigin`, `keyThumbprint`, and `permissionPresets`.
+  `enrollmentSupported: true`, `interactiveApprovalSupported: true`,
+  `interactiveApprovalPath: "/ui/nexus/connect"`, persistent `serverId`, `serverOrigin`,
+  `keyThumbprint`, and `permissionPresets`.
 - `POST /v1/pairing/enroll` (local administrator Bearer key) inspects the enrollment
   via `/.well-known/nexus/configuration` (`enrollment_inspect_url` /
   `enrollment_claim_url`), enforces `product === "nexus"`, signs an ES256
@@ -59,6 +60,16 @@ docker exec -i -e NEXUS_ENROLL_TOKEN \
   pending row idempotently, and returns the non-secret `approvalUrl`
   (`?enrollment=<id>`). Passing `inspectOnly: true` previews workspace and permissions
   without claiming.
+- Browser handoff at `/ui/nexus/connect#token=<nxe_...>&cloudIssuer=<origin>` lets a
+  local administrator approve an enrollment without the CLI. The page reads and
+  immediately scrubs the fragment, keeps the token in page memory only, and posts it
+  same-origin with the existing administrator UI session and CSRF token to
+  `/ui/nexus/connect/inspect`. The server stores a short-lived, session-bound opaque
+  transaction and returns only verified Cloud metadata; `/ui/nexus/connect/approve`
+  accepts only a non-empty subset of the verified requested permissions and runs the
+  existing `enrollWithCloud` claim flow, after which Nexus polling confirms and
+  activates the connection. `/ui/nexus/connect/deny` discards the transaction without
+  claiming. Replay, concurrent approval, cancellation, and expiry fail closed.
 - `POST /v1/pairing/enroll/activate` (DPoP-bound Cloud `nexus-pairing-grant`, exempt
   from Bearer auth alongside `/v1/pairing/complete`) atomically activates the pending
   enrollment pairing (revoking any older active pairing for the same tenant, Cloud
