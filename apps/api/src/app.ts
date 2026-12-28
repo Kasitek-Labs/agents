@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { PoolClient } from "pg";
-import type { AgentVersionConfig, RunRow, ToolConfig } from "../../../packages/contracts/src/types.js";
+import type { AgentVersionConfig, HttpActionSpec, RunRow, ToolConfig } from "../../../packages/contracts/src/types.js";
 import type { Database } from "../../../packages/db/src/db.js";
 import type { ServerConfig } from "../../../packages/core/src/config.js";
 import { authenticate, hashApiKey, type AuthContext } from "../../../packages/core/src/auth.js";
@@ -351,6 +351,19 @@ import {
   testHttpConnection,
   type HttpConnectionInputAuth,
 } from "../../../packages/core/src/http-connections.js";
+import {
+  compileHttpActionDraft,
+  testHttpActionDraft,
+  type HttpActionDraft,
+} from "../../../packages/core/src/http-action-builder.js";
+import {
+  OpenApiImportError,
+  previewOpenApiImport,
+} from "../../../packages/core/src/http-import-openapi.js";
+import {
+  CurlImportError,
+  previewCurlImport,
+} from "../../../packages/core/src/http-import-curl.js";
 import {
   ApiHttpError,
   CursorCodec,
@@ -1336,6 +1349,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return;
     }
     if (error instanceof HttpConnectionError) {
+      reply.code(error.statusCode).send({
+        error: {
+          code: error.code,
+          message: redactSecrets(error.message),
+          ...(error.fieldPath ? { fieldPath: error.fieldPath } : {}),
+          retryable: false,
+          requestId: request.id,
+        },
+      });
+      return;
+    }
+    if (error instanceof OpenApiImportError || error instanceof CurlImportError) {
       reply.code(error.statusCode).send({
         error: {
           code: error.code,
@@ -3029,6 +3054,13 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       },
       webSearch: {
         canManage: canManageWebSearch(auth),
+      },
+      tools: {
+        httpConnections: true,
+        httpActionBuilder: true,
+        httpImporters: ["openapi", "curl"],
+        mcpCatalogueSearch: true,
+        builtinMetadata: true,
       },
       execution: {
         mode: deps.config.executionMode,
@@ -13946,6 +13978,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   const validateManagedHttpTool = async (input: {
     tenantId: string;
+    name?: string;
     kind: string;
     config: Record<string, unknown>;
     connectionId?: unknown;
@@ -13956,7 +13989,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     url?: unknown;
     allowedHosts?: unknown;
     idempotencyHeader?: unknown;
-  }): Promise<{ config: Record<string, unknown>; httpConnectionId: string | null }> => {
+    httpAction?: unknown;
+  }): Promise<{
+    config: Record<string, unknown>;
+    httpConnectionId: string | null;
+    generatedInputSchema?: ToolConfig["inputSchema"];
+  }> => {
     if (input.kind === "mcp") {
       throw new ApiHttpError(400, "MCP_CONNECTION_REQUIRED", "Manage MCP tools through /v1/mcp/connections.");
     }
@@ -14088,8 +14126,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       }
     }
 
+    const httpActionRawForMethod = input.httpAction ?? config.httpAction;
+    const actionMethod =
+      httpActionRawForMethod &&
+      typeof httpActionRawForMethod === "object" &&
+      !Array.isArray(httpActionRawForMethod) &&
+      typeof (httpActionRawForMethod as Record<string, unknown>).method === "string"
+        ? ((httpActionRawForMethod as Record<string, unknown>).method as string).trim().toUpperCase()
+        : undefined;
     const method =
-      typeof config.method === "string" && config.method.trim() ? config.method.trim().toUpperCase() : "POST";
+      typeof config.method === "string" && config.method.trim()
+        ? config.method.trim().toUpperCase()
+        : actionMethod || "POST";
     const risk =
       typeof input.risk === "string" && input.risk.trim()
         ? input.risk.trim()
@@ -14097,7 +14145,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           ? config.risk.trim()
           : method === "GET"
             ? "read"
-            : "write";
+            : method === "DELETE"
+              ? "destructive"
+              : "write";
     config.risk = risk;
 
     const retryRaw = input.retry ?? config.retry;
@@ -14138,6 +14188,68 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     } else if (retry) {
       config.retry = retry;
     }
+    const httpActionRaw = input.httpAction ?? config.httpAction;
+    if (httpActionRaw !== undefined) {
+      if (typeof httpActionRaw !== "object" || httpActionRaw === null || Array.isArray(httpActionRaw)) {
+        throw new ApiHttpError(400, "INVALID_TOOL", "httpAction must be an object", {
+          fieldPath: "httpAction",
+          retryable: false,
+        });
+      }
+      const actionSpec = httpActionRaw as HttpActionSpec;
+      const draft: HttpActionDraft = {
+        name: input.name || "http_action",
+        ...(typeof config.description === "string" ? { description: config.description } : {}),
+        ...(typeof urlValue === "string" ? { url: urlValue } : {}),
+        ...(connection ? { connectionId: connection.id } : {}),
+        ...(typeof (input.risk ?? config.risk) === "string"
+          ? { risk: (input.risk ?? config.risk) as ToolConfig["risk"] }
+          : {}),
+        ...(typeof config.requiresApproval === "boolean"
+          ? { requiresApproval: config.requiresApproval }
+          : {}),
+        ...(Array.isArray(config.requiredGrants)
+          ? { requiredGrants: config.requiredGrants.filter((entry): entry is string => typeof entry === "string") }
+          : {}),
+        ...(typeof config.timeoutMs === "number" ? { timeoutMs: config.timeoutMs } : {}),
+        ...(typeof config.maxResponseBytes === "number" ? { maxResponseBytes: config.maxResponseBytes } : {}),
+        ...(typeof config.totalDeadlineMs === "number" ? { totalDeadlineMs: config.totalDeadlineMs } : {}),
+        ...(allowedHosts ? { allowedHosts } : {}),
+        ...(idempotencyHeader ? { idempotencyHeader } : {}),
+        ...(config.retry && typeof config.retry === "object" && !Array.isArray(config.retry)
+          ? { retry: config.retry as ToolConfig["retry"] }
+          : {}),
+        httpAction: actionSpec,
+      };
+      const compiledResult = compileHttpActionDraft(draft, {
+        ...(connection ? { connectionBaseUrl: connection.base_url } : {}),
+        ...(typeof input.risk === "string" ? { enforcedRisk: input.risk as ToolConfig["risk"] } : {}),
+      });
+      if (!compiledResult.valid || !compiledResult.compiled) {
+        const first = compiledResult.errors[0] ?? {
+          fieldPath: "httpAction",
+          code: "INVALID_HTTP_ACTION",
+          message: "HTTP action draft is invalid",
+        };
+        throw new ApiHttpError(400, "INVALID_TOOL", first.message, {
+          fieldPath: first.fieldPath,
+          retryable: false,
+          details: { errors: compiledResult.errors },
+        });
+      }
+      const { compiled } = compiledResult;
+      config.httpAction = compiled.httpAction;
+      config.method = compiled.httpAction.method;
+      if (!config.url) config.url = compiled.httpAction.pathTemplate;
+      config.risk = compiled.risk;
+      config.requiresApproval = compiled.requiresApproval;
+      if (compiled.outputSchema) config.outputSchema = compiled.outputSchema;
+      return {
+        config,
+        httpConnectionId: connection?.id ?? null,
+        generatedInputSchema: compiled.inputSchema,
+      };
+    }
     return { config, httpConnectionId: connection?.id ?? null };
   };
 
@@ -14145,12 +14257,16 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "tools:write", requestedScope(request));
     const body = request.body as ToolBody;
-    if (!body?.name || !body.inputSchema) {
+    const rawBody = (body ?? {}) as unknown as Record<string, any>;
+    const hasHttpAction =
+      body?.kind === "http" &&
+      (rawBody.httpAction !== undefined ||
+        (body.config && typeof body.config === "object" && "httpAction" in body.config && body.config.httpAction !== undefined));
+    if (!body?.name || (!body.inputSchema && !hasHttpAction)) {
       return { error: { code: "INVALID_TOOL", message: "name and inputSchema are required" } };
     }
     const id = randomUUID();
     const versionId = randomUUID();
-    const rawBody = body as unknown as Record<string, any>;
     let inlineConnectionSpec:
       | {
           id: string;
@@ -14202,6 +14318,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     const validated = await validateManagedHttpTool({
       tenantId: scope.tenantId,
+      name: body.name,
       kind: body.kind,
       config: body.config ?? {},
       connectionId: rawBody.connectionId,
@@ -14220,8 +14337,13 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       url: rawBody.url,
       allowedHosts: rawBody.allowedHosts,
       idempotencyHeader: rawBody.idempotencyHeader,
+      httpAction: rawBody.httpAction,
     });
     const config = validated.config;
+    const effectiveInputSchema = body.inputSchema ?? validated.generatedInputSchema;
+    if (!effectiveInputSchema) {
+      return { error: { code: "INVALID_TOOL", message: "name and inputSchema are required" } };
+    }
     let createdConnection: ReturnType<typeof serializeHttpConnection> | undefined;
     await deps.db.tx(async (client) => {
       if (inlineConnectionSpec) {
@@ -14267,7 +14389,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       await client.query(
         `insert into tools(id, tenant_id, name, kind, schema, config, project_id, environment_id, http_connection_id)
          values ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9)`,
-        [id, scope.tenantId, body.name, body.kind, JSON.stringify(body.inputSchema), JSON.stringify(config), scope.projectId, scope.environmentId, validated.httpConnectionId],
+        [id, scope.tenantId, body.name, body.kind, JSON.stringify(effectiveInputSchema), JSON.stringify(config), scope.projectId, scope.environmentId, validated.httpConnectionId],
       );
       await client.query(
         `insert into ownership_links(
@@ -14279,7 +14401,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       await client.query(
         `insert into tool_versions(id, tool_id, version, schema, config, config_hash)
          values ($1, $2, 1, $3::jsonb, $4::jsonb, $5)`,
-        [versionId, id, JSON.stringify(body.inputSchema), JSON.stringify(config), hashConfig({ schema: body.inputSchema, config })],
+        [versionId, id, JSON.stringify(effectiveInputSchema), JSON.stringify(config), hashConfig({ schema: effectiveInputSchema, config })],
       );
       await auditScoped(client, auth, scope, "tool.create", "tool", id, { versionId });
     });
@@ -14310,22 +14432,28 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       url?: unknown;
       allowedHosts?: unknown;
       idempotencyHeader?: unknown;
+      httpAction?: unknown;
     };
     const tool = await deps.db.one<{
       id: string;
+      name: string;
       kind: ToolConfig["kind"];
       tenant_id: string;
       project_id: string | null;
       environment_id: string | null;
     }>(
-      `select id, kind, tenant_id, project_id, environment_id from tools where id = $1 and tenant_id = $2`,
+      `select id, name, kind, tenant_id, project_id, environment_id from tools where id = $1 and tenant_id = $2`,
       [id, scope.tenantId],
     );
     if (!tool || !resourceInScope(tool, scope)) {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "tool not found" } };
     }
-    if (!body?.schema) {
+    const hasHttpAction =
+      tool.kind === "http" &&
+      (body?.httpAction !== undefined ||
+        (body?.config && typeof body.config === "object" && "httpAction" in body.config && body.config.httpAction !== undefined));
+    if (!body?.schema && !hasHttpAction) {
       reply.code(400);
       return { error: { code: "INVALID_TOOL", message: "schema is required" } };
     }
@@ -14337,6 +14465,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     // published version when the new version omits them.
     const validated = await validateManagedHttpTool({
       tenantId: scope.tenantId,
+      name: tool.name,
       kind: tool.kind,
       config: body.config ?? {},
       connectionId: body.connectionId,
@@ -14346,20 +14475,469 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       url: body.url,
       allowedHosts: body.allowedHosts,
       idempotencyHeader: body.idempotencyHeader ?? latest?.config?.idempotencyHeader,
+      httpAction: body.httpAction,
     });
+    const effectiveSchema = body.schema ?? validated.generatedInputSchema;
+    if (!effectiveSchema) {
+      reply.code(400);
+      return { error: { code: "INVALID_TOOL", message: "schema is required" } };
+    }
     const version = (latest?.version ?? 0) + 1;
     const versionId = randomUUID();
     await deps.db.tx(async (client) => {
       await client.query(
         `insert into tool_versions(id, tool_id, version, schema, config, config_hash)
          values ($1, $2, $3, $4::jsonb, $5::jsonb, $6)`,
-        [versionId, id, version, JSON.stringify(body.schema), JSON.stringify(validated.config), hashConfig({ schema: body.schema, config: validated.config })],
+        [versionId, id, version, JSON.stringify(effectiveSchema), JSON.stringify(validated.config), hashConfig({ schema: effectiveSchema, config: validated.config })],
       );
       if (validated.httpConnectionId) {
         await client.query(`update tools set http_connection_id = $2 where id = $1`, [id, validated.httpConnectionId]);
       }
     });
     return { id: versionId, toolId: id, version };
+  });
+
+  app.post("/v1/tools/http/validate", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "tools:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const rawDraft = (body.draft && typeof body.draft === "object" && !Array.isArray(body.draft)
+      ? body.draft
+      : body) as Record<string, unknown>;
+    const httpActionRaw = rawDraft.httpAction;
+    if (!httpActionRaw || typeof httpActionRaw !== "object" || Array.isArray(httpActionRaw)) {
+      throw new ApiHttpError(400, "INVALID_TOOL", "httpAction object is required", {
+        fieldPath: "httpAction",
+        retryable: false,
+      });
+    }
+    const draft: HttpActionDraft = {
+      name: typeof rawDraft.name === "string" && rawDraft.name.trim() ? rawDraft.name.trim() : "http_action",
+      ...(typeof rawDraft.description === "string" ? { description: rawDraft.description } : {}),
+      ...(typeof rawDraft.url === "string" ? { url: rawDraft.url } : {}),
+      ...(typeof rawDraft.connectionId === "string" ? { connectionId: rawDraft.connectionId } : {}),
+      ...(typeof rawDraft.risk === "string" ? { risk: rawDraft.risk as ToolConfig["risk"] } : {}),
+      ...(typeof rawDraft.requiresApproval === "boolean" ? { requiresApproval: rawDraft.requiresApproval } : {}),
+      ...(Array.isArray(rawDraft.requiredGrants)
+        ? { requiredGrants: rawDraft.requiredGrants.filter((entry): entry is string => typeof entry === "string") }
+        : {}),
+      ...(typeof rawDraft.timeoutMs === "number" ? { timeoutMs: rawDraft.timeoutMs } : {}),
+      ...(typeof rawDraft.maxResponseBytes === "number" ? { maxResponseBytes: rawDraft.maxResponseBytes } : {}),
+      ...(typeof rawDraft.totalDeadlineMs === "number" ? { totalDeadlineMs: rawDraft.totalDeadlineMs } : {}),
+      ...(Array.isArray(rawDraft.allowedHosts)
+        ? { allowedHosts: rawDraft.allowedHosts.filter((entry): entry is string => typeof entry === "string") }
+        : {}),
+      ...(typeof rawDraft.idempotencyHeader === "string" ? { idempotencyHeader: rawDraft.idempotencyHeader } : {}),
+      ...(rawDraft.retry && typeof rawDraft.retry === "object" && !Array.isArray(rawDraft.retry)
+        ? { retry: rawDraft.retry as ToolConfig["retry"] }
+        : {}),
+      httpAction: httpActionRaw as HttpActionSpec,
+    };
+    let connectionBaseUrl: string | undefined;
+    if (draft.connectionId) {
+      const conn = await deps.db.one<{ id: string; base_url: string; status: string }>(
+        `select id, base_url, status from http_connections where id = $1 and tenant_id = $2`,
+        [draft.connectionId, scope.tenantId],
+      );
+      if (!conn) {
+        return {
+          valid: false,
+          inferredPathParams: [],
+          errors: [
+            {
+              fieldPath: "connectionId",
+              code: "CONNECTION_NOT_FOUND",
+              message: "connectionId does not resolve to an approved HTTP connection in this workspace",
+            },
+          ],
+        };
+      }
+      if (conn.status === "disabled" || (await isHttpConnectionRevoked(deps.db, scope.tenantId, conn.id))) {
+        return {
+          valid: false,
+          inferredPathParams: [],
+          errors: [
+            {
+              fieldPath: "connectionId",
+              code: "CONNECTION_DISABLED",
+              message: "connectionId resolves to a disabled or revoked HTTP connection",
+            },
+          ],
+        };
+      }
+      connectionBaseUrl = conn.base_url;
+    }
+    const result = compileHttpActionDraft(draft, {
+      ...(connectionBaseUrl ? { connectionBaseUrl } : {}),
+      ...(typeof body.enforcedRisk === "string" ? { enforcedRisk: body.enforcedRisk as ToolConfig["risk"] } : {}),
+      ...(typeof body.enforcedApproval === "boolean" ? { enforcedApproval: body.enforcedApproval } : {}),
+    });
+    return result;
+  });
+
+  app.post("/v1/tools/http/test", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "tools:write", requestedScope(request));
+    if (!canManageTools(auth) || auth.tenantId !== scope.tenantId) return toolsAccessError(reply);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const rawDraft = (body.draft && typeof body.draft === "object" && !Array.isArray(body.draft)
+      ? body.draft
+      : body) as Record<string, unknown>;
+    const httpActionRaw = rawDraft.httpAction;
+    if (!httpActionRaw || typeof httpActionRaw !== "object" || Array.isArray(httpActionRaw)) {
+      throw new ApiHttpError(400, "INVALID_TOOL", "httpAction object is required", {
+        fieldPath: "httpAction",
+        retryable: false,
+      });
+    }
+    const draft: HttpActionDraft = {
+      name: typeof rawDraft.name === "string" && rawDraft.name.trim() ? rawDraft.name.trim() : "http_action",
+      ...(typeof rawDraft.description === "string" ? { description: rawDraft.description } : {}),
+      ...(typeof rawDraft.url === "string" ? { url: rawDraft.url } : {}),
+      ...(typeof rawDraft.connectionId === "string"
+        ? { connectionId: rawDraft.connectionId }
+        : typeof body.connectionId === "string"
+          ? { connectionId: body.connectionId }
+          : {}),
+      ...(typeof rawDraft.risk === "string" ? { risk: rawDraft.risk as ToolConfig["risk"] } : {}),
+      ...(typeof rawDraft.requiresApproval === "boolean" ? { requiresApproval: rawDraft.requiresApproval } : {}),
+      ...(typeof rawDraft.timeoutMs === "number" ? { timeoutMs: rawDraft.timeoutMs } : {}),
+      ...(typeof rawDraft.maxResponseBytes === "number" ? { maxResponseBytes: rawDraft.maxResponseBytes } : {}),
+      ...(typeof rawDraft.totalDeadlineMs === "number" ? { totalDeadlineMs: rawDraft.totalDeadlineMs } : {}),
+      ...(Array.isArray(rawDraft.allowedHosts)
+        ? { allowedHosts: rawDraft.allowedHosts.filter((entry): entry is string => typeof entry === "string") }
+        : {}),
+      ...(typeof rawDraft.idempotencyHeader === "string" ? { idempotencyHeader: rawDraft.idempotencyHeader } : {}),
+      ...(rawDraft.retry && typeof rawDraft.retry === "object" && !Array.isArray(rawDraft.retry)
+        ? { retry: rawDraft.retry as ToolConfig["retry"] }
+        : {}),
+      httpAction: httpActionRaw as HttpActionSpec,
+    };
+    const result = await testHttpActionDraft(deps.db, deps.config, scope.tenantId, {
+      draft,
+      ...(body.sampleArgs && typeof body.sampleArgs === "object" && !Array.isArray(body.sampleArgs)
+        ? { sampleArgs: body.sampleArgs as Record<string, unknown> }
+        : {}),
+      ...(typeof body.executeLive === "boolean" ? { executeLive: body.executeLive } : {}),
+      ...(typeof body.confirmWrite === "boolean" ? { confirmWrite: body.confirmWrite } : {}),
+      principalId: auth.principalId,
+      ...(typeof body.enforcedRisk === "string" ? { enforcedRisk: body.enforcedRisk as ToolConfig["risk"] } : {}),
+      ...(typeof body.enforcedApproval === "boolean" ? { enforcedApproval: body.enforcedApproval } : {}),
+    });
+    await auditScoped(deps.db, auth, scope, "tool.http.test", "http_action", draft.name, {
+      mode: result.mode,
+      ok: result.ok,
+      statusCode: result.statusCode ?? null,
+    });
+    return result;
+  });
+
+  app.post("/v1/tools/http/import/openapi/preview", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "tools:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const existingRows = await deps.db.query<{
+      id: string;
+      name: string;
+      config: Record<string, unknown>;
+    }>(
+      `select t.id, t.name, t.config from tools t
+       where t.kind = 'http' and ${scopeFilterSql(scope, "t", {
+         tenant: 1,
+         project: 2,
+         environment: 3,
+         legacyDefault: 4,
+       })}`,
+      [scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
+    );
+    const preview = await previewOpenApiImport({
+      ...(typeof body.specText === "string" ? { specText: body.specText } : {}),
+      ...(typeof body.specUrl === "string" ? { specUrl: body.specUrl } : {}),
+      ...(typeof body.search === "string" ? { search: body.search } : {}),
+      ...(typeof body.method === "string" ? { method: body.method } : {}),
+      ...(typeof body.tag === "string" ? { tag: body.tag } : {}),
+      existingTools: existingRows,
+    });
+    return preview;
+  });
+
+  app.post("/v1/tools/http/import/curl/preview", async (request) => {
+    const auth = request.auth!;
+    await resolveScope(deps.db, auth, "tools:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.command !== "string") {
+      throw new ApiHttpError(400, "INVALID_TOOL", "command string is required", {
+        fieldPath: "command",
+        retryable: false,
+      });
+    }
+    const preview = await previewCurlImport({
+      command: body.command,
+      ...(Array.isArray(body.promoteInputs) ? { promoteInputs: body.promoteInputs as never } : {}),
+      ...(typeof body.name === "string" ? { name: body.name } : {}),
+      ...(typeof body.description === "string" ? { description: body.description } : {}),
+    });
+    return preview;
+  });
+
+  app.post("/v1/tools/http/import/commit", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "tools:write", requestedScope(request));
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const operationsRaw = body.operations;
+    if (!Array.isArray(operationsRaw) || operationsRaw.length === 0) {
+      throw new ApiHttpError(400, "INVALID_TOOL", "operations array must be non-empty", {
+        fieldPath: "operations",
+        retryable: false,
+      });
+    }
+    if (body.connectionId !== undefined && body.connection !== undefined) {
+      throw new ApiHttpError(400, "INVALID_TOOL", "Provide either connectionId or connection, not both", {
+        fieldPath: "connection",
+        retryable: false,
+      });
+    }
+    let resolvedConnection: { id: string; base_url: string; status: string } | undefined;
+    let inlineConnectionSpec:
+      | {
+          id: string;
+          name: string;
+          baseUrl: string;
+          healthPath: string | null;
+          preparedAuth: Awaited<ReturnType<typeof prepareHttpConnectionAuth>>;
+        }
+      | undefined;
+    if (body.connection !== undefined) {
+      if (body.connection === null || typeof body.connection !== "object" || Array.isArray(body.connection)) {
+        throw new ApiHttpError(400, "INVALID_TOOL", "connection must be an object", {
+          fieldPath: "connection",
+          retryable: false,
+        });
+      }
+      if (!canManageTools(auth) || auth.tenantId !== scope.tenantId) return toolsAccessError(reply);
+      const connBody = body.connection as Record<string, unknown>;
+      const connName = typeof connBody.name === "string" ? connBody.name.trim() : "";
+      if (!connName || connName.length > 200) {
+        throw new ApiHttpError(400, "INVALID_HTTP_CONNECTION", "connection.name is required", {
+          fieldPath: "connection.name",
+          retryable: false,
+        });
+      }
+      const connBaseUrl = validateHttpConnectionUrl(connBody.baseUrl);
+      const connHealthPath = parseHttpConnectionHealthPath(connBody.healthPath);
+      const { input: connAuthInput } = extractHttpConnectionAuthInput(connBody);
+      const preparedAuth = await prepareHttpConnectionAuth(deps.db, deps.config, scope.tenantId, connAuthInput);
+      inlineConnectionSpec = {
+        id: randomUUID(),
+        name: connName,
+        baseUrl: connBaseUrl,
+        healthPath: connHealthPath,
+        preparedAuth,
+      };
+      resolvedConnection = { id: inlineConnectionSpec.id, base_url: connBaseUrl, status: "unavailable" };
+    } else if (typeof body.connectionId === "string" && body.connectionId.trim()) {
+      const connId = body.connectionId.trim();
+      const row = await deps.db.one<{ id: string; base_url: string; status: string }>(
+        `select id, base_url, status from http_connections where id = $1 and tenant_id = $2`,
+        [connId, scope.tenantId],
+      );
+      if (!row) {
+        throw new ApiHttpError(400, "INVALID_TOOL", "connectionId does not resolve to an approved HTTP connection in this workspace", {
+          fieldPath: "connectionId",
+          retryable: false,
+        });
+      }
+      if (row.status === "disabled" || (await isHttpConnectionRevoked(deps.db, scope.tenantId, row.id))) {
+        throw new ApiHttpError(400, "INVALID_TOOL", "connectionId resolves to a disabled or revoked HTTP connection", {
+          fieldPath: "connectionId",
+          retryable: false,
+        });
+      }
+      resolvedConnection = row;
+    }
+
+    const preparedOps: Array<{
+      name: string;
+      description: string;
+      config: Record<string, unknown>;
+      inputSchema: ToolConfig["inputSchema"];
+      existingToolId: string | null;
+    }> = [];
+    for (let i = 0; i < operationsRaw.length; i += 1) {
+      const op = operationsRaw[i] as Record<string, unknown> | null;
+      if (!op || typeof op !== "object" || Array.isArray(op)) {
+        throw new ApiHttpError(400, "INVALID_TOOL", `operations[${i}] must be an object`, {
+          fieldPath: `operations[${i}]`,
+          retryable: false,
+        });
+      }
+      const name = typeof op.name === "string" ? op.name.trim() : "";
+      const draftAction = op.httpAction ?? op.draft;
+      if (!name || !draftAction || typeof draftAction !== "object" || Array.isArray(draftAction)) {
+        throw new ApiHttpError(400, "INVALID_TOOL", `operations[${i}] requires name and httpAction`, {
+          fieldPath: `operations[${i}]`,
+          retryable: false,
+        });
+      }
+      const description =
+        typeof op.description === "string" && op.description.trim()
+          ? op.description.trim()
+          : `Call ${name}.`;
+      const baseConfig: Record<string, unknown> = {
+        description,
+        ...(op.config && typeof op.config === "object" && !Array.isArray(op.config)
+          ? (op.config as Record<string, unknown>)
+          : {}),
+      };
+      const validated = await validateManagedHttpTool({
+        tenantId: scope.tenantId,
+        name,
+        kind: "http",
+        config: baseConfig,
+        ...(resolvedConnection ? { inlineConnection: resolvedConnection } : {}),
+        outputSchema: op.outputSchema,
+        risk: op.risk,
+        retry: op.retry,
+        url: op.url,
+        allowedHosts: op.allowedHosts,
+        idempotencyHeader: op.idempotencyHeader,
+        httpAction: draftAction,
+      });
+      const existing = await deps.db.one<{ id: string }>(
+        `select t.id from tools t
+         where t.kind = 'http' and t.name = $1 and ${scopeFilterSql(scope, "t", {
+           tenant: 2,
+           project: 3,
+           environment: 4,
+           legacyDefault: 5,
+         })}`,
+        [name, scope.tenantId, scope.projectId, scope.environmentId, legacyDefaultAllowed(scope)],
+      );
+      preparedOps.push({
+        name,
+        description,
+        config: validated.config,
+        inputSchema: validated.generatedInputSchema ?? { type: "object", properties: {} },
+        existingToolId: existing?.id ?? null,
+      });
+    }
+
+    let createdConnection: ReturnType<typeof serializeHttpConnection> | undefined;
+    const created: Array<{ id: string; versionId: string; name: string; version: number }> = [];
+    const updated: Array<{ id: string; versionId: string; name: string; version: number }> = [];
+    await deps.db.tx(async (client) => {
+      if (inlineConnectionSpec) {
+        const dup = await client.query(
+          `select id from http_connections where tenant_id = $1 and lower(name) = lower($2)`,
+          [scope.tenantId, inlineConnectionSpec.name],
+        );
+        if (dup.rows.length > 0) {
+          throw new ApiHttpError(409, "HTTP_CONNECTION_EXISTS", "An HTTP connection with that name already exists", {
+            fieldPath: "connection.name",
+            retryable: false,
+          });
+        }
+        const insertedConn = await client.query<Record<string, unknown>>(
+          `insert into http_connections(
+             id, tenant_id, project_id, environment_id, name, base_url, health_path,
+             auth_type, auth_config, auth_secret_ref_id, encrypted_secret, test_proof,
+             created_by_principal_id
+           ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, 'none', $12)
+           returning *`,
+          [
+            inlineConnectionSpec.id,
+            scope.tenantId,
+            scope.projectId,
+            scope.environmentId,
+            inlineConnectionSpec.name,
+            inlineConnectionSpec.baseUrl,
+            inlineConnectionSpec.healthPath,
+            inlineConnectionSpec.preparedAuth.authType,
+            JSON.stringify(inlineConnectionSpec.preparedAuth.authConfig),
+            inlineConnectionSpec.preparedAuth.authSecretRefId,
+            inlineConnectionSpec.preparedAuth.encryptedSecret,
+            auth.principalId,
+          ],
+        );
+        createdConnection = serializeHttpConnection(insertedConn.rows[0]!);
+        await audit(client, auth, "http_connection.create", "http_connection", inlineConnectionSpec.id, {
+          name: inlineConnectionSpec.name,
+          baseUrl: inlineConnectionSpec.baseUrl,
+          authType: inlineConnectionSpec.preparedAuth.authType,
+        });
+      }
+      for (const op of preparedOps) {
+        const httpConnectionId = resolvedConnection?.id ?? null;
+        if (op.existingToolId) {
+          // Append a new draft version without mutating published versions or agent grants.
+          const latest = await client.query<{ version: number }>(
+            `select max(version)::int as version from tool_versions where tool_id = $1`,
+            [op.existingToolId],
+          );
+          const nextVersion = (latest.rows[0]?.version ?? 0) + 1;
+          const versionId = randomUUID();
+          await client.query(
+            `insert into tool_versions(id, tool_id, version, schema, config, config_hash)
+             values ($1, $2, $3, $4::jsonb, $5::jsonb, $6)`,
+            [
+              versionId,
+              op.existingToolId,
+              nextVersion,
+              JSON.stringify(op.inputSchema),
+              JSON.stringify(op.config),
+              hashConfig({ schema: op.inputSchema, config: op.config }),
+            ],
+          );
+          updated.push({ id: op.existingToolId, versionId, name: op.name, version: nextVersion });
+        } else {
+          const toolId = randomUUID();
+          const versionId = randomUUID();
+          await client.query(
+            `insert into tools(id, tenant_id, name, kind, schema, config, project_id, environment_id, http_connection_id)
+             values ($1, $2, $3, 'http', $4::jsonb, $5::jsonb, $6, $7, $8)`,
+            [
+              toolId,
+              scope.tenantId,
+              op.name,
+              JSON.stringify(op.inputSchema),
+              JSON.stringify(op.config),
+              scope.projectId,
+              scope.environmentId,
+              httpConnectionId,
+            ],
+          );
+          await client.query(
+            `insert into ownership_links(
+               resource_type, resource_id, owning_tenant_id, project_id, environment_id,
+               created_by_tenant_id, created_by_principal_id
+             ) values ('tool', $1, $2, $3, $4, $5, $6)`,
+            [toolId, scope.tenantId, scope.projectId, scope.environmentId, auth.tenantId, auth.principalId],
+          );
+          await client.query(
+            `insert into tool_versions(id, tool_id, version, schema, config, config_hash)
+             values ($1, $2, 1, $3::jsonb, $4::jsonb, $5)`,
+            [
+              versionId,
+              toolId,
+              JSON.stringify(op.inputSchema),
+              JSON.stringify(op.config),
+              hashConfig({ schema: op.inputSchema, config: op.config }),
+            ],
+          );
+          created.push({ id: toolId, versionId, name: op.name, version: 1 });
+        }
+      }
+      await auditScoped(client, auth, scope, "tool.http.import", "http_import", resolvedConnection?.id ?? "inline", {
+        createdCount: created.length,
+        updatedCount: updated.length,
+      });
+    });
+    return {
+      ...(createdConnection ? { connection: createdConnection } : {}),
+      connectionId: resolvedConnection?.id ?? null,
+      created,
+      updated,
+    };
   });
 
   app.get("/v1/tools", async (request) => {

@@ -12,36 +12,177 @@ export interface BuiltinToolCatalogueEntry {
   id: BuiltinToolName;
   label: string;
   description: string;
+  runtimeToolName: string;
+  risk: "read";
+  prerequisites: readonly string[];
+  inputSchema: JsonObject;
 }
+
+const MAX_EXPRESSION_LENGTH = 500;
+const MAX_JSON_INPUT_LENGTH = 1_000_000;
+const MAX_EXTRACTED_OUTPUT_BYTES = 64 * 1024;
+
+const WEB_SEARCH_INPUT_SCHEMA: JsonObject = {
+  type: "object",
+  properties: {
+    query: { type: "string", minLength: 1, maxLength: 500 },
+    limit: { type: "number", minimum: 1, maximum: 10 },
+    freshness: { type: "string", enum: ["day", "week", "month", "year"] },
+    includeDomains: { type: "array", items: { type: "string" } },
+    excludeDomains: { type: "array", items: { type: "string" } },
+  },
+  required: ["query"],
+  additionalProperties: false,
+};
+
+const WEB_FETCH_INPUT_SCHEMA: JsonObject = {
+  type: "object",
+  properties: {
+    url: { type: "string", minLength: 1, maxLength: 2_048 },
+    maxChars: { type: "number", minimum: 1_000, maximum: 50_000 },
+    format: { type: "string", enum: ["text", "markdown"] },
+  },
+  required: ["url"],
+  additionalProperties: false,
+};
+
+const SYSTEM_HEALTH_INPUT_SCHEMA: JsonObject = {
+  type: "object",
+  properties: {},
+  additionalProperties: false,
+};
+
+const CURRENT_TIME_INPUT_SCHEMA: JsonObject = {
+  type: "object",
+  properties: {
+    timezone: {
+      type: "string",
+      minLength: 1,
+      maxLength: 100,
+      description: "IANA timezone name such as Africa/Johannesburg or UTC. Defaults to UTC.",
+    },
+    addDays: {
+      type: "number",
+      minimum: -36_500,
+      maximum: 36_500,
+      description: "Whole or fractional days to add to the current instant.",
+    },
+    addHours: {
+      type: "number",
+      minimum: -876_000,
+      maximum: 876_000,
+      description: "Whole or fractional hours to add to the current instant.",
+    },
+    diffDays: {
+      type: "string",
+      minLength: 1,
+      maxLength: 100,
+      description: "ISO 8601 date or date-time to compare against the current instant.",
+    },
+  },
+  additionalProperties: false,
+};
+
+const CALCULATE_INPUT_SCHEMA: JsonObject = {
+  type: "object",
+  properties: {
+    expression: {
+      type: "string",
+      minLength: 1,
+      maxLength: MAX_EXPRESSION_LENGTH,
+      description:
+        "Arithmetic expression, e.g. \"1200 * 15%\" or \"round(sum(19.99, 4.5, 7.25), 2)\". Use % as a postfix percentage (15% = 0.15).",
+    },
+    precision: {
+      type: "integer",
+      minimum: 0,
+      maximum: 12,
+      description: "Optional decimal places to round the final result to.",
+    },
+  },
+  required: ["expression"],
+  additionalProperties: false,
+};
+
+const JSON_EXTRACT_INPUT_SCHEMA: JsonObject = {
+  type: "object",
+  properties: {
+    json: {
+      description: "JSON string, object, or array to inspect.",
+      anyOf: [{ type: "string" }, { type: "object" }, { type: "array" }],
+    },
+    path: {
+      type: "string",
+      minLength: 1,
+      maxLength: 500,
+      description: "Optional dot/bracket path, for example users[0].name, $['meta'].count, or items[2].",
+    },
+  },
+  required: ["json"],
+  additionalProperties: false,
+};
 
 /** Server-owned catalogue of built-in tools, returned by GET /v1/tools/builtin. */
 export const BUILTIN_TOOL_CATALOGUE: readonly BuiltinToolCatalogueEntry[] = [
-  { id: "web_search", label: "Web search", description: "Search the live web." },
-  { id: "web_fetch", label: "Web fetch", description: "Read a public web page." },
-  { id: "system_health", label: "System health", description: "Inspect service health." },
+  {
+    id: "web_search",
+    label: "Web search",
+    description: "Search the live web.",
+    runtimeToolName: "web_search",
+    risk: "read",
+    prerequisites: ["Configure and enable a web search provider under Providers → Web search."],
+    inputSchema: WEB_SEARCH_INPUT_SCHEMA,
+  },
+  {
+    id: "web_fetch",
+    label: "Web fetch",
+    description: "Read a public web page.",
+    runtimeToolName: "web_fetch",
+    risk: "read",
+    prerequisites: ["Configure and enable a web search provider under Providers → Web search."],
+    inputSchema: WEB_FETCH_INPUT_SCHEMA,
+  },
+  {
+    id: "system_health",
+    label: "System health",
+    description: "Inspect service health.",
+    runtimeToolName: "kasitek_service_health",
+    risk: "read",
+    prerequisites: ["Requires the runtime system health checker to be enabled on the server."],
+    inputSchema: SYSTEM_HEALTH_INPUT_SCHEMA,
+  },
   {
     id: "current_time",
     label: "Current time",
     description: "Get the current time in any timezone, with date math.",
+    runtimeToolName: "current_time",
+    risk: "read",
+    prerequisites: [],
+    inputSchema: CURRENT_TIME_INPUT_SCHEMA,
   },
   {
     id: "calculate",
     label: "Calculator",
     description: "Evaluate arithmetic, percentages and totals safely.",
+    runtimeToolName: "calculate",
+    risk: "read",
+    prerequisites: [],
+    inputSchema: CALCULATE_INPUT_SCHEMA,
   },
   {
     id: "json_extract",
     label: "JSON extract",
     description: "Extract values from JSON with dot and bracket paths.",
+    runtimeToolName: "json_extract",
+    risk: "read",
+    prerequisites: [],
+    inputSchema: JSON_EXTRACT_INPUT_SCHEMA,
   },
 ];
 
 export function builtinToolCatalogue(): BuiltinToolCatalogueEntry[] {
-  return BUILTIN_TOOL_CATALOGUE.map((entry) => ({ ...entry }));
+  return BUILTIN_TOOL_CATALOGUE.map((entry) => structuredClone(entry));
 }
-
-const MAX_EXPRESSION_LENGTH = 500;
-const MAX_JSON_INPUT_LENGTH = 1_000_000;
 
 function errorObject(error: unknown): JsonObject {
   return { error: error instanceof Error ? error.message : String(error) };
@@ -109,36 +250,7 @@ function createCurrentTimeTool(now: () => Date): ToolDefinition {
     risk: "read",
     displayName: "Current time",
     parallelSafe: true,
-    inputSchema: {
-      type: "object",
-      properties: {
-        timezone: {
-          type: "string",
-          minLength: 1,
-          maxLength: 100,
-          description: "IANA timezone name such as Africa/Johannesburg or UTC. Defaults to UTC.",
-        },
-        addDays: {
-          type: "number",
-          minimum: -36_500,
-          maximum: 36_500,
-          description: "Whole or fractional days to add to the current instant.",
-        },
-        addHours: {
-          type: "number",
-          minimum: -876_000,
-          maximum: 876_000,
-          description: "Whole or fractional hours to add to the current instant.",
-        },
-        diffDays: {
-          type: "string",
-          minLength: 1,
-          maxLength: 100,
-          description: "ISO 8601 date or date-time to compare against the current instant.",
-        },
-      },
-      additionalProperties: false,
-    },
+    inputSchema: CURRENT_TIME_INPUT_SCHEMA,
     async execute(args) {
       try {
         const timezone =
@@ -452,26 +564,7 @@ function createCalculateTool(): ToolDefinition {
     risk: "read",
     displayName: "Calculate",
     parallelSafe: true,
-    inputSchema: {
-      type: "object",
-      properties: {
-        expression: {
-          type: "string",
-          minLength: 1,
-          maxLength: MAX_EXPRESSION_LENGTH,
-          description:
-            "Arithmetic expression, e.g. \"1200 * 15%\" or \"round(sum(19.99, 4.5, 7.25), 2)\". Use % as a postfix percentage (15% = 0.15).",
-        },
-        precision: {
-          type: "integer",
-          minimum: 0,
-          maximum: 12,
-          description: "Optional decimal places to round the final result to.",
-        },
-      },
-      required: ["expression"],
-      additionalProperties: false,
-    },
+    inputSchema: CALCULATE_INPUT_SCHEMA,
     async execute(args) {
       try {
         if (typeof args.expression !== "string") throw new Error("expression must be a string");
@@ -647,23 +740,7 @@ function createJsonExtractTool(): ToolDefinition {
     risk: "read",
     displayName: "JSON extract",
     parallelSafe: true,
-    inputSchema: {
-      type: "object",
-      properties: {
-        json: {
-          description: "JSON string, object, or array to inspect.",
-          anyOf: [{ type: "string" }, { type: "object" }, { type: "array" }],
-        },
-        path: {
-          type: "string",
-          minLength: 1,
-          maxLength: 500,
-          description: "Optional dot/bracket path, for example users[0].name, $['meta'].count, or items[2].",
-        },
-      },
-      required: ["json"],
-      additionalProperties: false,
-    },
+    inputSchema: JSON_EXTRACT_INPUT_SCHEMA,
     async execute(args) {
       try {
         const raw = args.json;
@@ -694,6 +771,20 @@ function createJsonExtractTool(): ToolDefinition {
               found: false,
               path: args.path,
               error: `Path not found at segment ${lookup.missingAt + 1}`,
+            };
+          }
+          const serialized = JSON.stringify(lookup.value) ?? "";
+          const byteLength = Buffer.byteLength(serialized, "utf8");
+          if (byteLength > MAX_EXTRACTED_OUTPUT_BYTES) {
+            return {
+              found: true,
+              path: args.path,
+              type: jsonTypeOf(lookup.value),
+              truncated: true,
+              byteLength,
+              maxBytes: MAX_EXTRACTED_OUTPUT_BYTES,
+              summary: summarizeJson(lookup.value),
+              ...(typeof lookup.value === "string" ? { preview: lookup.value.slice(0, 4096) } : {}),
             };
           }
           return {

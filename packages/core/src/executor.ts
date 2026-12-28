@@ -499,6 +499,7 @@ async function toolFromRow(
     target?: string;
     displayName?: string;
     annotations?: ToolConfig["annotations"];
+    httpAction?: ToolConfig["httpAction"];
   };
   const policy = (row.policy ?? {}) as { requiresApproval?: boolean; timeoutMs?: number };
   const effectiveGrants =
@@ -539,6 +540,7 @@ async function toolFromRow(
       : {}),
     ...(extra.idempotencyHeader ? { idempotencyHeader: extra.idempotencyHeader } : {}),
     ...(extra.allowedHosts ? { allowedHosts: extra.allowedHosts } : {}),
+    ...(extra.httpAction ? { httpAction: extra.httpAction } : {}),
     ...(row.kind === "mcp" ? { mcp: extra.mcp } : {}),
   };
   // Sandbox isolation refuses unsafe tools before any credential resolution.
@@ -752,12 +754,27 @@ async function checkEngineHealth(config: ServerConfig, tenantId: string): Promis
         signal: AbortSignal.timeout(3_000),
       });
       return response.ok ? "ok" : `http_${response.status}`;
-    } catch (error) {
-      return `unreachable: ${error instanceof Error ? error.message : String(error)}`;
+    } catch {
+      return "unreachable";
     }
   };
   const [health, ready] = await Promise.all([probe("/health"), probe("/ready")]);
   return { configured: true, health, ready };
+}
+
+function sanitizeHealthObject(value: JsonObject): JsonObject {
+  const sanitized: JsonObject = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === "error" || key === "message") continue;
+    if (typeof entry === "string" && entry.startsWith("unreachable:")) {
+      sanitized[key] = "unreachable";
+    } else if (typeof entry === "string" && entry.startsWith("unavailable:")) {
+      sanitized[key] = "unavailable";
+    } else {
+      sanitized[key] = entry;
+    }
+  }
+  return sanitized;
 }
 
 function createSystemHealthPort(options: {
@@ -771,15 +788,19 @@ function createSystemHealthPort(options: {
       const database = await options.db
         .one<{ ok: number }>("select 1 as ok")
         .then(() => "ok")
-        .catch((error) => `unavailable: ${error instanceof Error ? error.message : String(error)}`);
-      const engine = await checkEngineHealth(options.config, tenantId);
+        .catch(() => "unavailable");
+      const engine = sanitizeHealthObject(
+        await checkEngineHealth(options.config, tenantId).catch(() => ({
+          configured: true,
+          status: "unavailable",
+        })),
+      );
       const mcp = options.mcp
         ? await options.mcp
             .health(tenantId)
-            .then((health) => health as unknown as JsonObject)
-            .catch((error) => ({
+            .then((health) => sanitizeHealthObject(health as unknown as JsonObject))
+            .catch(() => ({
               status: "unavailable",
-              error: error instanceof Error ? error.message : String(error),
             }))
         : { configured: false };
       return { server: "ok", database, engine, mcp };

@@ -2357,6 +2357,31 @@ export const openapiOperations = [
     "description": null
   },
   {
+    "method": "POST",
+    "path": "/v1/tools/http/validate",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/tools/http/test",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/tools/http/import/openapi/preview",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/tools/http/import/curl/preview",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/tools/http/import/commit",
+    "description": null
+  },
+  {
     "method": "GET",
     "path": "/v1/tools/builtin",
     "description": null

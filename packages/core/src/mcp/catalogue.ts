@@ -2,7 +2,14 @@ import { oauthFamilyForCatalogueId } from "./oauth-apps.js";
 import type { McpCuratedRegistryMapping } from "./registry-types.js";
 import type { McpCatalogueEntry } from "./types.js";
 
-export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
+export type McpCatalogueHosting = "hosted" | "self_hosted";
+
+export interface McpCatalogueEntryWithMetadata extends McpCatalogueEntry {
+  hosting: McpCatalogueHosting;
+  prerequisites: readonly string[];
+}
+
+export const MCP_CATALOGUE: readonly McpCatalogueEntryWithMetadata[] = [
   {
     id: "linear",
     name: "Linear",
@@ -14,6 +21,8 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://linear.app/docs/mcp",
     risk: "medium",
     requiresSetup: false,
+    hosting: "hosted",
+    prerequisites: ["Linear account with OAuth consent access."],
     icon: { text: "L", color: "#5e6ad2" },
   },
   {
@@ -27,6 +36,8 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://developers.notion.com/guides/mcp/get-started-with-mcp",
     risk: "medium",
     requiresSetup: false,
+    hosting: "hosted",
+    prerequisites: ["Notion workspace account with OAuth consent access."],
     icon: { text: "N", color: "#111111" },
   },
   {
@@ -40,6 +51,8 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://docs.sentry.io/product/sentry-mcp/",
     risk: "medium",
     requiresSetup: false,
+    hosting: "hosted",
+    prerequisites: ["Sentry account with OAuth consent access."],
     icon: { text: "S", color: "#362d59" },
   },
   {
@@ -54,6 +67,8 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
       "https://support.atlassian.com/atlassian-ai-gateway/docs/get-started-with-the-atlassian-remote-mcp-server",
     risk: "medium",
     requiresSetup: false,
+    hosting: "hosted",
+    prerequisites: ["Atlassian account with access to Jira, Confluence, or Compass."],
     icon: { text: "A", color: "#0052cc" },
   },
   {
@@ -67,6 +82,8 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://docs.stripe.com/mcp",
     risk: "high",
     requiresSetup: false,
+    hosting: "hosted",
+    prerequisites: ["Stripe account with OAuth consent access."],
     icon: { text: "S", color: "#635bff" },
   },
   {
@@ -82,6 +99,11 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     risk: "high",
     requiresSetup: true,
     setupNote: "Requires GitHub Copilot access. Configure a GitHub OAuth app in Settings → OAuth apps or use a bearer connection with a personal access token.",
+    hosting: "hosted",
+    prerequisites: [
+      "GitHub Copilot access.",
+      "GitHub OAuth app configured in Settings → OAuth apps, or a bearer connection with a personal access token.",
+    ],
     icon: { text: "G", color: "#24292f" },
   },
   {
@@ -96,6 +118,11 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     risk: "high",
     requiresSetup: true,
     setupNote: "Configure a Slack OAuth app with the MCP feature enabled in Settings → OAuth apps.",
+    hosting: "hosted",
+    prerequisites: [
+      "Slack OAuth app with the MCP feature enabled, configured in Settings → OAuth apps.",
+      "Slack workspace authorization during OAuth consent.",
+    ],
     icon: { text: "S", color: "#4a154b" },
   },
   {
@@ -110,6 +137,11 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     risk: "high",
     requiresSetup: true,
     setupNote: "Requires a Google Cloud OAuth 2.0 Web application client with “Use this client for an AI-powered agent” enabled. Register the callback URL shown in Settings → OAuth apps.",
+    hosting: "hosted",
+    prerequisites: [
+      "Google Cloud OAuth 2.0 Web application client with “Use this client for an AI-powered agent” enabled.",
+      "Register the OAuth callback URL shown in Settings → OAuth apps.",
+    ],
     icon: { text: "D", color: "#4285f4" },
   },
   {
@@ -124,6 +156,11 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     risk: "high",
     requiresSetup: true,
     setupNote: "Requires a Google Cloud OAuth 2.0 Web application client with “Use this client for an AI-powered agent” enabled. Register the callback URL shown in Settings → OAuth apps.",
+    hosting: "hosted",
+    prerequisites: [
+      "Google Cloud OAuth 2.0 Web application client with “Use this client for an AI-powered agent” enabled.",
+      "Register the OAuth callback URL shown in Settings → OAuth apps.",
+    ],
     icon: { text: "M", color: "#ea4335" },
   },
   {
@@ -138,6 +175,11 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     risk: "high",
     requiresSetup: true,
     setupNote: "Requires a Google Cloud OAuth 2.0 Web application client with “Use this client for an AI-powered agent” enabled. Register the callback URL shown in Settings → OAuth apps.",
+    hosting: "hosted",
+    prerequisites: [
+      "Google Cloud OAuth 2.0 Web application client with “Use this client for an AI-powered agent” enabled.",
+      "Register the OAuth callback URL shown in Settings → OAuth apps.",
+    ],
     icon: { text: "C", color: "#4285f4" },
   },
   {
@@ -152,6 +194,11 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     risk: "high",
     requiresSetup: true,
     setupNote: "Configure an Asana OAuth app in Settings → OAuth apps.",
+    hosting: "hosted",
+    prerequisites: [
+      "Asana OAuth app configured in Settings → OAuth apps.",
+      "Asana account with OAuth consent access.",
+    ],
     icon: { text: "A", color: "#f06a6a" },
   },
   {
@@ -165,6 +212,8 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://vercel.com/docs/mcp/vercel-mcp",
     risk: "medium",
     requiresSetup: false,
+    hosting: "hosted",
+    prerequisites: ["Vercel account with OAuth consent access."],
     icon: { text: "V", color: "#000000" },
   },
   {
@@ -178,6 +227,8 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://developers.cloudflare.com/agents/model-context-protocol/",
     risk: "high",
     requiresSetup: false,
+    hosting: "hosted",
+    prerequisites: ["Cloudflare account with OAuth consent access."],
     icon: { text: "C", color: "#f38020" },
   },
   {
@@ -191,6 +242,8 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://neon.com/docs/ai/neon-mcp-server",
     risk: "high",
     requiresSetup: false,
+    hosting: "hosted",
+    prerequisites: ["Neon account with OAuth consent access."],
     icon: { text: "N", color: "#00e599" },
   },
   {
@@ -204,6 +257,8 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://posthog.com/docs/model-context-protocol",
     risk: "medium",
     requiresSetup: false,
+    hosting: "hosted",
+    prerequisites: ["PostHog account with OAuth consent access."],
     icon: { text: "P", color: "#1d4aff" },
   },
   {
@@ -217,6 +272,8 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://docs.gitlab.com/user/model_context_protocol/",
     risk: "high",
     requiresSetup: false,
+    hosting: "hosted",
+    prerequisites: ["GitLab account with OAuth consent access."],
     icon: { text: "G", color: "#fc6d26" },
   },
   {
@@ -230,6 +287,8 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://docs.datadoghq.com/mcp_server/",
     risk: "high",
     requiresSetup: false,
+    hosting: "hosted",
+    prerequisites: ["Datadog account with OAuth consent access."],
     icon: { text: "D", color: "#632ca6" },
   },
   {
@@ -243,6 +302,8 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://developers.hubspot.com/docs/guides/apps/mcp/overview",
     risk: "high",
     requiresSetup: false,
+    hosting: "hosted",
+    prerequisites: ["HubSpot account with OAuth consent access."],
     icon: { text: "H", color: "#ff7a59" },
   },
   {
@@ -257,6 +318,11 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     risk: "high",
     requiresSetup: true,
     setupNote: "Configure a PayPal OAuth app with MCP features enabled in Settings → OAuth apps.",
+    hosting: "hosted",
+    prerequisites: [
+      "PayPal OAuth app with MCP features enabled, configured in Settings → OAuth apps.",
+      "PayPal account with OAuth consent access.",
+    ],
     icon: { text: "P", color: "#003087" },
   },
   {
@@ -270,6 +336,8 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://help.clickup.com/hc/en-us/articles/42911096375831-ClickUp-MCP",
     risk: "high",
     requiresSetup: false,
+    hosting: "hosted",
+    prerequisites: ["ClickUp workspace account with OAuth consent access."],
     icon: { text: "C", color: "#7b68ee" },
   },
   {
@@ -283,6 +351,8 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://developer.monday.com/apps/docs/mondaycom-mcp",
     risk: "high",
     requiresSetup: false,
+    hosting: "hosted",
+    prerequisites: ["monday.com account with OAuth consent access."],
     icon: { text: "M", color: "#ff3d57" },
   },
   {
@@ -296,6 +366,8 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://support.airtable.com/docs/airtable-mcp-server",
     risk: "high",
     requiresSetup: false,
+    hosting: "hosted",
+    prerequisites: ["Airtable account with OAuth consent access."],
     icon: { text: "A", color: "#18bfff" },
   },
   {
@@ -310,6 +382,11 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     risk: "high",
     requiresSetup: true,
     setupNote: "Configure a Box OAuth app for the remote MCP server in Settings → OAuth apps and register the callback URL shown there.",
+    hosting: "hosted",
+    prerequisites: [
+      "Box OAuth app for the remote MCP server configured in Settings → OAuth apps.",
+      "Register the OAuth callback URL shown in Settings → OAuth apps.",
+    ],
     icon: { text: "B", color: "#0061d5" },
   },
   {
@@ -323,6 +400,8 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = [
     docsUrl: "https://docs.zapier.com/mcp/home",
     risk: "high",
     requiresSetup: false,
+    hosting: "hosted",
+    prerequisites: ["Zapier account with MCP access enabled."],
     icon: { text: "Z", color: "#ff4f00" },
   },
 ];
@@ -339,7 +418,7 @@ export function catalogueVerification(entry: McpCatalogueEntry): string[] {
   ];
 }
 
-export function catalogueEntry(id: string): McpCatalogueEntry | undefined {
+export function catalogueEntry(id: string): McpCatalogueEntryWithMetadata | undefined {
   return MCP_CATALOGUE.find((entry) => entry.id === id);
 }
 
