@@ -9904,8 +9904,43 @@ export interface paths {
                     "application/json": {
                         name: string;
                         baseUrl: string;
-                        healthPath?: string;
-                        secretRefId?: string;
+                        healthPath?: string | null;
+                        /** @enum {string} */
+                        authType?: "none" | "bearer" | "api_key" | "basic" | "custom_headers";
+                        secretRefId?: string | null;
+                        secret?: string | null;
+                        username?: string | null;
+                        password?: string | null;
+                        headerName?: string | null;
+                        paramName?: string | null;
+                        /** @enum {string|null} */
+                        location?: "header" | "query" | null;
+                        prefix?: string | null;
+                        headers?: {
+                            [key: string]: string;
+                        } | null;
+                        headerSecretRefs?: {
+                            [key: string]: string;
+                        } | null;
+                        auth?: {
+                            /** @enum {string} */
+                            authType?: "none" | "bearer" | "api_key" | "basic" | "custom_headers";
+                            secretRefId?: string | null;
+                            secret?: string | null;
+                            username?: string | null;
+                            password?: string | null;
+                            headerName?: string | null;
+                            paramName?: string | null;
+                            /** @enum {string|null} */
+                            location?: "header" | "query" | null;
+                            prefix?: string | null;
+                            headers?: {
+                                [key: string]: string;
+                            } | null;
+                            headerSecretRefs?: {
+                                [key: string]: string;
+                            } | null;
+                        };
                     };
                 };
             };
@@ -10090,8 +10125,43 @@ export interface paths {
                     "application/json": {
                         name?: string;
                         baseUrl?: string;
-                        healthPath?: string;
+                        healthPath?: string | null;
+                        /** @enum {string} */
+                        authType?: "none" | "bearer" | "api_key" | "basic" | "custom_headers";
                         secretRefId?: string | null;
+                        secret?: string | null;
+                        username?: string | null;
+                        password?: string | null;
+                        headerName?: string | null;
+                        paramName?: string | null;
+                        /** @enum {string|null} */
+                        location?: "header" | "query" | null;
+                        prefix?: string | null;
+                        headers?: {
+                            [key: string]: string;
+                        } | null;
+                        headerSecretRefs?: {
+                            [key: string]: string;
+                        } | null;
+                        auth?: {
+                            /** @enum {string} */
+                            authType?: "none" | "bearer" | "api_key" | "basic" | "custom_headers";
+                            secretRefId?: string | null;
+                            secret?: string | null;
+                            username?: string | null;
+                            password?: string | null;
+                            headerName?: string | null;
+                            paramName?: string | null;
+                            /** @enum {string|null} */
+                            location?: "header" | "query" | null;
+                            prefix?: string | null;
+                            headers?: {
+                                [key: string]: string;
+                            } | null;
+                            headerSecretRefs?: {
+                                [key: string]: string;
+                            } | null;
+                        };
                         revision?: number;
                     };
                 };
@@ -10155,6 +10225,306 @@ export interface paths {
                 };
             };
         };
+        trace?: never;
+    };
+    "/v1/http-connections/{id}/dependencies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect tools, agents and deployments depending on an HTTP connection */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description HTTP connection dependencies */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            dependencies: {
+                                tools: {
+                                    id: string;
+                                    name: string;
+                                }[];
+                                agents: {
+                                    id: string;
+                                    name: string;
+                                }[];
+                                deployments: {
+                                    id: string;
+                                    name: string;
+                                    agentId: string;
+                                }[];
+                            };
+                        };
+                    };
+                };
+                /** @description unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description HTTP connection not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/http-connections/{id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Run an optional safe read-only test for a managed HTTP connection */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        path?: string;
+                        /** @enum {string} */
+                        method?: "GET" | "HEAD";
+                    };
+                };
+            };
+            responses: {
+                /** @description HTTP connection test result */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            result: {
+                                ok: boolean;
+                                status: string;
+                                /** @enum {string} */
+                                verificationState: "saved" | "unverified" | "verified" | "authentication_required" | "disabled";
+                                /** @enum {string} */
+                                proof: "none" | "reachability" | "authenticated";
+                                latencyMs: number;
+                                message: string;
+                            };
+                        };
+                    };
+                };
+                /** @description invalid test request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description tools:write or workspace admin required */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description HTTP connection not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/http-connections/{id}/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rotate credentials on a managed HTTP connection */
+        post: {
+            parameters: {
+                query?: never;
+                header?: {
+                    "If-Match"?: string;
+                };
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        revision?: number;
+                        testPath?: string;
+                        /** @enum {string} */
+                        authType?: "none" | "bearer" | "api_key" | "basic" | "custom_headers";
+                        secretRefId?: string | null;
+                        secret?: string | null;
+                        username?: string | null;
+                        password?: string | null;
+                        headerName?: string | null;
+                        paramName?: string | null;
+                        /** @enum {string|null} */
+                        location?: "header" | "query" | null;
+                        prefix?: string | null;
+                        headers?: {
+                            [key: string]: string;
+                        } | null;
+                        headerSecretRefs?: {
+                            [key: string]: string;
+                        } | null;
+                        auth?: {
+                            /** @enum {string} */
+                            authType?: "none" | "bearer" | "api_key" | "basic" | "custom_headers";
+                            secretRefId?: string | null;
+                            secret?: string | null;
+                            username?: string | null;
+                            password?: string | null;
+                            headerName?: string | null;
+                            paramName?: string | null;
+                            /** @enum {string|null} */
+                            location?: "header" | "query" | null;
+                            prefix?: string | null;
+                            headers?: {
+                                [key: string]: string;
+                            } | null;
+                            headerSecretRefs?: {
+                                [key: string]: string;
+                            } | null;
+                        };
+                    };
+                };
+            };
+            responses: {
+                /** @description HTTP connection credential rotated */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            connection: components["schemas"]["HttpConnection"];
+                            rotationId: string;
+                            credentialVersion: number;
+                            probed: boolean;
+                            /** @enum {string} */
+                            proof: "none" | "reachability" | "authenticated";
+                        };
+                    };
+                };
+                /** @description invalid credential or failed validation probe */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description tools:write or workspace admin required */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description HTTP connection not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description revision conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/connections/{id}/rotations": {
@@ -31129,9 +31499,28 @@ export interface components {
             environmentId?: string | null;
             name: string;
             baseUrl: string;
-            healthPath: string;
+            healthPath: string | null;
+            /** @enum {string} */
+            authType?: "none" | "bearer" | "api_key" | "basic" | "custom_headers";
             hasAuth: boolean;
+            secretRefId?: string | null;
+            authConfig?: {
+                headerName?: string;
+                prefix?: string;
+                /** @enum {string} */
+                location?: "header" | "query";
+                paramName?: string;
+                username?: string;
+                headerNames?: string[];
+                headerSecretRefs?: {
+                    [key: string]: string;
+                };
+            };
             status: string;
+            /** @enum {string} */
+            verificationState?: "saved" | "unverified" | "verified" | "authentication_required" | "disabled";
+            /** @enum {string} */
+            testProof?: "none" | "reachability" | "authenticated";
             /** Format: date-time */
             lastHealthAt?: string | null;
             lastErrorCode?: string | null;

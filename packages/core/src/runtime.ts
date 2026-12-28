@@ -22,10 +22,10 @@ import {
   type RunIdentity,
   type ToolDefinition,
 } from "@kasitek/runtime";
-import { createHmac } from "node:crypto";
 import type { ServerConfig } from "./config.js";
+import { executeHttpTool } from "./http-tools.js";
 import { createResilientModelProvider } from "./resilience.js";
-import { assertSafeToolUrl, redactSecrets } from "./security.js";
+import { redactSecrets } from "./security.js";
 import { McpToolNameConflictError } from "./mcp/errors.js";
 import {
   areIdenticalToolBindings,
@@ -230,69 +230,7 @@ async function invokeTool(
       if (tool.kind === "mcp") {
         throw new Error(`MCP tool "${tool.name}" must be resolved by the MCP adapter`);
       }
-      if (!tool.url) throw new Error(`HTTP tool "${tool.name}" requires a url`);
-      const target = assertSafeToolUrl(tool.url, tool.allowedHosts);
-      const body = JSON.stringify(args);
-      const method = (tool.method ?? "POST").toUpperCase();
-      if (method === "GET" || method === "HEAD") {
-        for (const [key, value] of Object.entries(args)) {
-          if (value === undefined || value === null) continue;
-          if (Array.isArray(value)) {
-            for (const item of value) target.searchParams.append(key, String(item));
-          } else if (typeof value === "object") {
-            target.searchParams.set(key, JSON.stringify(value));
-          } else {
-            target.searchParams.set(key, String(value));
-          }
-        }
-      }
-      const timestamp = String(Date.now());
-      const signature = tool.signingSecret
-        ? createHmac("sha256", tool.signingSecret)
-            .update(`${timestamp}\n${tool.method ?? "POST"}\n${target}\n${body}`)
-            .digest("hex")
-        : undefined;
-      const maxAttempts = Math.max(1, tool.retry?.maxAttempts ?? 1);
-      const backoffMs = tool.retry?.backoffMs ?? 100;
-      let lastError: unknown;
-      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(new Error("tool timeout")), tool.timeoutMs ?? 30_000);
-        const signal = AbortSignal.any([ctx.signal, controller.signal]);
-        try {
-          const hasBody = method !== "GET" && method !== "HEAD";
-          const response = await fetch(target, {
-            method,
-            headers: {
-              ...(hasBody ? { "content-type": "application/json" } : {}),
-              ...(tool.authToken ? { authorization: `Bearer ${tool.authToken}` } : {}),
-              [tool.idempotencyHeader ?? "idempotency-key"]: ctx.idempotencyKey ?? `${ctx.runId}:${ctx.callId}`,
-              "x-run-id": ctx.runId,
-              "x-tenant-id": String(ctx.identity.tenantId ?? ""),
-              "x-tool-call-id": ctx.callId,
-              "x-timestamp": timestamp,
-              ...(signature ? { "x-signature": signature } : {}),
-            },
-            ...(hasBody ? { body } : {}),
-            signal,
-          });
-          if (response.ok) {
-            return (await response.json()) as JsonValue;
-          }
-          lastError = new Error(`Tool ${tool.name} returned HTTP ${response.status}`);
-          if (response.status < 500 && response.status !== 429) {
-            (lastError as Error & { definitive?: boolean }).definitive = true;
-            throw lastError;
-          }
-        } catch (error) {
-          lastError = error;
-          if (ctx.signal.aborted || attempt === maxAttempts) throw error;
-        } finally {
-          clearTimeout(timeout);
-        }
-        if (attempt < maxAttempts) await new Promise((resolve) => setTimeout(resolve, backoffMs));
-      }
-  throw lastError instanceof Error ? lastError : new Error(`Tool ${tool.name} failed`);
+      return executeHttpTool(tool, args, ctx);
 }
 
 export interface SystemHealthPort {

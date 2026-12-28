@@ -19,6 +19,13 @@ import type { CitationMode } from "../../core/src/knowledge/contracts.js";
 /** Context policy as persisted in an agent version. Summarizers are host functions. */
 export type StoredContextPolicy = Omit<ContextPolicy, "summarizer">;
 
+export type HttpToolAuthResolved =
+  | { type: "none" }
+  | { type: "bearer"; token: string; headerName?: string; prefix?: string }
+  | { type: "api_key"; location: "header" | "query"; name: string; value: string }
+  | { type: "basic"; username: string; password: string }
+  | { type: "custom_headers"; headers: Record<string, string> };
+
 export interface ToolConfig {
   name: string;
   description: string;
@@ -57,6 +64,11 @@ export interface ToolConfig {
   };
   idempotencyHeader?: string;
   mcp?: JsonObject;
+  httpAuth?: HttpToolAuthResolved;
+  approvedOrigin?: string;
+  maxResponseBytes?: number;
+  totalDeadlineMs?: number;
+  allowPrivateUrls?: boolean;
 }
 
 export interface DelegateConfig {

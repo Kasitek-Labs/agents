@@ -1765,13 +1765,82 @@
             "type": "string"
           },
           "healthPath": {
-            "type": "string"
+            "type": "string",
+            "nullable": true
+          },
+          "authType": {
+            "type": "string",
+            "enum": [
+              "none",
+              "bearer",
+              "api_key",
+              "basic",
+              "custom_headers"
+            ]
           },
           "hasAuth": {
             "type": "boolean"
           },
+          "secretRefId": {
+            "type": "string",
+            "nullable": true
+          },
+          "authConfig": {
+            "type": "object",
+            "properties": {
+              "headerName": {
+                "type": "string"
+              },
+              "prefix": {
+                "type": "string"
+              },
+              "location": {
+                "type": "string",
+                "enum": [
+                  "header",
+                  "query"
+                ]
+              },
+              "paramName": {
+                "type": "string"
+              },
+              "username": {
+                "type": "string"
+              },
+              "headerNames": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "headerSecretRefs": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "status": {
             "type": "string"
+          },
+          "verificationState": {
+            "type": "string",
+            "enum": [
+              "saved",
+              "unverified",
+              "verified",
+              "authentication_required",
+              "disabled"
+            ]
+          },
+          "testProof": {
+            "type": "string",
+            "enum": [
+              "none",
+              "reachability",
+              "authenticated"
+            ]
           },
           "lastHealthAt": {
             "type": "string",
@@ -12954,10 +13023,133 @@
                     "type": "string"
                   },
                   "healthPath": {
-                    "type": "string"
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "authType": {
+                    "type": "string",
+                    "enum": [
+                      "none",
+                      "bearer",
+                      "api_key",
+                      "basic",
+                      "custom_headers"
+                    ]
                   },
                   "secretRefId": {
-                    "type": "string"
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "secret": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "username": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "password": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "headerName": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "paramName": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "location": {
+                    "type": "string",
+                    "enum": [
+                      "header",
+                      "query"
+                    ],
+                    "nullable": true
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "headers": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "nullable": true
+                  },
+                  "headerSecretRefs": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "nullable": true
+                  },
+                  "auth": {
+                    "type": "object",
+                    "properties": {
+                      "authType": {
+                        "type": "string",
+                        "enum": [
+                          "none",
+                          "bearer",
+                          "api_key",
+                          "basic",
+                          "custom_headers"
+                        ]
+                      },
+                      "secretRefId": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "secret": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "username": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "password": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "headerName": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "paramName": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "location": {
+                        "type": "string",
+                        "enum": [
+                          "header",
+                          "query"
+                        ],
+                        "nullable": true
+                      },
+                      "prefix": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "headers": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string"
+                        },
+                        "nullable": true
+                      },
+                      "headerSecretRefs": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string"
+                        },
+                        "nullable": true
+                      }
+                    }
                   }
                 }
               }
@@ -13114,11 +13306,133 @@
                     "type": "string"
                   },
                   "healthPath": {
-                    "type": "string"
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "authType": {
+                    "type": "string",
+                    "enum": [
+                      "none",
+                      "bearer",
+                      "api_key",
+                      "basic",
+                      "custom_headers"
+                    ]
                   },
                   "secretRefId": {
                     "type": "string",
                     "nullable": true
+                  },
+                  "secret": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "username": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "password": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "headerName": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "paramName": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "location": {
+                    "type": "string",
+                    "enum": [
+                      "header",
+                      "query"
+                    ],
+                    "nullable": true
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "headers": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "nullable": true
+                  },
+                  "headerSecretRefs": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "nullable": true
+                  },
+                  "auth": {
+                    "type": "object",
+                    "properties": {
+                      "authType": {
+                        "type": "string",
+                        "enum": [
+                          "none",
+                          "bearer",
+                          "api_key",
+                          "basic",
+                          "custom_headers"
+                        ]
+                      },
+                      "secretRefId": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "secret": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "username": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "password": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "headerName": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "paramName": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "location": {
+                        "type": "string",
+                        "enum": [
+                          "header",
+                          "query"
+                        ],
+                        "nullable": true
+                      },
+                      "prefix": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "headers": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string"
+                        },
+                        "nullable": true
+                      },
+                      "headerSecretRefs": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string"
+                        },
+                        "nullable": true
+                      }
+                    }
                   },
                   "revision": {
                     "type": "integer"
@@ -13260,6 +13574,520 @@
           },
           "404": {
             "description": "HTTP connection not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/http-connections/{id}/dependencies": {
+      "get": {
+        "summary": "Inspect tools, agents and deployments depending on an HTTP connection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "HTTP connection dependencies",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "dependencies"
+                  ],
+                  "properties": {
+                    "dependencies": {
+                      "type": "object",
+                      "required": [
+                        "tools",
+                        "agents",
+                        "deployments"
+                      ],
+                      "properties": {
+                        "tools": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "id",
+                              "name"
+                            ],
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        "agents": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "id",
+                              "name"
+                            ],
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        "deployments": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "id",
+                              "name",
+                              "agentId"
+                            ],
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              },
+                              "agentId": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "HTTP connection not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/http-connections/{id}/test": {
+      "post": {
+        "summary": "Run an optional safe read-only test for a managed HTTP connection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "method": {
+                    "type": "string",
+                    "enum": [
+                      "GET",
+                      "HEAD"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "HTTP connection test result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "result"
+                  ],
+                  "properties": {
+                    "result": {
+                      "type": "object",
+                      "required": [
+                        "ok",
+                        "status",
+                        "verificationState",
+                        "proof",
+                        "latencyMs",
+                        "message"
+                      ],
+                      "properties": {
+                        "ok": {
+                          "type": "boolean"
+                        },
+                        "status": {
+                          "type": "string"
+                        },
+                        "verificationState": {
+                          "type": "string",
+                          "enum": [
+                            "saved",
+                            "unverified",
+                            "verified",
+                            "authentication_required",
+                            "disabled"
+                          ]
+                        },
+                        "proof": {
+                          "type": "string",
+                          "enum": [
+                            "none",
+                            "reachability",
+                            "authenticated"
+                          ]
+                        },
+                        "latencyMs": {
+                          "type": "number"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid test request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "tools:write or workspace admin required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "HTTP connection not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/http-connections/{id}/rotate": {
+      "post": {
+        "summary": "Rotate credentials on a managed HTTP connection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "revision": {
+                    "type": "integer"
+                  },
+                  "testPath": {
+                    "type": "string"
+                  },
+                  "authType": {
+                    "type": "string",
+                    "enum": [
+                      "none",
+                      "bearer",
+                      "api_key",
+                      "basic",
+                      "custom_headers"
+                    ]
+                  },
+                  "secretRefId": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "secret": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "username": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "password": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "headerName": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "paramName": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "location": {
+                    "type": "string",
+                    "enum": [
+                      "header",
+                      "query"
+                    ],
+                    "nullable": true
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "headers": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "nullable": true
+                  },
+                  "headerSecretRefs": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "nullable": true
+                  },
+                  "auth": {
+                    "type": "object",
+                    "properties": {
+                      "authType": {
+                        "type": "string",
+                        "enum": [
+                          "none",
+                          "bearer",
+                          "api_key",
+                          "basic",
+                          "custom_headers"
+                        ]
+                      },
+                      "secretRefId": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "secret": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "username": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "password": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "headerName": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "paramName": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "location": {
+                        "type": "string",
+                        "enum": [
+                          "header",
+                          "query"
+                        ],
+                        "nullable": true
+                      },
+                      "prefix": {
+                        "type": "string",
+                        "nullable": true
+                      },
+                      "headers": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string"
+                        },
+                        "nullable": true
+                      },
+                      "headerSecretRefs": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string"
+                        },
+                        "nullable": true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "HTTP connection credential rotated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "connection",
+                    "rotationId",
+                    "credentialVersion",
+                    "probed",
+                    "proof"
+                  ],
+                  "properties": {
+                    "connection": {
+                      "$ref": "#/components/schemas/HttpConnection"
+                    },
+                    "rotationId": {
+                      "type": "string"
+                    },
+                    "credentialVersion": {
+                      "type": "integer"
+                    },
+                    "probed": {
+                      "type": "boolean"
+                    },
+                    "proof": {
+                      "type": "string",
+                      "enum": [
+                        "none",
+                        "reachability",
+                        "authenticated"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid credential or failed validation probe",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "tools:write or workspace admin required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "HTTP connection not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "revision conflict",
             "content": {
               "application/json": {
                 "schema": {

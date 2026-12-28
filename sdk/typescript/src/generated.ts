@@ -938,6 +938,21 @@ export const openapiOperations = [
   },
   {
     "method": "GET",
+    "path": "/v1/http-connections/{id}/dependencies",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/http-connections/{id}/test",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/http-connections/{id}/rotate",
+    "description": null
+  },
+  {
+    "method": "GET",
     "path": "/v1/connections/{id}/rotations",
     "description": null
   },
