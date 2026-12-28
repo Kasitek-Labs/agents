@@ -354,6 +354,7 @@ import {
 import {
   compileHttpActionDraft,
   testHttpActionDraft,
+  verifyHttpActionSigningSecretRef,
   type HttpActionDraft,
 } from "../../../packages/core/src/http-action-builder.js";
 import {
@@ -5575,8 +5576,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { error: { code: "NOT_FOUND", message: "agent not found" } };
     }
     const versions = await deps.db.query(
-      `select id, version, config, config_hash, published, created_at from agent_versions
-       where agent_id = $1 and published = true order by version desc`,
+      `select av.id, av.version, av.config, av.config_hash, av.published, av.created_at,
+         coalesce((
+           select jsonb_agg(jsonb_build_object(
+             'toolId', avt.tool_id, 'toolVersionId', avt.tool_version_id, 'version', tv.version
+           ) order by avt.tool_id)
+           from agent_version_tools avt
+           join tools t on t.id = avt.tool_id and t.tenant_id = (select tenant_id from agents where id = av.agent_id)
+           left join tool_versions tv on tv.id = avt.tool_version_id and tv.tool_id = avt.tool_id
+           where avt.version_id = av.id
+         ), '[]'::jsonb) as bindings
+       from agent_versions av
+       where av.agent_id = $1 and av.published = true order by av.version desc`,
       [id],
     );
     const deployments = await deps.db.query(
@@ -13989,6 +14000,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     url?: unknown;
     allowedHosts?: unknown;
     idempotencyHeader?: unknown;
+    signingSecretRef?: unknown;
     httpAction?: unknown;
   }): Promise<{
     config: Record<string, unknown>;
@@ -14197,6 +14209,20 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         });
       }
       const actionSpec = httpActionRaw as HttpActionSpec;
+      const rawSigningSecretRef =
+        input.signingSecretRef !== undefined ? input.signingSecretRef : config.signingSecretRef;
+      if (
+        rawSigningSecretRef !== undefined &&
+        rawSigningSecretRef !== null &&
+        typeof rawSigningSecretRef !== "string"
+      ) {
+        throw new ApiHttpError(400, "INVALID_TOOL", "signingSecretRef must be a string", {
+          fieldPath: "signingSecretRef",
+          retryable: false,
+        });
+      }
+      const signingSecretRef =
+        typeof rawSigningSecretRef === "string" ? rawSigningSecretRef : undefined;
       const draft: HttpActionDraft = {
         name: input.name || "http_action",
         ...(typeof config.description === "string" ? { description: config.description } : {}),
@@ -14216,6 +14242,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         ...(typeof config.totalDeadlineMs === "number" ? { totalDeadlineMs: config.totalDeadlineMs } : {}),
         ...(allowedHosts ? { allowedHosts } : {}),
         ...(idempotencyHeader ? { idempotencyHeader } : {}),
+        ...(signingSecretRef !== undefined ? { signingSecretRef } : {}),
         ...(config.retry && typeof config.retry === "object" && !Array.isArray(config.retry)
           ? { retry: config.retry as ToolConfig["retry"] }
           : {}),
@@ -14238,11 +14265,27 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         });
       }
       const { compiled } = compiledResult;
+      if (compiled.config.signingSecretRef) {
+        const signingRef = compiled.config.signingSecretRef;
+        if (!(await verifyHttpActionSigningSecretRef(deps.db, input.tenantId, signingRef))) {
+          throw new ApiHttpError(
+            400,
+            "INVALID_TOOL",
+            "signingSecretRef does not resolve to a stored secret reference in this workspace",
+            { fieldPath: "signingSecretRef", retryable: false },
+          );
+        }
+      }
       config.httpAction = compiled.httpAction;
       config.method = compiled.httpAction.method;
       if (!config.url) config.url = compiled.httpAction.pathTemplate;
       config.risk = compiled.risk;
       config.requiresApproval = compiled.requiresApproval;
+      if (compiled.config.signingSecretRef) {
+        config.signingSecretRef = compiled.config.signingSecretRef;
+      } else {
+        delete config.signingSecretRef;
+      }
       if (compiled.outputSchema) config.outputSchema = compiled.outputSchema;
       return {
         config,
@@ -14337,6 +14380,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       url: rawBody.url,
       allowedHosts: rawBody.allowedHosts,
       idempotencyHeader: rawBody.idempotencyHeader,
+      signingSecretRef: rawBody.signingSecretRef,
       httpAction: rawBody.httpAction,
     });
     const config = validated.config;
@@ -14432,6 +14476,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       url?: unknown;
       allowedHosts?: unknown;
       idempotencyHeader?: unknown;
+      signingSecretRef?: unknown;
       httpAction?: unknown;
     };
     const tool = await deps.db.one<{
@@ -14475,6 +14520,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       url: body.url,
       allowedHosts: body.allowedHosts,
       idempotencyHeader: body.idempotencyHeader ?? latest?.config?.idempotencyHeader,
+      signingSecretRef: body.signingSecretRef,
       httpAction: body.httpAction,
     });
     const effectiveSchema = body.schema ?? validated.generatedInputSchema;
@@ -14528,6 +14574,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         ? { allowedHosts: rawDraft.allowedHosts.filter((entry): entry is string => typeof entry === "string") }
         : {}),
       ...(typeof rawDraft.idempotencyHeader === "string" ? { idempotencyHeader: rawDraft.idempotencyHeader } : {}),
+      ...(rawDraft.signingSecretRef !== undefined && rawDraft.signingSecretRef !== null
+        ? { signingSecretRef: rawDraft.signingSecretRef as string }
+        : {}),
       ...(rawDraft.retry && typeof rawDraft.retry === "object" && !Array.isArray(rawDraft.retry)
         ? { retry: rawDraft.retry as ToolConfig["retry"] }
         : {}),
@@ -14572,6 +14621,26 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       ...(typeof body.enforcedRisk === "string" ? { enforcedRisk: body.enforcedRisk as ToolConfig["risk"] } : {}),
       ...(typeof body.enforcedApproval === "boolean" ? { enforcedApproval: body.enforcedApproval } : {}),
     });
+    if (result.valid && result.compiled) {
+      const signingSecretRef = result.compiled.config.signingSecretRef;
+      if (
+        typeof signingSecretRef === "string" &&
+        !(await verifyHttpActionSigningSecretRef(deps.db, scope.tenantId, signingSecretRef))
+      ) {
+        return {
+          valid: false,
+          inferredPathParams: result.inferredPathParams,
+          errors: [
+            {
+              fieldPath: "signingSecretRef",
+              code: "SECRET_REF_NOT_FOUND",
+              message:
+                "signingSecretRef does not resolve to a stored secret reference in this workspace.",
+            },
+          ],
+        };
+      }
+    }
     return result;
   });
 
@@ -14608,6 +14677,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         ? { allowedHosts: rawDraft.allowedHosts.filter((entry): entry is string => typeof entry === "string") }
         : {}),
       ...(typeof rawDraft.idempotencyHeader === "string" ? { idempotencyHeader: rawDraft.idempotencyHeader } : {}),
+      ...(rawDraft.signingSecretRef !== undefined && rawDraft.signingSecretRef !== null
+        ? { signingSecretRef: rawDraft.signingSecretRef as string }
+        : {}),
       ...(rawDraft.retry && typeof rawDraft.retry === "object" && !Array.isArray(rawDraft.retry)
         ? { retry: rawDraft.retry as ToolConfig["retry"] }
         : {}),
@@ -14801,6 +14873,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         url: op.url,
         allowedHosts: op.allowedHosts,
         idempotencyHeader: op.idempotencyHeader,
+        signingSecretRef: op.signingSecretRef,
         httpAction: draftAction,
       });
       const existing = await deps.db.one<{ id: string }>(

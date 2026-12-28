@@ -23,9 +23,11 @@ import {
 import {
   HTTP_TOOL_LIMITS,
   HttpToolError,
+  applySignedRuntimeHeaders,
   executeHttpTool,
   validateHttpDestination,
 } from "./http-tools.js";
+import { resolveStoredSecret } from "./secrets.js";
 import { redactSecrets } from "./security.js";
 
 const VALID_METHODS = new Set<HttpActionMethod>(["GET", "POST", "PUT", "PATCH", "DELETE"]);
@@ -77,6 +79,7 @@ export interface HttpActionDraft {
   approvedOrigin?: string;
   allowPrivateUrls?: boolean;
   idempotencyHeader?: string;
+  signingSecretRef?: string;
   retry?: ToolConfig["retry"];
   httpAction: HttpActionSpec;
 }
@@ -124,6 +127,7 @@ export interface HttpActionPreviewOptions extends CompileHttpActionOptions {
   baseUrl?: string;
   httpAuth?: HttpToolAuthResolved;
   authToken?: string;
+  signingSecret?: string;
   ctx?: HttpActionRequestContext;
 }
 
@@ -134,6 +138,18 @@ export interface HttpActionMaskedPreview {
   body: string | null;
   risk: ToolRisk;
   sideEffectWarning: string | null;
+}
+
+export async function verifyHttpActionSigningSecretRef(
+  db: Database,
+  tenantId: string,
+  signingSecretRef: string,
+): Promise<boolean> {
+  const row = await db.one<{ id: string }>(
+    `select id from secret_refs where id = $1 and tenant_id = $2`,
+    [signingSecretRef, tenantId],
+  );
+  return Boolean(row);
 }
 
 export interface TestHttpActionDraftInput {
@@ -825,6 +841,23 @@ export function compileHttpActionDraft(
     });
   }
 
+  let compiledSigningSecretRef: string | undefined;
+  if (draft?.signingSecretRef !== undefined) {
+    if (
+      typeof draft.signingSecretRef !== "string" ||
+      draft.signingSecretRef.trim().length === 0 ||
+      hasControlChar(draft.signingSecretRef.trim())
+    ) {
+      errors.push({
+        fieldPath: "signingSecretRef",
+        code: "INVALID_SIGNING_SECRET_REF",
+        message: "signingSecretRef must be a non-empty secret reference ID without control characters.",
+      });
+    } else {
+      compiledSigningSecretRef = draft.signingSecretRef.trim();
+    }
+  }
+
   const spec = draft?.httpAction;
   if (!isPlainObject(spec)) {
     errors.push({
@@ -1374,6 +1407,7 @@ export function compileHttpActionDraft(
     ...(draft.idempotencyHeader !== undefined
       ? { idempotencyHeader: draft.idempotencyHeader }
       : {}),
+    ...(compiledSigningSecretRef ? { signingSecretRef: compiledSigningSecretRef } : {}),
     ...(draft.retry !== undefined ? { retry: { ...draft.retry } } : {}),
     ...(outputSchema !== undefined ? { outputSchema } : {}),
   };
@@ -1976,9 +2010,14 @@ export function validateSimpleJsonSchema(
   return errors;
 }
 
-function collectSecrets(auth?: HttpToolAuthResolved, authToken?: string): string[] {
+function collectSecrets(
+  auth?: HttpToolAuthResolved,
+  authToken?: string,
+  signingSecret?: string,
+): string[] {
   const secrets: string[] = [];
   if (authToken) secrets.push(authToken);
+  if (signingSecret) secrets.push(signingSecret);
   if (auth) {
     if (auth.type === "bearer") secrets.push(auth.token);
     else if (auth.type === "api_key") secrets.push(auth.value);
@@ -2098,7 +2137,31 @@ export function previewHttpActionRequest(
     sensitiveHeaderKeys.add("authorization");
   }
 
-  const secrets = collectSecrets(options.httpAuth, options.authToken);
+  if (options.signingSecret) {
+    applySignedRuntimeHeaders(
+      mapped.url,
+      mapped.headers,
+      {
+        signingSecret: options.signingSecret,
+        ...(draft.idempotencyHeader !== undefined
+          ? { idempotencyHeader: draft.idempotencyHeader }
+          : {}),
+      },
+      mapped.method,
+      mapped.body ?? "",
+      {
+        runId: options.ctx?.runId ?? "action-preview",
+        callId: options.ctx?.callId ?? "action-preview-call",
+        identity: {
+          tenantId: options.ctx?.identity?.tenantId ?? "",
+          principalId: options.ctx?.identity?.principalId ?? "",
+        },
+      },
+    );
+    sensitiveHeaderKeys.add("x-signature");
+  }
+
+  const secrets = collectSecrets(options.httpAuth, options.authToken, options.signingSecret);
   const maskedHeaders: Record<string, string> = {};
   for (const [name, value] of Object.entries(mapped.headers)) {
     const lower = name.toLowerCase();
@@ -2227,6 +2290,34 @@ export async function testHttpActionDraft(
   }
 
   const { compiled } = compiledResult;
+  const signingSecretRef =
+    typeof compiled.config.signingSecretRef === "string"
+      ? compiled.config.signingSecretRef
+      : undefined;
+  if (
+    signingSecretRef &&
+    !(await verifyHttpActionSigningSecretRef(db, tenantId, signingSecretRef))
+  ) {
+    return {
+      ok: false,
+      mode: "preview",
+      errors: [
+        {
+          fieldPath: "signingSecretRef",
+          code: "SECRET_REF_NOT_FOUND",
+          message:
+            "signingSecretRef does not resolve to a stored secret reference in this workspace.",
+        },
+      ],
+      maskedRequest: null,
+      statusCode: null,
+      durationMs: elapsed(),
+      rawPreview: null,
+      projectedOutput: null,
+      outputValid: null,
+      outputErrors: [],
+    };
+  }
   const isWriteOrHigher = compiled.risk !== "read";
   const sampleArgs = input.sampleArgs ?? {};
   const ctx = {
@@ -2392,12 +2483,39 @@ export async function testHttpActionDraft(
     allowedHosts = [...new Set([...(allowedHosts ?? []), connUrl.hostname])];
   }
 
-  const secrets = collectSecrets(httpAuth);
-  if (httpAuth) {
+  let signingSecret: string | undefined;
+  if (signingSecretRef) {
+    try {
+      const resolved = await resolveStoredSecret(db, tenantId, signingSecretRef);
+      if (!resolved) throw new Error("empty signing secret");
+      signingSecret = resolved;
+    } catch {
+      return {
+        ok: false,
+        mode: "live",
+        confirmationRequired: false,
+        maskedRequest,
+        statusCode: null,
+        durationMs: elapsed(),
+        rawPreview: null,
+        projectedOutput: null,
+        outputValid: null,
+        outputErrors: [],
+        error: {
+          code: "CREDENTIAL_UNAVAILABLE",
+          message: "HTTP signing credential could not be resolved.",
+        },
+      };
+    }
+  }
+
+  const secrets = collectSecrets(httpAuth, undefined, signingSecret);
+  if (httpAuth || signingSecret) {
     maskedRequest = previewHttpActionRequest(input.draft, sampleArgs, {
       ...compileOptions,
       baseUrl,
-      httpAuth,
+      ...(httpAuth ? { httpAuth } : {}),
+      ...(signingSecret ? { signingSecret } : {}),
       ctx,
     });
   }
@@ -2406,6 +2524,7 @@ export async function testHttpActionDraft(
     ...compiled.config,
     url: baseUrl,
     ...(httpAuth ? { httpAuth } : {}),
+    ...(signingSecret ? { signingSecret } : {}),
     ...(approvedOrigin !== undefined ? { approvedOrigin } : {}),
     ...(allowedHosts !== undefined ? { allowedHosts } : {}),
   };

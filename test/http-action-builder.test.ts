@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -589,6 +590,77 @@ describe("HTTP action builder unit checks", () => {
     expect(enforcedFloor.compiled?.requiresApproval).toBe(true);
   });
 
+  it("compiles action-level signingSecretRef and masks signing secrets in previews", () => {
+    const compiled = compileHttpActionDraft({
+      name: "signed_lookup",
+      signingSecretRef: " sec_signing ",
+      httpAction: {
+        method: "GET",
+        pathTemplate: "/records",
+        inputs: [],
+      },
+    });
+    expect(compiled.valid, JSON.stringify(compiled.errors)).toBe(true);
+    expect(compiled.compiled?.config.signingSecretRef).toBe("sec_signing");
+
+    const invalid = compileHttpActionDraft({
+      name: "bad_signing",
+      signingSecretRef: "bad\nref",
+      httpAction: {
+        method: "GET",
+        pathTemplate: "/records",
+        inputs: [],
+      },
+    });
+    expect(invalid.valid).toBe(false);
+    expect(invalid.errors).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          fieldPath: "signingSecretRef",
+          code: "INVALID_SIGNING_SECRET_REF",
+        }),
+      ]),
+    );
+
+    const raw = compileHttpActionDraft({
+      name: "raw_signing",
+      httpAction: {
+        method: "GET",
+        pathTemplate: "/records",
+        inputs: [],
+      },
+      signingSecret: "raw_signing_marker_123",
+    } as HttpActionDraft);
+    expect(raw.valid).toBe(true);
+    expect(raw.compiled?.config.signingSecret).toBeUndefined();
+
+    const signingSecret = "preview_signing_marker_123";
+    const preview = previewHttpActionRequest(
+      {
+        name: "signed_lookup",
+        httpAction: {
+          method: "GET",
+          pathTemplate: "/records",
+          inputs: [],
+        },
+      },
+      {},
+      {
+        baseUrl: "https://api.example.com",
+        signingSecret,
+        ctx: {
+          runId: "run-preview",
+          callId: "call-preview",
+          identity: { tenantId: "tenant-a", principalId: "principal-a" },
+        },
+      },
+    );
+    expect(preview.headers["x-signature"]).toBe("[REDACTED]");
+    expect(preview.headers["x-timestamp"]).toBeTruthy();
+    expect(preview.headers["x-run-id"]).toBe("run-preview");
+    expect(JSON.stringify(preview)).not.toContain(signingSecret);
+  });
+
   it("validates runtime inputs for required fields, types, enums, defaults, and unexpected keys", () => {
     const fields: HttpActionInputField[] = [
       { name: "sku", type: "string", required: true },
@@ -1112,6 +1184,130 @@ describe("HTTP action builder API and §8.1 Inventory example", () => {
     expect(seen.filter((r) => r.method === "PATCH" && r.path === "/products/sku-123")).toHaveLength(
       1,
     );
+  });
+
+  it("validates, live-tests, saves, versions, and imports action-level signingSecretRef", async () => {
+    await startApp([]);
+    const connection = await createBearerConnection();
+    const signingSecret = "action_signing_marker_314159";
+    process.env.ACTION_SIGNING_SECRET = signingSecret;
+    try {
+      const secretRef = await apiRequest("POST", "/v1/secret-refs", {
+        name: "action-hmac",
+        provider: "env",
+        reference: "ACTION_SIGNING_SECRET",
+      });
+      expect(secretRef.status).toBe(200);
+      const secretRefId = secretRef.body.id as string;
+
+      const draft: HttpActionDraft = {
+        name: "signed_stock",
+        connectionId: connection.id,
+        signingSecretRef: secretRefId,
+        httpAction: {
+          method: "GET",
+          pathTemplate: "/products/{sku}/stock",
+          inputs: [{ name: "sku", type: "string", required: true }],
+        },
+      };
+
+      const missing = await apiRequest("POST", "/v1/tools/http/validate", {
+        draft: {
+          ...draft,
+          signingSecretRef: "00000000-0000-0000-0000-000000000000",
+        },
+      });
+      expect(missing.status).toBe(200);
+      expect(missing.body.valid).toBe(false);
+      expect(missing.body.errors).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            fieldPath: "signingSecretRef",
+            code: "SECRET_REF_NOT_FOUND",
+          }),
+        ]),
+      );
+
+      const valid = await apiRequest("POST", "/v1/tools/http/validate", { draft });
+      expect(valid.status).toBe(200);
+      expect(valid.body.valid).toBe(true);
+      expect(valid.body.compiled.config.signingSecretRef).toBe(secretRefId);
+
+      const live = await apiRequest("POST", "/v1/tools/http/test", {
+        draft,
+        sampleArgs: { sku: "sku-123" },
+        executeLive: true,
+      });
+      expect(live.status).toBe(200);
+      expect(live.body.ok, JSON.stringify(live.body)).toBe(true);
+      expect(live.body.mode).toBe("live");
+      expect(live.body.maskedRequest.headers["x-signature"]).toBe("[REDACTED]");
+      expect(JSON.stringify(live.body)).not.toContain(signingSecret);
+
+      const signedRequest = seen
+        .filter((entry) => entry.method === "GET" && entry.path === "/products/sku-123/stock")
+        .at(-1);
+      expect(signedRequest).toBeDefined();
+      const timestamp = String(signedRequest!.headers["x-timestamp"] ?? "");
+      const expectedSignature = createHmac("sha256", signingSecret)
+        .update(`${timestamp}\nGET\n${mockBaseUrl}/products/sku-123/stock\n`)
+        .digest("hex");
+      expect(signedRequest!.headers["x-signature"]).toBe(expectedSignature);
+      expect(signedRequest!.headers["x-tenant-id"]).toBe("tenant-a");
+      expect(signedRequest!.headers["x-run-id"]).toBeTruthy();
+
+      const saved = await apiRequest("POST", "/v1/tools", {
+        name: "signed_stock",
+        kind: "http",
+        connectionId: connection.id,
+        signingSecretRef: secretRefId,
+        httpAction: draft.httpAction,
+      });
+      expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+      const detail = await apiRequest("GET", `/v1/tools/${saved.body.id}`);
+      expect(detail.status).toBe(200);
+      expect(detail.body.tool.config.signingSecretRef).toBe(secretRefId);
+      expect(JSON.stringify(detail.body)).not.toContain(signingSecret);
+
+      const signedVersion = await apiRequest("POST", `/v1/tools/${saved.body.id}/versions`, {
+        connectionId: connection.id,
+        signingSecretRef: secretRefId,
+        httpAction: draft.httpAction,
+      });
+      expect(signedVersion.status, JSON.stringify(signedVersion.body)).toBe(200);
+      const afterSignedVersion = await apiRequest("GET", `/v1/tools/${saved.body.id}`);
+      expect(afterSignedVersion.body.versions[0].config.signingSecretRef).toBe(secretRefId);
+      expect(JSON.stringify(afterSignedVersion.body)).not.toContain(signingSecret);
+
+      const clearedVersion = await apiRequest("POST", `/v1/tools/${saved.body.id}/versions`, {
+        connectionId: connection.id,
+        httpAction: draft.httpAction,
+      });
+      expect(clearedVersion.status, JSON.stringify(clearedVersion.body)).toBe(200);
+      const afterClearedVersion = await apiRequest("GET", `/v1/tools/${saved.body.id}`);
+      expect(afterClearedVersion.body.versions[0].config.signingSecretRef).toBeUndefined();
+
+      const imported = await apiRequest("POST", "/v1/tools/http/import/commit", {
+        connectionId: connection.id,
+        operations: [
+          {
+            name: "imported_signed_stock",
+            description: "Imported signed stock lookup",
+            signingSecretRef: secretRefId,
+            httpAction: draft.httpAction,
+          },
+        ],
+      });
+      expect(imported.status, JSON.stringify(imported.body)).toBe(200);
+      const importedDetail = await apiRequest(
+        "GET",
+        `/v1/tools/${imported.body.created[0].id}`,
+      );
+      expect(importedDetail.body.tool.config.signingSecretRef).toBe(secretRefId);
+      expect(JSON.stringify(importedDetail.body)).not.toContain(signingSecret);
+    } finally {
+      delete process.env.ACTION_SIGNING_SECRET;
+    }
   });
 
   it("§8.1 Inventory example: shares one bearer connection, projects GET output, blocks unapproved PATCH, and runs approved PATCH once", async () => {
