@@ -342,7 +342,7 @@ describe("MCP Official Registry sync and combined catalogue (#177 §5)", () => {
   it("uses a bounded on-demand config with no startup sync, and background triggers honor disabled", async () => {
     expect(DEFAULT_MCP_REGISTRY_SYNC_CONFIG.enabled).toBe(true);
     expect(DEFAULT_MCP_REGISTRY_SYNC_CONFIG.pageLimit).toBe(100);
-    expect(DEFAULT_MCP_REGISTRY_SYNC_CONFIG.maxPages).toBe(1000);
+    expect(DEFAULT_MCP_REGISTRY_SYNC_CONFIG.maxPages).toBe(5000);
     expect("intervalMs" in DEFAULT_MCP_REGISTRY_SYNC_CONFIG).toBe(false);
 
     // Building/readying the default app performs no upstream registry requests.
@@ -455,6 +455,101 @@ describe("MCP Official Registry sync and combined catalogue (#177 §5)", () => {
         (entry) => entry.registryName === "io.example/page-1",
       ),
     ).toBe(false);
+  });
+
+  it("stages full-crawl pages into an inactive generation and discards staging on failure", async () => {
+    registry.setHandler(() => ({
+      body: {
+        servers: [
+          registryItem({
+            name: "io.example/active-before-staging",
+            version: "1.0.0",
+            title: "Active Before Staging",
+            remotes: [{ type: "streamable-http", url: "https://active.example.com/mcp" }],
+          }),
+        ],
+        metadata: {},
+      },
+    }));
+    const initial = await api(app, "POST", "/v1/mcp/catalogue/sync", { mode: "auto" });
+    expect(initial.body.result.ok).toBe(true);
+    const activeGeneration = initial.body.status.activeGeneration as string;
+
+    registry.setHandler((url) => {
+      const cursor = url.searchParams.get("cursor");
+      if (!cursor) {
+        return {
+          body: {
+            servers: [
+              registryItem({
+                name: "io.example/staged-page-1",
+                version: "1.0.0",
+                remotes: [{ type: "streamable-http", url: "https://staged1.example.com/mcp" }],
+              }),
+            ],
+            metadata: { nextCursor: "staged-page-2" },
+          },
+        };
+      }
+      if (cursor === "staged-page-2") {
+        return {
+          body: {
+            servers: [
+              registryItem({
+                name: "io.example/staged-page-2",
+                version: "1.0.0",
+                remotes: [{ type: "streamable-http", url: "https://staged2.example.com/mcp" }],
+              }),
+            ],
+            metadata: { nextCursor: "staged-page-3" },
+          },
+        };
+      }
+      return { status: 500, headers: { "retry-after": "0" }, body: { error: "staging failure" } };
+    });
+
+    let stagedSnapshot: Array<{ generation: string; count: number }> = [];
+    const observingFetch: typeof fetch = async (input, init) => {
+      const rawUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (new URL(rawUrl).searchParams.get("cursor") === "staged-page-2") {
+        stagedSnapshot = await db.query<{ generation: string; count: number }>(
+          `
+            select generation, count(*)::int as count
+            from mcp_registry_servers
+            where index_id = $1
+            group by generation
+            order by generation
+          `,
+          [DEFAULT_REGISTRY_INDEX_ID],
+        );
+      }
+      return fetch(input, init);
+    };
+    const stagedWorker = new McpRegistrySyncWorker(db, makeSyncConfig(registry.url), {
+      fetch: observingFetch,
+      sleep: async () => {},
+    });
+    const failed = await stagedWorker.syncOnce({ mode: "rebuild" });
+    expect(failed.ok).toBe(false);
+
+    const activeDuringStaging = stagedSnapshot.find((row) => row.generation === activeGeneration);
+    const inactiveDuringStaging = stagedSnapshot.find((row) => row.generation !== activeGeneration);
+    expect(activeDuringStaging?.count).toBe(1);
+    expect(inactiveDuringStaging?.count).toBe(1);
+
+    const activeAfterFailure = (await api(app, "GET", "/v1/mcp/catalogue/status")).body.status
+      .activeGeneration;
+    expect(activeAfterFailure).toBe(activeGeneration);
+    const stagingRows = await db.one<{ count: number }>(
+      `select count(*)::int as count from mcp_registry_servers where index_id = $1 and generation <> $2`,
+      [DEFAULT_REGISTRY_INDEX_ID, activeGeneration],
+    );
+    expect(stagingRows?.count).toBe(0);
+    const search = await api(app, "GET", "/v1/mcp/catalogue/search?source=registry");
+    expect((search.body.entries as Array<Record<string, any>>).map((entry) => entry.registryName)).toEqual([
+      "io.example/active-before-staging",
+    ]);
   });
 
   it("serves cached reads non-blockingly and coalesces app-triggered background sync", async () => {

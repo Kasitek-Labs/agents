@@ -4,13 +4,17 @@ import { CURATED_REGISTRY_MAPPINGS } from "./catalogue.js";
 import { McpResponseTooLargeError } from "./errors.js";
 import { parseOfficialRegistryPage } from "./registry-parser.js";
 import {
-  applyFullRegistryRebuild,
   applyIncrementalRegistrySync,
+  createRegistryStagingGeneration,
   DEFAULT_REGISTRY_INDEX_ID,
+  discardInactiveRegistryGenerations,
+  discardRegistryStagingGeneration,
   getRegistryCheckpoint,
+  publishStagedRegistryRebuild,
   recordRegistrySyncFailure,
   releaseRegistryLease,
   renewRegistryLease,
+  stageRegistryRecordBatch,
   tryAcquireRegistryLease,
 } from "./registry-store.js";
 import type {
@@ -27,7 +31,9 @@ export const DEFAULT_MCP_REGISTRY_SYNC_CONFIG: McpRegistrySyncConfig = {
   baseUrl: "https://registry.modelcontextprotocol.io",
   overlapMs: 300_000,
   pageLimit: 100,
-  maxPages: 1000,
+  // Explicit global ceiling (500k records at the default page size). Full crawls
+  // are staged in inactive generations per page, so memory stays page-bounded.
+  maxPages: 5000,
   requestTimeoutMs: 15_000,
   maxPageBytes: 4 * 1024 * 1024,
   maxRetries: 3,
@@ -224,6 +230,9 @@ export class McpRegistrySyncWorker {
       options.mode === "rebuild" ? "rebuild" : options.mode === "incremental" ? "incremental" : "bootstrap";
     let prevCheckpoint: Date | null = null;
     let pagesFetched = 0;
+    let recordsProcessed = 0;
+    let stagingGeneration: string | null = null;
+    let stagingPublished = false;
     const deduped = new Map<string, McpRegistryServerRecord>();
 
     try {
@@ -245,6 +254,13 @@ export class McpRegistrySyncWorker {
         effectiveMode === "incremental" && prevCheckpoint
           ? new Date(prevCheckpoint.getTime() - this.config.overlapMs).toISOString()
           : undefined;
+
+      if (effectiveMode !== "incremental") {
+        // Full crawls are staged in bounded page batches so an aborted or limited
+        // sync can never expose partial results or retain a full in-memory catalogue.
+        await discardInactiveRegistryGenerations(this.db, this.indexId);
+        stagingGeneration = createRegistryStagingGeneration();
+      }
 
       const seenCursors = new Set<string>();
       let cursor: string | undefined;
@@ -287,8 +303,13 @@ export class McpRegistrySyncWorker {
         const parsed = parseOfficialRegistryPage(payload, this.mappings, {
           allowHttpRemotes: this.config.allowPrivateUrls,
         });
-        for (const record of parsed.records) {
-          deduped.set(`${record.registryName}\0${record.version}`, record);
+        if (stagingGeneration) {
+          await stageRegistryRecordBatch(this.db, this.indexId, stagingGeneration, parsed.records);
+          recordsProcessed += parsed.records.length;
+        } else {
+          for (const record of parsed.records) {
+            deduped.set(`${record.registryName}\0${record.version}`, record);
+          }
         }
 
         if (parsed.nextCursor === undefined) break;
@@ -309,11 +330,20 @@ export class McpRegistrySyncWorker {
         throw abortError(runSignal);
       }
 
-      const records = [...deduped.values()];
       const durationMs = Math.max(0, Date.now() - startedMs);
-      if (effectiveMode === "bootstrap" || effectiveMode === "rebuild") {
-        await applyFullRegistryRebuild(this.db, this.indexId, records, syncStartedAt, durationMs);
+      if (stagingGeneration) {
+        const published = await publishStagedRegistryRebuild(
+          this.db,
+          this.indexId,
+          stagingGeneration,
+          syncStartedAt,
+          durationMs,
+        );
+        stagingPublished = true;
+        recordsProcessed = published.recordsProcessed;
       } else {
+        const records = [...deduped.values()];
+        recordsProcessed = records.length;
         await applyIncrementalRegistrySync(this.db, this.indexId, records, syncStartedAt, durationMs);
       }
 
@@ -321,11 +351,16 @@ export class McpRegistrySyncWorker {
         ok: true,
         mode: effectiveMode,
         pagesFetched,
-        recordsProcessed: records.length,
+        recordsProcessed,
         checkpoint: syncStartedAt.toISOString(),
         durationMs,
       };
     } catch (error) {
+      if (stagingGeneration && !stagingPublished) {
+        await discardRegistryStagingGeneration(this.db, this.indexId, stagingGeneration).catch(
+          () => undefined,
+        );
+      }
       const durationMs = Math.max(0, Date.now() - startedMs);
       const errorMessage = redactErrorMessage(error);
       if (!leaseLost) {
@@ -337,7 +372,7 @@ export class McpRegistrySyncWorker {
         ok: false,
         mode: effectiveMode,
         pagesFetched,
-        recordsProcessed: deduped.size,
+        recordsProcessed: stagingGeneration ? recordsProcessed : deduped.size,
         checkpoint: prevCheckpoint ? prevCheckpoint.toISOString() : null,
         durationMs,
         error: errorMessage,
