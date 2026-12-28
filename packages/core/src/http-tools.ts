@@ -468,13 +468,15 @@ function applyToolAuth(
   }
 }
 
-function applySignedRuntimeHeaders(
+export function applySignedRuntimeHeaders(
   target: URL,
   headers: Record<string, string>,
-  tool: ToolConfig,
+  tool: Pick<ToolConfig, "signingSecret" | "idempotencyHeader">,
   methodForSignature: string,
   body: string,
-  ctx: ToolExecutionContext,
+  ctx: Pick<ToolExecutionContext, "runId" | "callId" | "idempotencyKey"> & {
+    identity: Pick<ToolExecutionContext["identity"], "tenantId" | "principalId">;
+  },
 ): void {
   const timestamp = String(Date.now());
   const signature = tool.signingSecret
@@ -807,7 +809,9 @@ export async function executeHttpTool(
     ...(tool.allowPrivateUrls !== undefined ? { allowPrivateUrls: tool.allowPrivateUrls } : {}),
   };
 
-  const hasCredentials = Boolean((tool.httpAuth && tool.httpAuth.type !== "none") || tool.authToken);
+  const hasCredentials = Boolean(
+    (tool.httpAuth && tool.httpAuth.type !== "none") || tool.authToken || tool.signingSecret,
+  );
   const isManualOrNone = tool.retry?.mode === "manual" || tool.retry?.mode === "none";
   const maxAttempts = isManualOrNone ? 1 : Math.max(1, tool.retry?.maxAttempts ?? 1);
   const backoffMs = Math.max(0, tool.retry?.backoffMs ?? 100);

@@ -37,6 +37,7 @@ Existing consumers retain their v1 contracts:
   - `GET` / `HEAD` requests serialize top-level `args` into URL query parameters (arrays append repeated keys; objects are JSON-stringified; `null`/`undefined` are skipped; a query-location `api_key` auth parameter cannot be overridden by `args`).
   - `POST` / `PUT` / `PATCH` / `DELETE` requests set `content-type: application/json` and send `JSON.stringify(args)`.
   - Legacy `config.authToken` (Bearer) and `config.signingSecret` (HMAC-SHA256 `x-signature`) remain supported when `httpAuth` is not provided.
+  - Action-level request signing uses `config.signingSecretRef` (a tenant-scoped `secret_refs` row ID) instead of a raw secret. The action draft field `signingSecretRef` is accepted by validate/test/save/version/import flows; the referenced secret value is resolved only when live-testing or executing the tool. Connection auth types are unchanged and do not represent HMAC signing.
   - Platform headers are always stamped and cannot be overridden: `idempotency-key` (or configured `idempotencyHeader`), `x-run-id`, `x-tenant-id`, `x-tool-call-id`, `x-timestamp`, and optional `x-signature`.
   - Write-risk defaults: `method === "GET"` defaults to `risk: "read"`; all other methods default to `risk: "write"`. Non-`read` tools must declare either `retry: { mode: "manual" }` (defaults `requiresApproval: true`) or `retry: { mode: "deduplicated", ... }` with `idempotencyHeader`.
   - Runtime safety limits: `maxResponseBytes` defaults to `4 MiB`, `maxRedirects` is `5`, `defaultTimeoutMs` is `30s`, `maxTotalDeadlineMs` is `120s`, `maxRetryAfterMs` is `30s`. Cross-origin redirects are blocked whenever credentials or `approvedOrigin` are set; non-`307`/`308` redirects are blocked for requests with bodies.
@@ -113,7 +114,7 @@ All error responses use `{ error: { code, message, requestId, fieldPath?, retrya
 | `400` | `REVISION_REQUIRED` | `revision` | `PATCH /v1/http-connections/:id` omitted `If-Match` and body `revision`/`expectedRevision` |
 | `400` | `INVALID_REVISION` | `If-Match`, `revision` | Non-integer revision or mismatch between `If-Match` and body |
 | `400` | `INVALID_PAGINATION` / `INVALID_CURSOR` | `limit`, `cursor` | `limit` outside `1..200`, or invalid/expired/mismatched cursor |
-| `400` | `INVALID_TOOL` | `connection`, `connectionId`, `outputSchema`, `config.url`, `retry` | Inline `connection` on non-HTTP tool or combined with `connectionId`, disabled/revoked connection, invalid `outputSchema`, cross-origin URL, write tool missing retry declaration or `idempotencyHeader` (note: missing `name`/`inputSchema` on `POST /v1/tools` currently returns HTTP `200` with `{ error: { code: "INVALID_TOOL" } }` for legacy compatibility) |
+| `400` | `INVALID_TOOL` | `connection`, `connectionId`, `outputSchema`, `config.url`, `retry`, `signingSecretRef` | Inline `connection` on non-HTTP tool or combined with `connectionId`, disabled/revoked connection, invalid `outputSchema`, cross-origin URL, write tool missing retry declaration or `idempotencyHeader`, non-string or unknown tenant `signingSecretRef` on save/version/import (draft validation/test results report `INVALID_SIGNING_SECRET_REF` or `SECRET_REF_NOT_FOUND` at `fieldPath = "signingSecretRef"`) (note: missing `name`/`inputSchema` on `POST /v1/tools` currently returns HTTP `200` with `{ error: { code: "INVALID_TOOL" } }` for legacy compatibility) |
 | `400` | `MCP_CONNECTION_REQUIRED` | — | `POST /v1/tools` or `/:id/versions` called with `kind: "mcp"` |
 | `401` | `CREDENTIAL_UNAVAILABLE` | — | Stored secret ref or encrypted secret could not be decrypted/resolved |
 | `403` | `HTTP_CONNECTION_DISABLED` / `HTTP_CONNECTION_REVOKED` | — | Runtime auth attempted on a disabled or revoked connection |
@@ -406,6 +407,13 @@ Current response on `f544d5a`:
 > Not yet implemented on `f544d5a`. These endpoints are specified for `feat/http-builder-importers-176` and gated by `GET /v1/capabilities` -> `tools`.
 
 All endpoints below require `tools:write` (or `admin`, not project-restricted) and reuse `validateManagedHttpTool`, `prepareHttpConnectionAuth`, and `executeHttpTool` safety guards (SSRF, origin pinning, protected headers, secret redaction, response byte limits).
+
+#### Action-level request signing (`signingSecretRef`)
+
+- HTTP action drafts, `POST /v1/tools`, `POST /v1/tools/:id/versions`, and `/v1/tools/http/import/commit` operations accept an optional top-level `signingSecretRef` string (or `config.signingSecretRef`); provider references are created/listed through the admin-only `POST/GET /v1/secret-refs` metadata APIs. The ref must be a non-empty string without control characters and must exist in the caller's tenant (`secret_refs.id`).
+- Validation/save/import checks only tenant-scoped reference existence without resolving the secret value. Invalid draft values return `errors[].code = INVALID_SIGNING_SECRET_REF` at `fieldPath = "signingSecretRef"`; missing references return `SECRET_REF_NOT_FOUND` at `fieldPath = "signingSecretRef"` in validate/test draft results, or `400 INVALID_TOOL` (`fieldPath = "signingSecretRef"`) on save/version/import. Passing `null` or omitting the field clears signing on a new tool version.
+- Live `POST /v1/tools/http/test` resolves the referenced secret through the existing tenant-scoped secret resolver and injects `signingSecret` into execution only. Runtime and live-test signing use the existing HMAC-SHA256 `x-signature` over `${timestamp}\n${method}\n${target}\n${body}` with stamped `x-run-id`, `x-tenant-id`, `x-tool-call-id`, `x-timestamp`, and idempotency headers. A resolution failure returns `ok: false`, `mode: "live"`, `error.code = "CREDENTIAL_UNAVAILABLE"` with a generic message; the secret value is scrubbed from masked previews, raw previews, projected output, and errors, and `x-signature` is masked in previews.
+- Saved tools keep only `signingSecretRef` in config (returned on reads); raw legacy `config.signingSecret` remains redacted and is never required for new action drafts. Connections still reject `x-signature`/`x-timestamp` as protected headers.
 
 ### `POST /v1/tools/http/validate`
 
