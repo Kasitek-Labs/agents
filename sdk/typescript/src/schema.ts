@@ -5120,7 +5120,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Trigger an incremental refresh or full rebuild of the Official MCP Registry index (admin) */
+        /**
+         * Manually refresh the Official MCP Registry index (admin, awaited) or trigger an app-open background refresh (any authenticated user; body background:true)
+         * @description On-demand catalogue refresh only; there are no scheduled startup or timer syncs. With { "background": true } the call returns immediately with 202 { accepted:true, reason:"started", status } or 200 { accepted:false, reason:"in_progress"|"disabled", status }; background triggers always use mode auto, honor MCP_REGISTRY_SYNC_ENABLED=false, and are coalesced by the in-process guard and DB lease. Without background, admin/providers:manage triggers an awaited sync (force:true) and receives { result, status }.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -5133,11 +5136,13 @@ export interface paths {
                     "application/json": {
                         /** @enum {string} */
                         mode?: "auto" | "incremental" | "rebuild";
+                        /** @description When true, return immediately and run an auto-mode sync in the background (ignores mode). */
+                        background?: boolean;
                     };
                 };
             };
             responses: {
-                /** @description Registry sync result and updated status */
+                /** @description Manual sync result/status, or background trigger skipped/coalesced response */
                 200: {
                     headers: {
                         [name: string]: unknown;
@@ -5148,7 +5153,23 @@ export interface paths {
                         };
                     };
                 };
-                /** @description forbidden */
+                /** @description Background sync accepted and started */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            accepted?: boolean;
+                            /** @enum {string} */
+                            reason?: "started";
+                            status?: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+                /** @description forbidden (manual sync requires admin/providers:manage) */
                 403: {
                     headers: {
                         [name: string]: unknown;

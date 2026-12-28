@@ -499,7 +499,7 @@ export const openapiOperations = [
   {
     "method": "POST",
     "path": "/v1/mcp/catalogue/sync",
-    "description": null
+    "description": "On-demand catalogue refresh only; there are no scheduled startup or timer syncs. With { \"background\": true } the call returns immediately with 202 { accepted:true, reason:\"started\", status } or 200 { accepted:false, reason:\"in_progress\"|\"disabled\", status }; background triggers always use mode auto, honor MCP_REGISTRY_SYNC_ENABLED=false, and are coalesced by the in-process guard and DB lease. Without background, admin/providers:manage triggers an awaited sync (force:true) and receives { result, status }."
   },
   {
     "method": "GET",

@@ -35,7 +35,7 @@ Combine `GET /v1/mcp/catalogue/status` (or search response metadata `freshness`,
 | State | Detection signal | Required UI behavior |
 |---|---|---|
 | `empty` | `entries.length === 0` with HTTP `200` and `freshness` is `"fresh"` or `"never_synced"` | For filtered searches, show "No matching servers" with a clear-filters action and link to manual custom URL entry. For `freshness: "never_synced"` on Explore, show that the registry index has not completed its first sync yet; keep Recommended and manual entry active. |
-| `stale` | `freshness === "stale"` or `stale === true` (last success older than `2 * MCP_REGISTRY_SYNC_INTERVAL_MS`) | Keep cached listings browsable. Show a non-blocking banner with `lastSyncedAt` (and `lastError` from `/status` if present). Offer an admin-only "Refresh catalogue" button (`POST /v1/mcp/catalogue/sync`). |
+| `stale` | `freshness === "stale"` or `stale === true` (last success older than 24 hours) | Keep cached listings browsable. Show a non-blocking banner with `lastSyncedAt` (and `lastError` from `/status` if present). Offer an admin-only "Refresh catalogue" button (`POST /v1/mcp/catalogue/sync`). On app open, call the background trigger (`POST /v1/mcp/catalogue/sync` with `{ "background": true }`) and re-read status/search when it finishes. |
 | `offline` | Request to `/v1/mcp/catalogue/search` or `/status` fails due to network error / timeout / `5xx` | Keep already-loaded Recommended/curated items or cached state visible if available. Show an offline/unreachable banner with Retry and keep manual custom URL entry and existing connections accessible. |
 | `disabled` | `status.enabled === false` or `freshness === "disabled"` (`MCP_REGISTRY_SYNC_ENABLED=false`), or `entries: []` from `GET /v1/mcp/catalogue` (`MCP_CATALOGUE_ENABLED=false`) | When `registrySync` is disabled, switch Explore to curated-only mode (hide or mark registry discovery as disabled; see rollback note below). If `MCP_CATALOGUE_ENABLED=false`, hide catalogue tabs and show manual custom URL entry only. Existing connections stay usable. |
 | `setup_required` | Listing has `requiresSetup: true`, `compatibility: "compatible_with_setup"`, or `oauthApp?.configured === false` | Render a clear "Setup required" badge and surface `setupNote`, `authHints.requiredHeaders`, `setupSteps`, and `oauthApp.callbackUrl` (when present) before submitting `POST /v1/mcp/connections`. For `compatibility: "incompatible"`, disable Connect and show `compatibilityReason` plus `setupSteps`. |
@@ -358,7 +358,11 @@ Response (`200 OK`):
 
 ### 5. `POST /v1/mcp/catalogue/sync`
 
-Triggers an immediate registry sync (`force: true`). Requires `admin` role or `providers:manage` grant (not project-restricted). Audited as `mcp.catalogue.sync`.
+Catalogue refresh is on demand only: there is no startup, hourly, or other scheduled timer sync. Two modes share this route:
+
+#### Manual refresh (admin)
+
+Triggers an immediate synchronous registry sync (`force: true`). Requires `admin` role or `providers:manage` grant (not project-restricted). Audited as `mcp.catalogue.sync`.
 
 Request:
 
@@ -408,7 +412,57 @@ Response (`200 OK`):
 
 If another worker holds the sync lease, `result` returns `{ "ok": true, "mode": "skipped", "skippedReason": "lease_held", "pagesFetched": 0, "recordsProcessed": 0, "checkpoint": null, "durationMs": 4 }`.
 
-Error (`403 Forbidden`):
+#### App-open background trigger (any authenticated caller)
+
+Call on app open with `{ "background": true }`. The server returns immediately without waiting for upstream pages; cached catalogue reads stay non-blocking. This path always runs `mode: "auto"` and never forces a run when `MCP_REGISTRY_SYNC_ENABLED=false`. Concurrent triggers are coalesced with the in-process in-flight guard and the existing DB sync lease.
+
+Request:
+
+```http
+POST /v1/mcp/catalogue/sync HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "background": true
+}
+```
+
+Response (`202 Accepted`, sync started):
+
+```json
+{
+  "accepted": true,
+  "reason": "started",
+  "status": {
+    "indexId": "official",
+    "enabled": true,
+    "freshness": "never_synced",
+    "activeGeneration": null,
+    "checkpoint": null,
+    "lastStartedAt": null,
+    "lastSucceededAt": null,
+    "lastDurationMs": null,
+    "lastError": null,
+    "lastErrorAt": null,
+    "counts": { "total": 0, "compatible": 0, "curatedMatched": 0 }
+  }
+}
+```
+
+Response (`200 OK`, not started because coalesced or disabled):
+
+```json
+{
+  "accepted": false,
+  "reason": "in_progress",
+  "status": { "enabled": true, "freshness": "never_synced", "indexId": "official" }
+}
+```
+
+`reason` is `"started"`, `"in_progress"` (already running in this process or another holds the DB lease), or `"disabled"` (auto trigger honored `MCP_REGISTRY_SYNC_ENABLED=false`). Poll `GET /v1/mcp/catalogue/status` or re-read search after it completes.
+
+Error (`403 Forbidden`) (manual refresh without admin/providers:manage):
 
 ```json
 {
@@ -512,17 +566,17 @@ Environment variables (`packages/core/src/config.ts`):
 |---|---|---|
 | `MCP_CONNECTIONS_ENABLED` | `"true"` | Master switch for `/v1/mcp/connections` creation |
 | `MCP_CATALOGUE_ENABLED` | `"true"` | Enables `/v1/mcp/catalogue*` reads |
-| `MCP_REGISTRY_SYNC_ENABLED` | `"true"` | Enables background Official MCP Registry sync on startup; set `false` to opt out |
+| `MCP_REGISTRY_SYNC_ENABLED` | `"true"` | Enables on-demand Official MCP Registry sync (app-open background trigger and admin manual refresh); set `false` to opt out of automatic triggers |
 | `MCP_REGISTRY_BASE_URL` | `"https://registry.modelcontextprotocol.io"` | Upstream Official MCP Registry base URL |
-| `MCP_REGISTRY_SYNC_INTERVAL_MS` | `3600000` | Sync interval in ms (`stale` after `2 * intervalMs`) |
 | `MCP_ALLOW_PRIVATE_URLS` | `"false"` | Permits private/loopback URLs for self-hosted testing only |
 
 ### Rolling back to curated-only mode
 
 1. Set `MCP_REGISTRY_SYNC_ENABLED=false` and restart the API process.
-   - `apps/api/src/api-main.ts` skips `mcp.startRegistrySync(...)` on startup.
-   - Non-forced sync cycles return `{ ok: true, mode: "skipped", skippedReason: "disabled" }`.
+   - There is no startup or periodic registry sync worker to disable; the API process starts without any scheduled catalogue refresh.
+   - App-open background triggers return `{ accepted: false, reason: "disabled" }` with no upstream calls.
+   - Non-forced sync calls return `{ ok: true, mode: "skipped", skippedReason: "disabled" }`.
    - `GET /v1/mcp/catalogue/status` immediately reports `enabled: false` and `freshness: "disabled"`.
 2. Do **not** delete rows from `mcp_connections`. Existing connections (including those created from `reg_*` listings) remain intact and continue executing against their stored `server_url` and credentials.
-3. Do **not** trigger `POST /v1/mcp/catalogue/sync` while rolled back, because that endpoint invokes `syncCatalogue({ mode, force: true })` and overrides `enabled: false` for a single admin-initiated run.
+3. Do **not** trigger manual admin `POST /v1/mcp/catalogue/sync` while rolled back, because the manual path invokes `syncCatalogue({ mode, force: true })` and overrides `enabled: false` for a single admin-initiated run.
 4. Note on cached rows: `buildCombinedListings` still reads any previously synced rows in `mcp_registry_servers` if an active generation exists in `mcp_registry_sync_state`. When Nexus sees `freshness: "disabled"`, it should default Discover to Recommended (`source=curated`) or use `GET /v1/mcp/catalogue` (which always returns curated entries only) so users do not browse unmaintained registry entries during rollback.
