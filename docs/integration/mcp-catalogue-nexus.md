@@ -379,6 +379,8 @@ Content-Type: application/json
 
 `mode` accepts `"auto"` (default; incremental when a checkpoint exists, otherwise bootstrap), `"incremental"`, or `"rebuild"`.
 
+The first download stages each page into an inactive database generation and publishes it only after the complete crawl succeeds. It requests latest versions and uses page-bounded memory, with a 5,000-page safety ceiling at 100 entries per page. Failed staging is discarded and any accepted generation remains available. Large registries can take several minutes on first use; later refreshes use the saved update checkpoint.
+
 Response (`200 OK`):
 
 ```json
