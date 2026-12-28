@@ -7,6 +7,7 @@ import { createDatabase, migrate, resetDatabase, type Database } from "../packag
 import { seedIdentity } from "../packages/core/src/auth.js";
 import type { ServerConfig } from "../packages/core/src/config.js";
 import {
+  DEFAULT_MCP_REGISTRY_SYNC_CONFIG,
   DEFAULT_REGISTRY_INDEX_ID,
   MCP_CATALOGUE,
   McpRegistrySyncWorker,
@@ -57,7 +58,6 @@ function makeSyncConfig(baseUrl: string, overrides: Partial<McpRegistrySyncConfi
   return {
     enabled: true,
     baseUrl,
-    intervalMs: 3_600_000,
     overlapMs: 300_000,
     pageLimit: 2,
     maxPages: 20,
@@ -339,6 +339,248 @@ beforeEach(async () => {
 });
 
 describe("MCP Official Registry sync and combined catalogue (#177 §5)", () => {
+  it("uses a bounded on-demand config with no startup sync, and background triggers honor disabled", async () => {
+    expect(DEFAULT_MCP_REGISTRY_SYNC_CONFIG.enabled).toBe(true);
+    expect(DEFAULT_MCP_REGISTRY_SYNC_CONFIG.pageLimit).toBe(100);
+    expect(DEFAULT_MCP_REGISTRY_SYNC_CONFIG.maxPages).toBe(1000);
+    expect("intervalMs" in DEFAULT_MCP_REGISTRY_SYNC_CONFIG).toBe(false);
+
+    // Building/readying the default app performs no upstream registry requests.
+    expect(registry.requests).toHaveLength(0);
+    const initialStatus = await api(app, "GET", "/v1/mcp/catalogue/status", undefined, "user-key");
+    expect(initialStatus.body.status.freshness).toBe("never_synced");
+
+    const disabledConfig = makeConfig(registry.url, { enabled: false });
+    const disableService = createMcpConnectionService(db, disabledConfig);
+    const disabledApp = buildApp({
+      db,
+      config: disabledConfig,
+      mcp: disableService,
+      modelFactory: () => createScriptedModelAdapter([]),
+    });
+    await disabledApp.ready();
+    try {
+      const triggered = await api(
+        disabledApp,
+        "POST",
+        "/v1/mcp/catalogue/sync",
+        { background: true, mode: "rebuild" },
+        "user-key",
+      );
+      expect(triggered.status).toBe(200);
+      expect(triggered.body).toMatchObject({
+        accepted: false,
+        reason: "disabled",
+        status: { enabled: false, freshness: "disabled" },
+      });
+      expect(registry.requests).toHaveLength(0);
+
+      // Manual admin refresh still intentionally opts out with force:true.
+      const manual = await api(disabledApp, "POST", "/v1/mcp/catalogue/sync", { mode: "auto" });
+      expect(manual.status).toBe(200);
+      expect(manual.body.result.ok).toBe(true);
+      expect(registry.requests).toHaveLength(1);
+    } finally {
+      await disabledApp.close();
+    }
+  });
+
+  it("syncs more than 100 pages with version=latest on bootstrap and keeps tombstones on incremental", async () => {
+    const totalPages = 105;
+    registry.setHandler((url) => {
+      const cursor = url.searchParams.get("cursor");
+      const page = cursor ? Number.parseInt(cursor.replace("page-", ""), 10) : 1;
+      return {
+        body: {
+          servers: [
+            registryItem({
+              name: `io.example/page-${page}`,
+              version: "1.0.0",
+              title: `Page ${page}`,
+              remotes: [{ type: "streamable-http", url: `https://page-${page}.example.com/mcp` }],
+            }),
+          ],
+          metadata: page < totalPages ? { nextCursor: `page-${page + 1}` } : {},
+        },
+      };
+    });
+    const worker = new McpRegistrySyncWorker(
+      db,
+      makeSyncConfig(registry.url, { pageLimit: 1, maxPages: 1000 }),
+      { workerId: "many-pages-worker", sleep: async () => {} },
+    );
+    const bootstrap = await worker.syncOnce({ mode: "auto" });
+    expect(bootstrap.ok).toBe(true);
+    expect(bootstrap.mode).toBe("bootstrap");
+    expect(bootstrap.pagesFetched).toBe(totalPages);
+    expect(bootstrap.recordsProcessed).toBe(totalPages);
+    expect(registry.requests).toHaveLength(totalPages);
+    expect(registry.requests.every((url) => url.searchParams.get("version") === "latest")).toBe(true);
+    expect(registry.requests.every((url) => url.searchParams.get("limit") === "1")).toBe(true);
+
+    // Incremental crawl must omit version=latest (official contract keeps updated_since tombstones).
+    registry.requests.length = 0;
+    registry.setHandler(() => ({
+      body: {
+        servers: [
+          registryItem({
+            name: "io.example/page-1",
+            version: "1.0.0",
+            title: "Page 1 deleted",
+            status: "deleted",
+            updatedAt: "2026-12-21T00:00:00.000Z",
+            remotes: [{ type: "streamable-http", url: "https://page-1.example.com/mcp" }],
+          }),
+        ],
+        metadata: {},
+      },
+    }));
+    const incremental = await worker.syncOnce({ mode: "incremental" });
+    expect(incremental.ok).toBe(true);
+    expect(incremental.mode).toBe("incremental");
+    expect(registry.requests).toHaveLength(1);
+    expect(registry.requests[0]?.searchParams.get("version")).toBeNull();
+    expect(registry.requests[0]?.searchParams.get("updated_since")).toBeTruthy();
+
+    const status = await api(app, "GET", "/v1/mcp/catalogue/status");
+    expect(status.body.status.counts.total).toBe(totalPages - 1);
+    const search = await api(
+      app,
+      "GET",
+      "/v1/mcp/catalogue/search?source=registry&compatibility=connectable&limit=1",
+    );
+    expect(search.body.total).toBe(totalPages - 1);
+    expect(
+      (search.body.entries as Array<Record<string, any>>).some(
+        (entry) => entry.registryName === "io.example/page-1",
+      ),
+    ).toBe(false);
+  });
+
+  it("serves cached reads non-blockingly and coalesces app-triggered background sync", async () => {
+    const specs: RegistryResponseSpec[] = [];
+    let fetchCalls = 0;
+    let markFirstPageStarted!: () => void;
+    const firstPageStarted = new Promise<void>((resolve) => {
+      markFirstPageStarted = resolve;
+    });
+    let releaseFirstPage!: () => void;
+    const firstPageGate = new Promise<void>((resolve) => {
+      releaseFirstPage = resolve;
+    });
+    const blockingFetch: typeof fetch = async () => {
+      fetchCalls += 1;
+      markFirstPageStarted();
+      await firstPageGate;
+      return new Response(
+        JSON.stringify(
+          specs.shift()?.body ?? {
+            servers: [
+              registryItem({
+                name: "io.example/background-triggered",
+                version: "1.0.0",
+                title: "Background Triggered",
+                remotes: [{ type: "streamable-http", url: "https://background.example.com/mcp" }],
+              }),
+            ],
+            metadata: {},
+          },
+        ),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const backgroundConfig = makeConfig(registry.url);
+    const backgroundService = createMcpConnectionService(db, backgroundConfig, {
+      fetch: blockingFetch,
+    });
+    const backgroundApp = buildApp({
+      db,
+      config: backgroundConfig,
+      mcp: backgroundService,
+      modelFactory: () => createScriptedModelAdapter([]),
+    });
+    await backgroundApp.ready();
+    try {
+      expect(fetchCalls).toBe(0);
+
+      // Existing DB lease held by another worker -> coalesced, no upstream call.
+      expect(await tryAcquireRegistryLease(db, DEFAULT_REGISTRY_INDEX_ID, "external-holder", 60_000)).toBe(true);
+      const leaseBusy = await api(
+        backgroundApp,
+        "POST",
+        "/v1/mcp/catalogue/sync",
+        { background: true },
+        "user-key",
+      );
+      expect(leaseBusy.status).toBe(200);
+      expect(leaseBusy.body).toMatchObject({ accepted: false, reason: "in_progress" });
+      expect(fetchCalls).toBe(0);
+      await releaseRegistryLease(db, DEFAULT_REGISTRY_INDEX_ID, "external-holder");
+
+      const triggerStart = performance.now();
+      const first = await api(
+        backgroundApp,
+        "POST",
+        "/v1/mcp/catalogue/sync",
+        { background: true, mode: "rebuild" },
+        "user-key",
+      );
+      expect(first.status).toBe(202);
+      expect(first.body).toMatchObject({ accepted: true, reason: "started" });
+      expect(performance.now() - triggerStart).toBeLessThan(1000);
+      await firstPageStarted;
+
+      // Cached reads remain non-blocking while the upstream page is held.
+      const readStart = performance.now();
+      const cachedSearch = await api(
+        backgroundApp,
+        "GET",
+        "/v1/mcp/catalogue/search?limit=50",
+        undefined,
+        "user-key",
+      );
+      expect(cachedSearch.status).toBe(200);
+      expect(cachedSearch.body.total).toBe(24);
+      expect(cachedSearch.body.freshness).toBe("never_synced");
+      expect(performance.now() - readStart).toBeLessThan(1000);
+
+      // Immediate in-process trigger coalesces to one running sync.
+      const coalesced = await api(
+        backgroundApp,
+        "POST",
+        "/v1/mcp/catalogue/sync",
+        { background: true },
+        "user-key",
+      );
+      expect(coalesced.status).toBe(200);
+      expect(coalesced.body).toMatchObject({ accepted: false, reason: "in_progress" });
+      expect(fetchCalls).toBe(1);
+
+      releaseFirstPage();
+      let synced = false;
+      for (let i = 0; i < 100 && !synced; i += 1) {
+        const status = await api(backgroundApp, "GET", "/v1/mcp/catalogue/status", undefined, "user-key");
+        synced = status.body.status.lastSucceededAt !== null;
+        if (!synced) await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(synced).toBe(true);
+      expect(fetchCalls).toBe(1);
+      const registrySearch = await api(
+        backgroundApp,
+        "GET",
+        "/v1/mcp/catalogue/search?source=registry&q=Background%20Triggered",
+        undefined,
+        "user-key",
+      );
+      expect(registrySearch.status).toBe(200);
+      expect(registrySearch.body.entries).toHaveLength(1);
+      expect(registrySearch.body.entries[0]?.name).toBe("Background Triggered");
+    } finally {
+      releaseFirstPage();
+      await backgroundApp.close();
+    }
+  });
+
   it("merges multi-page registry data with curation, filters incompatible/deprecated/deleted entries, sanitizes untrusted metadata, preserves legacy catalogue, and paginates deterministically", async () => {
     registry.setHandler((url) => {
       const cursor = url.searchParams.get("cursor");
@@ -1101,9 +1343,13 @@ describe("MCP Official Registry sync and combined catalogue (#177 §5)", () => {
         metadata: {},
       },
     }));
+    registry.requests.length = 0;
     const deleteSync = await api(app, "POST", "/v1/mcp/catalogue/sync", { mode: "incremental" });
     expect(deleteSync.status).toBe(200);
     expect(deleteSync.body.result.ok).toBe(true);
+    expect(registry.requests).toHaveLength(1);
+    expect(registry.requests[0]?.searchParams.get("version")).toBeNull();
+    expect(registry.requests[0]?.searchParams.get("updated_since")).toBeTruthy();
 
     // New connections via deleted catalogueId are rejected with 409 MCP_CATALOGUE_LISTING_DELETED.
     const blocked = await api(app, "POST", "/v1/mcp/connections", {

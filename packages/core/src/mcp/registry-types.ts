@@ -68,7 +68,6 @@ export interface McpRegistryServerRecord {
 export interface McpRegistrySyncConfig {
   enabled: boolean;
   baseUrl: string;
-  intervalMs: number;
   overlapMs: number;
   pageLimit: number;
   maxPages: number;
@@ -105,6 +104,14 @@ export interface McpRegistrySyncResult {
   durationMs: number;
   skippedReason?: string;
   error?: string;
+}
+
+export type McpCatalogueSyncTriggerReason = "started" | "in_progress" | "disabled";
+
+export interface McpCatalogueSyncTriggerResult {
+  accepted: boolean;
+  reason: McpCatalogueSyncTriggerReason;
+  status: McpRegistrySyncStatus;
 }
 
 export interface McpCatalogueSearchParams {

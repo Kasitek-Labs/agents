@@ -15,6 +15,7 @@ import {
   DEFAULT_REGISTRY_INDEX_ID,
   getCombinedCatalogueListing,
   getRegistrySyncStatus,
+  isRegistryLeaseHeld,
   searchCombinedCatalogue,
 } from "./registry-store.js";
 import {
@@ -27,6 +28,7 @@ import type {
   McpCatalogueListingSummary,
   McpCatalogueSearchParams,
   McpCatalogueSearchResult,
+  McpCatalogueSyncTriggerResult,
   McpRegistrySyncConfig,
   McpRegistrySyncResult,
   McpRegistrySyncStatus,
@@ -113,7 +115,6 @@ function resolveRegistrySyncConfig(config: ServerConfig): McpRegistrySyncConfig 
   return {
     enabled: raw.enabled ?? DEFAULT_MCP_REGISTRY_SYNC_CONFIG.enabled,
     baseUrl: raw.baseUrl ?? DEFAULT_MCP_REGISTRY_SYNC_CONFIG.baseUrl,
-    intervalMs: raw.intervalMs ?? DEFAULT_MCP_REGISTRY_SYNC_CONFIG.intervalMs,
     overlapMs: raw.overlapMs ?? DEFAULT_MCP_REGISTRY_SYNC_CONFIG.overlapMs,
     pageLimit: raw.pageLimit ?? DEFAULT_MCP_REGISTRY_SYNC_CONFIG.pageLimit,
     maxPages: raw.maxPages ?? DEFAULT_MCP_REGISTRY_SYNC_CONFIG.maxPages,
@@ -390,11 +391,12 @@ function discoveredTool(tool: McpToolDescriptor): McpDiscoveredTool {
 export class McpConnectionService {
   private readonly cfg;
   private readonly registrySyncConfig: McpRegistrySyncConfig;
-  private readonly registryWorker: McpRegistrySyncWorker;
   private readonly secret: string;
   private readonly fetchImpl: typeof fetch;
   private readonly tracer?: ServerTracer;
   private readonly refreshLocks = new Map<string, Promise<void>>();
+  private backgroundSyncInFlight: Promise<void> | null = null;
+  private backgroundTriggerStarting = false;
 
   constructor(
     private readonly db: Database,
@@ -406,9 +408,14 @@ export class McpConnectionService {
     this.secret = secretsKeyFor(config);
     this.fetchImpl = options.fetch ?? fetch;
     this.tracer = options.tracer;
-    this.registryWorker = new McpRegistrySyncWorker(db, this.registrySyncConfig, {
+  }
+
+  private createRegistryWorker(): McpRegistrySyncWorker {
+    return new McpRegistrySyncWorker(this.db, this.registrySyncConfig, {
       fetch: this.fetchImpl,
-      workerId: `${config.workerId}:registry:${randomUUID().slice(0, 8)}`,
+      // Each run gets a distinct lease owner so concurrent in-process calls cannot
+      // re-enter the same DB lease; the lease still dedupes across processes.
+      workerId: `${this.config.workerId}:registry:${randomUUID().slice(0, 8)}`,
       indexId: DEFAULT_REGISTRY_INDEX_ID,
       mappings: CURATED_REGISTRY_MAPPINGS,
     });
@@ -527,11 +534,36 @@ export class McpConnectionService {
   }
 
   async syncCatalogue(options: McpRegistrySyncOnceOptions = {}): Promise<McpRegistrySyncResult> {
-    return this.registryWorker.syncOnce(options);
+    return this.createRegistryWorker().syncOnce(options);
   }
 
-  async startRegistrySync(signal: AbortSignal): Promise<void> {
-    return this.registryWorker.start(signal);
+  async triggerCatalogueSync(): Promise<McpCatalogueSyncTriggerResult> {
+    if (!this.registrySyncConfig.enabled) {
+      return { accepted: false, reason: "disabled", status: await this.catalogueSyncStatus() };
+    }
+    if (this.backgroundSyncInFlight || this.backgroundTriggerStarting) {
+      return { accepted: false, reason: "in_progress", status: await this.catalogueSyncStatus() };
+    }
+    this.backgroundTriggerStarting = true;
+    try {
+      const status = await this.catalogueSyncStatus();
+      if (await isRegistryLeaseHeld(this.db, DEFAULT_REGISTRY_INDEX_ID)) {
+        return { accepted: false, reason: "in_progress", status };
+      }
+      const runPromise = this.createRegistryWorker()
+        .syncOnce({ mode: "auto" })
+        .then(() => undefined)
+        .catch(() => undefined);
+      const tracked = runPromise.finally(() => {
+        if (this.backgroundSyncInFlight === tracked) {
+          this.backgroundSyncInFlight = null;
+        }
+      });
+      this.backgroundSyncInFlight = tracked;
+      return { accepted: true, reason: "started", status };
+    } finally {
+      this.backgroundTriggerStarting = false;
+    }
   }
 
   private deploymentOAuthApp(familyId: string): { clientId: string; clientSecret: string } | undefined {

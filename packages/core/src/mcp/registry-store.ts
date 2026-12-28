@@ -30,6 +30,8 @@ const CURSOR_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_PAGE_LIMIT = 24;
 const MAX_PAGE_LIMIT = 100;
 const MAX_ERROR_LENGTH = 500;
+/** Successful catalogue snapshots are considered stale after 24 hours. */
+export const REGISTRY_STALE_AFTER_MS = 24 * 60 * 60 * 1000;
 
 interface SyncStateRow {
   index_id: string;
@@ -229,6 +231,22 @@ export async function renewRegistryLease(
     [indexId, owner, safeTtlMs],
   );
   return row !== undefined;
+}
+
+export async function isRegistryLeaseHeld(db: Database, indexId: string): Promise<boolean> {
+  const row = await db.one<{ held: boolean }>(
+    `
+      select (
+        lease_owner is not null
+        and lease_expires_at is not null
+        and lease_expires_at > now()
+      ) as held
+      from mcp_registry_sync_state
+      where index_id = $1
+    `,
+    [indexId],
+  );
+  return row?.held === true;
 }
 
 export async function releaseRegistryLease(
@@ -624,7 +642,7 @@ export async function recordRegistrySyncFailure(
 export async function getRegistrySyncStatus(
   db: Database,
   indexId: string,
-  config: Pick<McpRegistrySyncConfig, "enabled" | "intervalMs">,
+  config: Pick<McpRegistrySyncConfig, "enabled">,
 ): Promise<McpRegistrySyncStatus> {
   const row = await db.one<SyncStateRow>(
     `
@@ -654,7 +672,7 @@ export async function getRegistrySyncStatus(
     freshness = "never_synced";
   } else {
     const ageMs = Date.now() - Date.parse(lastSucceededAt);
-    freshness = ageMs <= config.intervalMs * 2 ? "fresh" : "stale";
+    freshness = ageMs <= REGISTRY_STALE_AFTER_MS ? "fresh" : "stale";
   }
 
   return {
@@ -1070,7 +1088,7 @@ export async function searchCombinedCatalogue(
   curatedEntries: readonly McpCatalogueEntry[],
   mappings: readonly McpCuratedRegistryMapping[],
   params: McpCatalogueSearchParams,
-  syncConfig: Pick<McpRegistrySyncConfig, "enabled" | "intervalMs">,
+  syncConfig: Pick<McpRegistrySyncConfig, "enabled">,
 ): Promise<McpCatalogueSearchResult> {
   const normalizedQ = params.q?.trim().toLowerCase() ?? "";
   const normalizedCategory = params.category?.trim().toLowerCase() ?? "";
@@ -1164,7 +1182,7 @@ export async function getCombinedCatalogueListing(
   curatedEntries: readonly McpCatalogueEntry[],
   mappings: readonly McpCuratedRegistryMapping[],
   stableId: string,
-  _syncConfig: Pick<McpRegistrySyncConfig, "enabled" | "intervalMs">,
+  _syncConfig: Pick<McpRegistrySyncConfig, "enabled">,
 ): Promise<McpCatalogueListingDetail | undefined> {
   const listings = await buildCombinedListings(db, indexId, curatedEntries, mappings);
   return listings.find((entry) => entry.id === stableId);

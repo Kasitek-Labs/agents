@@ -76,7 +76,7 @@ export interface McpConfig {
   discoveryCacheTtlMs: number;
   /** Deployment-level OAuth apps keyed by official provider family. */
   oauthApps?: Record<string, McpOAuthAppConfig>;
-  /** Optional Official MCP Registry sync configuration (disabled by default). */
+  /** Optional Official MCP Registry on-demand sync configuration (enabled by default). */
   registrySync?: Partial<McpRegistrySyncConfig>;
 }
 
@@ -330,7 +330,6 @@ const envSchema = z.object({
     emptyToUndefined,
     z.string().url().default("https://registry.modelcontextprotocol.io"),
   ),
-  MCP_REGISTRY_SYNC_INTERVAL_MS: z.coerce.number().int().positive().default(3_600_000),
   GOOGLE_OAUTH_CLIENT_ID: z.preprocess(emptyToUndefined, z.string().optional()),
   GOOGLE_OAUTH_CLIENT_SECRET: z.preprocess(emptyToUndefined, z.string().optional()),
   SLACK_OAUTH_CLIENT_ID: z.preprocess(emptyToUndefined, z.string().optional()),
@@ -679,7 +678,6 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
       registrySync: {
         enabled: parsed.MCP_REGISTRY_SYNC_ENABLED === "true",
         baseUrl: parsed.MCP_REGISTRY_BASE_URL.replace(/\/+$/, ""),
-        intervalMs: parsed.MCP_REGISTRY_SYNC_INTERVAL_MS,
         allowPrivateUrls: parsed.MCP_ALLOW_PRIVATE_URLS === "true",
       },
     },

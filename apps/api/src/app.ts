@@ -1969,6 +1969,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (path.startsWith("/v1/tools")) return method === "GET" ? "tools:read" : "tools:write";
     if (path.startsWith("/v1/knowledge")) return method === "GET" ? "knowledge:read" : "knowledge:write";
     if (path.startsWith("/v1/memory")) return method === "GET" ? "memory:read" : "memory:write";
+    // Catalogue refresh triggers are read-gated; manual sync still enforces admin/providers:manage.
+    if (path === "/v1/mcp/catalogue/sync" && method === "POST") return "tools:read";
     if (path.startsWith("/v1/mcp")) return method === "GET" ? "tools:read" : "tools:write";
     if (path.startsWith("/v1/sessions") || path.startsWith("/v1/runs")) return method === "GET" ? "runs:read" : "sessions:write";
     if (path.startsWith("/v1/approvals")) return "approvals:write";
@@ -15248,11 +15250,22 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
 
   app.post("/v1/mcp/catalogue/sync", async (request, reply) => {
     const auth = request.auth!;
+    const body = (request.body ?? {}) as { mode?: unknown; background?: unknown };
+    if (body.background === true) {
+      try {
+        // App-open background trigger: any authenticated caller, auto mode only,
+        // honors MCP_REGISTRY_SYNC_ENABLED=false, dedupes via in-flight + DB lease.
+        const trigger = await mcp.triggerCatalogueSync();
+        if (trigger.accepted) reply.code(202);
+        return trigger;
+      } catch (error) {
+        return mcpError(reply, error);
+      }
+    }
     if (!canManageProviders(auth)) {
       reply.code(403);
       return { error: { code: "FORBIDDEN", message: "Admin access is required to refresh the MCP catalogue" } };
     }
-    const body = (request.body ?? {}) as { mode?: unknown };
     const mode =
       body.mode === "rebuild" || body.mode === "incremental" || body.mode === "auto"
         ? body.mode

@@ -84,9 +84,6 @@ if (inlineQueueWorker) {
 if (!outboundDisabled && process.env.KNOWLEDGE_WORKER_INLINE !== "false") {
   void knowledge.start(controller.signal);
 }
-if (!outboundDisabled && config.mcp?.registrySync?.enabled) {
-  void mcp.startRegistrySync(controller.signal);
-}
 async function heartbeatApiWorker(): Promise<void> {
   const beat = async () => {
     await heartbeatWorker(db, {

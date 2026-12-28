@@ -25,10 +25,9 @@ import { createGuardedFetch, McpUrlError } from "./url.js";
 export const DEFAULT_MCP_REGISTRY_SYNC_CONFIG: McpRegistrySyncConfig = {
   enabled: true,
   baseUrl: "https://registry.modelcontextprotocol.io",
-  intervalMs: 3_600_000,
   overlapMs: 300_000,
   pageLimit: 100,
-  maxPages: 100,
+  maxPages: 1000,
   requestTimeoutMs: 15_000,
   maxPageBytes: 4 * 1024 * 1024,
   maxRetries: 3,
@@ -114,11 +113,17 @@ function buildServersPageUrl(
   pageLimit: number,
   updatedSinceIso: string | undefined,
   cursor: string | undefined,
+  latestOnly: boolean,
 ): string {
   const normalizedBase = baseUrl.trim().replace(/\/+$/, "").replace(/\/v0\.1\/servers$/, "");
   const url = new URL(`${normalizedBase}/v0.1/servers`);
   url.searchParams.set("limit", String(pageLimit));
+  if (latestOnly) {
+    // Official /v0.1/servers supports version=latest to avoid crawling historical versions.
+    url.searchParams.set("version", "latest");
+  }
   if (updatedSinceIso) {
+    // updated_since implicitly includes deleted tombstones (include_deleted always true).
     url.searchParams.set("updated_since", updatedSinceIso);
   }
   if (cursor !== undefined) {
@@ -250,11 +255,15 @@ export class McpRegistrySyncWorker {
           throw new Error(`Registry sync exceeded maxPages (${this.config.maxPages})`);
         }
 
+        // Bootstrap/rebuild only need the latest version per server; incremental keeps
+        // the unfiltered updated_since crawl so deleted tombstones are not dropped.
+        const latestOnly = effectiveMode !== "incremental";
         const pageUrl = buildServersPageUrl(
           this.config.baseUrl,
           this.config.pageLimit,
           updatedSinceIso,
           cursor,
+          latestOnly,
         );
         const response = await this.fetchPageWithRetry(pageUrl, runSignal, options.signal);
         pagesFetched += 1;
@@ -339,23 +348,6 @@ export class McpRegistrySyncWorker {
         await renewInFlight.catch(() => undefined);
       }
       await releaseRegistryLease(this.db, this.indexId, this.workerId).catch(() => undefined);
-    }
-  }
-
-  async start(signal: AbortSignal): Promise<void> {
-    if (!this.config.enabled || signal.aborted) return;
-
-    await this.syncOnce({ mode: "auto", signal }).catch(() => undefined);
-
-    const intervalMs = Math.max(1, this.config.intervalMs);
-    while (!signal.aborted) {
-      try {
-        await this.sleep(intervalMs, signal);
-      } catch {
-        break;
-      }
-      if (signal.aborted) break;
-      await this.syncOnce({ mode: "auto", signal }).catch(() => undefined);
     }
   }
 

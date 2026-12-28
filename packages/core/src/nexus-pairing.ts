@@ -2429,6 +2429,9 @@ function pairedPermissionCandidates(method: string, pathname: string): readonly 
     case "mcp":
       if (pathname.startsWith("/v1/mcp/oauth-apps")) return ["providers:manage"];
       if (pathname.startsWith("/v1/mcp/oauth")) return [];
+      if (pathname === "/v1/mcp/catalogue/sync" && !read) {
+        return ["tools:read", "tools:write", "providers:manage"];
+      }
       return read ? ["tools:read"] : ["tools:write"];
     case "tools":
     case "http-connections":
