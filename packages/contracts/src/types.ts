@@ -5,6 +5,7 @@ import type {
   HandoffTarget,
   JsonObject,
   JsonSchema,
+  JsonValue,
   ModelCapabilities,
   ModelFallback,
   RetrievalConfig,
@@ -25,6 +26,81 @@ export type HttpToolAuthResolved =
   | { type: "api_key"; location: "header" | "query"; name: string; value: string }
   | { type: "basic"; username: string; password: string }
   | { type: "custom_headers"; headers: Record<string, string> };
+
+export type HttpActionMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+
+export type HttpActionFieldType =
+  | "string"
+  | "number"
+  | "integer"
+  | "boolean"
+  | "array"
+  | "object";
+
+export interface HttpActionInputField {
+  name: string;
+  type: HttpActionFieldType;
+  description?: string;
+  required?: boolean;
+  default?: JsonValue;
+  enum?: JsonValue[];
+  properties?: HttpActionInputField[];
+  items?: Omit<HttpActionInputField, "name" | "required">;
+}
+
+export type HttpActionValueSource =
+  | { source: "input"; input: string }
+  | { source: "fixed"; value: JsonValue }
+  | { source: "context"; field: "tenantId" | "runId" | "callId" | "principalId" };
+
+export type HttpActionBodySpec =
+  | { mode: "none" }
+  | {
+      mode: "json";
+      template?: JsonObject;
+      fields?: Record<string, HttpActionValueSource>;
+    }
+  | {
+      mode: "form";
+      fields: Record<string, HttpActionValueSource>;
+    };
+
+export interface HttpActionResponseSpec {
+  rootPath?: string;
+  fields?: Record<string, string>;
+  outputSchema?: JsonSchema;
+  previewMaxBytes?: number;
+}
+
+export interface HttpActionPaginationSpec {
+  mode: "cursor";
+  cursorParam: string;
+  cursorLocation?: "query" | "header";
+  nextCursorPath: string;
+  itemsPath?: string;
+  maxPages?: number;
+  maxTotalBytes?: number;
+}
+
+export interface HttpActionSourceMeta {
+  kind: "manual" | "openapi" | "curl";
+  operationId?: string;
+  specDigest?: string;
+  importedAt?: string;
+}
+
+export interface HttpActionSpec {
+  method: HttpActionMethod;
+  pathTemplate: string;
+  inputs: HttpActionInputField[];
+  pathParams?: Record<string, HttpActionValueSource>;
+  queryParams?: Record<string, HttpActionValueSource>;
+  headers?: Record<string, HttpActionValueSource>;
+  body?: HttpActionBodySpec;
+  response?: HttpActionResponseSpec;
+  pagination?: HttpActionPaginationSpec;
+  source?: HttpActionSourceMeta;
+}
 
 export interface ToolConfig {
   name: string;
@@ -69,6 +145,7 @@ export interface ToolConfig {
   maxResponseBytes?: number;
   totalDeadlineMs?: number;
   allowPrivateUrls?: boolean;
+  httpAction?: HttpActionSpec;
 }
 
 export interface DelegateConfig {

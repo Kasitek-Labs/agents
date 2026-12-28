@@ -4,6 +4,7 @@ import type { ServerConfig } from "./config.js";
 import { canonicalManifestJson } from "./applications.js";
 import { derivedPermissions, portableDefinitionDigest, type PortableAgentDefinition } from "./agent-definition.js";
 import { grantsSatisfy } from "./access.js";
+import { isHttpConnectionRevoked } from "./http-connections.js";
 import { workspaceSpendUsd } from "./usage.js";
 import { documentAclAllows, isDocumentExpired } from "./knowledge/access.js";
 import { resolveWorkflowReference } from "./workflows/store.js";
@@ -357,11 +358,42 @@ export async function preflightAgentDefinition(
   }
 
   // Tools: inline definitions and logical references resolve by scoped name.
-  const resolveTool = async (logical: string, expectedKind: string | undefined, path: string) => {
+  const checkHttpConnection = async (connectionId: string, ref: string, path: string) => {
+    const conn = await db.one<{ id: string; status: string; revision: number }>(
+      `select id, status, revision from http_connections where id = $1 and tenant_id = $2`,
+      [connectionId, scope.tenantId],
+    );
+    if (!conn) {
+      block(path, "CONNECTION_NOT_FOUND", "HTTP connection was not found in this workspace", "Create the managed HTTP connection in this environment.");
+      return;
+    }
+    bindings.connections.push({ ref, kind: "http", connectionId: conn.id, status: conn.status });
+    expectedRevisions.httpConnections[conn.id] = { status: conn.status, revision: Number(conn.revision) };
+    const revoked = conn.status !== "disabled" && await isHttpConnectionRevoked(db, scope.tenantId, conn.id);
+    if (conn.status === "disabled" || revoked) {
+      block(
+        path,
+        "CONNECTION_DISABLED",
+        revoked ? "HTTP connection credentials have been revoked" : "HTTP connection is disabled",
+        revoked
+          ? "Rotate the connection credentials or remove the tool binding."
+          : "Re-enable the connection or remove the tool binding.",
+      );
+    } else if (conn.status !== "available") {
+      warn(path, "CONNECTION_UNAVAILABLE", `HTTP connection status is "${conn.status}"`, "Run a connection test; unavailable connections can recover before deployment.");
+    }
+  };
+
+  const resolveTool = async (
+    logical: string,
+    expectedKind: string | undefined,
+    path: string,
+    inlineHttpConnectionId?: string,
+  ) => {
     const params: unknown[] = [scope.tenantId, scope.projectId, scope.environmentId, scope.legacyDefault, logical];
     const clause = `(t.tenant_id = $1 and ((t.project_id = $2 and t.environment_id = $3) or ($4::boolean and t.project_id is null and t.environment_id is null)) and t.name = $5)`;
-    const row = await db.one<{ id: string; name: string; kind: string }>(
-      `select t.id, t.name, t.kind from tools t where ${clause}`,
+    const row = await db.one<{ id: string; name: string; kind: string; http_connection_id: string | null }>(
+      `select t.id, t.name, t.kind, t.http_connection_id from tools t where ${clause}`,
       params,
     );
     if (!row) {
@@ -379,16 +411,29 @@ export async function preflightAgentDefinition(
     const version = Number(versionRow?.version ?? 0);
     bindings.tools.push({ ref: logical, kind: row.kind, toolId: row.id, name: row.name });
     expectedRevisions.tools[logical] = { toolId: row.id, version };
+    if (
+      row.http_connection_id &&
+      row.http_connection_id !== inlineHttpConnectionId &&
+      !Object.prototype.hasOwnProperty.call(expectedRevisions.httpConnections, row.http_connection_id)
+    ) {
+      await checkHttpConnection(row.http_connection_id, logical, path);
+    }
   };
 
   capabilities.add("tools");
   for (const [index, tool] of (cfg.tools ?? []).entries()) {
     const name = String(tool.name ?? "");
-    await resolveTool(name, typeof tool.kind === "string" ? tool.kind : undefined, `/config/tools/${index}/name`);
+    const inlineHttpConnectionId =
+      tool.kind !== "mcp" && typeof tool.connectionId === "string" ? tool.connectionId : undefined;
+    await resolveTool(
+      name,
+      typeof tool.kind === "string" ? tool.kind : undefined,
+      `/config/tools/${index}/name`,
+      inlineHttpConnectionId,
+    );
     const mcpId = isRecord(tool.mcp) && typeof tool.mcp.connectionId === "string"
       ? tool.mcp.connectionId : undefined;
-    const connectionId = tool.kind === "mcp" ? mcpId
-      : typeof tool.connectionId === "string" ? tool.connectionId : undefined;
+    const connectionId = tool.kind === "mcp" ? mcpId : inlineHttpConnectionId;
     if (tool.kind === "mcp" && !connectionId) {
       block(`/config/tools/${index}/mcp`, "CONNECTION_NOT_FOUND", "MCP tools require a managed connection", "Select a managed MCP connection.");
       continue;
@@ -424,21 +469,7 @@ export async function preflightAgentDefinition(
         }
       }
     } else {
-      const row = await db.one<{ id: string; status: string; revision: number }>(
-        `select id, status, revision from http_connections where id = $1 and tenant_id = $2`,
-        [connectionId, scope.tenantId],
-      );
-      if (!row) {
-        block(`/config/tools/${index}/connectionId`, "CONNECTION_NOT_FOUND", "HTTP connection was not found in this workspace", "Create the managed HTTP connection in this environment.");
-      } else {
-        bindings.connections.push({ ref: name, kind: "http", connectionId: row.id, status: row.status });
-        expectedRevisions.httpConnections[row.id] = { status: row.status, revision: Number(row.revision) };
-        if (row.status === "disabled") {
-          block(`/config/tools/${index}/connectionId`, "CONNECTION_DISABLED", "HTTP connection is disabled", "Re-enable the connection or remove the tool binding.");
-        } else if (row.status !== "available") {
-          warn(`/config/tools/${index}/connectionId`, "CONNECTION_UNAVAILABLE", `HTTP connection status is "${row.status}"`, "Run a connection test; unavailable connections can recover before deployment.");
-        }
-      }
+      await checkHttpConnection(connectionId, name, `/config/tools/${index}/connectionId`);
     }
   }
   for (const [index, ref] of (cfg.toolRefs ?? []).entries()) {

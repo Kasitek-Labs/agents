@@ -396,62 +396,11 @@ async function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-export async function executeHttpTool(
+function applyToolAuth(
+  target: URL,
+  headers: Record<string, string>,
   tool: ToolConfig,
-  args: Record<string, unknown>,
-  ctx: ToolExecutionContext,
-  fetchImpl: typeof fetch = fetch,
-): Promise<JsonValue> {
-  if (!tool.url) {
-    throw new HttpToolError("HTTP_INVALID_URL", `HTTP tool "${tool.name}" requires a url`, {
-      retryable: false,
-      definitive: true,
-    });
-  }
-  const destinationOptions: ValidateHttpDestinationOptions = {
-    ...(tool.approvedOrigin !== undefined ? { approvedOrigin: tool.approvedOrigin } : {}),
-    ...(tool.allowedHosts !== undefined ? { allowedHosts: tool.allowedHosts } : {}),
-    ...(tool.allowPrivateUrls !== undefined ? { allowPrivateUrls: tool.allowPrivateUrls } : {}),
-  };
-
-  let target: URL;
-  try {
-    target = new URL(tool.url);
-  } catch {
-    throw new HttpToolError("HTTP_INVALID_URL", `Invalid tool URL: ${tool.url}`, {
-      retryable: false,
-      definitive: true,
-    });
-  }
-
-  const method = (tool.method ?? "POST").toUpperCase();
-  const hasBody = method !== "GET" && method !== "HEAD";
-  const body = JSON.stringify(args);
-  const queryAuthName =
-    tool.httpAuth?.type === "api_key" && tool.httpAuth.location === "query"
-      ? tool.httpAuth.name
-      : undefined;
-
-  if (!hasBody) {
-    for (const [key, value] of Object.entries(args)) {
-      if (value === undefined || value === null) continue;
-      if (queryAuthName !== undefined && key === queryAuthName) continue;
-      if (Array.isArray(value)) {
-        for (const item of value) target.searchParams.append(key, String(item));
-      } else if (typeof value === "object") {
-        target.searchParams.set(key, JSON.stringify(value));
-      } else {
-        target.searchParams.set(key, String(value));
-      }
-    }
-  }
-
-  const headers: Record<string, string> = {};
-  if (hasBody) {
-    headers["content-type"] = "application/json";
-  }
-
-  const hasCredentials = Boolean((tool.httpAuth && tool.httpAuth.type !== "none") || tool.authToken);
+): void {
   if (tool.httpAuth) {
     switch (tool.httpAuth.type) {
       case "none":
@@ -517,11 +466,20 @@ export async function executeHttpTool(
     assertValidHeaderPart("authorization", value);
     headers["authorization"] = value;
   }
+}
 
+function applySignedRuntimeHeaders(
+  target: URL,
+  headers: Record<string, string>,
+  tool: ToolConfig,
+  methodForSignature: string,
+  body: string,
+  ctx: ToolExecutionContext,
+): void {
   const timestamp = String(Date.now());
   const signature = tool.signingSecret
     ? createHmac("sha256", tool.signingSecret)
-        .update(`${timestamp}\n${tool.method ?? "POST"}\n${target}\n${body}`)
+        .update(`${timestamp}\n${methodForSignature}\n${target}\n${body}`)
         .digest("hex")
     : undefined;
   const idempotencyKey = ctx.idempotencyKey ?? `${ctx.runId}:${ctx.callId}`;
@@ -537,23 +495,46 @@ export async function executeHttpTool(
   if (signature) {
     headers["x-signature"] = signature;
   }
+}
 
-  const isManualOrNone = tool.retry?.mode === "manual" || tool.retry?.mode === "none";
-  const maxAttempts = isManualOrNone ? 1 : Math.max(1, tool.retry?.maxAttempts ?? 1);
-  const backoffMs = Math.max(0, tool.retry?.backoffMs ?? 100);
-  const perAttemptTimeoutMs = Math.max(1, tool.timeoutMs ?? HTTP_TOOL_LIMITS.defaultTimeoutMs);
-  const defaultTotalDeadlineMs = Math.max(
+interface PerformHttpRequestParams {
+  tool: ToolConfig;
+  target: URL;
+  method: string;
+  headers: Record<string, string>;
+  body: string;
+  hasBody: boolean;
+  hasCredentials: boolean;
+  destinationOptions: ValidateHttpDestinationOptions;
+  ctx: ToolExecutionContext;
+  fetchImpl: typeof fetch;
+  maxAttempts: number;
+  backoffMs: number;
+  perAttemptTimeoutMs: number;
+  deadlineAt: number;
+  maxResponseBytes: number;
+}
+
+async function performHttpRequestWithRetry(
+  params: PerformHttpRequestParams,
+): Promise<{ payload: JsonValue; bytesRead: number }> {
+  const {
+    tool,
+    target,
+    method,
+    headers,
+    body,
+    hasBody,
+    hasCredentials,
+    destinationOptions,
+    ctx,
+    fetchImpl,
+    maxAttempts,
+    backoffMs,
     perAttemptTimeoutMs,
-    maxAttempts > 1
-      ? perAttemptTimeoutMs * maxAttempts + backoffMs * (maxAttempts - 1)
-      : perAttemptTimeoutMs,
-  );
-  const totalDeadlineMs = Math.min(
-    Math.max(1, tool.totalDeadlineMs ?? defaultTotalDeadlineMs),
-    HTTP_TOOL_LIMITS.maxTotalDeadlineMs,
-  );
-  const deadlineAt = Date.now() + totalDeadlineMs;
-  const maxResponseBytes = tool.maxResponseBytes ?? HTTP_TOOL_LIMITS.maxResponseBytes;
+    deadlineAt,
+    maxResponseBytes,
+  } = params;
 
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -671,7 +652,10 @@ export async function executeHttpTool(
       if (response.ok) {
         try {
           const bodyBytes = await readBoundedBodyBytes(response, maxResponseBytes);
-          return parseHttpResponsePayload(response, bodyBytes);
+          return {
+            payload: parseHttpResponsePayload(response, bodyBytes),
+            bytesRead: bodyBytes.byteLength,
+          };
         } catch (okError) {
           if (okError instanceof HttpToolError) throw okError;
           if (ctx.signal.aborted) {
@@ -803,4 +787,307 @@ export async function executeHttpTool(
           definitive: false,
         },
       );
+}
+
+export async function executeHttpTool(
+  tool: ToolConfig,
+  args: Record<string, unknown>,
+  ctx: ToolExecutionContext,
+  fetchImpl: typeof fetch = fetch,
+): Promise<JsonValue> {
+  if (!tool.url) {
+    throw new HttpToolError("HTTP_INVALID_URL", `HTTP tool "${tool.name}" requires a url`, {
+      retryable: false,
+      definitive: true,
+    });
+  }
+  const destinationOptions: ValidateHttpDestinationOptions = {
+    ...(tool.approvedOrigin !== undefined ? { approvedOrigin: tool.approvedOrigin } : {}),
+    ...(tool.allowedHosts !== undefined ? { allowedHosts: tool.allowedHosts } : {}),
+    ...(tool.allowPrivateUrls !== undefined ? { allowPrivateUrls: tool.allowPrivateUrls } : {}),
+  };
+
+  const hasCredentials = Boolean((tool.httpAuth && tool.httpAuth.type !== "none") || tool.authToken);
+  const isManualOrNone = tool.retry?.mode === "manual" || tool.retry?.mode === "none";
+  const maxAttempts = isManualOrNone ? 1 : Math.max(1, tool.retry?.maxAttempts ?? 1);
+  const backoffMs = Math.max(0, tool.retry?.backoffMs ?? 100);
+  const perAttemptTimeoutMs = Math.max(1, tool.timeoutMs ?? HTTP_TOOL_LIMITS.defaultTimeoutMs);
+  const defaultTotalDeadlineMs = Math.max(
+    perAttemptTimeoutMs,
+    maxAttempts > 1
+      ? perAttemptTimeoutMs * maxAttempts + backoffMs * (maxAttempts - 1)
+      : perAttemptTimeoutMs,
+  );
+  const totalDeadlineMs = Math.min(
+    Math.max(1, tool.totalDeadlineMs ?? defaultTotalDeadlineMs),
+    HTTP_TOOL_LIMITS.maxTotalDeadlineMs,
+  );
+  const deadlineAt = Date.now() + totalDeadlineMs;
+  const maxResponseBytes = tool.maxResponseBytes ?? HTTP_TOOL_LIMITS.maxResponseBytes;
+
+  if (tool.httpAction) {
+    const {
+      validateHttpActionInputs,
+      buildMappedHttpRequest,
+      projectHttpResponse,
+      extractValueByPath,
+    } = await import("./http-action-builder.js");
+    const action = tool.httpAction;
+    const validatedArgs = validateHttpActionInputs(action.inputs, args);
+    const mapped = buildMappedHttpRequest(action, tool.url, validatedArgs, ctx);
+    const method = mapped.method;
+    const hasBody = mapped.body !== undefined;
+    const body = mapped.body ?? "";
+    const target = mapped.url;
+    const headers: Record<string, string> = { ...mapped.headers };
+
+    // Apply connection credentials and protected runtime headers LAST so mapped headers cannot override them.
+    applyToolAuth(target, headers, tool);
+    applySignedRuntimeHeaders(target, headers, tool, method, body, ctx);
+
+    const pagination = action.pagination;
+    if (!pagination || pagination.mode !== "cursor") {
+      const { payload } = await performHttpRequestWithRetry({
+        tool,
+        target,
+        method,
+        headers,
+        body,
+        hasBody,
+        hasCredentials,
+        destinationOptions,
+        ctx,
+        fetchImpl,
+        maxAttempts,
+        backoffMs,
+        perAttemptTimeoutMs,
+        deadlineAt,
+        maxResponseBytes,
+      });
+      return projectHttpResponse(payload, action.response);
+    }
+
+    if (method !== "GET") {
+      throw new HttpToolError(
+        "HTTP_PAGINATION_REQUIRES_GET",
+        "Cursor pagination is only supported for GET HTTP actions",
+        { retryable: false, definitive: true },
+      );
+    }
+
+    const cursorLocation = pagination.cursorLocation ?? "query";
+    let cursorHeaderLower: string | undefined;
+    if (cursorLocation === "header") {
+      cursorHeaderLower = assertValidHeaderPart(pagination.cursorParam, "cursor");
+      if (PROTECTED_HTTP_HEADERS.has(cursorHeaderLower)) {
+        throw new HttpToolError(
+          "HTTP_PROTECTED_HEADER",
+          `Header "${cursorHeaderLower}" is protected and cannot be used for cursor pagination`,
+          { retryable: false, definitive: true },
+        );
+      }
+    }
+
+    const maxPages = Math.min(Math.max(1, Math.floor(pagination.maxPages ?? 5)), 10);
+    const maxTotalBytes = Math.min(
+      Math.max(1, Math.floor(pagination.maxTotalBytes ?? maxResponseBytes)),
+      maxResponseBytes,
+    );
+    const seenCursors = new Set<string>();
+    const aggregatedItems: JsonValue[] = [];
+    let currentCursor: string | undefined;
+    let totalBytes = 0;
+    let pagesFetched = 0;
+    let truncated = false;
+    let stoppedReason: "completed" | "max_pages" | "max_bytes" | "repeated_cursor" | "deadline" =
+      "completed";
+
+    while (pagesFetched < maxPages) {
+      if (ctx.signal.aborted) {
+        throw new HttpToolError("HTTP_ABORTED", "HTTP tool call was aborted", {
+          retryable: false,
+          definitive: false,
+        });
+      }
+      if (Date.now() >= deadlineAt) {
+        if (pagesFetched === 0) {
+          throw new HttpToolError(
+            "HTTP_TIMEOUT",
+            `HTTP tool "${tool.name}" exceeded total deadline`,
+            { retryable: false, definitive: false },
+          );
+        }
+        truncated = true;
+        stoppedReason = "deadline";
+        break;
+      }
+      const remainingBytes = maxTotalBytes - totalBytes;
+      if (remainingBytes <= 0) {
+        truncated = true;
+        stoppedReason = "max_bytes";
+        break;
+      }
+
+      const pageUrl = new URL(target.toString());
+      const pageHeaders: Record<string, string> = { ...mapped.headers };
+      if (currentCursor !== undefined) {
+        if (cursorLocation === "query") {
+          pageUrl.searchParams.set(pagination.cursorParam, currentCursor);
+        } else if (cursorHeaderLower) {
+          assertValidHeaderPart(cursorHeaderLower, currentCursor);
+          pageHeaders[cursorHeaderLower] = currentCursor;
+        }
+      }
+      applyToolAuth(pageUrl, pageHeaders, tool);
+      applySignedRuntimeHeaders(pageUrl, pageHeaders, tool, method, body, ctx);
+
+      let pageResult: { payload: JsonValue; bytesRead: number };
+      try {
+        pageResult = await performHttpRequestWithRetry({
+          tool,
+          target: pageUrl,
+          method,
+          headers: pageHeaders,
+          body,
+          hasBody,
+          hasCredentials,
+          destinationOptions,
+          ctx,
+          fetchImpl,
+          maxAttempts,
+          backoffMs,
+          perAttemptTimeoutMs,
+          deadlineAt,
+          maxResponseBytes: remainingBytes,
+        });
+      } catch (error) {
+        if (
+          error instanceof HttpToolError &&
+          error.code === "HTTP_RESPONSE_TOO_LARGE" &&
+          pagesFetched > 0
+        ) {
+          truncated = true;
+          stoppedReason = "max_bytes";
+          break;
+        }
+        throw error;
+      }
+
+      totalBytes += pageResult.bytesRead;
+      pagesFetched += 1;
+
+      if (pagination.itemsPath) {
+        const rawItems = extractValueByPath(pageResult.payload, pagination.itemsPath);
+        if (Array.isArray(rawItems)) {
+          const projected = action.response?.fields
+            ? projectHttpResponse(rawItems as JsonValue, { fields: action.response.fields })
+            : (rawItems as JsonValue);
+          if (Array.isArray(projected)) {
+            aggregatedItems.push(...projected);
+          } else {
+            aggregatedItems.push(projected);
+          }
+        }
+      } else {
+        const projected = projectHttpResponse(pageResult.payload, action.response);
+        if (Array.isArray(projected)) {
+          aggregatedItems.push(...projected);
+        } else {
+          aggregatedItems.push(projected);
+        }
+      }
+
+      const rawNextCursor = extractValueByPath(pageResult.payload, pagination.nextCursorPath);
+      const nextCursor =
+        rawNextCursor === null || rawNextCursor === undefined ? "" : String(rawNextCursor).trim();
+      if (!nextCursor) {
+        stoppedReason = "completed";
+        break;
+      }
+      if (seenCursors.has(nextCursor)) {
+        truncated = true;
+        stoppedReason = "repeated_cursor";
+        break;
+      }
+      seenCursors.add(nextCursor);
+      currentCursor = nextCursor;
+
+      if (pagesFetched >= maxPages) {
+        truncated = true;
+        stoppedReason = "max_pages";
+        break;
+      }
+      if (totalBytes >= maxTotalBytes) {
+        truncated = true;
+        stoppedReason = "max_bytes";
+        break;
+      }
+    }
+
+    return {
+      items: aggregatedItems,
+      pagesFetched,
+      truncated,
+      stoppedReason,
+    };
+  }
+
+  let target: URL;
+  try {
+    target = new URL(tool.url);
+  } catch {
+    throw new HttpToolError("HTTP_INVALID_URL", `Invalid tool URL: ${tool.url}`, {
+      retryable: false,
+      definitive: true,
+    });
+  }
+
+  const method = (tool.method ?? "POST").toUpperCase();
+  const hasBody = method !== "GET" && method !== "HEAD";
+  const body = JSON.stringify(args);
+  const queryAuthName =
+    tool.httpAuth?.type === "api_key" && tool.httpAuth.location === "query"
+      ? tool.httpAuth.name
+      : undefined;
+
+  if (!hasBody) {
+    for (const [key, value] of Object.entries(args)) {
+      if (value === undefined || value === null) continue;
+      if (queryAuthName !== undefined && key === queryAuthName) continue;
+      if (Array.isArray(value)) {
+        for (const item of value) target.searchParams.append(key, String(item));
+      } else if (typeof value === "object") {
+        target.searchParams.set(key, JSON.stringify(value));
+      } else {
+        target.searchParams.set(key, String(value));
+      }
+    }
+  }
+
+  const headers: Record<string, string> = {};
+  if (hasBody) {
+    headers["content-type"] = "application/json";
+  }
+
+  applyToolAuth(target, headers, tool);
+  applySignedRuntimeHeaders(target, headers, tool, tool.method ?? "POST", body, ctx);
+
+  const { payload } = await performHttpRequestWithRetry({
+    tool,
+    target,
+    method,
+    headers,
+    body,
+    hasBody,
+    hasCredentials,
+    destinationOptions,
+    ctx,
+    fetchImpl,
+    maxAttempts,
+    backoffMs,
+    perAttemptTimeoutMs,
+    deadlineAt,
+    maxResponseBytes,
+  });
+  return payload;
 }

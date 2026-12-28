@@ -186,6 +186,8 @@ export interface McpCatalogueEntry {
   risk: "low" | "medium" | "high";
   requiresSetup: boolean;
   setupNote?: string;
+  hosting?: "hosted" | "self_hosted";
+  prerequisites?: readonly string[];
   icon: McpCatalogueIcon;
 }
 

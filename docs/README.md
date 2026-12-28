@@ -30,6 +30,8 @@ Start with system context and component architecture, then the execution flow an
 - [Nexus Default managed inference opt-in](operations/managed-inference.md)
 - [Secure Nexus server pairing](operations/secure-pairing.md)
 - [MCP OAuth apps](operations/mcp-oauth-apps.md)
+- [MCP catalogue integration for Nexus](integration/mcp-catalogue-nexus.md)
+- [Tools and HTTP connections API contract](integration/tools-api-contract.md)
 - [Application integration](integration/application-integration.md)
 - [Portable integration packages](integration/integration-packages.md)
 - [Protocol adapters](protocol-adapters.md)
