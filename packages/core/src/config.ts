@@ -325,7 +325,7 @@ const envSchema = z.object({
   MCP_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
   MCP_MAX_CONNECTIONS_PER_TENANT: z.coerce.number().int().positive().default(50),
   MCP_DISCOVERY_CACHE_TTL_MS: z.coerce.number().int().positive().default(300_000),
-  MCP_REGISTRY_SYNC_ENABLED: z.enum(["true", "false"]).default("false"),
+  MCP_REGISTRY_SYNC_ENABLED: z.enum(["true", "false"]).default("true"),
   MCP_REGISTRY_BASE_URL: z.preprocess(
     emptyToUndefined,
     z.string().url().default("https://registry.modelcontextprotocol.io"),

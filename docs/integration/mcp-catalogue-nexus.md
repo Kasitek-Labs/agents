@@ -512,7 +512,7 @@ Environment variables (`packages/core/src/config.ts`):
 |---|---|---|
 | `MCP_CONNECTIONS_ENABLED` | `"true"` | Master switch for `/v1/mcp/connections` creation |
 | `MCP_CATALOGUE_ENABLED` | `"true"` | Enables `/v1/mcp/catalogue*` reads |
-| `MCP_REGISTRY_SYNC_ENABLED` | `"false"` | Enables background Official MCP Registry sync on startup |
+| `MCP_REGISTRY_SYNC_ENABLED` | `"true"` | Enables background Official MCP Registry sync on startup; set `false` to opt out |
 | `MCP_REGISTRY_BASE_URL` | `"https://registry.modelcontextprotocol.io"` | Upstream Official MCP Registry base URL |
 | `MCP_REGISTRY_SYNC_INTERVAL_MS` | `3600000` | Sync interval in ms (`stale` after `2 * intervalMs`) |
 | `MCP_ALLOW_PRIVATE_URLS` | `"false"` | Permits private/loopback URLs for self-hosted testing only |

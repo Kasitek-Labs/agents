@@ -23,7 +23,7 @@ import { createResponseBoundedFetch } from "./response-limits.js";
 import { createGuardedFetch, McpUrlError } from "./url.js";
 
 export const DEFAULT_MCP_REGISTRY_SYNC_CONFIG: McpRegistrySyncConfig = {
-  enabled: false,
+  enabled: true,
   baseUrl: "https://registry.modelcontextprotocol.io",
   intervalMs: 3_600_000,
   overlapMs: 300_000,
