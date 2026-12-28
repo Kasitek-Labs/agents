@@ -35,7 +35,8 @@ export const nexusConnectHtml = `<!doctype html>
 <p id="auth-required" class="note" hidden>A local administrator account is required.</p>
 <section id="inspect-section" hidden>
   <p class="note">Review this server connection request.</p>
-  <dl id="details"></dl>
+  <dl id="details" class="connection-summary"></dl>
+  <details class="technical"><summary>Connection details</summary><dl id="technical-details"></dl></details>
   <fieldset id="permissions-fieldset">
     <legend>Permissions</legend>
     <div id="permissions"></div>
@@ -177,34 +178,85 @@ export const nexusConnectScript = `(function () {
 
   function renderInspection(enrollment, expiresAt) {
     show("inspect-section", true);
-    var rows = [
-      ["Cloud", enrollment.issuer],
-      ["Workspace", enrollment.workspaceName + " (" + enrollment.workspaceId + ")"],
+    renderDetails(el("details"), [
+      ["Workspace", enrollment.workspaceName],
       ["Connection", enrollment.name],
-      ["Routing", enrollment.routingMode],
+      ["Requested by", enrollment.issuer]
+    ]);
+    renderDetails(el("technical-details"), [
+      ["Workspace ID", enrollment.workspaceId],
       ["Server URL", enrollment.serverOrigin || enrollment.expectedServerUrl || "Not configured"],
+      ["Routing", enrollment.routingMode],
       ["Server ID", enrollment.serverId],
       ["Key thumbprint", enrollment.keyThumbprint],
       ["Expires", formatDate(expiresAt)]
-    ];
-    renderDetails(el("details"), rows);
+    ]);
     var permissionsNode = el("permissions");
     permissionsNode.replaceChildren();
-    for (var i = 0; i < enrollment.requestedPermissions.length; i += 1) {
-      var permission = enrollment.requestedPermissions[i];
-      var label = document.createElement("label");
-      label.className = "permission";
-      var input = document.createElement("input");
-      input.type = "checkbox";
-      input.name = "permission";
-      input.value = permission;
-      input.checked = true;
-      var text = document.createElement("span");
-      text.textContent = permission;
-      label.appendChild(input);
-      label.appendChild(text);
-      permissionsNode.appendChild(label);
-    }
+    var categories = [
+      { title: "Agents", description: "View, edit, test and deploy agents", areas: ["agents"] },
+      { title: "Conversations & runs", description: "Read conversations and run agents", areas: ["sessions", "runs"] },
+      { title: "Tools & knowledge", description: "Access tools, knowledge and web search", areas: ["tools", "knowledge", "web"] },
+      { title: "Memory & projects", description: "Access saved memory and project information", areas: ["memory", "projects"] },
+      { title: "Approvals", description: "Approve actions that require review", areas: ["approvals"] },
+      { title: "Provider settings", description: "Manage model and search providers", areas: ["providers", "web_search"] },
+      { title: "Other access", description: "Additional requested permissions", areas: [] }
+    ];
+    var assigned = new Set();
+    categories.forEach(function (category, index) {
+      var permissions = enrollment.requestedPermissions.filter(function (permission) {
+        if (assigned.has(permission)) return false;
+        return category.areas.length === 0 || category.areas.includes(permission.split(":")[0]);
+      });
+      if (!permissions.length) return;
+      permissions.forEach(function (permission) { assigned.add(permission); });
+      var group = document.createElement("div");
+      group.className = "permission-group";
+      var heading = document.createElement("label");
+      heading.className = "group-heading";
+      var toggle = document.createElement("input");
+      toggle.type = "checkbox";
+      toggle.checked = true;
+      toggle.setAttribute("aria-label", category.title);
+      var title = document.createElement("span");
+      title.textContent = category.title;
+      var count = document.createElement("span");
+      count.className = "permission-count";
+      heading.append(toggle, title, count);
+      var details = document.createElement("details");
+      var summary = document.createElement("summary");
+      summary.textContent = "Review permissions";
+      details.appendChild(summary);
+      var inputs = [];
+      permissions.forEach(function (permission) {
+        var label = document.createElement("label");
+        label.className = "permission";
+        var input = document.createElement("input");
+        input.type = "checkbox";
+        input.name = "permission";
+        input.value = permission;
+        input.checked = true;
+        var text = document.createElement("span");
+        text.textContent = permission;
+        label.append(input, text);
+        details.appendChild(label);
+        inputs.push(input);
+      });
+      function sync() {
+        var selected = inputs.filter(function (input) { return input.checked; }).length;
+        toggle.checked = selected === inputs.length;
+        toggle.indeterminate = selected > 0 && selected < inputs.length;
+        count.textContent = selected + "/" + inputs.length;
+      }
+      inputs.forEach(function (input) { input.addEventListener("change", sync); });
+      toggle.addEventListener("change", function () {
+        inputs.forEach(function (input) { input.checked = toggle.checked; });
+        sync();
+      });
+      sync();
+      group.append(heading, details);
+      permissionsNode.appendChild(group);
+    });
   }
 
   async function inspect() {
@@ -413,4 +465,7 @@ export const nexusConnectScript = `(function () {
   void boot();
 })();`;
 
-export const nexusConnectStyles = `body{font:15px/1.45 Inter,Arial,sans-serif;color:#172b39;background:#f4f6f7;margin:0}main{max-width:640px;margin:8vh auto;background:#fff;border:1px solid #d9e1e5;border-radius:10px;padding:28px}h1{font-size:24px;margin:0 0 6px}h2{font-size:17px;margin:20px 0 4px}p{color:#536773}dl{display:grid;grid-template-columns:minmax(130px,180px) 1fr;gap:6px 14px;margin:16px 0}dt{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#536773;padding-top:2px}dd{margin:0;word-break:break-word}label{display:block;font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#536773;margin-top:14px}input[type=email],input[type=password],input[type=text]{width:100%;box-sizing:border-box;margin-top:5px;padding:9px 10px;border:1px solid #c4d0d7;border-radius:5px;font:inherit}input[type=checkbox]{margin:0 8px 0 0}button{margin-top:18px;padding:10px 14px;border:0;border-radius:5px;background:#245f88;color:#fff;font:inherit;cursor:pointer}button:disabled{opacity:.55;cursor:default}.secondary{background:transparent;color:#245f88;border:1px solid #c4d0d7}.actions{display:flex;gap:8px;flex-wrap:wrap}.error{color:#a12b1c}.error.notice{background:#fff3f0;border:1px solid #f0c7bd;border-radius:6px;padding:10px 12px}.notice{padding:10px 12px}.note{font-size:12px;color:#536773}.stack{margin-top:8px}.permission{display:flex;align-items:center;text-transform:none;letter-spacing:0;font:13px monospace;color:#172b39;margin-top:8px}fieldset{border:1px solid #d9e1e5;border-radius:6px;padding:10px 14px 14px;margin:18px 0 0}legend{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#536773;padding:0 4px}`;
+export const nexusConnectStyles = `body{font:15px/1.45 Inter,Arial,sans-serif;color:#172b39;background:#f4f6f7;margin:0}main{max-width:640px;margin:8vh auto;background:#fff;border:1px solid #d9e1e5;border-radius:10px;padding:28px}h1{font-size:24px;margin:0 0 6px}h2{font-size:17px;margin:20px 0 4px}p{color:#536773}dl{display:grid;grid-template-columns:minmax(130px,180px) 1fr;gap:6px 14px;margin:16px 0}dt{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#536773;padding-top:2px}dd{margin:0;word-break:break-word}label{display:block;font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#536773;margin-top:14px}input[type=email],input[type=password],input[type=text]{width:100%;box-sizing:border-box;margin-top:5px;padding:9px 10px;border:1px solid #c4d0d7;border-radius:5px;font:inherit}input[type=checkbox]{margin:0 8px 0 0}button{margin-top:18px;padding:10px 14px;border:0;border-radius:5px;background:#245f88;color:#fff;font:inherit;cursor:pointer}button:disabled{opacity:.55;cursor:default}.secondary{background:transparent;color:#245f88;border:1px solid #c4d0d7}.actions{display:flex;gap:8px;flex-wrap:wrap}.error{color:#a12b1c}.error.notice{background:#fff3f0;border:1px solid #f0c7bd;border-radius:6px;padding:10px 12px}.notice{padding:10px 12px}.note{font-size:12px;color:#536773}.stack{margin-top:8px}.permission{display:flex;align-items:center;text-transform:none;letter-spacing:0;font:13px monospace;color:#172b39;margin-top:8px}fieldset{border:1px solid #d9e1e5;border-radius:6px;padding:10px 14px 14px;margin:18px 0 0}legend{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#536773;padding:0 4px}
+main{max-width:480px;margin:24px auto;padding:24px;box-sizing:border-box}dl{grid-template-columns:110px minmax(0,1fr);margin:14px 0;gap:8px 12px}.connection-summary dt{font-size:12px;text-transform:none;letter-spacing:0}.connection-summary dd{font-weight:500}.technical{margin:16px 0;color:#536773;font-size:12px}.technical dl{font-size:12px}.technical summary{cursor:pointer}fieldset{border:0;padding:0;margin:20px 0 0}legend{font-size:12px;text-transform:none;letter-spacing:0;padding:0;margin-bottom:8px}#permissions{border:1px solid #d9e1e5;border-radius:8px;overflow:hidden}.permission-group{padding:12px 14px}.permission-group+.permission-group{border-top:1px solid #e6ebee}.group-heading{display:flex;align-items:center;gap:8px;margin:0;color:#172b39;font-size:14px;font-weight:600;text-transform:none;letter-spacing:0}.group-heading input{margin:0}.permission-count{margin-left:auto;font-size:11px;font-weight:400;color:#536773}.permission-group details{margin:5px 0 0 24px;font-size:12px}.permission-group summary{cursor:pointer;color:#536773}.permission{font:12px/1.5 monospace}.actions{display:grid;grid-template-columns:1fr 1fr;margin-top:20px}.actions button{margin-top:0}button:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid #245f88;outline-offset:3px}@media(max-width:520px){main{margin:12px;padding:20px}dl{grid-template-columns:90px minmax(0,1fr)}}`;
+
+// Approval pages remain standalone so administrator sign-in does not depend on the Cloud UI.
