@@ -5575,8 +5575,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { error: { code: "NOT_FOUND", message: "agent not found" } };
     }
     const versions = await deps.db.query(
-      `select id, version, config, config_hash, published, created_at from agent_versions
-       where agent_id = $1 and published = true order by version desc`,
+      `select av.id, av.version, av.config, av.config_hash, av.published, av.created_at,
+         coalesce((
+           select jsonb_agg(jsonb_build_object(
+             'toolId', avt.tool_id, 'toolVersionId', avt.tool_version_id, 'version', tv.version
+           ) order by avt.tool_id)
+           from agent_version_tools avt
+           join tools t on t.id = avt.tool_id and t.tenant_id = (select tenant_id from agents where id = av.agent_id)
+           left join tool_versions tv on tv.id = avt.tool_version_id and tv.tool_id = avt.tool_id
+           where avt.version_id = av.id
+         ), '[]'::jsonb) as bindings
+       from agent_versions av
+       where av.agent_id = $1 and av.published = true order by av.version desc`,
       [id],
     );
     const deployments = await deps.db.query(

@@ -577,3 +577,14 @@ Response (`201 Created`):
   ]
 }
 ```
+
+
+## Exact published tool bindings
+
+GET /v1/agents/:id returns bindings on each published versions[] entry.
+Each binding contains toolId, toolVersionId and version from agent_version_tools
+and its referenced tool_versions row, within the authorized agent tenant.
+A null version or version ID means the reference cannot establish an exact
+pinned version. Clients must show an unavailable baseline for that binding.
+Do not infer the version from creation timestamps or the latest workspace tool.
+This is additive and requires the server change delivered alongside Nexus #161.
