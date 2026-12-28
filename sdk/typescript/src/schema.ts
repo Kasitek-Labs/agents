@@ -5071,7 +5071,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get Official MCP Registry sync status and freshness */
+        /**
+         * Get Official MCP Registry sync status, syncing flag, and freshness
+         * @description Returns { status: McpRegistrySyncStatus }. status.syncing is true while a background or manual sync holds the registry lease or an in-process trigger is starting; poll briefly until false. There is no periodic refresh scheduler.
+         */
         get: {
             parameters: {
                 query?: never;
@@ -5122,7 +5125,7 @@ export interface paths {
         put?: never;
         /**
          * Manually refresh the Official MCP Registry index (admin, awaited) or trigger an app-open background refresh (any authenticated user; body background:true)
-         * @description On-demand catalogue refresh only; there are no scheduled startup or timer syncs. With { "background": true } the call returns immediately with 202 { accepted:true, reason:"started", status } or 200 { accepted:false, reason:"in_progress"|"disabled", status }; background triggers always use mode auto, honor MCP_REGISTRY_SYNC_ENABLED=false, and are coalesced by the in-process guard and DB lease. Without background, admin/providers:manage triggers an awaited sync (force:true) and receives { result, status }.
+         * @description On-demand catalogue refresh only; there are no scheduled startup or timer syncs. With { "background": true } the call returns immediately with 202 { accepted:true, reason:"started", status } or 200 { accepted:false, reason:"in_progress"|"disabled", status }; background triggers always use mode auto, honor MCP_REGISTRY_SYNC_ENABLED=false, and are coalesced by the in-process guard and DB lease; every returned status includes status.syncing (true when accepted or already in progress, false when disabled/idle). Without background, admin/providers:manage triggers an awaited sync (force:true) and receives { result, status }.
          */
         post: {
             parameters: {

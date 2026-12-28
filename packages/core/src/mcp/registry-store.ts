@@ -35,6 +35,7 @@ export const REGISTRY_STALE_AFTER_MS = 24 * 60 * 60 * 1000;
 
 interface SyncStateRow {
   index_id: string;
+  syncing: boolean;
   active_generation: string | null;
   checkpoint: Date | string | null;
   last_started_at: Date | string | null;
@@ -648,6 +649,11 @@ export async function getRegistrySyncStatus(
     `
       select
         index_id,
+        (
+          lease_owner is not null
+          and lease_expires_at is not null
+          and lease_expires_at > now()
+        ) as syncing,
         active_generation,
         checkpoint,
         last_started_at,
@@ -678,6 +684,7 @@ export async function getRegistrySyncStatus(
   return {
     indexId,
     enabled: config.enabled,
+    syncing: row?.syncing === true,
     freshness,
     activeGeneration: row?.active_generation ?? null,
     checkpoint: toIsoString(row?.checkpoint),

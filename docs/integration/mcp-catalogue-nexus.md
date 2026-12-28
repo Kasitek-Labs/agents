@@ -337,6 +337,7 @@ Response (`200 OK`):
   "status": {
     "indexId": "official",
     "enabled": true,
+    "syncing": false,
     "freshness": "fresh",
     "activeGeneration": "gen_01j...",
     "checkpoint": "2026-12-28T06:00:00.000Z",
@@ -354,7 +355,7 @@ Response (`200 OK`):
 }
 ```
 
-`freshness` values: `"disabled"`, `"never_synced"`, `"fresh"`, `"stale"`.
+`freshness` values: `"disabled"`, `"never_synced"`, `"fresh"`, `"stale"`. `syncing: true` while a background/manual sync holds the registry lease or an in-process trigger is starting; poll `/status` until `syncing: false` (finite brief polling only, no periodic refresh timer).
 
 ### 5. `POST /v1/mcp/catalogue/sync`
 
@@ -393,6 +394,7 @@ Response (`200 OK`):
   "status": {
     "indexId": "official",
     "enabled": true,
+    "syncing": false,
     "freshness": "fresh",
     "activeGeneration": "gen_01j...",
     "checkpoint": "2026-12-28T06:05:10.000Z",
@@ -437,6 +439,7 @@ Response (`202 Accepted`, sync started):
   "status": {
     "indexId": "official",
     "enabled": true,
+    "syncing": true,
     "freshness": "never_synced",
     "activeGeneration": null,
     "checkpoint": null,
@@ -456,11 +459,11 @@ Response (`200 OK`, not started because coalesced or disabled):
 {
   "accepted": false,
   "reason": "in_progress",
-  "status": { "enabled": true, "freshness": "never_synced", "indexId": "official" }
+  "status": { "enabled": true, "syncing": true, "freshness": "never_synced", "indexId": "official" }
 }
 ```
 
-`reason` is `"started"`, `"in_progress"` (already running in this process or another holds the DB lease), or `"disabled"` (auto trigger honored `MCP_REGISTRY_SYNC_ENABLED=false`). Poll `GET /v1/mcp/catalogue/status` or re-read search after it completes.
+`reason` is `"started"`, `"in_progress"` (already running in this process or another holds the DB lease), or `"disabled"` (auto trigger honored `MCP_REGISTRY_SYNC_ENABLED=false`). Disabled responses also include `status.syncing: false`. Poll `GET /v1/mcp/catalogue/status` until `status.syncing === false` or re-read search after it completes.
 
 Error (`403 Forbidden`) (manual refresh without admin/providers:manage):
 

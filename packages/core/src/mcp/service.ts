@@ -530,7 +530,16 @@ export class McpConnectionService {
   }
 
   async catalogueSyncStatus(): Promise<McpRegistrySyncStatus> {
-    return getRegistrySyncStatus(this.db, DEFAULT_REGISTRY_INDEX_ID, this.registrySyncConfig);
+    const status = await getRegistrySyncStatus(
+      this.db,
+      DEFAULT_REGISTRY_INDEX_ID,
+      this.registrySyncConfig,
+    );
+    return {
+      ...status,
+      syncing:
+        status.syncing || this.backgroundSyncInFlight !== null || this.backgroundTriggerStarting,
+    };
   }
 
   async syncCatalogue(options: McpRegistrySyncOnceOptions = {}): Promise<McpRegistrySyncResult> {
@@ -560,7 +569,7 @@ export class McpConnectionService {
         }
       });
       this.backgroundSyncInFlight = tracked;
-      return { accepted: true, reason: "started", status };
+      return { accepted: true, reason: "started", status: { ...status, syncing: true } };
     } finally {
       this.backgroundTriggerStarting = false;
     }

@@ -371,7 +371,7 @@ describe("MCP Official Registry sync and combined catalogue (#177 §5)", () => {
       expect(triggered.body).toMatchObject({
         accepted: false,
         reason: "disabled",
-        status: { enabled: false, freshness: "disabled" },
+        status: { enabled: false, syncing: false, freshness: "disabled" },
       });
       expect(registry.requests).toHaveLength(0);
 
@@ -513,7 +513,11 @@ describe("MCP Official Registry sync and combined catalogue (#177 §5)", () => {
         "user-key",
       );
       expect(leaseBusy.status).toBe(200);
-      expect(leaseBusy.body).toMatchObject({ accepted: false, reason: "in_progress" });
+      expect(leaseBusy.body).toMatchObject({
+        accepted: false,
+        reason: "in_progress",
+        status: { syncing: true },
+      });
       expect(fetchCalls).toBe(0);
       await releaseRegistryLease(db, DEFAULT_REGISTRY_INDEX_ID, "external-holder");
 
@@ -526,9 +530,21 @@ describe("MCP Official Registry sync and combined catalogue (#177 §5)", () => {
         "user-key",
       );
       expect(first.status).toBe(202);
-      expect(first.body).toMatchObject({ accepted: true, reason: "started" });
+      expect(first.body).toMatchObject({
+        accepted: true,
+        reason: "started",
+        status: { syncing: true },
+      });
       expect(performance.now() - triggerStart).toBeLessThan(1000);
       await firstPageStarted;
+      const activeStatus = await api(
+        backgroundApp,
+        "GET",
+        "/v1/mcp/catalogue/status",
+        undefined,
+        "user-key",
+      );
+      expect(activeStatus.body.status.syncing).toBe(true);
 
       // Cached reads remain non-blocking while the upstream page is held.
       const readStart = performance.now();
@@ -553,14 +569,18 @@ describe("MCP Official Registry sync and combined catalogue (#177 §5)", () => {
         "user-key",
       );
       expect(coalesced.status).toBe(200);
-      expect(coalesced.body).toMatchObject({ accepted: false, reason: "in_progress" });
+      expect(coalesced.body).toMatchObject({
+        accepted: false,
+        reason: "in_progress",
+        status: { syncing: true },
+      });
       expect(fetchCalls).toBe(1);
 
       releaseFirstPage();
       let synced = false;
       for (let i = 0; i < 100 && !synced; i += 1) {
         const status = await api(backgroundApp, "GET", "/v1/mcp/catalogue/status", undefined, "user-key");
-        synced = status.body.status.lastSucceededAt !== null;
+        synced = status.body.status.lastSucceededAt !== null && status.body.status.syncing === false;
         if (!synced) await new Promise((resolve) => setTimeout(resolve, 10));
       }
       expect(synced).toBe(true);

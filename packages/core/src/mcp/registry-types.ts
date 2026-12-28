@@ -80,6 +80,8 @@ export interface McpRegistrySyncConfig {
 export interface McpRegistrySyncStatus {
   indexId: string;
   enabled: boolean;
+  /** True while a sync currently holds the registry lease (or an in-process trigger is starting). */
+  syncing: boolean;
   freshness: "disabled" | "never_synced" | "fresh" | "stale";
   activeGeneration: string | null;
   checkpoint: string | null;
