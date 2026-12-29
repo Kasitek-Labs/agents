@@ -2387,7 +2387,10 @@ export class ChannelDeliveryRuntime {
       await this.runOnce().catch(() => undefined);
       if (signal.aborted) break;
       await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, intervalMs);
+        const timer = setTimeout(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, intervalMs);
         const onAbort = () => {
           clearTimeout(timer);
           resolve();
