@@ -1,5 +1,5 @@
 {
-  "reviewedAt": "2026-12-17",
+  "reviewedAt": "2026-12-29",
   "card": "AGT-01",
   "description": "Reviewed operations that Fastify registers outside the public versioned contract in docs/openapi.json. Entries are intentionally not public API. A new gap fails CI until it is documented or added here with a disposition, owner and reason; stale entries fail CI too.",
   "allowedDispositions": [
@@ -119,6 +119,48 @@
       "disposition": "browser-adapter",
       "owner": "agents-console",
       "reason": "OAuth consent page stylesheet asset."
+    },
+    {
+      "method": "GET",
+      "path": "/ui/nexus/connect",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Narrow local-only browser handoff page for Nexus enrollment approval; serves static HTML with browser security headers and is not public API. Flow documented in docs/operations/secure-pairing.md."
+    },
+    {
+      "method": "GET",
+      "path": "/ui/nexus/connect.js",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Local Nexus enrollment approval page script asset; part of the narrow local browser approval handoff and not public API."
+    },
+    {
+      "method": "GET",
+      "path": "/ui/nexus/connect.css",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Local Nexus enrollment approval page stylesheet asset; part of the narrow local browser approval handoff and not public API."
+    },
+    {
+      "method": "POST",
+      "path": "/ui/nexus/connect/inspect",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Narrow local browser approval step that inspects a one-time enrollment handoff token; requires an administrator UI session, CSRF and same-origin checks, is rate-limited, and is not public API."
+    },
+    {
+      "method": "POST",
+      "path": "/ui/nexus/connect/approve",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Narrow local browser approval step that claims a verified subset of requested enrollment permissions; requires an administrator UI session, CSRF and same-origin checks, is rate-limited, and is not public API."
+    },
+    {
+      "method": "POST",
+      "path": "/ui/nexus/connect/deny",
+      "disposition": "browser-adapter",
+      "owner": "agents-console",
+      "reason": "Narrow local browser approval step that discards a session-bound enrollment transaction without claiming; requires an administrator UI session, CSRF and same-origin checks, is rate-limited, and is not public API."
     }
   ]
 }
