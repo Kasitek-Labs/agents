@@ -18,7 +18,7 @@ import {
 } from "../packages/core/src/run-activity.js";
 
 const sentinel = "PRIVATE_ARGUMENT_SENTINEL_145";
-const reasoningSentinel = "PRIVATE_REASONING_SENTINEL_145";
+const reasoningSentinel = "sk-live-private_reasoning_145";
 const outputSentinel = "PRIVATE_OUTPUT_SENTINEL_145";
 const memorySentinel = "PRIVATE_MEMORY_SENTINEL_145";
 
@@ -265,7 +265,7 @@ describe("safe run activity projection", () => {
     expect(RUN_ACTIVITY_EVENT_TYPES).toContain("text.delta");
     expect(RUN_ACTIVITY_EVENT_TYPES).toContain("provider.resolved");
     expect(RUN_ACTIVITY_EVENT_TYPES).toContain("provider.served");
-    expect(RUN_ACTIVITY_EVENT_TYPES).not.toContain("reasoning.delta");
+    expect(RUN_ACTIVITY_EVENT_TYPES).toContain("reasoning.delta");
     expect(RUN_ACTIVITY_EVENT_TYPES).not.toContain("tool_call.delta");
 
     const resolvedProvider = safeRunActivityData("provider.resolved", {
@@ -301,9 +301,13 @@ describe("safe run activity projection", () => {
     });
     expect(JSON.stringify(servedProvider)).not.toContain(sentinel);
 
-    expect(
-      safeRunActivityData("reasoning.delta", { runId: "r1", turn: 1, delta: reasoningSentinel }),
-    ).toBeUndefined();
+    const reasoning = safeRunActivityData("reasoning.delta", {
+      runId: "r1",
+      turn: 1,
+      delta: `Checking ${reasoningSentinel} safely`,
+    });
+    expect(reasoning).toEqual({ turn: 1, delta: "Checking sk-[REDACTED] safely" });
+    expect(JSON.stringify(reasoning)).not.toContain(reasoningSentinel);
     expect(
       safeRunActivityData("tool_call.delta", {
         runId: "r1",
@@ -671,7 +675,7 @@ describe("run activity endpoints and SSE", () => {
     expect(noDeltas.status).toBe(200);
     expect(noDeltas.body.events.some((event: SafeRunActivityEvent) => event.type === "text.delta")).toBe(false);
     expect(noDeltas.body.events.some((event: SafeRunActivityEvent) => event.type === "tool.started")).toBe(true);
-    expect(waitingText).not.toContain("reasoning.delta");
+    expect(waitingActivity.body.events.some((event: SafeRunActivityEvent) => event.type === "reasoning.delta" && event.data.delta === "sk-[REDACTED]")).toBe(true);
     expect(waitingText).not.toContain("tool_call.delta");
     expect(waitingText).not.toContain("memory.written");
     expect(waitingActivity.body.events.some((event: SafeRunActivityEvent) => event.type === "tool.started" && event.data.callId === "c-started" && event.data.attempt === 2 && event.data.timestampMs === startedAt)).toBe(true);
