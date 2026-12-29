@@ -1,0 +1,44 @@
+{
+  "routing": {
+    "kind": "instagram",
+    "accountId": "ig-1",
+    "mode": "meta",
+    "pageId": "page-1",
+    "apiVersion": "v24.0"
+  },
+  "webhook": {
+    "object": "instagram",
+    "entry": [
+      {
+        "id": "ig-1",
+        "messaging": [
+          {
+            "sender": { "id": "customer-2" },
+            "recipient": { "id": "ig-1" },
+            "timestamp": 1700000100000,
+            "message": {
+              "mid": "ig.mid.1",
+              "text": "Hello Instagram",
+              "attachments": [
+                {
+                  "type": "file",
+                  "payload": {
+                    "id": "doc-1",
+                    "filename": "invoice.pdf",
+                    "mime_type": "application/pdf"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "sender": { "id": "ig-1" },
+            "recipient": { "id": "customer-2" },
+            "timestamp": 1700000101000,
+            "read": { "mid": "ig.out.1" }
+          }
+        ]
+      }
+    ]
+  }
+}

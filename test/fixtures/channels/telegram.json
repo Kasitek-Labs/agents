@@ -1,0 +1,50 @@
+{
+  "routing": { "kind": "telegram", "botId": "123" },
+  "update": {
+    "update_id": 17,
+    "message": {
+      "message_id": 23,
+      "date": 1710000000,
+      "chat": { "id": -42, "type": "group" },
+      "from": { "id": 7 },
+      "text": "Hello Telegram",
+      "reply_to_message": { "message_id": 22 }
+    }
+  },
+  "photoUpdate": {
+    "update_id": 18,
+    "message": {
+      "message_id": 24,
+      "date": 1710000001,
+      "chat": { "id": 7, "type": "private" },
+      "from": { "id": 7 },
+      "caption": "Receipt",
+      "photo": [{ "file_id": "small" }, { "file_id": "large" }]
+    }
+  },
+  "echoUpdate": {
+    "update_id": 19,
+    "message": {
+      "message_id": 25,
+      "date": 1710000002,
+      "chat": { "id": 7, "type": "private" },
+      "from": { "id": 123, "is_bot": true },
+      "text": "Bot echo"
+    }
+  },
+  "callbackUpdate": {
+    "update_id": 20,
+    "callback_query": {
+      "id": "callback-1",
+      "from": { "id": 7 },
+      "data": "approve",
+      "message": {
+        "message_id": 23,
+        "date": 1710000000,
+        "chat": { "id": 7, "type": "private" },
+        "from": { "id": 7 },
+        "text": "Hello Telegram"
+      }
+    }
+  }
+}
