@@ -59,9 +59,68 @@ console.log(paused.readiness);
 ```
 
 The channel response includes generated installation details and configuration
-readiness. This release provides management operations. Public conversations,
-runtime limit enforcement and the installable widget are being implemented
-separately. Keep management credentials out of website scripts.
+readiness. Keep management credentials out of website scripts.
+
+## Public website conversations (browser-safe)
+
+`@kasitek/agents-client/public` talks only to the public widget contract at
+`/v1/public/widgets/:publicKey/*`. It is browser-safe (no Node.js imports), uses
+only the server URL and the channel's public key (`wk_...`), and can be used by
+a custom website client without loading the widget script. Management API keys
+are neither required nor accepted.
+
+```ts
+import { createPublicWebsiteClient } from "@kasitek/agents-client/public";
+
+const client = createPublicWebsiteClient({
+  baseUrl: "https://agents.example.com",
+  publicKey: "wk_...",
+});
+
+const config = await client.getConfig();
+if (!config.available) throw new Error(config.reason ?? "Chat unavailable");
+
+const session = await client.startSession(); // { sessionId, visitorToken, expiresAt }
+const history = await client.getHistory({ limit: 50 }); // oldest-to-newest page
+const oldPage = await client.getHistory({ before: history.nextCursor });
+
+const stream = client.streamEvents({
+  onResync: async () => {
+    // Cursor expired: reload visitor-visible history, then keep streaming.
+    await client.getHistory();
+  },
+  onEvent: (event) => {
+    // text.delta | message.completed | run.completed | run.failed only
+    if (event.type === "run.completed") stream.close();
+  },
+  onClose: (info) => console.log("stream closed", info.reason),
+  signal: abortController.signal,
+});
+
+const accepted = await client.sendMessage("Hello", {
+  clientRequestId: crypto.randomUUID(),
+});
+console.log(accepted.runId);
+await stream.done;
+```
+
+- **Resume:** store `sessionId`, `visitorToken`, `expiresAt` and `cursor` (see
+  `client.getSession()`) and restore them with
+  `createPublicWebsiteClient({ baseUrl, publicKey, session })` or
+  `client.setSession(...)`, then call `resumeSession()` and `getHistory()`.
+- **Streaming:** fetch-based SSE with the Bearer visitor token, `AbortSignal`
+  cancellation, stable event IDs, `Last-Event-ID`/`after` resume, bounded
+  reconnect with server `retry` hints, deduplication by event ID, and history
+  resync signaling when a cursor expires.
+- **Safe errors:** failures throw `PublicClientError` with `status`, `code`,
+  `category` (`expired`, `unavailable`, `limit`, `rate`, `network`, `aborted`
+  or `error`), `retryAfter`, `requestId` and `fieldPath` when present. Token
+  expiry (local or server-reported) clears local credentials; start a new chat
+  instead of revealing old history. Reuse the same `clientRequestId` when
+  retrying an uncertain send so the server does not create a duplicate run.
+
+A complete minimal custom client is in
+[`examples/public-custom-client.ts`](examples/public-custom-client.ts).
 
 ## Agent-centric workspace lifecycle
 
