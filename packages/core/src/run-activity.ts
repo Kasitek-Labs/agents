@@ -78,6 +78,7 @@ export const RUN_ACTIVITY_EVENT_TYPES = [
   "session.error",
   "session.closed",
   "session.handoff",
+  "reasoning.delta",
   "text.delta",
 ] as const;
 
@@ -87,7 +88,7 @@ const EVENT_TYPE_SET: ReadonlySet<string> = new Set(RUN_ACTIVITY_EVENT_TYPES);
 
 /** Event types that can contribute to a compact transcript summary. */
 const SUMMARY_EVENT_TYPES = RUN_ACTIVITY_EVENT_TYPES.filter(
-  (type) => type !== "text.delta",
+  (type) => type !== "text.delta" && type !== "reasoning.delta",
 );
 
 export interface SafeRunActivityEvent {
@@ -206,6 +207,15 @@ export function safeRunActivityData(type: string, raw: unknown): Record<string, 
   const callId = typeof data.callId === "string" ? data.callId : undefined;
   const turn = finiteInteger(data.turn);
   switch (type) {
+    case "reasoning.delta": {
+      if (typeof data.delta !== "string") return undefined;
+      const redacted = redactSecrets(data.delta);
+      const delta = redacted.length <= 4_000 ? redacted : redacted.slice(0, 4_000);
+      return {
+        ...(turn !== undefined ? { turn } : {}),
+        delta,
+      };
+    }
     case "text.delta": {
       if (typeof data.delta !== "string") return undefined;
       return {
