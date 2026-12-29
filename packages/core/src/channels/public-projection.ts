@@ -35,7 +35,13 @@ const RUN_FINISH_REASONS: ReadonlySet<string> = new Set([
   "output_schema",
   "cancelled",
 ]);
-const SAFE_ERROR_CODE_PATTERN = /^[A-Za-z0-9_.:-]{1,80}$/;
+const PUBLIC_ERROR_CODES = new Set([
+  "PROVIDER_ERROR",
+  "RUN_FAILED",
+  "RUN_CANCELLED",
+  "BUDGET_EXCEEDED",
+  "RATE_LIMITED",
+]);
 const MAX_PUBLIC_DELTA_CHARS = 32 * 1024;
 
 export interface PublicHistoryMessage {
@@ -332,7 +338,7 @@ export function projectPublicRunEvent(
     case "run.failed": {
       const rawCode = nonEmptyString(data.code);
       const code =
-        rawCode && SAFE_ERROR_CODE_PATTERN.test(rawCode)
+        rawCode && PUBLIC_ERROR_CODES.has(rawCode)
           ? redactSecrets(rawCode)
           : undefined;
       return {

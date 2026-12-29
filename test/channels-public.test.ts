@@ -615,6 +615,18 @@ describe("public history and event projections", () => {
     });
     expect(JSON.stringify(completed)).not.toContain(TOOL_SENTINEL);
 
+    const sensitiveCode = projectPublicRunEvent({
+      id: "16",
+      run_id: "run-1",
+      type: "run.failed",
+      created_at: createdAt,
+      data: { code: "private_customer_identifier_123", message: "internal failure" },
+    });
+    expect(sensitiveCode).toMatchObject({
+      data: { runId: "run-1", message: PUBLIC_RUN_FAILED_MESSAGE },
+    });
+    expect(sensitiveCode!.data).not.toHaveProperty("code");
+
     const failed = projectPublicRunEvent({
       id: "16",
       run_id: "run-1",
