@@ -3,8 +3,29 @@ import type { AuthContext } from "./auth.js";
 export interface ChatOwner {
   /** Stable, verified owner key stored on the session. Never a token or pairing id. */
   ownerPrincipalId: string;
-  ownerKind: "principal" | "paired-user" | "end-user" | "service-principal";
-  origin: "api" | "paired" | "embedded";
+  ownerKind: "principal" | "paired-user" | "end-user" | "service-principal" | "channel-visitor";
+  origin: "api" | "paired" | "embedded" | "channel";
+}
+
+/**
+ * Build a conversation owner after verifying channel and conversation membership.
+ * These identifiers come from server records, never from an unverified request.
+ * The owner is independent of visitor token rotation and execution credentials.
+ */
+export function channelChatOwner(input: {
+  tenantId: string;
+  channelId: string;
+  conversationId: string;
+}): ChatOwner {
+  const ids = [input.tenantId, input.channelId, input.conversationId];
+  if (ids.some((id) => !id || id.trim() !== id)) {
+    throw new Error("Channel ownership requires non-empty canonical identifiers");
+  }
+  return {
+    ownerPrincipalId: `channel:${JSON.stringify(ids)}`,
+    ownerKind: "channel-visitor",
+    origin: "channel",
+  };
 }
 
 /**
