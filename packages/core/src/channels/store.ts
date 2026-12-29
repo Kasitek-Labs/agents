@@ -1,0 +1,306 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import type { PoolClient } from "pg";
+import type { Database } from "../../../db/src/db.js";
+import {
+  ChannelError,
+  type ChannelConversationStatus,
+  type ChannelKind,
+  type ChannelStatus,
+} from "./contracts.js";
+
+export interface ChannelQueryExecutor {
+  query<T extends object = Record<string, unknown>>(
+    text: string,
+    values?: unknown[],
+  ): Promise<T[]>;
+  one<T extends object = Record<string, unknown>>(
+    text: string,
+    values?: unknown[],
+  ): Promise<T | undefined>;
+}
+
+export function executorForDatabase(db: Database): ChannelQueryExecutor {
+  return {
+    query: (text, values) => db.query(text, values),
+    one: (text, values) => db.one(text, values),
+  };
+}
+
+export function executorForClient(client: PoolClient): ChannelQueryExecutor {
+  return {
+    query: async (text, values) => (await client.query(text, values)).rows as never,
+    one: async (text, values) => (await client.query(text, values)).rows[0] as never,
+  };
+}
+
+export interface AgentChannelRow {
+  id: string;
+  tenant_id: string;
+  project_id: string | null;
+  environment_id: string | null;
+  agent_id: string;
+  kind: ChannelKind;
+  name: string;
+  status: ChannelStatus;
+  public_key: string;
+  revision: number;
+  config_json: unknown;
+  credentials_encrypted: string | null;
+  webhook_secret_hash: string | null;
+  last_event_at: Date | string | null;
+  created_at: Date | string | null;
+  updated_at: Date | string | null;
+}
+
+export interface ChannelConversationRow {
+  id: string;
+  tenant_id: string;
+  channel_id: string;
+  external_peer_id: string;
+  session_id: string;
+  visitor_token_hash: string | null;
+  visitor_token_expires_at: Date | string | null;
+  status: ChannelConversationStatus;
+  last_message_at: Date | string | null;
+  created_at: Date | string | null;
+  updated_at: Date | string | null;
+}
+
+export function generateChannelId(): string {
+  return `chan_${randomUUID().replace(/-/g, "")}`;
+}
+
+/** Opaque public widget/channel identifier (`wk_...`). Never a credential. */
+export function generateChannelPublicKey(): string {
+  return `wk_${randomBytes(18).toString("base64url")}`;
+}
+
+/** Fresh opaque peer identifier for a new anonymous website conversation. */
+export function generateChannelPeerId(): string {
+  return `peer_${randomBytes(18).toString("base64url")}`;
+}
+
+export function generateChannelConversationId(): string {
+  return `cc_${randomUUID().replace(/-/g, "")}`;
+}
+
+export async function listAgentChannelRows(
+  exec: ChannelQueryExecutor,
+  tenantId: string,
+  agentId: string,
+): Promise<AgentChannelRow[]> {
+  return exec.query<AgentChannelRow>(
+    `select * from agent_channels
+     where tenant_id = $1 and agent_id = $2
+     order by created_at asc, id asc`,
+    [tenantId, agentId],
+  );
+}
+
+export async function getAgentChannelRow(
+  exec: ChannelQueryExecutor,
+  tenantId: string,
+  id: string,
+  options: { forUpdate?: boolean } = {},
+): Promise<AgentChannelRow | undefined> {
+  return exec.one<AgentChannelRow>(
+    `select * from agent_channels
+     where id = $1 and tenant_id = $2
+     ${options.forUpdate ? "for update" : ""}`,
+    [id, tenantId],
+  );
+}
+
+export interface InsertAgentChannelInput {
+  id: string;
+  tenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  agentId: string;
+  kind: ChannelKind;
+  name: string;
+  status: ChannelStatus;
+  publicKey: string;
+  config: unknown;
+  credentialsEncrypted: string | null;
+}
+
+export async function insertAgentChannelRow(
+  exec: ChannelQueryExecutor,
+  input: InsertAgentChannelInput,
+): Promise<AgentChannelRow> {
+  const row = await exec.one<AgentChannelRow>(
+    `insert into agent_channels(
+       id, tenant_id, project_id, environment_id, agent_id, kind, name, status,
+       public_key, revision, config_json, credentials_encrypted
+     ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10::jsonb, $11)
+     returning *`,
+    [
+      input.id,
+      input.tenantId,
+      input.projectId,
+      input.environmentId,
+      input.agentId,
+      input.kind,
+      input.name,
+      input.status,
+      input.publicKey,
+      JSON.stringify(input.config ?? {}),
+      input.credentialsEncrypted,
+    ],
+  );
+  return row!;
+}
+
+export interface UpdateAgentChannelInput {
+  id: string;
+  tenantId: string;
+  expectedRevision: number;
+  name: string;
+  status: ChannelStatus;
+  config: unknown;
+  credentialsEncrypted: string | null;
+}
+
+export async function updateAgentChannelRow(
+  exec: ChannelQueryExecutor,
+  input: UpdateAgentChannelInput,
+): Promise<AgentChannelRow | undefined> {
+  return exec.one<AgentChannelRow>(
+    `update agent_channels
+     set name = $3,
+         status = $4,
+         config_json = $5::jsonb,
+         credentials_encrypted = $6,
+         revision = revision + 1,
+         updated_at = now()
+     where id = $1 and tenant_id = $2 and revision = $7
+     returning *`,
+    [
+      input.id,
+      input.tenantId,
+      input.name,
+      input.status,
+      JSON.stringify(input.config ?? {}),
+      input.credentialsEncrypted,
+      input.expectedRevision,
+    ],
+  );
+}
+
+export async function deleteAgentChannelRow(
+  exec: ChannelQueryExecutor,
+  tenantId: string,
+  id: string,
+): Promise<AgentChannelRow | undefined> {
+  return exec.one<AgentChannelRow>(
+    `delete from agent_channels
+     where id = $1 and tenant_id = $2
+     returning *`,
+    [id, tenantId],
+  );
+}
+
+export interface InsertChannelConversationInput {
+  id?: string;
+  tenantId: string;
+  channelId: string;
+  sessionId: string;
+  /** Omit for a new anonymous website conversation to get a fresh opaque peer id. */
+  externalPeerId?: string | null;
+  visitorTokenHash?: string | null;
+  visitorTokenExpiresAt?: Date | string | null;
+  status?: ChannelConversationStatus;
+  lastMessageAt?: Date | string | null;
+}
+
+export async function insertChannelConversationRow(
+  exec: ChannelQueryExecutor,
+  input: InsertChannelConversationInput,
+): Promise<ChannelConversationRow> {
+  const externalPeerId =
+    input.externalPeerId === undefined || input.externalPeerId === null
+      ? generateChannelPeerId()
+      : input.externalPeerId.trim();
+  if (!externalPeerId) {
+    throw new ChannelError(
+      400,
+      "INVALID_CHANNEL_CONVERSATION",
+      "externalPeerId must be a non-empty string when provided.",
+      { fieldPath: "externalPeerId" },
+    );
+  }
+  const row = await exec.one<ChannelConversationRow>(
+    `insert into channel_conversations(
+       id, tenant_id, channel_id, external_peer_id, session_id,
+       visitor_token_hash, visitor_token_expires_at, status, last_message_at
+     ) values ($1, $2, $3, $4, $5, $6, $7, $8, coalesce($9::timestamptz, now()))
+     returning *`,
+    [
+      input.id ?? generateChannelConversationId(),
+      input.tenantId,
+      input.channelId,
+      externalPeerId,
+      input.sessionId,
+      input.visitorTokenHash ?? null,
+      input.visitorTokenExpiresAt ?? null,
+      input.status ?? "active",
+      input.lastMessageAt ?? null,
+    ],
+  );
+  return row!;
+}
+
+export async function getChannelConversationRow(
+  exec: ChannelQueryExecutor,
+  tenantId: string,
+  id: string,
+): Promise<ChannelConversationRow | undefined> {
+  return exec.one<ChannelConversationRow>(
+    `select * from channel_conversations where id = $1 and tenant_id = $2`,
+    [id, tenantId],
+  );
+}
+
+export async function getChannelConversationByTokenHash(
+  exec: ChannelQueryExecutor,
+  visitorTokenHash: string,
+): Promise<ChannelConversationRow | undefined> {
+  return exec.one<ChannelConversationRow>(
+    `select * from channel_conversations where visitor_token_hash = $1`,
+    [visitorTokenHash],
+  );
+}
+
+export async function getChannelConversationByPeer(
+  exec: ChannelQueryExecutor,
+  tenantId: string,
+  channelId: string,
+  externalPeerId: string,
+): Promise<ChannelConversationRow | undefined> {
+  return exec.one<ChannelConversationRow>(
+    `select * from channel_conversations
+     where tenant_id = $1 and channel_id = $2 and external_peer_id = $3`,
+    [tenantId, channelId, externalPeerId],
+  );
+}
+
+export async function touchChannelConversationRow(
+  exec: ChannelQueryExecutor,
+  tenantId: string,
+  id: string,
+  patch: {
+    status?: ChannelConversationStatus;
+    lastMessageAt?: Date | string | null;
+  } = {},
+): Promise<ChannelConversationRow | undefined> {
+  return exec.one<ChannelConversationRow>(
+    `update channel_conversations
+     set status = coalesce($3, status),
+         last_message_at = coalesce($4::timestamptz, last_message_at),
+         updated_at = now()
+     where id = $1 and tenant_id = $2
+     returning *`,
+    [id, tenantId, patch.status ?? null, patch.lastMessageAt ?? null],
+  );
+}
