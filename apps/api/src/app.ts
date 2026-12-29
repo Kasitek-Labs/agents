@@ -156,7 +156,11 @@ import {
   type ChannelUsageLimits,
   type VerifiedVisitorSession,
 } from "../../../packages/core/src/channels/index.js";
-import { websiteWidgetAsset } from "../../../packages/core/src/channels/website/widget.js";
+import {
+  WEBSITE_WIDGET_CONTENT_TYPE,
+  websiteWidgetAsset,
+  websiteWidgetPreviewScript,
+} from "../../../packages/core/src/channels/website/widget.js";
 import {
   archiveCatalogResource,
   commitEvaluationImport,
@@ -17598,8 +17602,36 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (!content) {
       throw new ApiHttpError(400, "INVALID_MESSAGE", "content is required", { retryable: false });
     }
-    const owner = input.owner ?? chatOwnerForAuth(auth);
     const sessionId = String(session.session_id);
+    // Operator retries and continuations of channel sessions retain channel
+    // admission limits and execution authority.
+    if (session.origin === "channel" && !input.channelGuard) {
+      const conversation = await deps.db.one<{
+        id: string; channel_id: string; public_key: string;
+      }>(
+        `select cc.id, cc.channel_id, c.public_key
+         from channel_conversations cc
+         join agent_channels c on c.id = cc.channel_id and c.tenant_id = cc.tenant_id
+         where cc.tenant_id = $1 and cc.session_id = $2`,
+        [scope.tenantId, session.root_session_id ?? sessionId],
+      );
+      if (!conversation) {
+        throw new ApiHttpError(404, "NOT_FOUND", "Channel conversation not found", { retryable: false });
+      }
+      const loaded = await loadPublicWebsiteChannel(deps.db, conversation.public_key);
+      input.channelGuard = {
+        channelId: conversation.channel_id,
+        conversationId: conversation.id,
+        limits: loaded.config.limits,
+        executionPrincipalId: channelExecutionPrincipalId(conversation.channel_id),
+      };
+      input.owner = channelChatOwner({
+        tenantId: scope.tenantId,
+        channelId: conversation.channel_id,
+        conversationId: conversation.id,
+      });
+    }
+    const owner = input.owner ?? chatOwnerForAuth(auth);
     const mode: "live" | "draft" = session.mode === "draft" ? "draft" : "live";
     if (mode === "draft") {
       requireDraftTestPermission(auth, scope);
@@ -24795,6 +24827,22 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       workspaceActionDenied("read");
     }
     return channels.catalogue();
+  });
+
+  // Management-only preview asset: the same standalone widget renderer in
+  // isolated local mode (no network, storage, visitor tokens or channel data).
+  // Authenticated callers fetch it with their workspace credentials; it is not
+  // a public widget route and is never cached by shared proxies.
+  app.get("/v1/channels/preview/widget.js", async (request, reply) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    if (!channelPermissionsFor(auth, scope).read) {
+      workspaceActionDenied("read");
+    }
+    reply.header("content-type", WEBSITE_WIDGET_CONTENT_TYPE);
+    reply.header("cache-control", "private, no-store");
+    reply.header("x-content-type-options", "nosniff");
+    return websiteWidgetPreviewScript();
   });
 
   app.get("/v1/agents/:id/channels", async (request) => {

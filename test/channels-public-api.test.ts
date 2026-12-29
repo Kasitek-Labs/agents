@@ -896,6 +896,15 @@ describe("public website conversation API (Phase 1B)", () => {
     expect(keySecond.body?.error.details?.scope).toBe("key");
   });
 
+  it("keeps channel limits on operator messages to channel sessions", async () => {
+    const channel = await createChannel({ limits: { maxVisitorMessagesPerConversation: 1 } });
+    const visitor = await createVisitor(channel.publicKey);
+    expect((await sendMessage(channel.publicKey, visitor.sessionId, visitor.visitorToken, "hello", "first")).status).toBe(200);
+    const attempted = await adminRequest("POST", `/v1/sessions/${visitor.sessionId}/messages`, { content: "operator follow-up" });
+    expect(attempted.status).toBe(429);
+    expect(attempted.body?.error.code).toBe("VISITOR_MESSAGE_LIMIT");
+  });
+
   it("derives restricted execution grants from the deployment and requires operator approval", async () => {
     const channel = await createChannel();
     const key = channel.publicKey as string;

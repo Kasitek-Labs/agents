@@ -2383,6 +2383,11 @@ export const openapiOperations = [
   },
   {
     "method": "GET",
+    "path": "/v1/channels/preview/widget.js",
+    "description": null
+  },
+  {
+    "method": "GET",
     "path": "/v1/channels/catalogue",
     "description": null
   },

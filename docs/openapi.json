@@ -36238,6 +36238,63 @@
         }
       }
     },
+    "/v1/channels/preview/widget.js": {
+      "get": {
+        "tags": [
+          "Channels"
+        ],
+        "summary": "Serve the authenticated management-only website widget preview script",
+        "responses": {
+          "200": {
+            "description": "Isolated website widget preview JavaScript asset",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/javascript": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "quota or rate limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/channels/catalogue": {
       "get": {
         "tags": [

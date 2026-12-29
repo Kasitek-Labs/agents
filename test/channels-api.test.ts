@@ -4,6 +4,7 @@ import { buildApp } from "../apps/api/src/app.js";
 import { createDatabase, migrate, resetDatabase, type Database } from "../packages/db/src/db.js";
 import { seedIdentity } from "../packages/core/src/auth.js";
 import { createDeterministicModelFactory } from "../packages/core/src/runtime.js";
+import { websiteWidgetPreviewScript } from "../packages/core/src/channels/website/widget.js";
 import type { ServerConfig } from "../packages/core/src/config.js";
 
 const databaseUrl = process.env.DATABASE_URL;
@@ -200,6 +201,24 @@ describe("channel management API (Phase 1A)", () => {
       headers: scopeA,
     });
     expect(reader.status).toBe(200);
+  });
+
+  it("serves the management-only website widget preview asset to authorized readers", async () => {
+    const unauthenticated = await request("GET", "/v1/channels/preview/widget.js", undefined, {
+      key: null,
+      headers: scopeA,
+    });
+    expect(unauthenticated.status).toBe(401);
+
+    const reader = await request("GET", "/v1/channels/preview/widget.js", undefined, {
+      key: "reader-key",
+      headers: scopeA,
+    });
+    expect(reader.status).toBe(200);
+    expect(String(reader.headers["content-type"])).toContain("application/javascript");
+    expect(reader.headers["cache-control"]).toBe("private, no-store");
+    expect(reader.headers["x-content-type-options"]).toBe("nosniff");
+    expect(reader.raw).toBe(websiteWidgetPreviewScript());
   });
 
   it("creates, lists, reads, patches with optimistic revision and deletes website channels", async () => {
