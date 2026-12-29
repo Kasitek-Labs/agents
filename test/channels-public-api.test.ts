@@ -3,6 +3,7 @@ import type { FastifyInstance } from "fastify";
 import { createScriptedModelAdapter, type ScriptedModelAdapter } from "@kasitek/runtime";
 import { buildApp } from "../apps/api/src/app.js";
 import { createDatabase, migrate, resetDatabase, type Database } from "../packages/db/src/db.js";
+import { createPublicWebsiteClient } from "../sdk/typescript/src/public-client.js";
 import { seedIdentity } from "../packages/core/src/auth.js";
 import type { ServerConfig } from "../packages/core/src/config.js";
 
@@ -346,6 +347,47 @@ describe("public website conversation API (Phase 1B)", () => {
     });
     expect(missing.status).toBe(404);
     expect(missing.body?.error.code).toBe("CHANNEL_NOT_FOUND");
+  });
+
+  it("runs the public SDK over HTTP against the execution engine", async () => {
+    const channel = await createChannel();
+    model = createScriptedModelAdapter([{ content: "Hello from the live channel" }]);
+    const address = await app.listen({ host: "127.0.0.1", port: 0 });
+    const client = createPublicWebsiteClient({
+      baseUrl: address,
+      publicKey: channel.publicKey,
+      fetchImpl: (url, init) => {
+        const headers = new Headers(init?.headers);
+        headers.set("origin", ORIGIN);
+        return fetch(url, { ...init, headers });
+      },
+    });
+    const config = await client.getConfig();
+    expect(config.available).toBe(true);
+    const session = await client.startSession();
+    const accepted = await client.sendMessage("Hello", { clientRequestId: "sdk-http-smoke" });
+    const events: string[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => { stream.close(); reject(new Error("Public stream timed out")); }, 5000);
+      const stream = client.streamEvents({
+        onEvent: (event) => {
+          events.push(event.type);
+          if (event.type === "run.failed") {
+            clearTimeout(timer); stream.close(); reject(new Error(event.data.message));
+          }
+          if (event.type === "run.completed") {
+            clearTimeout(timer); stream.close(); resolve();
+          }
+        },
+      });
+    });
+    expect(events).toContain("run.completed");
+    const history = await client.getHistory();
+    expect(history.messages.map((message) => message.content)).toEqual([
+      "Hello", "Hello from the live channel",
+    ]);
+    expect((await client.resumeSession()).sessionId).toBe(session.sessionId);
+    expect((await client.sendMessage("Hello", { clientRequestId: "sdk-http-smoke" })).runId).toBe(accepted.runId);
   });
 
   it("creates isolated sessions, resumes, pages history and exposes only safe public events", async () => {
