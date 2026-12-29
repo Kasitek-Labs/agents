@@ -2383,7 +2383,72 @@ export const openapiOperations = [
   },
   {
     "method": "GET",
+    "path": "/v1/channels/catalogue",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/agents/{id}/channels",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agents/{id}/channels",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/channels/{channelId}",
+    "description": null
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/channels/{channelId}",
+    "description": null
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/channels/{channelId}",
+    "description": null
+  },
+  {
+    "method": "GET",
     "path": "/v1/tools/builtin",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/public/widgets/{publicKey}/config",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/public/widgets/{publicKey}/sessions",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/public/widgets/{publicKey}/sessions/{sessionId}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/public/widgets/{publicKey}/sessions/{sessionId}/messages",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/public/widgets/{publicKey}/sessions/{sessionId}/messages",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/public/widgets/{publicKey}/sessions/{sessionId}/events/stream",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/public/widgets/{publicKey}/widget.js",
     "description": null
   }
 ] as const;

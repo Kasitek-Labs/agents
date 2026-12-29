@@ -73,6 +73,24 @@ export function chatOwnerForAuth(
   };
 }
 
+/** Synthetic server-side principal for channel-origin execution (never a human/API identity). */
+export const CHANNEL_EXECUTION_PRINCIPAL_PREFIX = "channel-execution:";
+
+export function channelExecutionPrincipalId(channelId: string): string {
+  if (typeof channelId !== "string" || !channelId || channelId.trim() !== channelId) {
+    throw new Error("Channel execution identity requires a canonical channel id");
+  }
+  return `${CHANNEL_EXECUTION_PRINCIPAL_PREFIX}${channelId}`;
+}
+
+export function isChannelExecutionPrincipalId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.startsWith(CHANNEL_EXECUTION_PRINCIPAL_PREFIX) &&
+    value.length > CHANNEL_EXECUTION_PRINCIPAL_PREFIX.length
+  );
+}
+
 export function shortChatTitle(content: string, maxLength = 48): string {
   const cleaned = content
     .split(/\r?\n/)

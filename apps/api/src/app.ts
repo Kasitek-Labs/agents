@@ -136,8 +136,23 @@ import {
 } from "../../../packages/core/src/frontend-tools.js";
 import {
   ChannelError,
+  PUBLIC_HISTORY_DEFAULT_LIMIT,
+  PUBLIC_HISTORY_MAX_LIMIT,
+  assertAllowedChannelOrigin,
   createChannelService,
+  generateChannelConversationId,
+  insertChannelConversationRow,
+  listPublicHistory,
+  listPublicRunEvents,
+  loadPublicWebsiteChannel,
+  mintVisitorToken,
+  parseVisitorBearerToken,
+  projectPublicTranscriptRow,
+  verifyVisitorToken,
+  type ChannelUsageLimits,
+  type VerifiedVisitorSession,
 } from "../../../packages/core/src/channels/index.js";
+import { websiteWidgetAsset } from "../../../packages/core/src/channels/website/widget.js";
 import {
   archiveCatalogResource,
   commitEvaluationImport,
@@ -472,6 +487,8 @@ import { PgAgentSessionStore } from "../../../packages/core/src/session-store.js
 import { PgSessionTranscriptStore } from "../../../packages/core/src/session-transcript.js";
 import {
   ACTIVE_RUN_STATUSES,
+  channelChatOwner,
+  channelExecutionPrincipalId,
   chatOwnerForAuth,
   decodeChatCursor,
   encodeChatCursor,
@@ -479,6 +496,7 @@ import {
   normalizeChatModelInput,
   shortChatTitle,
   type ChatModelInput,
+  type ChatOwner,
 } from "../../../packages/core/src/chat.js";
 import { WebSearchService } from "../../../packages/core/src/web-search/service.js";
 import { builtinToolCatalogue } from "../../../packages/core/src/builtin-tools.js";
@@ -1147,6 +1165,73 @@ async function embeddedRequestDenial(
   return null;
 }
 
+type PublicWidgetRouteMatch =
+  | { kind: "config"; publicKey: string }
+  | { kind: "widget-script"; publicKey: string }
+  | { kind: "sessions"; publicKey: string }
+  | { kind: "session"; publicKey: string; sessionId: string }
+  | { kind: "messages"; publicKey: string; sessionId: string }
+  | { kind: "stream"; publicKey: string; sessionId: string };
+
+const PUBLIC_WIDGET_KEY_PATTERN = "[A-Za-z0-9_-]{1,256}";
+const PUBLIC_WIDGET_ROUTE_PATTERNS: Array<{
+  kind: PublicWidgetRouteMatch["kind"];
+  pattern: RegExp;
+}> = [
+  {
+    kind: "config",
+    pattern: new RegExp(`^/v1/public/widgets/(${PUBLIC_WIDGET_KEY_PATTERN})/config$`),
+  },
+  {
+    kind: "widget-script",
+    pattern: new RegExp(`^/v1/public/widgets/(${PUBLIC_WIDGET_KEY_PATTERN})/widget\\.js$`),
+  },
+  {
+    kind: "sessions",
+    pattern: new RegExp(`^/v1/public/widgets/(${PUBLIC_WIDGET_KEY_PATTERN})/sessions$`),
+  },
+  {
+    kind: "session",
+    pattern: new RegExp(`^/v1/public/widgets/(${PUBLIC_WIDGET_KEY_PATTERN})/sessions/([^/]{1,256})$`),
+  },
+  {
+    kind: "messages",
+    pattern: new RegExp(`^/v1/public/widgets/(${PUBLIC_WIDGET_KEY_PATTERN})/sessions/([^/]{1,256})/messages$`),
+  },
+  {
+    kind: "stream",
+    pattern: new RegExp(`^/v1/public/widgets/(${PUBLIC_WIDGET_KEY_PATTERN})/sessions/([^/]{1,256})/events/stream$`),
+  },
+];
+
+/** Exact public widget route matching shared by CORS, auth exemptions and routes. */
+function matchPublicWidgetRoute(pathname: string): PublicWidgetRouteMatch | undefined {
+  for (const entry of PUBLIC_WIDGET_ROUTE_PATTERNS) {
+    const match = entry.pattern.exec(pathname);
+    if (!match) continue;
+    const publicKey = match[1]!;
+    if (entry.kind === "session" || entry.kind === "messages" || entry.kind === "stream") {
+      return { kind: entry.kind, publicKey, sessionId: match[2]! };
+    }
+    return { kind: entry.kind, publicKey };
+  }
+  return undefined;
+}
+
+function isPublicWidgetPath(pathname: string): boolean {
+  return matchPublicWidgetRoute(pathname) !== undefined;
+}
+
+function hasBrowserRequestHint(request: FastifyRequest): boolean {
+  return Boolean(
+    request.headers.origin ||
+      request.headers.referer ||
+      request.headers["sec-fetch-mode"] ||
+      request.headers["sec-fetch-site"] ||
+      request.headers["sec-fetch-dest"],
+  );
+}
+
 async function requireAuth(
   request: FastifyRequest,
   reply: FastifyReply,
@@ -1357,9 +1442,94 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return Boolean(found);
   };
   app.addHook("onRequest", async (request, reply) => {
+    const requestPath = request.url.split("?")[0] ?? request.url;
+    const publicWidgetRoute = matchPublicWidgetRoute(requestPath);
+    if (publicWidgetRoute) {
+      if (publicWidgetRoute.kind === "widget-script") {
+        if (request.method === "OPTIONS") {
+          reply.header("access-control-allow-origin", "*");
+          reply.header("access-control-allow-methods", "GET, HEAD, OPTIONS");
+          reply.header("access-control-allow-headers", "accept, content-type");
+          reply.header("access-control-max-age", "600");
+          reply.code(204).send();
+        }
+        return;
+      }
+      let loaded: Awaited<ReturnType<typeof loadPublicWebsiteChannel>>;
+      try {
+        loaded = await loadPublicWebsiteChannel(deps.db, publicWidgetRoute.publicKey);
+      } catch (error) {
+        if (error instanceof ChannelError) {
+          const visitorToken = parseVisitorBearerToken(request.headers.authorization);
+          if (
+            error.code === "CHANNEL_NOT_FOUND" &&
+            visitorToken &&
+            (publicWidgetRoute.kind === "session" ||
+              publicWidgetRoute.kind === "messages" ||
+              publicWidgetRoute.kind === "stream")
+          ) {
+            reply.code(401).send({
+              error: {
+                code: "INVALID_VISITOR_TOKEN",
+                message: "A valid visitor session token is required.",
+                retryable: false,
+                requestId: request.id,
+              },
+            });
+            return;
+          }
+          reply.code(error.statusCode).send({
+            error: {
+              code: error.code,
+              message: error.message,
+              retryable: false,
+              requestId: request.id,
+            },
+          });
+          return;
+        }
+        throw error;
+      }
+      (request as unknown as { publicWebsiteChannel?: typeof loaded }).publicWebsiteChannel = loaded;
+      const publicOrigin = request.headers.origin;
+      try {
+        assertAllowedChannelOrigin(loaded.config.allowedOrigins, publicOrigin, {
+          allowMissing:
+            request.method !== "OPTIONS" && !hasBrowserRequestHint(request),
+        });
+      } catch (error) {
+        if (error instanceof ChannelError) {
+          reply.code(error.statusCode).send({
+            error: {
+              code: error.code,
+              message: error.message,
+              retryable: false,
+              requestId: request.id,
+            },
+          });
+          return;
+        }
+        throw error;
+      }
+      if (publicOrigin) {
+        reply.header("access-control-allow-origin", publicOrigin);
+        reply.header("vary", "Origin");
+        reply.header("access-control-expose-headers", "retry-after, x-request-id");
+      }
+      if (request.method === "OPTIONS") {
+        reply.header("access-control-allow-methods", "GET, POST, OPTIONS");
+        reply.header(
+          "access-control-allow-headers",
+          "authorization, content-type, accept, last-event-id, idempotency-key, x-request-id",
+        );
+        reply.header("access-control-max-age", "600");
+        reply.code(204).send();
+        return;
+      }
+      return;
+    }
     const origin = request.headers.origin;
     if (!origin) return;
-    const requestPath = request.url.split("?")[0] ?? request.url;
     const isConfiguredCors = allowedCorsOrigins.has(origin);
     let allowOrigin = isConfiguredCors;
     let isPairingCorsOnly = false;
@@ -1425,6 +1595,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     });
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof ApiHttpError) {
+      if (typeof error.extra.retryAfterSeconds === "number") {
+        reply.header("retry-after", String(error.extra.retryAfterSeconds));
+      }
       reply.code(error.statusCode).send(apiErrorResponse(reply, error));
       return;
     }
@@ -3066,6 +3239,20 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (request.url.startsWith("/v1/mcp/oauth/callback")) return;
     if (request.url.startsWith("/v1/client-portal/")) return;
     const pairingPath = request.url.split("?")[0] ?? request.url;
+    if (isPublicWidgetPath(pairingPath)) {
+      if (
+        outboundEffectsDisabled(deps.config) &&
+        !["GET", "HEAD", "OPTIONS"].includes(request.method)
+      ) {
+        return reply.code(503).send({
+          error: {
+            code: "OUTBOUND_EFFECTS_DISABLED",
+            message: "outbound effects are disabled for restore validation",
+          },
+        });
+      }
+      return;
+    }
     if (
       pairingPath === "/v1/pairing/capabilities" ||
       pairingPath === "/v1/pairing/inspect" ||
@@ -17081,6 +17268,15 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     operation?: "session.create" | "session.message" | "session.retry" | "session.continue";
     hashSessionId?: string | null;
     reply?: FastifyReply;
+    /** Server-verified channel visitor owner (never inferred from a request). */
+    owner?: ChatOwner;
+    /** Public website channel guard: atomic availability, concurrency and usage limits. */
+    channelGuard?: {
+      channelId: string;
+      conversationId: string;
+      limits: ChannelUsageLimits;
+      executionPrincipalId: string;
+    };
   }
 
   const prepareDraftExecution = async (
@@ -17345,13 +17541,60 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return { ...latest, paused: latest.paused === true, version: Number(latest.version), source: "active" };
   };
 
+  const assertChannelTurnAvailable = async (tenantId: string, channelId: string): Promise<void> => {
+    const row = await deps.db.one<{
+      status: string;
+      agent_id: string;
+      project_id: string | null;
+      environment_id: string | null;
+    }>(
+      `select status, agent_id, project_id, environment_id
+       from agent_channels where id = $1 and tenant_id = $2`,
+      [channelId, tenantId],
+    );
+    if (!row) {
+      throw new ApiHttpError(404, "CHANNEL_NOT_FOUND", "Channel not found.", { retryable: false });
+    }
+    if (row.status === "paused") {
+      throw new ApiHttpError(503, "CHANNEL_PAUSED", "This chat is paused.", { retryable: true });
+    }
+    const live = await deps.db.one<{ ok: number }>(
+      `select 1 as ok
+       from environment_pointers ep
+       join deployments d
+         on d.id = ep.deployment_id
+        and d.tenant_id = ep.tenant_id
+        and d.agent_id = ep.agent_id
+       join agent_versions av on av.id = d.version_id
+       where ep.tenant_id = $1
+         and ep.agent_id = $2
+         and (
+           $3::text is null
+           or (ep.project_id = $3 and ep.environment_id is not distinct from $4)
+         )
+         and d.paused = false
+         and av.published = true
+       order by ep.updated_at desc, ep.revision desc, ep.created_at desc
+       limit 1`,
+      [tenantId, row.agent_id, row.project_id, row.environment_id],
+    );
+    if (!live) {
+      throw new ApiHttpError(
+        409,
+        "AGENT_NOT_DEPLOYED",
+        "This agent has no Live version. Deploy changes before starting a conversation.",
+        { retryable: false },
+      );
+    }
+  };
+
   const submitChatTurn = async (input: ChatTurnInput): Promise<Record<string, any>> => {
     const { auth, scope, session, body, request } = input;
     const content = typeof body.content === "string" ? body.content.trim() : "";
     if (!content) {
       throw new ApiHttpError(400, "INVALID_MESSAGE", "content is required", { retryable: false });
     }
-    const owner = chatOwnerForAuth(auth);
+    const owner = input.owner ?? chatOwnerForAuth(auth);
     const sessionId = String(session.session_id);
     const mode: "live" | "draft" = session.mode === "draft" ? "draft" : "live";
     if (mode === "draft") {
@@ -17377,6 +17620,51 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         ? modelInput.reasoningEffort ?? null
         : session.reasoning_effort ?? null;
     let clearedModelOverride = false;
+
+    const runId = randomUUID();
+    const clientRequestId = input.clientRequestId;
+    const requestHash = clientRequestId
+      ? chatRequestHash(input.operation ?? (input.retryOf ? "session.retry" : "session.message"), {
+          sessionId: input.hashSessionId !== undefined ? input.hashSessionId : sessionId,
+          content,
+          model: modelInput ?? null,
+          mode,
+          retryOfRunId: input.retryOf?.id ?? null,
+        })
+      : null;
+
+    if (clientRequestId) {
+      const existing = await findChatRequest(scope.tenantId, owner.ownerPrincipalId, clientRequestId);
+      if (existing) {
+        if (existing.request_hash !== requestHash) {
+          throw new ApiHttpError(409, "IDEMPOTENCY_CONFLICT", "clientRequestId was already used with a different request payload", {
+            fieldPath: "clientRequestId",
+            retryable: false,
+          });
+        }
+        return chatTurnResponse(scope.tenantId, existing.session_id, existing.run_id, {
+          idempotent: true,
+          model: effectiveModel ?? null,
+          reasoningEffort: effectiveReasoningEffort,
+        });
+      }
+    }
+    if (body.idempotencyKey && typeof body.idempotencyKey === "string") {
+      const existing = await deps.db.one<{ run_id: string }>(
+        `select run_id from run_idempotency where tenant_id = $1 and scope = $2 and key = $3`,
+        [scope.tenantId, `session:${sessionId}`, body.idempotencyKey],
+      );
+      if (existing) {
+        return chatTurnResponse(scope.tenantId, sessionId, existing.run_id, {
+          idempotent: true,
+          model: effectiveModel ?? null,
+          reasoningEffort: effectiveReasoningEffort,
+        });
+      }
+    }
+    if (input.channelGuard) {
+      await assertChannelTurnAvailable(scope.tenantId, input.channelGuard.channelId);
+    }
 
     await assertBudgetAvailable(scope);
     try {
@@ -17483,48 +17771,6 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       }
     }
 
-    const runId = randomUUID();
-    const clientRequestId = input.clientRequestId;
-    const requestHash = clientRequestId
-      ? chatRequestHash(input.operation ?? (input.retryOf ? "session.retry" : "session.message"), {
-          sessionId: input.hashSessionId !== undefined ? input.hashSessionId : sessionId,
-          content,
-          model: modelInput ?? null,
-          mode,
-          retryOfRunId: input.retryOf?.id ?? null,
-        })
-      : null;
-
-    if (clientRequestId) {
-      const existing = await findChatRequest(scope.tenantId, owner.ownerPrincipalId, clientRequestId);
-      if (existing) {
-        if (existing.request_hash !== requestHash) {
-          throw new ApiHttpError(409, "IDEMPOTENCY_CONFLICT", "clientRequestId was already used with a different request payload", {
-            fieldPath: "clientRequestId",
-            retryable: false,
-          });
-        }
-        return chatTurnResponse(scope.tenantId, existing.session_id, existing.run_id, {
-          idempotent: true,
-          model: effectiveModel ?? null,
-          reasoningEffort: effectiveReasoningEffort,
-        });
-      }
-    }
-    if (body.idempotencyKey && typeof body.idempotencyKey === "string") {
-      const existing = await deps.db.one<{ run_id: string }>(
-        `select run_id from run_idempotency where tenant_id = $1 and scope = $2 and key = $3`,
-        [scope.tenantId, `session:${sessionId}`, body.idempotencyKey],
-      );
-      if (existing) {
-        return chatTurnResponse(scope.tenantId, sessionId, existing.run_id, {
-          idempotent: true,
-          model: effectiveModel ?? null,
-          reasoningEffort: effectiveReasoningEffort,
-        });
-      }
-    }
-
     let ephemeralVersionId: string | undefined;
     let ephemeralDeploymentId: string | undefined;
     let promptSequence: number | undefined;
@@ -17554,6 +17800,60 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             return;
           }
         }
+        if (input.channelGuard) {
+          const lockedChannel = await client.query<{
+            status: string;
+            agent_id: string;
+            project_id: string | null;
+            environment_id: string | null;
+          }>(
+            `select status, agent_id, project_id, environment_id
+             from agent_channels
+             where id = $1 and tenant_id = $2
+             for update`,
+            [input.channelGuard.channelId, scope.tenantId],
+          );
+          const guardedChannel = lockedChannel.rows[0];
+          if (!guardedChannel) {
+            throw new ApiHttpError(404, "CHANNEL_NOT_FOUND", "Channel not found.", { retryable: false });
+          }
+          if (guardedChannel.status === "paused") {
+            throw new ApiHttpError(503, "CHANNEL_PAUSED", "This chat is paused.", { retryable: true });
+          }
+          const live = await client.query<{ ok: number }>(
+            `select 1 as ok
+             from environment_pointers ep
+             join deployments d
+               on d.id = ep.deployment_id
+              and d.tenant_id = ep.tenant_id
+              and d.agent_id = ep.agent_id
+             join agent_versions av on av.id = d.version_id
+             where ep.tenant_id = $1
+               and ep.agent_id = $2
+               and (
+                 $3::text is null
+                 or (ep.project_id = $3 and ep.environment_id is not distinct from $4)
+               )
+               and d.paused = false
+               and av.published = true
+             order by ep.updated_at desc, ep.revision desc, ep.created_at desc
+             limit 1`,
+            [
+              scope.tenantId,
+              guardedChannel.agent_id,
+              guardedChannel.project_id,
+              guardedChannel.environment_id,
+            ],
+          );
+          if (!live.rows[0]) {
+            throw new ApiHttpError(
+              409,
+              "AGENT_NOT_DEPLOYED",
+              "This agent has no Live version. Deploy changes before starting a conversation.",
+              { retryable: false },
+            );
+          }
+        }
         const active = await client.query<{ id: string; status: string }>(
           `select id, status from runs
            where tenant_id = $1 and session_id = $2 and status = any($3::text[])
@@ -17571,6 +17871,74 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
               details: { activeRunId: active.rows[0].id, status: active.rows[0].status, sessionId },
             },
           );
+        }
+        if (input.channelGuard) {
+          const limits = input.channelGuard.limits;
+          const activeChannelRuns = await client.query<{ count: string }>(
+            `select count(*)::text as count
+             from runs r
+             join channel_conversations cc
+               on cc.tenant_id = r.tenant_id and cc.session_id = r.session_id
+             where cc.tenant_id = $1 and cc.channel_id = $2
+               and r.status = any($3::text[])`,
+            [scope.tenantId, input.channelGuard.channelId, [...ACTIVE_RUN_STATUSES]],
+          );
+          if (Number(activeChannelRuns.rows[0]?.count ?? 0) >= limits.maxConcurrentRuns) {
+            throw new ApiHttpError(
+              429,
+              "CHANNEL_RUN_LIMIT",
+              "This chat is busy. Please retry shortly.",
+              {
+                retryable: true,
+                retryAfterSeconds: 1,
+                details: { limit: limits.maxConcurrentRuns, scope: "channel_concurrency" },
+              },
+            );
+          }
+          const visitorMessages = await client.query<{ count: string }>(
+            `select count(*)::text as count from runs
+             where tenant_id = $1 and session_id = $2`,
+            [scope.tenantId, sessionId],
+          );
+          if (Number(visitorMessages.rows[0]?.count ?? 0) >= limits.maxVisitorMessagesPerConversation) {
+            throw new ApiHttpError(
+              429,
+              "VISITOR_MESSAGE_LIMIT",
+              "Message limit reached for this chat. Start a new chat to continue.",
+              {
+                retryable: false,
+                details: { limit: limits.maxVisitorMessagesPerConversation, scope: "visitor_messages" },
+              },
+            );
+          }
+          const spendCap = limits.monthlySpendCapUsd;
+          if (spendCap !== null && spendCap !== undefined) {
+            const spend = await client.query<{ total: string | number | null }>(
+              `select coalesce(sum(u.cost_usd), 0) as total
+               from usage_cost_records u
+               join runs r on r.id = u.run_id and r.tenant_id = u.tenant_id
+               join sessions s on s.session_id = r.session_id and s.tenant_id = r.tenant_id
+               join channel_conversations cc
+                 on cc.tenant_id = r.tenant_id
+                and cc.session_id = coalesce(s.root_session_id, s.session_id)
+               where u.tenant_id = $1
+                 and cc.channel_id = $2
+                 and u.created_at >= date_trunc('month', now())`,
+              [scope.tenantId, input.channelGuard.channelId],
+            );
+            const spentUsd = Number(spend.rows[0]?.total ?? 0) || 0;
+            if (spentUsd >= spendCap) {
+              throw new ApiHttpError(
+                429,
+                "CHANNEL_USAGE_LIMIT",
+                "The chat usage limit has been reached.",
+                {
+                  retryable: false,
+                  details: { limitUsd: spendCap, spentUsd, scope: "channel_spend" },
+                },
+              );
+            }
+          }
         }
         // Keep the chat's origin deployment in step with the pointer for
         // unpinned Live chats. In-flight runs are blocked above and carry their
@@ -17661,7 +18029,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           [
             runId,
             scope.tenantId,
-            auth.principalId,
+            input.channelGuard?.executionPrincipalId ?? auth.principalId,
             sessionId,
             session.active_agent_id,
             versionId,
@@ -17741,6 +18109,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             `insert into chat_requests(tenant_id, owner_principal_id, client_request_id, request_hash, session_id, run_id)
              values ($1, $2, $3, $4, $5, $6)`,
             [scope.tenantId, owner.ownerPrincipalId, clientRequestId, requestHash, sessionId, runId],
+          );
+        }
+        if (input.channelGuard) {
+          await client.query(
+            `update channel_conversations
+             set last_message_at = now(), updated_at = now()
+             where id = $1 and tenant_id = $2`,
+            [input.channelGuard.conversationId, scope.tenantId],
+          );
+          await client.query(
+            `update agent_channels set last_event_at = now() where id = $1 and tenant_id = $2`,
+            [input.channelGuard.channelId, scope.tenantId],
           );
         }
         await client.query(
@@ -24509,6 +24889,859 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         agentId: agent.id,
       });
       return result;
+    } catch (error) {
+      return channelError(error);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Public website channel conversation API (Phase 1B). These exact routes are
+  // exempted from workspace auth, use per-channel origin checks in the earlier
+  // onRequest hook, and never expose internal runs/events or credentials.
+  // ---------------------------------------------------------------------------
+
+  type PublicWebsiteLoaded = Awaited<ReturnType<typeof loadPublicWebsiteChannel>>;
+
+  const publicChannelFromRequest = async (
+    request: FastifyRequest,
+    publicKey: string,
+  ): Promise<PublicWebsiteLoaded> => {
+    const cached = (request as unknown as { publicWebsiteChannel?: PublicWebsiteLoaded })
+      .publicWebsiteChannel;
+    if (cached && cached.channel.public_key === publicKey) return cached;
+    try {
+      return await loadPublicWebsiteChannel(deps.db, publicKey);
+    } catch (error) {
+      return channelError(error);
+    }
+  };
+
+  const enforcePublicChannelRateLimits = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    channelId: string,
+    limits: ChannelUsageLimits,
+  ): Promise<void> => {
+    const ipLimit = await limiter.check(
+      `public-channel:${channelId}:ip:${request.ip}`,
+      limits.requestsPerMinutePerIp,
+    );
+    if (!ipLimit.allowed) {
+      metrics.rateLimited += 1;
+      reply.header("retry-after", String(ipLimit.retryAfterSeconds));
+      throw new ApiHttpError(429, "RATE_LIMITED", "Too many requests", {
+        retryable: true,
+        retryAfterSeconds: ipLimit.retryAfterSeconds,
+        details: { scope: "ip" },
+      });
+    }
+    const keyLimit = await limiter.check(
+      `public-channel:${channelId}:key`,
+      limits.requestsPerMinutePerKey,
+    );
+    if (!keyLimit.allowed) {
+      metrics.rateLimited += 1;
+      reply.header("retry-after", String(keyLimit.retryAfterSeconds));
+      throw new ApiHttpError(429, "RATE_LIMITED", "Too many requests", {
+        retryable: true,
+        retryAfterSeconds: keyLimit.retryAfterSeconds,
+        details: { scope: "key" },
+      });
+    }
+  };
+
+  const publicChannelHasLiveDeployment = async (
+    channel: Pick<
+      PublicWebsiteLoaded["channel"],
+      "tenant_id" | "agent_id" | "project_id" | "environment_id"
+    >,
+  ): Promise<boolean> => {
+    const live = await deps.db.one<{ ok: number }>(
+      `select 1 as ok
+       from environment_pointers ep
+       join deployments d
+         on d.id = ep.deployment_id
+        and d.tenant_id = ep.tenant_id
+        and d.agent_id = ep.agent_id
+       join agent_versions av on av.id = d.version_id
+       where ep.tenant_id = $1
+         and ep.agent_id = $2
+         and (
+           $3::text is null
+           or (ep.project_id = $3 and ep.environment_id is not distinct from $4)
+         )
+         and d.paused = false
+         and av.published = true
+       order by ep.updated_at desc, ep.revision desc, ep.created_at desc
+       limit 1`,
+      [channel.tenant_id, channel.agent_id, channel.project_id, channel.environment_id],
+    );
+    return Boolean(live);
+  };
+
+  const publicChannelScope = async (
+    channel: PublicWebsiteLoaded["channel"],
+  ): Promise<{ agent: WorkspaceAgentBaseRow; scope: ResolvedScope }> => {
+    const agent = await deps.db.one<WorkspaceAgentBaseRow>(
+      `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+              created_via, created_at, updated_at
+       from agents where id = $1 and tenant_id = $2`,
+      [channel.agent_id, channel.tenant_id],
+    );
+    if (!agent) {
+      throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
+    }
+    const executionAuth: AuthContext = {
+      tenantId: channel.tenant_id,
+      principalId: channelExecutionPrincipalId(channel.id),
+      role: "user",
+      grants: [],
+    };
+    const resolved = await resolveWorkspaceAgentScope(executionAuth, agent);
+    return { agent, scope: resolved.scope };
+  };
+
+  const verifyPublicVisitor = async (
+    request: FastifyRequest,
+    publicKey: string,
+    sessionId?: string,
+  ): Promise<{ verified: VerifiedVisitorSession; token: string }> => {
+    const token = parseVisitorBearerToken(request.headers.authorization);
+    if (!token) {
+      throw new ApiHttpError(
+        401,
+        "INVALID_VISITOR_TOKEN",
+        "A valid visitor session token is required.",
+        { retryable: false },
+      );
+    }
+    try {
+      const verified = await verifyVisitorToken(deps.db, {
+        token,
+        publicKey,
+        ...(sessionId !== undefined ? { sessionId } : {}),
+      });
+      return { verified, token };
+    } catch (error) {
+      return channelError(error);
+    }
+  };
+
+  const plainPublicBody = (
+    raw: unknown,
+    allowed: ReadonlySet<string>,
+  ): Record<string, unknown> => {
+    if (raw === undefined || raw === null) return {};
+    if (typeof raw !== "object" || Array.isArray(raw)) {
+      throw new ApiHttpError(400, "INVALID_REQUEST", "Request body must be an object.", {
+        fieldPath: "body",
+        retryable: false,
+      });
+    }
+    const body = raw as Record<string, unknown>;
+    for (const key of Object.keys(body)) {
+      if (!allowed.has(key)) {
+        throw new ApiHttpError(400, "INVALID_REQUEST", `Unknown field "${key}".`, {
+          fieldPath: key,
+          retryable: false,
+        });
+      }
+    }
+    return body;
+  };
+
+  const publicSseCorsHeaders = (request: FastifyRequest): Record<string, string> => {
+    const origin = request.headers.origin;
+    return {
+      "x-request-id": request.id,
+      ...(origin
+        ? {
+            "access-control-allow-origin": origin,
+            vary: "Origin",
+            "access-control-expose-headers": "retry-after, x-request-id",
+          }
+        : {}),
+    };
+  };
+
+  app.get("/v1/public/widgets/:publicKey/config", async (request, reply) => {
+    try {
+      const { publicKey } = request.params as { publicKey: string };
+      const loaded = await publicChannelFromRequest(request, publicKey);
+      await enforcePublicChannelRateLimits(
+        request,
+        reply,
+        loaded.channel.id,
+        loaded.config.limits,
+      );
+      const paused = loaded.channel.status === "paused";
+      const live = paused ? false : await publicChannelHasLiveDeployment(loaded.channel);
+      const reason = paused
+        ? "CHANNEL_PAUSED"
+        : !live
+          ? "AGENT_NOT_DEPLOYED"
+          : loaded.config.allowedOrigins.length === 0
+            ? "MISSING_ORIGINS"
+            : null;
+      const available = reason === null;
+      reply.header("cache-control", "no-store");
+      return {
+        publicKey: loaded.channel.public_key,
+        appearance: loaded.config.appearance,
+        available,
+        paused,
+        status: loaded.channel.status,
+        reason,
+        limits: {
+          maxMessageChars: loaded.config.limits.maxMessageChars,
+          maxVisitorMessagesPerConversation:
+            loaded.config.limits.maxVisitorMessagesPerConversation,
+        },
+      };
+    } catch (error) {
+      return channelError(error);
+    }
+  });
+
+  app.post("/v1/public/widgets/:publicKey/sessions", async (request, reply) => {
+    try {
+      const { publicKey } = request.params as { publicKey: string };
+      const loaded = await publicChannelFromRequest(request, publicKey);
+      await enforcePublicChannelRateLimits(
+        request,
+        reply,
+        loaded.channel.id,
+        loaded.config.limits,
+      );
+      plainPublicBody(request.body, new Set());
+      await assertChannelTurnAvailable(loaded.channel.tenant_id, loaded.channel.id);
+      try {
+        await checkQuota(deps.db, loaded.channel.tenant_id, "sessions");
+      } catch (error) {
+        if (error instanceof QuotaExceededError) {
+          throw new ApiHttpError(429, "QUOTA_EXCEEDED", error.message, {
+            retryable: false,
+            details: { resource: error.resource, limit: error.limit },
+          });
+        }
+        throw error;
+      }
+      const { scope } = await publicChannelScope(loaded.channel);
+      const conversationId = generateChannelConversationId();
+      const sessionId = randomUUID();
+      const owner = channelChatOwner({
+        tenantId: loaded.channel.tenant_id,
+        channelId: loaded.channel.id,
+        conversationId,
+      });
+      const executionPrincipalId = channelExecutionPrincipalId(loaded.channel.id);
+      const minted = mintVisitorToken();
+
+      await deps.db.tx(async (client) => {
+        const locked = await client.query<{
+          status: string;
+          agent_id: string;
+          project_id: string | null;
+          environment_id: string | null;
+        }>(
+          `select status, agent_id, project_id, environment_id
+           from agent_channels
+           where id = $1 and tenant_id = $2
+           for update`,
+          [loaded.channel.id, loaded.channel.tenant_id],
+        );
+        const current = locked.rows[0];
+        if (!current) {
+          throw new ApiHttpError(404, "CHANNEL_NOT_FOUND", "Channel not found.", {
+            retryable: false,
+          });
+        }
+        if (current.status === "paused") {
+          throw new ApiHttpError(503, "CHANNEL_PAUSED", "This chat is paused.", {
+            retryable: true,
+          });
+        }
+        const live = await client.query<{ deployment_id: string }>(
+          `select ep.deployment_id
+           from environment_pointers ep
+           join deployments d
+             on d.id = ep.deployment_id
+            and d.tenant_id = ep.tenant_id
+            and d.agent_id = ep.agent_id
+           join agent_versions av on av.id = d.version_id
+           where ep.tenant_id = $1
+             and ep.agent_id = $2
+             and (
+               $3::text is null
+               or (ep.project_id = $3 and ep.environment_id is not distinct from $4)
+             )
+             and d.paused = false
+             and av.published = true
+           order by ep.updated_at desc, ep.revision desc, ep.created_at desc
+           limit 1`,
+          [
+            loaded.channel.tenant_id,
+            current.agent_id,
+            current.project_id,
+            current.environment_id,
+          ],
+        );
+        const deploymentId = live.rows[0]?.deployment_id;
+        if (!deploymentId) {
+          throw new ApiHttpError(
+            409,
+            "AGENT_NOT_DEPLOYED",
+            "This agent has no Live version. Deploy changes before starting a conversation.",
+            { retryable: false },
+          );
+        }
+        await client.query(
+          `insert into sessions(
+             session_id, tenant_id, kind, visibility, root_session_id, deployment_id,
+             active_agent_id, model, reasoning_effort, title, descriptor, created_at, updated_at,
+             project_id, environment_id, memory_subject_type, memory_subject_id, memory_temporary,
+             mode, owner_principal_id, owner_kind, origin, title_manual, revision,
+             last_activity_at, deployment_pinned, deployment_pinned_at
+           ) values (
+             $1, $2, 'root', 'user', $1, $3, $4, null, null, null,
+             jsonb_build_object(
+               'sessionId', $1::text,
+               'agentId', $4::text,
+               'status', 'idle',
+               'createdAtMs', (extract(epoch from now()) * 1000)::bigint,
+               'updatedAtMs', (extract(epoch from now()) * 1000)::bigint
+             ),
+             now(), now(), $5, $6, 'channel-visitor', $7, false,
+             'live', $8, 'channel-visitor', 'channel', false, 1,
+             now(), false, null
+           )`,
+          [
+            sessionId,
+            loaded.channel.tenant_id,
+            deploymentId,
+            loaded.channel.agent_id,
+            scope.projectId,
+            scope.environmentId,
+            conversationId,
+            owner.ownerPrincipalId,
+          ],
+        );
+        await insertChannelConversationRow(executorForClient(client), {
+          id: conversationId,
+          tenantId: loaded.channel.tenant_id,
+          channelId: loaded.channel.id,
+          sessionId,
+          visitorTokenHash: minted.tokenHash,
+          visitorTokenExpiresAt: minted.expiresAt,
+          status: "active",
+        });
+        await client.query(
+          `insert into ownership_links(
+             resource_type, resource_id, owning_tenant_id, project_id, environment_id,
+             created_by_tenant_id, created_by_principal_id, created_via
+           ) values ('session', $1, $2, $3, $4, $2, $5, 'channel')
+           on conflict (resource_type, resource_id) do nothing`,
+          [
+            sessionId,
+            loaded.channel.tenant_id,
+            scope.projectId,
+            scope.environmentId,
+            executionPrincipalId,
+          ],
+        );
+        await client.query(
+          `update agent_channels set last_event_at = now() where id = $1 and tenant_id = $2`,
+          [loaded.channel.id, loaded.channel.tenant_id],
+        );
+      });
+
+      return {
+        sessionId,
+        visitorToken: minted.token,
+        expiresAt: minted.expiresAtIso,
+        cursor: null,
+        status: "active",
+      };
+    } catch (error) {
+      return channelError(error);
+    }
+  });
+
+  app.get("/v1/public/widgets/:publicKey/sessions/:sessionId", async (request, reply) => {
+    try {
+      const { publicKey, sessionId } = request.params as {
+        publicKey: string;
+        sessionId: string;
+      };
+      const loaded = await publicChannelFromRequest(request, publicKey);
+      const { verified } = await verifyPublicVisitor(request, publicKey, sessionId);
+      await enforcePublicChannelRateLimits(
+        request,
+        reply,
+        loaded.channel.id,
+        verified.config.limits,
+      );
+      const activeRun = await deps.db.one<{
+        id: string;
+        status: string;
+        created_at: Date | string;
+        updated_at: Date | string;
+      }>(
+        `select id, status, created_at, updated_at
+         from runs
+         where tenant_id = $1 and session_id = $2 and status = any($3::text[])
+         order by created_at desc, id desc limit 1`,
+        [verified.tenantId, sessionId, [...ACTIVE_RUN_STATUSES]],
+      );
+      const cursorRow = await deps.db.one<{ cursor: string | null }>(
+        `select max(id)::text as cursor
+         from run_events
+         where tenant_id = $1 and session_id = $2`,
+        [verified.tenantId, sessionId],
+      );
+      const startedAt = activeRun
+        ? activeRun.created_at instanceof Date
+          ? activeRun.created_at.toISOString()
+          : String(activeRun.created_at)
+        : null;
+      return {
+        sessionId,
+        status: verified.conversation.status,
+        activeRun: activeRun
+          ? {
+              id: activeRun.id,
+              runId: activeRun.id,
+              status: activeRun.status,
+              createdAt: startedAt,
+              startedAt,
+            }
+          : null,
+        cursor: cursorRow?.cursor ?? null,
+        expiresAt: verified.expiresAtIso,
+      };
+    } catch (error) {
+      return channelError(error);
+    }
+  });
+
+  app.get(
+    "/v1/public/widgets/:publicKey/sessions/:sessionId/messages",
+    async (request, reply) => {
+      try {
+        const { publicKey, sessionId } = request.params as {
+          publicKey: string;
+          sessionId: string;
+        };
+        const loaded = await publicChannelFromRequest(request, publicKey);
+        const { verified } = await verifyPublicVisitor(request, publicKey, sessionId);
+        await enforcePublicChannelRateLimits(
+          request,
+          reply,
+          loaded.channel.id,
+          verified.config.limits,
+        );
+        const query = (request.query ?? {}) as Record<string, unknown>;
+        let limit: number | undefined;
+        if (query.limit !== undefined) {
+          if (typeof query.limit !== "string" || !/^\d+$/.test(query.limit)) {
+            throw new ApiHttpError(
+              400,
+              "INVALID_PAGINATION_LIMIT",
+              "limit must be a positive integer.",
+              { fieldPath: "limit", retryable: false },
+            );
+          }
+          limit = Number(query.limit);
+          if (!Number.isSafeInteger(limit) || limit < 1) {
+            throw new ApiHttpError(
+              400,
+              "INVALID_PAGINATION_LIMIT",
+              "limit must be a positive integer.",
+              { fieldPath: "limit", retryable: false },
+            );
+          }
+        }
+        const effectiveLimit = Math.min(
+          limit ?? PUBLIC_HISTORY_DEFAULT_LIMIT,
+          PUBLIC_HISTORY_MAX_LIMIT,
+        );
+        const beforeRaw = query.before ?? query.cursor;
+        if (beforeRaw !== undefined && query.after !== undefined) {
+          throw new ApiHttpError(
+            400,
+            "INVALID_CURSOR",
+            "Use either before/cursor or after, not both.",
+            { fieldPath: "cursor", retryable: false },
+          );
+        }
+        if (beforeRaw !== undefined) {
+          if (typeof beforeRaw !== "string" || !/^\d+$/.test(beforeRaw)) {
+            throw new ApiHttpError(400, "INVALID_CURSOR", "Cursor is invalid.", {
+              fieldPath: "cursor",
+              retryable: false,
+            });
+          }
+          const page = await listPublicHistory(deps.db, {
+            tenantId: verified.tenantId,
+            sessionId,
+            limit: effectiveLimit,
+            before: beforeRaw,
+          });
+          return page;
+        }
+        if (query.after !== undefined) {
+          if (typeof query.after !== "string" || !/^\d+$/.test(query.after)) {
+            throw new ApiHttpError(400, "INVALID_CURSOR", "Cursor is invalid.", {
+              fieldPath: "cursor",
+              retryable: false,
+            });
+          }
+          const rows = await deps.db.query<{
+            sequence: string | number;
+            message_id: string;
+            payload: unknown;
+            created_at: Date | string;
+            run_id: string | null;
+          }>(
+            `select t.sequence::text as sequence, t.message_id, t.payload, t.created_at, t.run_id
+             from session_transcript t
+             join sessions s
+               on s.session_id = t.session_id and s.tenant_id = $1
+             where t.session_id = $2
+               and t.ui_visible = true
+               and t.sequence > $3
+             order by t.sequence asc
+             limit $4`,
+            [verified.tenantId, sessionId, Number(query.after), effectiveLimit + 1],
+          );
+          const hasMore = rows.length > effectiveLimit;
+          const pageRows = rows.slice(0, effectiveLimit);
+          const messages = pageRows
+            .map(projectPublicTranscriptRow)
+            .filter((message): message is NonNullable<typeof message> => message !== undefined);
+          const nextCursor =
+            hasMore && pageRows.length > 0
+              ? String(pageRows[pageRows.length - 1]!.sequence)
+              : null;
+          return { messages, hasMore, nextCursor };
+        }
+        const page = await listPublicHistory(deps.db, {
+          tenantId: verified.tenantId,
+          sessionId,
+          limit: effectiveLimit,
+        });
+        return page;
+      } catch (error) {
+        return channelError(error);
+      }
+    },
+  );
+
+  app.post(
+    "/v1/public/widgets/:publicKey/sessions/:sessionId/messages",
+    async (request, reply) => {
+      try {
+        const { publicKey, sessionId } = request.params as {
+          publicKey: string;
+          sessionId: string;
+        };
+        const loaded = await publicChannelFromRequest(request, publicKey);
+        const { verified } = await verifyPublicVisitor(request, publicKey, sessionId);
+        await enforcePublicChannelRateLimits(
+          request,
+          reply,
+          loaded.channel.id,
+          verified.config.limits,
+        );
+        const body = plainPublicBody(
+          request.body,
+          new Set(["text", "content", "clientRequestId"]),
+        );
+        const rawText = body.text !== undefined ? body.text : body.content;
+        if (typeof rawText !== "string" || !rawText.trim()) {
+          throw new ApiHttpError(400, "INVALID_MESSAGE", "text is required", {
+            fieldPath: "text",
+            retryable: false,
+          });
+        }
+        const text = rawText.trim();
+        if (text.length > verified.config.limits.maxMessageChars) {
+          throw new ApiHttpError(
+            400,
+            "MESSAGE_TOO_LONG",
+            `Message must be at most ${verified.config.limits.maxMessageChars} characters.`,
+            {
+              fieldPath: "text",
+              retryable: false,
+              details: { maxMessageChars: verified.config.limits.maxMessageChars },
+            },
+          );
+        }
+        const bodyRequestId = body.clientRequestId;
+        const headerRequestId = request.headers["idempotency-key"];
+        const rawRequestId =
+          bodyRequestId !== undefined
+            ? bodyRequestId
+            : typeof headerRequestId === "string"
+              ? headerRequestId
+              : Array.isArray(headerRequestId)
+                ? headerRequestId[0]
+                : undefined;
+        if (
+          typeof rawRequestId !== "string" ||
+          !rawRequestId.trim() ||
+          rawRequestId.trim().length > 200
+        ) {
+          throw new ApiHttpError(
+            400,
+            "INVALID_CLIENT_REQUEST_ID",
+            "clientRequestId must be 1-200 characters",
+            { fieldPath: "clientRequestId", retryable: false },
+          );
+        }
+        const clientRequestId = rawRequestId.trim();
+        const session = await deps.db.one<Record<string, any>>(
+          `select * from sessions
+           where session_id = $1 and tenant_id = $2 and deleted_at is null`,
+          [sessionId, verified.tenantId],
+        );
+        const owner = channelChatOwner({
+          tenantId: verified.tenantId,
+          channelId: verified.channelId,
+          conversationId: verified.conversationId,
+        });
+        if (
+          !session ||
+          session.kind !== "root" ||
+          session.origin !== "channel" ||
+          session.owner_principal_id !== owner.ownerPrincipalId
+        ) {
+          throw new ApiHttpError(
+            401,
+            "INVALID_VISITOR_TOKEN",
+            "A valid visitor session token is required.",
+            { retryable: false },
+          );
+        }
+        const { scope } = await publicChannelScope(verified.channel);
+        const executionPrincipalId = channelExecutionPrincipalId(verified.channelId);
+        const executionAuth: AuthContext = {
+          tenantId: verified.tenantId,
+          principalId: executionPrincipalId,
+          role: "user",
+          grants: [],
+        };
+        const turn = await submitChatTurn({
+          auth: executionAuth,
+          scope,
+          session,
+          body: { content: text },
+          request,
+          clientRequestId,
+          modelInput: null,
+          operation: "session.message",
+          hashSessionId: sessionId,
+          owner,
+          channelGuard: {
+            channelId: verified.channelId,
+            conversationId: verified.conversationId,
+            limits: verified.config.limits,
+            executionPrincipalId,
+          },
+        });
+        const runId = typeof turn.runId === "string" ? turn.runId : undefined;
+        if (!runId) {
+          throw new ApiHttpError(
+            500,
+            "RUN_NOT_ACCEPTED",
+            "The message could not be accepted.",
+            { retryable: false },
+          );
+        }
+        return {
+          sessionId,
+          runId,
+          messageId: `message:${runId}:user`,
+          status: typeof turn.status === "string" ? turn.status : "accepted",
+          ...(turn.idempotent === true ? { idempotent: true } : {}),
+        };
+      } catch (error) {
+        return channelError(error);
+      }
+    },
+  );
+
+  app.get(
+    "/v1/public/widgets/:publicKey/sessions/:sessionId/events/stream",
+    async (request, reply) => {
+      try {
+        const { publicKey, sessionId } = request.params as {
+          publicKey: string;
+          sessionId: string;
+        };
+        const loaded = await publicChannelFromRequest(request, publicKey);
+        const { verified, token } = await verifyPublicVisitor(
+          request,
+          publicKey,
+          sessionId,
+        );
+        await enforcePublicChannelRateLimits(
+          request,
+          reply,
+          loaded.channel.id,
+          verified.config.limits,
+        );
+        const query = (request.query ?? {}) as Record<string, unknown>;
+        const headerCursor = request.headers["last-event-id"];
+        const rawCursor =
+          typeof headerCursor === "string"
+            ? headerCursor
+            : Array.isArray(headerCursor)
+              ? headerCursor[0]
+              : typeof query.after === "string"
+                ? query.after
+                : undefined;
+        let lastId = 0;
+        if (rawCursor !== undefined && rawCursor !== "") {
+          const initial = await listPublicRunEvents(deps.db, {
+            tenantId: verified.tenantId,
+            sessionId,
+            after: rawCursor,
+            limit: 1,
+          });
+          if (initial.cursorReset) {
+            throw new ApiHttpError(
+              410,
+              "STREAM_CURSOR_EXPIRED",
+              "The stream cursor has expired. Reload history and reconnect.",
+              { retryable: false },
+            );
+          }
+          lastId = Number(rawCursor) || 0;
+        }
+
+        reply.raw.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache, no-transform",
+          connection: "keep-alive",
+          "x-accel-buffering": "no",
+          ...publicSseCorsHeaders(request),
+        });
+        reply.raw.write("retry: 1000\n\n");
+        metrics.sseConnections += 1;
+        let closed = false;
+        let sending = false;
+        const close = () => {
+          if (closed) return;
+          closed = true;
+          metrics.sseConnections = Math.max(0, metrics.sseConnections - 1);
+          clearInterval(poll);
+          clearInterval(heartbeat);
+          try {
+            reply.raw.end();
+          } catch {
+            // connection already closed
+          }
+        };
+        const send = async () => {
+          if (closed || sending) return;
+          sending = true;
+          try {
+            try {
+              await verifyVisitorToken(deps.db, {
+                token,
+                publicKey,
+                sessionId,
+              });
+            } catch {
+              close();
+              return;
+            }
+            let more = true;
+            while (more && !closed) {
+              const page = await listPublicRunEvents(deps.db, {
+                tenantId: verified.tenantId,
+                sessionId,
+                after: lastId,
+                limit: 100,
+              });
+              if (closed) return;
+              if (page.cursorReset && lastId > 0) {
+                reply.raw.write(
+                  `event: resync\ndata: ${JSON.stringify({ reason: "cursor_expired" })}\n\n`,
+                );
+                lastId = 0;
+              }
+              for (const event of page.events) {
+                if (closed) return;
+                const numericId = Number(event.id);
+                if (Number.isFinite(numericId) && numericId > lastId) lastId = numericId;
+                reply.raw.write(
+                  `id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify({
+                    ...event.data,
+                    id: event.id,
+                    type: event.type,
+                    createdAt: event.createdAt,
+                  })}\n\n`,
+                );
+              }
+              if (page.nextCursor) {
+                const nextId = Number(page.nextCursor);
+                if (Number.isFinite(nextId) && nextId > lastId) lastId = nextId;
+              }
+              more = page.hasMore;
+            }
+          } catch {
+            close();
+          } finally {
+            sending = false;
+          }
+        };
+        void send();
+        const poll = setInterval(() => {
+          void send();
+        }, 100);
+        const heartbeat = setInterval(() => {
+          if (!closed) {
+            try {
+              reply.raw.write(": ping\n\n");
+            } catch {
+              close();
+            }
+          }
+        }, 15_000);
+        request.raw.on("close", () => close());
+        return;
+      } catch (error) {
+        return channelError(error);
+      }
+    },
+  );
+
+  app.get("/v1/public/widgets/:publicKey/widget.js", async (request, reply) => {
+    try {
+      const { publicKey } = request.params as { publicKey: string };
+      const loaded = await loadPublicWebsiteChannel(deps.db, publicKey);
+      const asset = websiteWidgetAsset(
+        loaded.channel.public_key,
+        loaded.config.appearance ?? {},
+      );
+      reply.header("content-type", asset.contentType);
+      reply.header("cache-control", asset.cacheControl);
+      reply.header("etag", asset.etag);
+      reply.header("access-control-allow-origin", "*");
+      const ifNoneMatch = request.headers["if-none-match"];
+      if (
+        typeof ifNoneMatch === "string" &&
+        ifNoneMatch
+          .split(",")
+          .map((value) => value.trim())
+          .includes(asset.etag)
+      ) {
+        reply.code(304);
+        return "";
+      }
+      return asset.body;
     } catch (error) {
       return channelError(error);
     }

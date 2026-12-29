@@ -26,6 +26,12 @@ export interface ManagedMemoryRuntimeInput {
   config: Pick<AgentVersionConfig, "memoryBindingId">;
   subject: MemorySubjectInput | null;
   temporary: boolean;
+  /**
+   * Server-verified channel execution identity. Tool/model authority is still
+   * deployment-restricted by the executor; memory access is limited to the
+   * active deployment binding and the session-owned subject below.
+   */
+  channelExecution?: boolean;
 }
 
 export interface ManagedMemoryRuntime {
@@ -92,6 +98,7 @@ function runtimePort(input: {
   agentId: string;
   subject: MemorySubjectInput;
   binding: MemoryBindingView;
+  channelExecution?: boolean;
 }): ManagedMemoryPort {
   const { db, memoryClients, scope, principalId, agentId, subject, binding } = input;
   const categories: readonly MemoryBindingCategoryRef[] = binding.categories;
@@ -105,7 +112,9 @@ function runtimePort(input: {
       agentId,
       categories,
       operations: [operations],
-      authorize: async () => principalCanReadMemory(db, scope.tenantId, principalId),
+      authorize: async () =>
+        input.channelExecution === true ||
+        principalCanReadMemory(db, scope.tenantId, principalId),
       ...(operations === "recall"
         ? {
             limits: {
@@ -212,6 +221,7 @@ export async function resolveManagedMemoryRuntime(
       agentId: input.agentId,
       subject: input.subject,
       binding: usable,
+      channelExecution: input.channelExecution === true,
     }),
   };
 }

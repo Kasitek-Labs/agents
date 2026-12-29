@@ -37,6 +37,10 @@ import {
   type SystemHealthPort,
 } from "./runtime.js";
 import { isConversationalRun } from "./agent-definition.js";
+import {
+  CHANNEL_EXECUTION_PRINCIPAL_PREFIX,
+  isChannelExecutionPrincipalId,
+} from "./chat.js";
 import { createEngineClient } from "./engine-executor.js";
 import { EngineSessionPort } from "./engine-session.js";
 import type { AgentVersionConfig, RunRow, ToolConfig } from "../../contracts/src/types.js";
@@ -742,6 +746,98 @@ export async function loadTools(
   }
 }
 
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+}
+
+function configRequiredGrants(value: unknown): string[] | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as { requiredGrants?: unknown };
+  if (record.requiredGrants === undefined) return undefined;
+  return stringList(record.requiredGrants);
+}
+
+/**
+ * Restricted execution authority for a channel-origin run. The deployment
+ * (its version config and bound tools) is the sole source of grants; the
+ * creator's principal grants and personal credentials are never consulted.
+ */
+export async function channelExecutionGrants(
+  db: Database,
+  tenantId: string,
+  agentVersionId: string | undefined,
+  config: AgentVersionConfig,
+): Promise<string[]> {
+  const grants = new Set<string>();
+  const add = (entries: readonly string[] | undefined) => {
+    for (const entry of entries ?? []) {
+      const trimmed = entry.trim();
+      if (trimmed) grants.add(trimmed);
+    }
+  };
+  for (const tool of config.tools ?? []) {
+    add(stringList(tool.requiredGrants));
+    const mcpGrants = (tool as { mcp?: { requiredGrants?: unknown } }).mcp?.requiredGrants;
+    add(stringList(mcpGrants));
+  }
+  let boundCount = 0;
+  if (agentVersionId) {
+    const bound = await db.query<{ grants: unknown; config: unknown }>(
+      `select avt.grants, tv.config
+       from agent_version_tools avt
+       join tools t on t.id = avt.tool_id and t.tenant_id = $2
+       join tool_versions tv on tv.id = avt.tool_version_id
+       where avt.version_id = $1`,
+      [agentVersionId, tenantId],
+    );
+    boundCount = bound.length;
+    for (const row of bound) {
+      const declared = configRequiredGrants(row.config);
+      add(declared !== undefined ? declared : stringList(row.grants));
+      const mcpGrants =
+        (row.config as { mcp?: { requiredGrants?: unknown } } | null)?.mcp?.requiredGrants;
+      add(stringList(mcpGrants));
+    }
+  }
+  if (boundCount === 0 && config.toolIds?.length) {
+    const rows = await db.query<{ config: unknown }>(
+      `select tv.config
+       from tools t
+       join tool_versions tv on tv.tool_id = t.id
+       where t.tenant_id = $1 and t.id = any($2::text[])
+         and tv.version = (select max(version) from tool_versions where tool_id = t.id)`,
+      [tenantId, config.toolIds],
+    );
+    for (const row of rows) add(configRequiredGrants(row.config));
+  }
+  if (config.builtinTools?.includes("web_search") || config.builtinTools?.includes("web_fetch")) {
+    grants.add("web:search");
+  }
+  if (config.delegates?.length) grants.add("agents:delegate");
+  if (config.knowledgeBaseIds?.length) grants.add("knowledge:read");
+  if (config.memoryBindingId) grants.add("memory:read");
+  return [...grants].sort();
+}
+
+async function channelExecutionConversationExists(
+  db: Database,
+  run: Pick<RunRow, "tenant_id" | "principal_id" | "session_id">,
+  rootSessionId: string | null | undefined,
+): Promise<boolean> {
+  if (!isChannelExecutionPrincipalId(run.principal_id)) return true;
+  const channelId = run.principal_id.slice(CHANNEL_EXECUTION_PRINCIPAL_PREFIX.length);
+  const linked = await db.one<{ ok: number }>(
+    `select 1 as ok
+     from channel_conversations cc
+     join agent_channels c on c.id = cc.channel_id and c.tenant_id = cc.tenant_id
+     where cc.tenant_id = $1 and cc.channel_id = $2 and cc.session_id = $3
+     limit 1`,
+    [run.tenant_id, channelId, rootSessionId ?? run.session_id ?? ""],
+  );
+  return Boolean(linked);
+}
+
 async function checkEngineHealth(config: ServerConfig, tenantId: string): Promise<JsonObject> {
   const connection = engineConnectionFor(config, tenantId);
   if (!connection) return { configured: false };
@@ -1407,31 +1503,17 @@ export class LocalRunExecutor implements RunExecutor {
       };
     }
 
-    const principal = await db.one<{ grants: string[] }>(
-      `select grants from principals where id = $1`,
-      [run.principal_id],
-    );
-    const grants = principal?.grants ?? [];
-    const memoryRuntime = await resolveManagedMemoryRuntime({
-      db,
-      memoryClients: this.memoryClients,
-      scope: {
-        tenantId: run.tenant_id,
-        projectId: session.project_id ?? null,
-        environmentId: session.environment_id ?? null,
-      },
-      principalId: run.principal_id,
-      agentId: run.agent_id,
-      config: version.config,
-      subject:
-        session.memory_subject_type && session.memory_subject_id
-          ? { type: session.memory_subject_type, id: session.memory_subject_id }
-          : null,
-      temporary: Boolean(session.memory_temporary),
-    });
+    const channelExecution = isChannelExecutionPrincipalId(run.principal_id);
+    const channelLinked = channelExecution
+      ? await channelExecutionConversationExists(
+          db,
+          run,
+          session.root_session_id ?? session.session_id,
+        )
+      : true;
     // AGT-09: a run without a verified caller identity never falls back to a
     // service identity. Fail before loading tools or calling the model.
-    if (!run.principal_id?.trim()) {
+    if (!run.principal_id?.trim() || (channelExecution && !channelLinked)) {
       await this.appendEvent(
         run,
         "access.denied",
@@ -1453,6 +1535,32 @@ export class LocalRunExecutor implements RunExecutor {
       ).catch(() => undefined);
       return;
     }
+    const grants = channelExecution
+      ? await channelExecutionGrants(db, run.tenant_id, run.agent_version_id, version.config)
+      : (
+          await db.one<{ grants: string[] }>(
+            `select grants from principals where id = $1`,
+            [run.principal_id],
+          )
+        )?.grants ?? [];
+    const memoryRuntime = await resolveManagedMemoryRuntime({
+      db,
+      memoryClients: this.memoryClients,
+      scope: {
+        tenantId: run.tenant_id,
+        projectId: session.project_id ?? null,
+        environmentId: session.environment_id ?? null,
+      },
+      principalId: run.principal_id,
+      agentId: run.agent_id,
+      config: version.config,
+      subject:
+        session.memory_subject_type && session.memory_subject_id
+          ? { type: session.memory_subject_type, id: session.memory_subject_id }
+          : null,
+      temporary: Boolean(session.memory_temporary),
+      channelExecution,
+    });
     const accessControls = await resolveAccessControls(db, {
       tenantId: run.tenant_id,
       principalId: run.principal_id,
@@ -2171,7 +2279,33 @@ export class LocalRunExecutor implements RunExecutor {
       // AGT-09: reauthorize at resume with live grants/policy/controls. A
       // revocation while waiting prevents the next operation; the wrapped
       // tool gate below enforces the same decision before any effect.
-      if (!run.principal_id?.trim()) {
+      const resumeSession = run.session_id
+        ? await db.one<{
+            deployment_id: string | null;
+            root_session_id: string | null;
+            kind: string | null;
+            mode: string | null;
+            project_id: string | null;
+            environment_id: string | null;
+            memory_subject_type: string | null;
+            memory_subject_id: string | null;
+            memory_temporary: boolean;
+          }>(
+            `select deployment_id, root_session_id, kind, mode, project_id, environment_id,
+                    memory_subject_type, memory_subject_id, memory_temporary
+             from sessions where session_id = $1 and tenant_id = $2`,
+            [run.session_id, run.tenant_id],
+          )
+        : undefined;
+      const resumeChannelExecution = isChannelExecutionPrincipalId(run.principal_id);
+      const resumeChannelLinked = resumeChannelExecution
+        ? await channelExecutionConversationExists(
+            db,
+            run,
+            resumeSession?.root_session_id ?? run.session_id,
+          )
+        : true;
+      if (!run.principal_id?.trim() || (resumeChannelExecution && !resumeChannelLinked)) {
         await this.appendEvent(run, "access.denied", { reasonCode: "MISSING_IDENTITY" }).catch(
           () => undefined,
         );
@@ -2184,27 +2318,11 @@ export class LocalRunExecutor implements RunExecutor {
         }).catch(() => undefined);
         return;
       }
-      const resumeGrants =
-        (await db.one<{ grants: string[] }>(`select grants from principals where id = $1`, [
-          run.principal_id,
-        ]))?.grants ?? [];
-      const resumeSession = run.session_id
-        ? await db.one<{
-            deployment_id: string | null;
-            kind: string | null;
-            mode: string | null;
-            project_id: string | null;
-            environment_id: string | null;
-            memory_subject_type: string | null;
-            memory_subject_id: string | null;
-            memory_temporary: boolean;
-          }>(
-            `select deployment_id, kind, mode, project_id, environment_id,
-                    memory_subject_type, memory_subject_id, memory_temporary
-             from sessions where session_id = $1 and tenant_id = $2`,
-            [run.session_id, run.tenant_id],
-          )
-        : undefined;
+      const resumeGrants = resumeChannelExecution
+        ? await channelExecutionGrants(db, run.tenant_id, run.agent_version_id, version.config)
+        : (await db.one<{ grants: string[] }>(`select grants from principals where id = $1`, [
+            run.principal_id,
+          ]))?.grants ?? [];
       const resumeDeployment = resumeSession;
       const resumeAccessControls = await resolveAccessControls(db, {
         tenantId: run.tenant_id,
@@ -2268,6 +2386,7 @@ export class LocalRunExecutor implements RunExecutor {
             ? { type: resumeSession.memory_subject_type, id: resumeSession.memory_subject_id }
             : null,
         temporary: Boolean(resumeSession?.memory_temporary),
+        channelExecution: resumeChannelExecution,
       });
       const resumePolicy = await resolveApprovalPolicy(db, run.tenant_id, {
         agentId: run.agent_id,
