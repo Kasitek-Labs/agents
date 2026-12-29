@@ -1,5 +1,12 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { redactSecrets } from "../security.js";
+import {
+  MESSAGING_CHANNEL_KINDS,
+  parseMessagingRoutingConfig,
+  type MessagingChannelKind,
+  type MessagingRoutingConfig,
+} from "./adapters/contracts.js";
 import {
   defaultWebsiteAppearance,
   websiteAppearancePatchSchema,
@@ -20,7 +27,13 @@ export const CHANNEL_KINDS = ["website", "whatsapp", "facebook", "instagram", "t
 export type ChannelKind = (typeof CHANNEL_KINDS)[number];
 
 /** Kinds whose inbound/outbound path is actually implemented and exposed. */
-export const IMPLEMENTED_CHANNEL_KINDS = ["website"] as const satisfies readonly ChannelKind[];
+export const IMPLEMENTED_CHANNEL_KINDS = [
+  "website",
+  "whatsapp",
+  "facebook",
+  "instagram",
+  "telegram",
+] as const satisfies readonly ChannelKind[];
 export type ImplementedChannelKind = (typeof IMPLEMENTED_CHANNEL_KINDS)[number];
 
 export const CHANNEL_STATUSES = ["active", "paused"] as const;
@@ -145,6 +158,148 @@ export interface ChannelConfigView {
   appearance?: WebsiteAppearance;
   allowedOrigins: string[];
   limits: ChannelUsageLimits;
+  /** Validated provider account routing for messaging channels. */
+  routing?: MessagingRoutingConfig;
+}
+
+export type MessagingCredentialKey = "appSecret" | "accessToken" | "botToken";
+export type MessagingVerifyTokenInputKey = "verifyToken" | "webhookSecret";
+
+export interface MessagingCredentialField {
+  key: MessagingCredentialKey | "verifyToken";
+  label: string;
+  required: boolean;
+  secret: boolean;
+  /** True when accepted input names include a provider-specific alias. */
+  aliases?: string[];
+}
+
+export const MESSAGING_REQUIRED_CREDENTIALS: Record<
+  MessagingChannelKind,
+  readonly MessagingCredentialKey[]
+> = {
+  whatsapp: ["appSecret", "accessToken"],
+  facebook: ["appSecret", "accessToken"],
+  instagram: ["appSecret", "accessToken"],
+  telegram: ["botToken"],
+};
+
+export const MESSAGING_CREDENTIAL_FIELDS: Record<
+  MessagingChannelKind,
+  readonly MessagingCredentialField[]
+> = {
+  whatsapp: [
+    { key: "appSecret", label: "App secret", required: true, secret: true },
+    { key: "accessToken", label: "Access token", required: true, secret: true },
+    {
+      key: "verifyToken",
+      label: "Webhook verify token",
+      required: false,
+      secret: true,
+      aliases: [],
+    },
+  ],
+  facebook: [
+    { key: "appSecret", label: "App secret", required: true, secret: true },
+    { key: "accessToken", label: "Page access token", required: true, secret: true },
+    {
+      key: "verifyToken",
+      label: "Webhook verify token",
+      required: false,
+      secret: true,
+      aliases: [],
+    },
+  ],
+  instagram: [
+    { key: "appSecret", label: "App secret", required: true, secret: true },
+    { key: "accessToken", label: "Access token", required: true, secret: true },
+    {
+      key: "verifyToken",
+      label: "Webhook verify token",
+      required: false,
+      secret: true,
+      aliases: [],
+    },
+  ],
+  telegram: [
+    { key: "botToken", label: "Bot token", required: true, secret: true },
+    {
+      key: "verifyToken",
+      label: "Webhook secret token",
+      required: false,
+      secret: true,
+      aliases: ["webhookSecret"],
+    },
+  ],
+};
+
+const MESSAGING_SECRET_KEYS: ReadonlySet<string> = new Set([
+  "appSecret",
+  "accessToken",
+  "botToken",
+]);
+const VERIFY_TOKEN_PATTERN = /^[A-Za-z0-9_.-]{1,256}$/;
+const BOT_TOKEN_PATTERN = /^(\d{1,32}):[A-Za-z0-9_-]{1,256}$/;
+
+export function isMessagingChannelKind(value: unknown): value is MessagingChannelKind {
+  return (
+    typeof value === "string" &&
+    (MESSAGING_CHANNEL_KINDS as readonly string[]).includes(value)
+  );
+}
+
+/** Generate a high-entropy webhook verify token; only its hash is persisted. */
+export function generateChannelVerifyToken(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+export function hashChannelVerifyToken(token: string): string {
+  return createHash("sha256").update(token, "utf8").digest("hex");
+}
+
+/** Constant-time comparison of a presented verify token against a stored hash. */
+export function verifyChannelVerifyTokenHash(
+  presented: string,
+  expectedHash: string | null | undefined,
+): boolean {
+  if (!presented || !expectedHash || !/^[a-f0-9]{64}$/.test(expectedHash)) return false;
+  const actual = Buffer.from(hashChannelVerifyToken(presented), "hex");
+  const expected = Buffer.from(expectedHash, "hex");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+export function validateMessagingCredentialValue(
+  kind: MessagingChannelKind,
+  key: string,
+  value: string,
+): string | undefined {
+  if (key === "botToken") {
+    if (!BOT_TOKEN_PATTERN.test(value)) {
+      return "Telegram bot token must use the <bot id>:<token> format.";
+    }
+    return undefined;
+  }
+  if (key === "appSecret" || key === "accessToken") {
+    if (!value.trim()) {
+      return `${key} must be a non-empty string.`;
+    }
+    if (/[\r\n\u0000-\u001f\u007f]/.test(value)) {
+      return `${key} must not contain control characters.`;
+    }
+    return undefined;
+  }
+  if (key === "verifyToken" || key === "webhookSecret") {
+    if (!VERIFY_TOKEN_PATTERN.test(value)) {
+      return "Webhook verify token must be 1-256 characters using letters, numbers, dot, underscore or hyphen.";
+    }
+    return undefined;
+  }
+  return `Unknown credential field "${key}".`;
+}
+
+export function maskChannelCredentialHint(value: string): string {
+  const suffix = value.length > 4 ? value.slice(-4) : "";
+  return `••••${suffix}`;
 }
 
 export interface ChannelReadiness {
@@ -168,13 +323,22 @@ export interface ChannelView {
   config: ChannelConfigView;
   credentialsConfigured: boolean;
   webhookSecretConfigured: boolean;
+  /** Masked hints for stored credential fields; raw values are never returned. */
+  credentialHints: Record<string, string>;
   lastEventAt: string | null;
   readiness: ChannelReadiness;
   scriptUrl?: string;
   embedSnippet?: string;
   webhookUrl?: string;
+  /** Present only in the create/rotation response for a newly generated token. */
+  webhookVerifyToken?: string;
   createdAt: string | null;
   updatedAt: string | null;
+}
+
+export interface ChannelWebhookSecretRotationView {
+  channel: ChannelView;
+  webhookVerifyToken: string;
 }
 
 export interface ChannelCatalogueEntry {
@@ -199,6 +363,8 @@ export interface ChannelCatalogueEntry {
   };
   restrictions: string[];
   configurableLimits: Record<keyof ChannelUsageLimits, ChannelUsageLimitBound>;
+  credentialFields: MessagingCredentialField[];
+  requiresRouting: boolean;
 }
 
 export interface ChannelCatalogue {
@@ -226,6 +392,64 @@ export const WEBSITE_CHANNEL_CAPABILITIES: ChannelCatalogueEntry["capabilities"]
   templates: false,
   callbacks: false,
 };
+
+export const WHATSAPP_CHANNEL_CAPABILITIES: ChannelCatalogueEntry["capabilities"] = {
+  inboundText: true,
+  inboundAttachments: ["image", "audio", "video", "document"],
+  outboundText: true,
+  outboundAttachments: ["image", "audio", "video", "document"],
+  receipts: ["accepted", "sent", "delivered", "read", "failed"],
+  templates: true,
+  callbacks: false,
+};
+
+export const FACEBOOK_CHANNEL_CAPABILITIES: ChannelCatalogueEntry["capabilities"] = {
+  inboundText: true,
+  inboundAttachments: ["image", "audio", "video", "document"],
+  outboundText: true,
+  outboundAttachments: ["image", "audio", "video", "document"],
+  receipts: ["accepted", "delivered", "read", "failed"],
+  templates: false,
+  callbacks: false,
+};
+
+export const INSTAGRAM_CHANNEL_CAPABILITIES: ChannelCatalogueEntry["capabilities"] = {
+  inboundText: true,
+  inboundAttachments: ["image", "audio", "video", "document"],
+  outboundText: true,
+  outboundAttachments: ["image", "audio", "video"],
+  receipts: ["accepted", "read", "failed"],
+  templates: false,
+  callbacks: false,
+};
+
+export const TELEGRAM_CHANNEL_CAPABILITIES: ChannelCatalogueEntry["capabilities"] = {
+  inboundText: true,
+  inboundAttachments: ["image", "audio", "video", "document"],
+  outboundText: true,
+  outboundAttachments: ["image", "audio", "video", "document"],
+  receipts: ["accepted"],
+  templates: false,
+  callbacks: true,
+};
+
+function cloneCapabilities(
+  capabilities: ChannelCatalogueEntry["capabilities"],
+): ChannelCatalogueEntry["capabilities"] {
+  return {
+    ...capabilities,
+    inboundAttachments: [...capabilities.inboundAttachments],
+    outboundAttachments: [...capabilities.outboundAttachments],
+    receipts: [...capabilities.receipts],
+  };
+}
+
+function cloneCredentialFields(kind: MessagingChannelKind): MessagingCredentialField[] {
+  return MESSAGING_CREDENTIAL_FIELDS[kind].map((field) => ({
+    ...field,
+    ...(field.aliases ? { aliases: [...field.aliases] } : {}),
+  }));
+}
 
 export function channelCatalogue(): ChannelCatalogue {
   const appearance = websiteAppearanceSchema.parse({});
@@ -266,6 +490,94 @@ export function channelCatalogue(): ChannelCatalogue {
           "Speech and vision require separate authorized backends",
         ],
         configurableLimits: bounds,
+        credentialFields: [],
+        requiresRouting: false,
+      },
+      {
+        kind: "whatsapp",
+        name: "WhatsApp",
+        label: "WhatsApp Cloud API",
+        description:
+          "Connect a WhatsApp Business phone number through the WhatsApp Cloud API with your own Meta app credentials.",
+        implemented: true,
+        setup: "cloud_api",
+        assetLabel: "Phone number",
+        requiresCredentials: true,
+        requiresOrigins: false,
+        supportsAppearance: false,
+        capabilities: cloneCapabilities(WHATSAPP_CHANNEL_CAPABILITIES),
+        restrictions: [
+          "Customer service window and approved template eligibility apply",
+          "Connection grants no business action authority",
+        ],
+        configurableLimits: bounds,
+        credentialFields: cloneCredentialFields("whatsapp"),
+        requiresRouting: true,
+      },
+      {
+        kind: "facebook",
+        name: "Facebook Messenger",
+        label: "Facebook Messenger",
+        description:
+          "Connect a Facebook Page for Messenger conversations using your own Meta app and Page access token.",
+        implemented: true,
+        setup: "meta",
+        assetLabel: "Page",
+        requiresCredentials: true,
+        requiresOrigins: false,
+        supportsAppearance: false,
+        capabilities: cloneCapabilities(FACEBOOK_CHANNEL_CAPABILITIES),
+        restrictions: [
+          "Explicit Page selection and messaging permission required",
+          "Messaging window and human response permissions apply",
+        ],
+        configurableLimits: bounds,
+        credentialFields: cloneCredentialFields("facebook"),
+        requiresRouting: true,
+      },
+      {
+        kind: "instagram",
+        name: "Instagram DM",
+        label: "Instagram DM",
+        description:
+          "Connect an Instagram professional account for direct messages through the Page-linked or direct Instagram login API.",
+        implemented: true,
+        setup: "meta",
+        assetLabel: "Professional account",
+        requiresCredentials: true,
+        requiresOrigins: false,
+        supportsAppearance: false,
+        capabilities: cloneCapabilities(INSTAGRAM_CHANNEL_CAPABILITIES),
+        restrictions: [
+          "Direct Instagram and Page-linked credentials are not interchangeable",
+          "Messaging window and human response permissions apply",
+          "No automatic cross-channel customer identity merge",
+        ],
+        configurableLimits: bounds,
+        credentialFields: cloneCredentialFields("instagram"),
+        requiresRouting: true,
+      },
+      {
+        kind: "telegram",
+        name: "Telegram",
+        label: "Telegram Bot",
+        description:
+          "Connect a Telegram bot using its bot token and a generated webhook secret token.",
+        implemented: true,
+        setup: "bot_token",
+        assetLabel: "Bot",
+        requiresCredentials: true,
+        requiresOrigins: false,
+        supportsAppearance: false,
+        capabilities: cloneCapabilities(TELEGRAM_CHANNEL_CAPABILITIES),
+        restrictions: [
+          "Existing bot webhook requires explicit ownership confirmation",
+          "Provider acceptance does not prove delivered or read",
+          "Unknown callback actions are rejected",
+        ],
+        configurableLimits: bounds,
+        credentialFields: cloneCredentialFields("telegram"),
+        requiresRouting: true,
       },
     ],
     defaultWebsiteAppearance: appearance,
@@ -293,6 +605,10 @@ export function channelRequiresOrigins(kind: ChannelKind): boolean {
 
 export function channelSupportsAppearance(kind: ChannelKind): boolean {
   return kind === "website";
+}
+
+export function channelRequiresRouting(kind: ChannelKind): boolean {
+  return isMessagingChannelKind(kind);
 }
 
 export function isChannelKind(value: unknown): value is ChannelKind {
@@ -496,6 +812,7 @@ export interface ChannelCreateInput {
   appearance?: unknown;
   allowedOrigins?: unknown;
   limits?: unknown;
+  routing?: unknown;
   credentials?: unknown;
 }
 
@@ -506,7 +823,9 @@ export interface ChannelUpdateInput {
   appearance?: unknown;
   allowedOrigins?: unknown;
   limits?: unknown;
+  routing?: unknown;
   credentials?: unknown;
+  rotateWebhookSecret?: unknown;
   expectedRevision?: unknown;
   revision?: unknown;
 }

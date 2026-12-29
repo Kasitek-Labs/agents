@@ -3571,6 +3571,47 @@
           }
         }
       },
+      "ChannelMessagingRouting": {
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "whatsapp",
+              "facebook",
+              "instagram",
+              "telegram"
+            ]
+          },
+          "phoneNumberId": {
+            "type": "string"
+          },
+          "pageId": {
+            "type": "string"
+          },
+          "accountId": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "meta",
+              "instagram_login"
+            ]
+          },
+          "apiVersion": {
+            "type": "string",
+            "pattern": "^v\\d{1,3}\\.\\d{1,2}$"
+          },
+          "botId": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "ChannelConfig": {
         "type": "object",
         "properties": {
@@ -3587,6 +3628,9 @@
           "limits": {
             "type": "object",
             "additionalProperties": true
+          },
+          "routing": {
+            "$ref": "#/components/schemas/ChannelMessagingRouting"
           }
         },
         "additionalProperties": false
@@ -3645,6 +3689,7 @@
           "config",
           "credentialsConfigured",
           "webhookSecretConfigured",
+          "credentialHints",
           "lastEventAt",
           "readiness",
           "createdAt",
@@ -3708,6 +3753,13 @@
           "webhookSecretConfigured": {
             "type": "boolean"
           },
+          "credentialHints": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Masked hints for stored credential fields; raw values are never returned."
+          },
           "lastEventAt": {
             "type": [
               "string",
@@ -3726,6 +3778,10 @@
           },
           "webhookUrl": {
             "type": "string"
+          },
+          "webhookVerifyToken": {
+            "type": "string",
+            "description": "One-time webhook verify token returned only when generated on create or rotation."
           },
           "createdAt": {
             "type": [
@@ -3771,7 +3827,9 @@
                 "supportsAppearance",
                 "capabilities",
                 "restrictions",
-                "configurableLimits"
+                "configurableLimits",
+                "credentialFields",
+                "requiresRouting"
               ],
               "properties": {
                 "kind": {
@@ -3817,6 +3875,16 @@
                 "configurableLimits": {
                   "type": "object",
                   "additionalProperties": true
+                },
+                "credentialFields": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  }
+                },
+                "requiresRouting": {
+                  "type": "boolean"
                 }
               }
             }
@@ -3860,7 +3928,11 @@
           "kind": {
             "type": "string",
             "enum": [
-              "website"
+              "website",
+              "whatsapp",
+              "facebook",
+              "instagram",
+              "telegram"
             ]
           },
           "name": {
@@ -3889,6 +3961,9 @@
           "limits": {
             "type": "object",
             "additionalProperties": true
+          },
+          "routing": {
+            "$ref": "#/components/schemas/ChannelMessagingRouting"
           },
           "credentials": {
             "type": "object",
@@ -3930,6 +4005,9 @@
             "type": "object",
             "additionalProperties": true
           },
+          "routing": {
+            "$ref": "#/components/schemas/ChannelMessagingRouting"
+          },
           "credentials": {
             "type": [
               "object",
@@ -3942,6 +4020,10 @@
               ]
             },
             "description": "Write-only credential patch; null clears stored credentials."
+          },
+          "rotateWebhookSecret": {
+            "type": "boolean",
+            "description": "Generate a new webhook verify token; the plaintext is returned once."
           },
           "revision": {
             "type": "integer",
@@ -36443,6 +36525,10 @@
                   "properties": {
                     "channel": {
                       "$ref": "#/components/schemas/AgentChannel"
+                    },
+                    "webhookVerifyToken": {
+                      "type": "string",
+                      "description": "One-time generated verify token for messaging channels."
                     }
                   }
                 }
@@ -36731,6 +36817,265 @@
           },
           "404": {
             "description": "channel not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/webhooks/channels/{channelId}": {
+      "parameters": [
+        {
+          "name": "channelId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "tags": [
+          "Channels"
+        ],
+        "summary": "Verify a Meta webhook subscription challenge against the stored verify-token hash",
+        "responses": {
+          "200": {
+            "description": "Webhook challenge echoed as text/plain",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "webhook challenge verification failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "channel not found or does not support challenge verification",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Channels"
+        ],
+        "summary": "Verify a provider webhook signature and durably enqueue accepted events before acknowledging",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Webhook verified and durably accepted or deduplicated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "received"
+                  ],
+                  "properties": {
+                    "received": {
+                      "type": "boolean",
+                      "const": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid webhook payload or provider routing mismatch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "webhook signature verification failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "channel not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "durable persistence failed or channel credentials unavailable; retryable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/channels/{channelId}/rotate-webhook-secret": {
+      "parameters": [
+        {
+          "name": "channelId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "tags": [
+          "Channels"
+        ],
+        "summary": "Rotate a messaging channel webhook verify token (plaintext returned once)",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Expected channel revision, for example \"2\"."
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "expectedRevision": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Rotated webhook verify token and updated channel",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "channel",
+                    "webhookVerifyToken"
+                  ],
+                  "properties": {
+                    "channel": {
+                      "$ref": "#/components/schemas/AgentChannel"
+                    },
+                    "webhookVerifyToken": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid revision or channel kind",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "channel not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "revision conflict",
             "content": {
               "application/json": {
                 "schema": {

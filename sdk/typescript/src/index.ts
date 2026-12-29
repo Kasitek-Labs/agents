@@ -1117,7 +1117,29 @@ export interface ActivityEvent {
 
 export type ChannelKind = "website" | "whatsapp" | "facebook" | "instagram" | "telegram";
 
-export type ImplementedChannelKind = "website";
+export type ImplementedChannelKind = "website" | "whatsapp" | "facebook" | "instagram" | "telegram";
+
+export type MessagingChannelKind = "whatsapp" | "facebook" | "instagram" | "telegram";
+
+export type ChannelMessagingRouting =
+  | { kind: "whatsapp"; phoneNumberId: string; apiVersion?: string }
+  | { kind: "facebook"; pageId: string; mode?: "meta"; apiVersion?: string }
+  | {
+      kind: "instagram";
+      accountId: string;
+      mode?: "meta" | "instagram_login";
+      pageId?: string;
+      apiVersion?: string;
+    }
+  | { kind: "telegram"; botId: string };
+
+export interface MessagingCredentialField {
+  key: string;
+  label: string;
+  required: boolean;
+  secret: boolean;
+  aliases?: string[];
+}
 
 export type ChannelStatus = "active" | "paused";
 
@@ -1182,6 +1204,7 @@ export interface ChannelConfig {
   appearance?: WebsiteAppearance;
   allowedOrigins: string[];
   limits: ChannelUsageLimits;
+  routing?: ChannelMessagingRouting;
 }
 
 export interface ChannelCapabilities {
@@ -1208,6 +1231,8 @@ export interface ChannelCatalogueEntry {
   capabilities: ChannelCapabilities;
   restrictions: string[];
   configurableLimits: Record<keyof ChannelUsageLimits, ChannelUsageLimitBound>;
+  credentialFields: MessagingCredentialField[];
+  requiresRouting: boolean;
 }
 
 export interface ChannelCatalogue {
@@ -1240,11 +1265,13 @@ export interface AgentChannel {
   config: ChannelConfig;
   credentialsConfigured: boolean;
   webhookSecretConfigured: boolean;
+  credentialHints: Record<string, string>;
   lastEventAt: string | null;
   readiness: ChannelReadiness;
   scriptUrl?: string;
   embedSnippet?: string;
   webhookUrl?: string;
+  webhookVerifyToken?: string;
   createdAt: string | null;
   updatedAt: string | null;
 }
@@ -1253,6 +1280,7 @@ export interface ChannelConfigInput {
   appearance?: WebsiteAppearancePatch;
   allowedOrigins?: string[];
   limits?: ChannelUsageLimitsPatch;
+  routing?: ChannelMessagingRouting;
 }
 
 export interface CreateAgentChannelInput {
@@ -1263,6 +1291,7 @@ export interface CreateAgentChannelInput {
   appearance?: WebsiteAppearancePatch;
   allowedOrigins?: string[];
   limits?: ChannelUsageLimitsPatch;
+  routing?: ChannelMessagingRouting;
   credentials?: Record<string, string>;
 }
 
@@ -1273,9 +1302,21 @@ export interface UpdateChannelInput {
   appearance?: WebsiteAppearancePatch;
   allowedOrigins?: string[];
   limits?: ChannelUsageLimitsPatch;
+  routing?: ChannelMessagingRouting;
   credentials?: Record<string, string | null> | null;
+  rotateWebhookSecret?: boolean;
   revision?: number;
   expectedRevision?: number;
+}
+
+export interface RotateChannelWebhookSecretResponse {
+  channel: AgentChannel;
+  webhookVerifyToken: string;
+}
+
+export interface CreateAgentChannelResponse {
+  channel: AgentChannel;
+  webhookVerifyToken?: string;
 }
 
 export interface DeleteChannelResponse {
@@ -1955,7 +1996,7 @@ export class AgentServerClient {
       ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
       ...(requestOptions.headers ?? {}),
     };
-    return this.request<{ channel: AgentChannel }>(
+    return this.request<CreateAgentChannelResponse>(
       "POST",
       `/v1/agents/${encodeURIComponent(agentId)}/channels`,
       input,
@@ -2010,6 +2051,28 @@ export class AgentServerClient {
       "DELETE",
       `/v1/channels/${encodeURIComponent(channelId)}`,
       undefined,
+      {
+        ...requestOptions,
+        ...(Object.keys(headers).length ? { headers } : {}),
+      },
+    );
+  }
+
+  rotateChannelWebhookSecret(
+    channelId: string,
+    input: { revision?: number; expectedRevision?: number } = {},
+    options: RequestOptions & ScopeOptions & { ifMatch?: number | string } = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ifMatch, ...requestOptions } = options;
+    const headers = {
+      ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+      ...(ifMatch !== undefined ? { "if-match": String(ifMatch) } : {}),
+      ...(requestOptions.headers ?? {}),
+    };
+    return this.request<RotateChannelWebhookSecretResponse>(
+      "POST",
+      `/v1/channels/${encodeURIComponent(channelId)}/rotate-webhook-secret`,
+      input,
       {
         ...requestOptions,
         ...(Object.keys(headers).length ? { headers } : {}),

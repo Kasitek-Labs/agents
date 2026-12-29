@@ -31477,6 +31477,8 @@ export interface paths {
                     content: {
                         "application/json": {
                             channel: components["schemas"]["AgentChannel"];
+                            /** @description One-time generated verify token for messaging channels. */
+                            webhookVerifyToken?: string;
                         };
                     };
                 };
@@ -31731,6 +31733,230 @@ export interface paths {
                 };
             };
         };
+        trace?: never;
+    };
+    "/v1/webhooks/channels/{channelId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                channelId: string;
+            };
+            cookie?: never;
+        };
+        /** Verify a Meta webhook subscription challenge against the stored verify-token hash */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    channelId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Webhook challenge echoed as text/plain */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "text/plain": string;
+                    };
+                };
+                /** @description webhook challenge verification failed */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description channel not found or does not support challenge verification */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /** Verify a provider webhook signature and durably enqueue accepted events before acknowledging */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    channelId: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            responses: {
+                /** @description Webhook verified and durably accepted or deduplicated */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            received: true;
+                        };
+                    };
+                };
+                /** @description invalid webhook payload or provider routing mismatch */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description webhook signature verification failed */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description channel not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description durable persistence failed or channel credentials unavailable; retryable */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/channels/{channelId}/rotate-webhook-secret": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                channelId: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rotate a messaging channel webhook verify token (plaintext returned once) */
+        post: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Expected channel revision, for example "2". */
+                    "If-Match"?: string;
+                };
+                path: {
+                    channelId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        revision?: number;
+                        expectedRevision?: number;
+                    };
+                };
+            };
+            responses: {
+                /** @description Rotated webhook verify token and updated channel */
+                200: {
+                    headers: {
+                        ETag?: string;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            channel: components["schemas"]["AgentChannel"];
+                            webhookVerifyToken: string;
+                        };
+                    };
+                };
+                /** @description invalid revision or channel kind */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description channel not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description revision conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/tools/builtin": {
@@ -33586,12 +33812,24 @@ export interface components {
             launcherOffset?: number;
             showBranding?: boolean;
         };
+        ChannelMessagingRouting: {
+            /** @enum {string} */
+            kind: "whatsapp" | "facebook" | "instagram" | "telegram";
+            phoneNumberId?: string;
+            pageId?: string;
+            accountId?: string;
+            /** @enum {string} */
+            mode?: "meta" | "instagram_login";
+            apiVersion?: string;
+            botId?: string;
+        };
         ChannelConfig: {
             appearance?: components["schemas"]["ChannelAppearance"];
             allowedOrigins?: string[];
             limits?: {
                 [key: string]: unknown;
             };
+            routing?: components["schemas"]["ChannelMessagingRouting"];
         };
         ChannelReadiness: {
             ready: boolean;
@@ -33617,12 +33855,18 @@ export interface components {
             config: components["schemas"]["ChannelConfig"];
             credentialsConfigured: boolean;
             webhookSecretConfigured: boolean;
+            /** @description Masked hints for stored credential fields; raw values are never returned. */
+            credentialHints: {
+                [key: string]: string;
+            };
             /** Format: date-time */
             lastEventAt: string | null;
             readiness: components["schemas"]["ChannelReadiness"];
             scriptUrl?: string;
             embedSnippet?: string;
             webhookUrl?: string;
+            /** @description One-time webhook verify token returned only when generated on create or rotation. */
+            webhookVerifyToken?: string;
             /** Format: date-time */
             createdAt: string | null;
             /** Format: date-time */
@@ -33647,6 +33891,10 @@ export interface components {
                 configurableLimits: {
                     [key: string]: unknown;
                 };
+                credentialFields: {
+                    [key: string]: unknown;
+                }[];
+                requiresRouting: boolean;
             }[];
             defaultWebsiteAppearance: components["schemas"]["ChannelAppearance"];
             defaultAppearance: components["schemas"]["ChannelAppearance"];
@@ -33667,7 +33915,7 @@ export interface components {
         };
         ChannelCreateRequest: {
             /** @enum {string} */
-            kind: "website";
+            kind: "website" | "whatsapp" | "facebook" | "instagram" | "telegram";
             name?: string;
             /** @enum {string} */
             status?: "active" | "paused";
@@ -33677,6 +33925,7 @@ export interface components {
             limits?: {
                 [key: string]: unknown;
             };
+            routing?: components["schemas"]["ChannelMessagingRouting"];
             /** @description Write-only provider credentials; never returned by reads. */
             credentials?: {
                 [key: string]: string;
@@ -33692,10 +33941,13 @@ export interface components {
             limits?: {
                 [key: string]: unknown;
             };
+            routing?: components["schemas"]["ChannelMessagingRouting"];
             /** @description Write-only credential patch; null clears stored credentials. */
             credentials?: {
                 [key: string]: string | null;
             } | null;
+            /** @description Generate a new webhook verify token; the plaintext is returned once. */
+            rotateWebhookSecret?: boolean;
             revision?: number;
             expectedRevision?: number;
         };

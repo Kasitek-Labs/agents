@@ -81,6 +81,11 @@ test("creates, reads, updates and deletes channels with scope and optimistic rev
     },
   );
   await client.deleteChannel("channel-1", { projectId: "p1" });
+  await client.rotateChannelWebhookSecret(
+    "channel-1",
+    { revision: 5 },
+    { ifMatch: 5, projectId: "p1" },
+  );
 
   assert.equal(calls[0].method, "POST");
   assert.equal(calls[0].path, "/v1/agents/agent-1/channels");
@@ -105,6 +110,11 @@ test("creates, reads, updates and deletes channels with scope and optimistic rev
   assert.equal(calls[3].method, "DELETE");
   assert.equal(calls[3].path, "/v1/channels/channel-1");
   assert.equal(calls[3].headers["x-project-id"], "p1");
+
+  assert.equal(calls[4].method, "POST");
+  assert.equal(calls[4].path, "/v1/channels/channel-1/rotate-webhook-secret");
+  assert.equal(calls[4].headers["if-match"], "5");
+  assert.deepEqual(calls[4].body, { revision: 5 });
 });
 
 test("surfaces structured channel validation errors", async () => {

@@ -2418,6 +2418,21 @@ export const openapiOperations = [
   },
   {
     "method": "GET",
+    "path": "/v1/webhooks/channels/{channelId}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhooks/channels/{channelId}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/channels/{channelId}/rotate-webhook-secret",
+    "description": null
+  },
+  {
+    "method": "GET",
     "path": "/v1/tools/builtin",
     "description": null
   },

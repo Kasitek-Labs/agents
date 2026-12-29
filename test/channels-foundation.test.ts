@@ -1,3 +1,5 @@
+import { createHash, createHmac } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   ChannelError,
@@ -201,14 +203,38 @@ describe("website appearance contract", () => {
 
   it("publishes a self-contained catalogue for UI consumers", () => {
     const catalogue = channelCatalogue();
-    expect(catalogue.kinds).toHaveLength(1);
+    expect(catalogue.kinds.map((entry) => entry.kind)).toEqual([
+      "website",
+      "whatsapp",
+      "facebook",
+      "instagram",
+      "telegram",
+    ]);
     expect(catalogue.kinds[0]).toMatchObject({
       kind: "website",
       implemented: true,
       requiresCredentials: false,
       requiresOrigins: true,
       supportsAppearance: true,
+      requiresRouting: false,
+      credentialFields: [],
     });
+    expect(catalogue.kinds.find((entry) => entry.kind === "whatsapp")).toMatchObject({
+      implemented: true,
+      requiresCredentials: true,
+      requiresOrigins: false,
+      supportsAppearance: false,
+      requiresRouting: true,
+      capabilities: {
+        templates: true,
+        receipts: ["accepted", "sent", "delivered", "read", "failed"],
+      },
+    });
+    expect(
+      catalogue.kinds
+        .find((entry) => entry.kind === "telegram")
+        ?.credentialFields.map((field) => field.key),
+    ).toEqual(["botToken", "verifyToken"]);
     expect(catalogue.defaultWebsiteAppearance).toEqual(defaultWebsiteAppearance);
     expect(catalogue.defaultLimits).toEqual(catalogue.limits.defaults);
     expect(catalogue.limits.bounds.maxMessageChars).toEqual({
@@ -344,8 +370,13 @@ describe("channel management service", () => {
 
     await expectChannelError(
       service.createChannel(adminCaller, "agent-a", { kind: "telegram" }),
-      { statusCode: 400, code: "CHANNEL_KIND_UNSUPPORTED" },
+      { statusCode: 400, code: "INVALID_CHANNEL_CONFIG" },
     );
+    const unknownKind = await expectChannelError(
+      service.createChannel(adminCaller, "agent-a", { kind: "sms" }),
+      { statusCode: 400, code: "INVALID_CHANNEL_KIND" },
+    );
+    expect(unknownKind.fieldPath).toBe("kind");
   });
 
   it("keeps credentials write-only, encrypted at rest and redacted from reads and errors", async () => {
@@ -406,6 +437,243 @@ describe("channel management service", () => {
       "credentials.token",
     ]);
     expect(JSON.stringify(credentialError)).not.toContain(rejectedSecret);
+  });
+
+  it("validates messaging routing and BYO credentials per provider with encrypted write-only storage", async () => {
+    const appSecret = "private-app-secret-value";
+    const accessToken = "private-access-token-value";
+    const created = await service.createChannel(adminCaller, "agent-a", {
+      kind: "whatsapp",
+      config: {
+        routing: {
+          kind: "whatsapp",
+          phoneNumberId: "123",
+          apiVersion: "v24.0",
+        },
+      },
+      credentials: { appSecret, accessToken },
+    });
+    expect(created).toMatchObject({
+      kind: "whatsapp",
+      credentialsConfigured: true,
+      webhookSecretConfigured: true,
+      readiness: {
+        ready: false,
+        reason: "AGENT_NOT_DEPLOYED",
+        credentialsConfigured: true,
+      },
+      config: {
+        allowedOrigins: [],
+        routing: { kind: "whatsapp", phoneNumberId: "123", apiVersion: "v24.0" },
+      },
+    });
+    expect(created.appearance).toBeUndefined();
+    expect(created.webhookUrl).toBe(`${PUBLIC_BASE_URL}/v1/webhooks/channels/${created.id}`);
+    expect(created.webhookVerifyToken).toMatch(/^[A-Za-z0-9_-]{32,}$/);
+    expect(created.credentialHints).toEqual({
+      accessToken: "••••alue",
+      appSecret: "••••alue",
+    });
+    expect(JSON.stringify(created)).not.toContain(appSecret);
+    expect(JSON.stringify(created)).not.toContain(accessToken);
+
+    const stored = await db.one<{
+      credentials_encrypted: string | null;
+      webhook_secret_hash: string | null;
+    }>(
+      `select credentials_encrypted, webhook_secret_hash from agent_channels where id = $1`,
+      [created.id],
+    );
+    expect(stored?.credentials_encrypted).toBeTruthy();
+    expect(stored?.credentials_encrypted).not.toContain(appSecret);
+    expect(stored?.webhook_secret_hash).toBe(
+      createHash("sha256").update(created.webhookVerifyToken!).digest("hex"),
+    );
+
+    const fetched = await service.getChannel(adminCaller, created.id);
+    expect(fetched.webhookVerifyToken).toBeUndefined();
+    expect(JSON.stringify(fetched)).not.toContain(appSecret);
+    expect(fetched.credentialHints).toEqual(created.credentialHints);
+
+    await seedDeployment();
+    const ready = await service.getChannel(adminCaller, created.id);
+    expect(ready.readiness).toEqual({
+      ready: true,
+      reason: null,
+      credentialsConfigured: true,
+      lastEventAt: null,
+    });
+
+    const rotated = await service.updateChannel(adminCaller, created.id, {
+      expectedRevision: 1,
+      rotateWebhookSecret: true,
+    });
+    expect(rotated.revision).toBe(2);
+    expect(rotated.webhookVerifyToken).toBeTruthy();
+    expect(rotated.webhookVerifyToken).not.toBe(created.webhookVerifyToken);
+    await expect(
+      service.verifyMessagingWebhookChallenge(created.id, {
+        "hub.mode": "subscribe",
+        "hub.verify_token": created.webhookVerifyToken,
+        "hub.challenge": "old",
+      }),
+    ).rejects.toMatchObject({ code: "CHANNEL_WEBHOOK_CHALLENGE_INVALID" });
+    expect(
+      await service.verifyMessagingWebhookChallenge(created.id, {
+        "hub.mode": "subscribe",
+        "hub.verify_token": rotated.webhookVerifyToken,
+        "hub.challenge": "new-challenge",
+      }),
+    ).toBe("new-challenge");
+
+    // Provider routing validation: wrong kind, malformed ids and website-only fields.
+    const wrongKind = await expectChannelError(
+      service.createChannel(adminCaller, "agent-a", {
+        kind: "facebook",
+        routing: { kind: "whatsapp", phoneNumberId: "123" },
+      }),
+      { statusCode: 400, code: "INVALID_CHANNEL_CONFIG" },
+    );
+    expect(wrongKind.fieldErrors[0]).toMatchObject({ fieldPath: "routing.kind" });
+    await expectChannelError(
+      service.createChannel(adminCaller, "agent-a", {
+        kind: "instagram",
+        routing: { kind: "instagram", accountId: "ig-1", mode: "meta" },
+      }),
+      { statusCode: 400, code: "INVALID_CHANNEL_CONFIG" },
+    );
+    await expectChannelError(
+      service.createChannel(adminCaller, "agent-a", {
+        kind: "website",
+        routing: { kind: "telegram", botId: "123" },
+      }),
+      { statusCode: 400, code: "INVALID_CHANNEL_CONFIG" },
+    );
+    await expectChannelError(
+      service.createChannel(adminCaller, "agent-a", {
+        kind: "whatsapp",
+        routing: { kind: "whatsapp", phoneNumberId: "123" },
+        allowedOrigins: ["https://example.com"],
+      }),
+      { statusCode: 400, code: "INVALID_CHANNEL_ORIGINS" },
+    );
+
+    // Telegram validates the token shape and matches its bot id to routing.botId.
+    const telegram = await service.createChannel(adminCaller, "agent-a", {
+      kind: "telegram",
+      routing: { kind: "telegram", botId: "777" },
+      credentials: { botToken: "777:fixture-token" },
+    });
+    expect(telegram.credentialsConfigured).toBe(true);
+    expect(telegram.webhookSecretConfigured).toBe(true);
+    const mismatch = await expectChannelError(
+      service.createChannel(adminCaller, "agent-a", {
+        kind: "telegram",
+        routing: { kind: "telegram", botId: "777" },
+        credentials: { botToken: "888:fixture-token" },
+      }),
+      { statusCode: 400, code: "INVALID_CHANNEL_CREDENTIALS" },
+    );
+    expect(mismatch.fieldErrors[0]).toMatchObject({ fieldPath: "credentials.botToken" });
+
+    const rejectedSecret = "super-private-value-never-echo";
+    const invalid = await expectChannelError(
+      service.createChannel(adminCaller, "agent-a", {
+        kind: "whatsapp",
+        routing: { kind: "whatsapp", phoneNumberId: "123" },
+        credentials: {
+          appSecret: rejectedSecret,
+          unknownKey: rejectedSecret,
+          accessToken: "bad\nvalue",
+        },
+      }),
+      { statusCode: 400, code: "INVALID_CHANNEL_CREDENTIALS" },
+    );
+    expect(invalid.fieldErrors.map((entry) => entry.fieldPath)).toEqual(
+      expect.arrayContaining([
+        "credentials.unknownKey",
+        "credentials.accessToken",
+      ]),
+    );
+    expect(JSON.stringify(invalid)).not.toContain(rejectedSecret);
+  });
+
+  it("verifies raw messaging signatures, provider routing and normalized fixtures", async () => {
+    const fixture = JSON.parse(
+      readFileSync(new URL("./fixtures/channels/whatsapp.json", import.meta.url), "utf8"),
+    ) as { webhook: unknown; routing: Record<string, unknown> };
+    const appSecret = "fixture-app-secret";
+    const created = await service.createChannel(adminCaller, "agent-a", {
+      kind: "whatsapp",
+      routing: fixture.routing,
+      credentials: { appSecret, accessToken: "fixture-access-token" },
+    });
+    const rawBody = Buffer.from(JSON.stringify(fixture.webhook));
+    const signature = `sha256=${createHmac("sha256", appSecret).update(rawBody).digest("hex")}`;
+
+    const verified = await service.verifyMessagingWebhookSignature(
+      created.id,
+      rawBody,
+      { "x-hub-signature-256": signature },
+    );
+    expect(verified.routing).toEqual(fixture.routing);
+
+    await expect(
+      service.verifyMessagingWebhookSignature(created.id, Buffer.from("{}"), {
+        "x-hub-signature-256": signature,
+      }),
+    ).rejects.toMatchObject({ statusCode: 403 });
+
+    const events = service.normalizeMessagingWebhookPayload(verified, rawBody);
+    expect(events.length).toBeGreaterThan(0);
+    expect(events.every((event) => event.assetId === "123")).toBe(true);
+
+    // Routing mismatch in a correctly signed payload is rejected before delivery.
+    const wrongRouting = JSON.parse(
+      JSON.stringify(fixture.webhook).replaceAll('"123"', '"999"'),
+    ) as unknown;
+    const wrongRaw = Buffer.from(JSON.stringify(wrongRouting));
+    const wrongSignature = `sha256=${createHmac("sha256", appSecret).update(wrongRaw).digest("hex")}`;
+    const target = await service.verifyMessagingWebhookSignature(created.id, wrongRaw, {
+      "x-hub-signature-256": wrongSignature,
+    });
+    expect(() => service.normalizeMessagingWebhookPayload(target, wrongRaw)).toThrowError(
+      /webhook/i,
+    );
+
+    // Telegram webhook verification uses the generated secret token hash.
+    const telegram = await service.createChannel(adminCaller, "agent-a", {
+      kind: "telegram",
+      routing: { kind: "telegram", botId: "123" },
+      credentials: { botToken: "123:fixture-bot-token" },
+    });
+    const telegramRaw = Buffer.from(
+      JSON.stringify({
+        update_id: 1,
+        message: {
+          message_id: 10,
+          date: 1700000000,
+          chat: { id: 42, type: "private" },
+          from: { id: 42, is_bot: false },
+          text: "hello",
+        },
+      }),
+    );
+    const verifiedTelegram = await service.verifyMessagingWebhookSignature(
+      telegram.id,
+      telegramRaw,
+      { "x-telegram-bot-api-secret-token": telegram.webhookVerifyToken! },
+    );
+    expect(verifiedTelegram.routing).toEqual({ kind: "telegram", botId: "123" });
+    expect(service.normalizeMessagingWebhookPayload(verifiedTelegram, telegramRaw)).toHaveLength(1);
+    await expect(
+      service.verifyMessagingWebhookSignature(telegram.id, telegramRaw, {
+        "x-telegram-bot-api-secret-token": "wrong-secret",
+      }),
+    ).rejects.toMatchObject({ statusCode: 403 });
+    await expect(
+      service.verifyMessagingWebhookChallenge(telegram.id, {}),
+    ).rejects.toMatchObject({ statusCode: 404 });
   });
 
   it("enforces pause, origins, public URL and optimistic revision", async () => {

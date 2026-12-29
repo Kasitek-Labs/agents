@@ -3,22 +3,38 @@ import type { ServerConfig } from "../config.js";
 import { workspacePermissions } from "../access.js";
 import { decryptUiSecret, encryptUiSecret } from "../ui-auth.js";
 import {
+  ChannelAdapterError,
+  messagingRoutingConfigSchema,
+  type MessagingChannelKind,
+  type MessagingRoutingConfig,
+} from "./adapters/contracts.js";
+import { messagingChannelAdapter } from "./adapters/registry.js";
+import {
   CHANNEL_KINDS,
+  MESSAGING_CREDENTIAL_FIELDS,
+  MESSAGING_REQUIRED_CREDENTIALS,
   MAX_CHANNEL_CREDENTIAL_LENGTH,
   MAX_CHANNEL_CREDENTIALS,
   ChannelError,
   channelCatalogue,
   channelRequiresCredentials,
   channelRequiresOrigins,
+  channelRequiresRouting,
   channelSupportsAppearance,
   channelUsageLimitsPatchSchema,
   channelUsageLimitsSchema,
   defaultChannelUsageLimits,
+  generateChannelVerifyToken,
+  hashChannelVerifyToken,
   isChannelKind,
   isChannelStatus,
   isImplementedChannelKind,
+  isMessagingChannelKind,
+  maskChannelCredentialHint,
   normalizeChannelPublicBaseUrl,
   validateAllowedOriginsInput,
+  validateMessagingCredentialValue,
+  verifyChannelVerifyTokenHash,
   websiteAppearancePatchSchema,
   websiteAppearanceSchema,
   zodFieldErrors,
@@ -196,6 +212,7 @@ const CREATE_FIELDS = new Set([
   "appearance",
   "allowedOrigins",
   "limits",
+  "routing",
   "credentials",
 ]);
 
@@ -206,12 +223,14 @@ const UPDATE_FIELDS = new Set([
   "appearance",
   "allowedOrigins",
   "limits",
+  "routing",
   "credentials",
+  "rotateWebhookSecret",
   "expectedRevision",
   "revision",
 ]);
 
-const CONFIG_FIELDS = new Set(["appearance", "allowedOrigins", "limits"]);
+const CONFIG_FIELDS = new Set(["appearance", "allowedOrigins", "limits", "routing"]);
 
 function readRequestBody(
   input: unknown,
@@ -263,6 +282,7 @@ interface ConfigSections {
   appearance?: { provided: boolean; value: unknown };
   allowedOrigins?: { provided: boolean; value: unknown };
   limits?: { provided: boolean; value: unknown };
+  routing?: { provided: boolean; value: unknown };
 }
 
 function extractConfigSections(
@@ -283,7 +303,7 @@ function extractConfigSections(
     }
   }
   const pick = (
-    key: "appearance" | "allowedOrigins" | "limits",
+    key: "appearance" | "allowedOrigins" | "limits" | "routing",
     category: ValidationCategory,
   ): { provided: boolean; value: unknown } => {
     const topProvided = hasOwn(body, key) && body[key] !== undefined;
@@ -300,6 +320,7 @@ function extractConfigSections(
     appearance: pick("appearance", "appearance"),
     allowedOrigins: pick("allowedOrigins", "origins"),
     limits: pick("limits", "limits"),
+    routing: pick("routing", "config"),
   };
 }
 
@@ -456,14 +477,152 @@ function parseStoredConfig(kind: ChannelKind, raw: unknown): ChannelConfigView {
   );
   if (!isPlainObject(raw)) throw invalid();
   const limits = channelUsageLimitsSchema.safeParse(raw.limits);
-  const origins = validateAllowedOriginsInput(raw.allowedOrigins, "allowedOrigins");
+  const origins = validateAllowedOriginsInput(raw.allowedOrigins ?? [], "allowedOrigins");
   if (!limits.success || origins.errors.length > 0) throw invalid();
   if (kind === "website") {
     const appearance = websiteAppearanceSchema.safeParse(raw.appearance);
     if (!appearance.success) throw invalid();
     return { appearance: appearance.data, allowedOrigins: origins.origins, limits: limits.data };
   }
-  return { allowedOrigins: origins.origins, limits: limits.data };
+  if (origins.origins.length > 0) throw invalid();
+  const routing = parseStoredRoutingConfig(kind, raw.routing);
+  if (!routing) throw invalid();
+  return { allowedOrigins: [], limits: limits.data, routing };
+}
+
+export function parseStoredRoutingConfig(
+  kind: MessagingChannelKind,
+  raw: unknown,
+): MessagingRoutingConfig | undefined {
+  const parsed = messagingRoutingConfigSchema.safeParse(raw);
+  if (!parsed.success || parsed.data.kind !== kind) return undefined;
+  return parsed.data;
+}
+
+function parseRoutingInput(
+  kind: MessagingChannelKind,
+  value: unknown,
+  collector: ValidationCollector,
+  fieldPath = "routing",
+): MessagingRoutingConfig | undefined {
+  const parsed = messagingRoutingConfigSchema.safeParse(value);
+  if (!parsed.success) {
+    collector.addFieldErrors("config", zodFieldErrors(parsed.error, fieldPath));
+    return undefined;
+  }
+  if (parsed.data.kind !== kind) {
+    collector.add(
+      "config",
+      `${fieldPath}.kind`,
+      `routing.kind must be "${kind}" for ${kind} channels.`,
+    );
+    return undefined;
+  }
+  return parsed.data;
+}
+
+interface ParsedMessagingCredentials {
+  /** Encrypted-at-rest provider secrets (null clears an existing entry). */
+  secrets: Record<string, string | null>;
+  /** Verify token presented by the caller; null explicitly clears it. */
+  verifyToken?: string | null;
+}
+
+function messagingCredentialAliases(kind: MessagingChannelKind): Map<string, string> {
+  const allowed = new Set<string>(MESSAGING_REQUIRED_CREDENTIALS[kind]);
+  allowed.add("verifyToken");
+  for (const field of MESSAGING_CREDENTIAL_FIELDS[kind]) {
+    for (const alias of field.aliases ?? []) {
+      allowed.add(alias);
+    }
+  }
+  const map = new Map<string, string>();
+  for (const key of allowed) {
+    if (key === "verifyToken") map.set(key, "verifyToken");
+    else if (key === "webhookSecret") map.set(key, "verifyToken");
+    else map.set(key, key);
+  }
+  return map;
+}
+
+function classifyMessagingCredentials(
+  kind: MessagingChannelKind,
+  value: Record<string, string | null>,
+  allowNullValues: boolean,
+  collector: ValidationCollector,
+): ParsedMessagingCredentials {
+  const aliases = messagingCredentialAliases(kind);
+  const secrets: Record<string, string | null> = {};
+  let verifyToken: string | null | undefined;
+  let verifyTokenFieldPath: string | undefined;
+  for (const [key, entry] of Object.entries(value)) {
+    const fieldPath = `credentials.${key}`;
+    const canonical = aliases.get(key);
+    if (!canonical) {
+      collector.add(
+        "credentials",
+        fieldPath,
+        `Unknown credential field "${key}" for ${kind} channels.`,
+      );
+      continue;
+    }
+    if (entry === null) {
+      if (!allowNullValues) {
+        collector.add("credentials", fieldPath, "Credential values must be non-empty strings.");
+      } else if (canonical === "verifyToken") {
+        verifyToken = null;
+        verifyTokenFieldPath = fieldPath;
+      } else {
+        secrets[canonical] = null;
+      }
+      continue;
+    }
+    const invalidMessage = validateMessagingCredentialValue(kind, key, entry);
+    if (invalidMessage) {
+      collector.add("credentials", fieldPath, invalidMessage);
+      continue;
+    }
+    if (canonical === "verifyToken") {
+      if (
+        verifyToken !== undefined &&
+        verifyToken !== null &&
+        verifyToken !== entry
+      ) {
+        collector.add(
+          "credentials",
+          fieldPath,
+          "webhookSecret and verifyToken must match when both are provided.",
+        );
+        continue;
+      }
+      verifyToken = entry;
+      verifyTokenFieldPath = fieldPath;
+      continue;
+    }
+    secrets[canonical] = entry;
+  }
+  void verifyTokenFieldPath;
+  return {
+    secrets,
+    ...(verifyToken !== undefined ? { verifyToken } : {}),
+  };
+}
+
+function assertTelegramBotTokenMatchesRouting(
+  routing: MessagingRoutingConfig | undefined,
+  botToken: string | null | undefined,
+  collector: ValidationCollector,
+  fieldPath = "credentials.botToken",
+): void {
+  if (routing?.kind !== "telegram" || typeof botToken !== "string") return;
+  const match = /^(\d{1,32}):/.exec(botToken);
+  if (match && match[1] !== routing.botId) {
+    collector.add(
+      "credentials",
+      fieldPath,
+      "Telegram bot token id does not match the configured routing botId.",
+    );
+  }
 }
 
 function parseExpectedRevision(input: unknown): number {
@@ -610,10 +769,23 @@ export class ChannelService {
   private async serializeChannel(
     row: AgentChannelRow,
     exec: ChannelQueryExecutor = this.db,
+    oneTime?: { webhookVerifyToken?: string },
   ): Promise<ChannelView> {
     const config = parseStoredConfig(row.kind, row.config_json);
     const live = await this.hasLiveDeployment(exec, row);
-    const credentialsConfigured = Boolean(row.credentials_encrypted);
+    const storedCredentials =
+      row.credentials_encrypted !== null && row.credentials_encrypted !== undefined
+        ? this.decryptCredentialsRow(row.credentials_encrypted)
+        : {};
+    const credentialsConfigured = isMessagingChannelKind(row.kind)
+      ? MESSAGING_REQUIRED_CREDENTIALS[row.kind].every(
+          (key) => typeof storedCredentials[key] === "string" && storedCredentials[key]!.length > 0,
+        ) && Boolean(row.webhook_secret_hash)
+      : Boolean(row.credentials_encrypted);
+    const credentialHints: Record<string, string> = {};
+    for (const key of Object.keys(storedCredentials).sort()) {
+      credentialHints[key] = maskChannelCredentialHint(storedCredentials[key]!);
+    }
     const lastEventAt = iso(row.last_event_at);
     let reason: ChannelReadinessReason | null = null;
     if (row.status === "paused") {
@@ -648,9 +820,13 @@ export class ChannelService {
       config,
       credentialsConfigured,
       webhookSecretConfigured: Boolean(row.webhook_secret_hash),
+      credentialHints,
       lastEventAt,
       readiness,
       ...urls,
+      ...(oneTime?.webhookVerifyToken !== undefined
+        ? { webhookVerifyToken: oneTime.webhookVerifyToken }
+        : {}),
       createdAt: iso(row.created_at),
       updatedAt: iso(row.updated_at),
     };
@@ -682,6 +858,11 @@ export class ChannelService {
         "Channel credentials could not be resolved.",
       );
     }
+  }
+
+  /** Decrypt stored credentials for an already-authorized webhook target. */
+  private decryptCredentialsRow(encrypted: string): Record<string, string> {
+    return this.decryptCredentials(encrypted);
   }
 
   private mergeCredentials(
@@ -749,23 +930,46 @@ export class ChannelService {
     const sections = extractConfigSections(body, collector);
 
     let appearance: WebsiteAppearance | undefined;
+    let allowedOrigins: string[] | undefined = [];
+    let routing: MessagingRoutingConfig | undefined;
     if (kind === "website") {
       if (sections.appearance?.provided) {
         appearance = parseAppearanceCreate(sections.appearance.value, collector);
       } else {
         appearance = websiteAppearanceSchema.parse({});
       }
-    } else if (sections.appearance?.provided) {
-      collector.add(
-        "appearance",
-        "appearance",
-        "appearance is only supported for website channels.",
-      );
-    }
-
-    let allowedOrigins: string[] | undefined = [];
-    if (sections.allowedOrigins?.provided) {
-      allowedOrigins = parseOrigins(sections.allowedOrigins.value, collector);
+      if (sections.routing?.provided) {
+        collector.add("config", "routing", "routing is only supported for messaging channels.");
+      }
+      if (sections.allowedOrigins?.provided) {
+        allowedOrigins = parseOrigins(sections.allowedOrigins.value, collector);
+      }
+    } else {
+      if (sections.appearance?.provided) {
+        collector.add(
+          "appearance",
+          "appearance",
+          "appearance is only supported for website channels.",
+        );
+      }
+      if (sections.allowedOrigins?.provided) {
+        collector.add(
+          "origins",
+          "allowedOrigins",
+          "allowedOrigins is only supported for website channels.",
+        );
+      }
+      if (kind && isMessagingChannelKind(kind)) {
+        if (!sections.routing?.provided) {
+          collector.add(
+            "config",
+            "routing",
+            `routing is required for ${kind} channels.`,
+          );
+        } else {
+          routing = parseRoutingInput(kind, sections.routing.value, collector, "routing");
+        }
+      }
     }
 
     let limits: ChannelUsageLimits | undefined = channelUsageLimitsSchema.parse({});
@@ -779,6 +983,7 @@ export class ChannelService {
     }
 
     let credentials: Record<string, string> | undefined;
+    let verifyTokenInput: string | undefined;
     if (body.credentials !== undefined && body.credentials !== null) {
       const parsedCredentials = parseCredentialsObject(
         body.credentials,
@@ -786,12 +991,35 @@ export class ChannelService {
         collector,
       );
       if (parsedCredentials) {
-        const strings = Object.fromEntries(
-          Object.entries(parsedCredentials).filter(
-            (entry): entry is [string, string] => typeof entry[1] === "string",
-          ),
-        );
-        if (Object.keys(strings).length > 0) credentials = strings;
+        if (kind && isMessagingChannelKind(kind)) {
+          const classified = classifyMessagingCredentials(
+            kind,
+            parsedCredentials,
+            false,
+            collector,
+          );
+          const strings = Object.fromEntries(
+            Object.entries(classified.secrets).filter(
+              (entry): entry is [string, string] => typeof entry[1] === "string",
+            ),
+          );
+          if (Object.keys(strings).length > 0) credentials = strings;
+          if (typeof classified.verifyToken === "string") {
+            verifyTokenInput = classified.verifyToken;
+          }
+          assertTelegramBotTokenMatchesRouting(
+            routing,
+            strings.botToken,
+            collector,
+          );
+        } else {
+          const strings = Object.fromEntries(
+            Object.entries(parsedCredentials).filter(
+              (entry): entry is [string, string] => typeof entry[1] === "string",
+            ),
+          );
+          if (Object.keys(strings).length > 0) credentials = strings;
+        }
       }
     }
 
@@ -799,12 +1027,28 @@ export class ChannelService {
     if (!kind || !name || !status || !limits || !allowedOrigins) {
       throw new ChannelError(400, "INVALID_CHANNEL_REQUEST", "Channel request is invalid.");
     }
+    if (isMessagingChannelKind(kind) && !routing) {
+      throw new ChannelError(400, "INVALID_CHANNEL_CONFIG", "Channel config is invalid.", {
+        fieldPath: "routing",
+      });
+    }
     const config: ChannelConfigView = {
       ...(appearance ? { appearance } : {}),
-      allowedOrigins,
+      allowedOrigins: kind === "website" ? allowedOrigins : [],
       limits,
+      ...(routing ? { routing } : {}),
     };
     const credentialsEncrypted = credentials ? this.encryptCredentials(credentials) : null;
+    let generatedVerifyToken: string | undefined;
+    let webhookSecretHash: string | null = null;
+    if (isMessagingChannelKind(kind)) {
+      if (verifyTokenInput !== undefined) {
+        webhookSecretHash = hashChannelVerifyToken(verifyTokenInput);
+      } else {
+        generatedVerifyToken = generateChannelVerifyToken();
+        webhookSecretHash = hashChannelVerifyToken(generatedVerifyToken);
+      }
+    }
 
     for (let attempt = 0; attempt < 4; attempt += 1) {
       try {
@@ -820,8 +1064,15 @@ export class ChannelService {
           publicKey: generateChannelPublicKey(),
           config,
           credentialsEncrypted,
+          webhookSecretHash,
         });
-        return await this.serializeChannel(row);
+        return await this.serializeChannel(
+          row,
+          this.db,
+          generatedVerifyToken !== undefined
+            ? { webhookVerifyToken: generatedVerifyToken }
+            : undefined,
+        );
       } catch (error) {
         if (isUniqueViolation(error) && attempt < 3) continue;
         throw error;
@@ -852,7 +1103,7 @@ export class ChannelService {
       throw new ChannelError(400, "INVALID_CHANNEL_REQUEST", "Request body must be an object.");
     }
 
-    const updatedRow = await this.db.tx(async (client) => {
+    const updatedResult = await this.db.tx(async (client) => {
       const exec = executorForClient(client);
       const row = await getAgentChannelRow(exec, caller.tenantId, channelId, { forUpdate: true });
       if (!row) {
@@ -878,23 +1129,49 @@ export class ChannelService {
       const sections = extractConfigSections(body, collector);
 
       let appearance: WebsiteAppearance | undefined;
+      let routing: MessagingRoutingConfig | undefined = existingConfig.routing;
+      let allowedOrigins: string[] | undefined = existingConfig.allowedOrigins;
       if (row.kind === "website") {
         const existingAppearance =
           existingConfig.appearance ?? websiteAppearanceSchema.parse({});
         appearance = sections.appearance?.provided
           ? parseAppearanceUpdate(sections.appearance.value, existingAppearance, collector)
           : existingAppearance;
-      } else if (sections.appearance?.provided && !channelSupportsAppearance(row.kind)) {
-        collector.add(
-          "appearance",
-          "appearance",
-          "appearance is only supported for website channels.",
-        );
-      }
-
-      let allowedOrigins: string[] | undefined = existingConfig.allowedOrigins;
-      if (sections.allowedOrigins?.provided) {
-        allowedOrigins = parseOrigins(sections.allowedOrigins.value, collector);
+        if (sections.routing?.provided) {
+          collector.add(
+            "config",
+            "routing",
+            "routing is only supported for messaging channels.",
+          );
+        }
+        if (sections.allowedOrigins?.provided) {
+          allowedOrigins = parseOrigins(sections.allowedOrigins.value, collector);
+        }
+      } else {
+        if (sections.allowedOrigins?.provided) {
+          collector.add(
+            "origins",
+            "allowedOrigins",
+            "allowedOrigins is only supported for website channels.",
+          );
+        }
+        if (sections.routing?.provided) {
+          if (isMessagingChannelKind(row.kind)) {
+            routing = parseRoutingInput(
+              row.kind,
+              sections.routing.value,
+              collector,
+              "routing",
+            );
+          }
+        }
+        if (sections.appearance?.provided && !channelSupportsAppearance(row.kind)) {
+          collector.add(
+            "appearance",
+            "appearance",
+            "appearance is only supported for website channels.",
+          );
+        }
       }
 
       let limits: ChannelUsageLimits | undefined = existingConfig.limits;
@@ -908,14 +1185,68 @@ export class ChannelService {
       }
 
       let credentialPatch: Record<string, string | null> | undefined;
+      let verifyTokenPatch: string | null | undefined;
+      let verifyTokenProvided = false;
       let clearCredentials = false;
       if (body.credentials === null) {
         clearCredentials = true;
       } else if (body.credentials !== undefined) {
-        credentialPatch = parseCredentialsObject(
+        const parsedPatch = parseCredentialsObject(
           body.credentials,
           { allowNullValues: true },
           collector,
+        );
+        if (parsedPatch) {
+          if (isMessagingChannelKind(row.kind)) {
+            const classified = classifyMessagingCredentials(
+              row.kind,
+              parsedPatch,
+              true,
+              collector,
+            );
+            credentialPatch = classified.secrets;
+            if (classified.verifyToken !== undefined) {
+              verifyTokenPatch = classified.verifyToken;
+              verifyTokenProvided = true;
+            }
+            if (typeof credentialPatch?.botToken === "string") {
+              assertTelegramBotTokenMatchesRouting(
+                routing,
+                credentialPatch.botToken,
+                collector,
+              );
+            }
+          } else {
+            credentialPatch = parsedPatch;
+          }
+        }
+      }
+
+      let rotateVerifyToken = false;
+      if (body.rotateWebhookSecret !== undefined) {
+        if (typeof body.rotateWebhookSecret !== "boolean") {
+          collector.add(
+            "request",
+            "rotateWebhookSecret",
+            "rotateWebhookSecret must be a boolean.",
+          );
+        } else if (body.rotateWebhookSecret) {
+          if (!isMessagingChannelKind(row.kind)) {
+            collector.add(
+              "request",
+              "rotateWebhookSecret",
+              "rotateWebhookSecret is only supported for messaging channels.",
+            );
+          } else {
+            rotateVerifyToken = true;
+          }
+        }
+      }
+      if (rotateVerifyToken && verifyTokenProvided) {
+        collector.add(
+          "request",
+          "rotateWebhookSecret",
+          "rotateWebhookSecret cannot be combined with credentials.verifyToken.",
         );
       }
 
@@ -926,14 +1257,28 @@ export class ChannelService {
 
       const config: ChannelConfigView = {
         ...(row.kind === "website" && appearance ? { appearance } : {}),
-        allowedOrigins,
+        allowedOrigins: row.kind === "website" ? allowedOrigins : [],
         limits,
+        ...(row.kind !== "website" && routing ? { routing } : {}),
       };
       let credentialsEncrypted = row.credentials_encrypted;
       if (clearCredentials) {
         credentialsEncrypted = null;
       } else if (credentialPatch && body.credentials !== undefined) {
         credentialsEncrypted = this.mergeCredentials(row.credentials_encrypted, credentialPatch);
+      }
+      let webhookSecretHash = row.webhook_secret_hash;
+      let generatedVerifyToken: string | undefined;
+      if (rotateVerifyToken) {
+        generatedVerifyToken = generateChannelVerifyToken();
+        webhookSecretHash = hashChannelVerifyToken(generatedVerifyToken);
+      } else if (verifyTokenProvided) {
+        webhookSecretHash =
+          verifyTokenPatch === null
+            ? null
+            : verifyTokenPatch !== undefined
+              ? hashChannelVerifyToken(verifyTokenPatch)
+              : row.webhook_secret_hash;
       }
 
       const updated = await updateAgentChannelRow(exec, {
@@ -944,6 +1289,7 @@ export class ChannelService {
         status,
         config,
         credentialsEncrypted,
+        webhookSecretHash,
       });
       if (!updated) {
         const current = await getAgentChannelRow(exec, row.tenant_id, row.id);
@@ -952,10 +1298,16 @@ export class ChannelService {
           details: { currentRevision: Number(current?.revision ?? row.revision) },
         });
       }
-      return updated;
+      return { row: updated, webhookVerifyToken: generatedVerifyToken };
     });
 
-    return this.serializeChannel(updatedRow);
+    return this.serializeChannel(
+      updatedResult.row,
+      this.db,
+      updatedResult.webhookVerifyToken !== undefined
+        ? { webhookVerifyToken: updatedResult.webhookVerifyToken }
+        : undefined,
+    );
   }
 
   async deleteChannel(
@@ -973,6 +1325,231 @@ export class ChannelService {
       return { id: row.id, deleted: true as const };
     });
   }
+
+  async rotateWebhookSecret(
+    caller: ChannelCaller,
+    channelId: string,
+    input: unknown,
+  ): Promise<{ channel: ChannelView; webhookVerifyToken: string }> {
+    const expectedRevision = parseExpectedRevision(input);
+    const collector = new ValidationCollector();
+    const body = readRequestBody(
+      input,
+      new Set(["expectedRevision", "revision"]),
+      collector,
+    );
+    if (!body) {
+      collector.throwIfAny();
+      throw new ChannelError(400, "INVALID_CHANNEL_REQUEST", "Request body must be an object.");
+    }
+    collector.throwIfAny();
+    const generatedVerifyToken = generateChannelVerifyToken();
+    const updated = await this.db.tx(async (client) => {
+      const exec = executorForClient(client);
+      const row = await getAgentChannelRow(exec, caller.tenantId, channelId, { forUpdate: true });
+      if (!row) {
+        throw new ChannelError(404, "NOT_FOUND", "channel not found");
+      }
+      this.assertChannelScope(caller, row, "author");
+      if (!isMessagingChannelKind(row.kind)) {
+        throw new ChannelError(
+          400,
+          "WEBHOOK_SECRET_UNSUPPORTED",
+          "Webhook secret rotation is only supported for messaging channels.",
+          { fieldPath: "channelId" },
+        );
+      }
+      if (Number(row.revision) !== expectedRevision) {
+        throw new ChannelError(
+          409,
+          "REVISION_CONFLICT",
+          "channel was updated concurrently",
+          { retryable: false, details: { currentRevision: Number(row.revision) } },
+        );
+      }
+      const config = parseStoredConfig(row.kind, row.config_json);
+      const next = await updateAgentChannelRow(exec, {
+        id: row.id,
+        tenantId: row.tenant_id,
+        expectedRevision,
+        name: row.name,
+        status: row.status,
+        config,
+        credentialsEncrypted: row.credentials_encrypted,
+        webhookSecretHash: hashChannelVerifyToken(generatedVerifyToken),
+      });
+      if (!next) {
+        const current = await getAgentChannelRow(exec, row.tenant_id, row.id);
+        throw new ChannelError(409, "REVISION_CONFLICT", "channel was updated concurrently", {
+          retryable: false,
+          details: { currentRevision: Number(current?.revision ?? row.revision) },
+        });
+      }
+      return next;
+    });
+    return {
+      channel: await this.serializeChannel(updated),
+      webhookVerifyToken: generatedVerifyToken,
+    };
+  }
+
+  /**
+   * Internal-only webhook verification context. Never expose to management
+   * reads: it includes decrypted BYO provider credentials for signature
+   * verification and outbound dispatch.
+   */
+  async loadMessagingChannelForWebhook(channelId: string): Promise<MessagingWebhookTarget> {
+    if (typeof channelId !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(channelId)) {
+      throw new ChannelError(404, "CHANNEL_NOT_FOUND", "Channel not found.");
+    }
+    const row = await this.db.one<AgentChannelRow>(
+      `select * from agent_channels where id = $1`,
+      [channelId],
+    );
+    if (!row || !isMessagingChannelKind(row.kind)) {
+      throw new ChannelError(404, "CHANNEL_NOT_FOUND", "Channel not found.");
+    }
+    const config = parseStoredConfig(row.kind, row.config_json);
+    if (!config.routing) {
+      throw new ChannelError(
+        500,
+        "CHANNEL_CONFIG_INVALID",
+        "Stored channel configuration is invalid.",
+      );
+    }
+    const credentials =
+      row.credentials_encrypted !== null && row.credentials_encrypted !== undefined
+        ? this.decryptCredentials(row.credentials_encrypted)
+        : {};
+    return {
+      channel: row as AgentChannelRow & { kind: MessagingChannelKind },
+      config: { ...config, routing: config.routing },
+      routing: config.routing,
+      credentials,
+      webhookSecretHash: row.webhook_secret_hash,
+    };
+  }
+
+  async verifyMessagingWebhookChallenge(
+    channelId: string,
+    query: Readonly<Record<string, unknown>>,
+  ): Promise<string> {
+    const target = await this.loadMessagingChannelForWebhook(channelId);
+    if (target.channel.kind === "telegram") {
+      throw new ChannelError(
+        404,
+        "CHANNEL_WEBHOOK_NOT_SUPPORTED",
+        "This channel does not expose a webhook challenge endpoint.",
+      );
+    }
+    const mode = typeof query["hub.mode"] === "string" ? query["hub.mode"] : undefined;
+    const verifyToken =
+      typeof query["hub.verify_token"] === "string" ? query["hub.verify_token"] : undefined;
+    const challenge =
+      typeof query["hub.challenge"] === "string" ? query["hub.challenge"] : undefined;
+    if (
+      mode !== "subscribe" ||
+      !verifyToken ||
+      !challenge ||
+      challenge.length > 4096 ||
+      !verifyChannelVerifyTokenHash(verifyToken, target.webhookSecretHash)
+    ) {
+      throw new ChannelError(
+        403,
+        "CHANNEL_WEBHOOK_CHALLENGE_INVALID",
+        "Channel webhook verification failed.",
+      );
+    }
+    return challenge;
+  }
+
+  async verifyMessagingWebhookSignature(
+    channelId: string,
+    rawBody: Uint8Array,
+    headers: Readonly<Record<string, string | string[] | undefined>>,
+  ): Promise<MessagingWebhookTarget> {
+    const target = await this.loadMessagingChannelForWebhook(channelId);
+    const normalizedHeaders: Record<string, string | undefined> = {};
+    for (const [key, value] of Object.entries(headers)) {
+      normalizedHeaders[key] = Array.isArray(value) ? value[0] : value;
+    }
+    if (target.channel.kind === "telegram") {
+      const provided = Object.entries(normalizedHeaders).find(
+        ([key]) => key.toLowerCase() === "x-telegram-bot-api-secret-token",
+      )?.[1];
+      if (
+        !provided ||
+        !verifyChannelVerifyTokenHash(provided, target.webhookSecretHash)
+      ) {
+        throw new ChannelError(
+          403,
+          "CHANNEL_WEBHOOK_AUTHENTICATION_FAILED",
+          "Channel webhook verification failed.",
+        );
+      }
+      return target;
+    }
+    const appSecret = target.credentials.appSecret;
+    if (!appSecret) {
+      throw new ChannelError(
+        503,
+        "CHANNEL_WEBHOOK_UNAVAILABLE",
+        "Channel webhook credentials are not configured.",
+        { retryable: true },
+      );
+    }
+    try {
+      messagingChannelAdapter(target.channel.kind).verifyWebhook({
+        rawBody,
+        headers: normalizedHeaders,
+        secrets: { appSecret },
+      });
+    } catch (error) {
+      if (error instanceof ChannelAdapterError) {
+        throw new ChannelError(
+          error.status >= 400 && error.status < 600 ? error.status : 403,
+          error.code,
+          "Channel webhook verification failed.",
+        );
+      }
+      throw error;
+    }
+    return target;
+  }
+
+  normalizeMessagingWebhookPayload(
+    target: MessagingWebhookTarget,
+    rawBody: Uint8Array,
+  ): ReturnType<ReturnType<typeof messagingChannelAdapter>["normalize"]> {
+    let payload: unknown;
+    try {
+      payload = JSON.parse(Buffer.from(rawBody).toString("utf8"));
+    } catch {
+      throw new ChannelError(400, "CHANNEL_WEBHOOK_INVALID", "Invalid webhook content.");
+    }
+    try {
+      return messagingChannelAdapter(target.channel.kind).normalize(payload, {
+        routing: target.routing,
+      });
+    } catch (error) {
+      if (error instanceof ChannelAdapterError) {
+        throw new ChannelError(
+          error.status >= 400 && error.status < 600 ? error.status : 400,
+          error.code,
+          "Unsupported webhook content.",
+        );
+      }
+      throw error;
+    }
+  }
+}
+
+export interface MessagingWebhookTarget {
+  channel: AgentChannelRow & { kind: MessagingChannelKind };
+  config: ChannelConfigView & { routing: MessagingRoutingConfig };
+  routing: MessagingRoutingConfig;
+  credentials: Record<string, string>;
+  webhookSecretHash: string | null;
 }
 
 type ChannelServiceDatabase = Pick<Database, "query" | "one" | "tx">;

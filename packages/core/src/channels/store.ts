@@ -123,6 +123,7 @@ export interface InsertAgentChannelInput {
   publicKey: string;
   config: unknown;
   credentialsEncrypted: string | null;
+  webhookSecretHash?: string | null;
 }
 
 export async function insertAgentChannelRow(
@@ -132,8 +133,8 @@ export async function insertAgentChannelRow(
   const row = await exec.one<AgentChannelRow>(
     `insert into agent_channels(
        id, tenant_id, project_id, environment_id, agent_id, kind, name, status,
-       public_key, revision, config_json, credentials_encrypted
-     ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10::jsonb, $11)
+       public_key, revision, config_json, credentials_encrypted, webhook_secret_hash
+     ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10::jsonb, $11, $12)
      returning *`,
     [
       input.id,
@@ -147,6 +148,7 @@ export async function insertAgentChannelRow(
       input.publicKey,
       JSON.stringify(input.config ?? {}),
       input.credentialsEncrypted,
+      input.webhookSecretHash ?? null,
     ],
   );
   return row!;
@@ -160,6 +162,7 @@ export interface UpdateAgentChannelInput {
   status: ChannelStatus;
   config: unknown;
   credentialsEncrypted: string | null;
+  webhookSecretHash?: string | null;
 }
 
 export async function updateAgentChannelRow(
@@ -172,6 +175,7 @@ export async function updateAgentChannelRow(
          status = $4,
          config_json = $5::jsonb,
          credentials_encrypted = $6,
+         webhook_secret_hash = $8,
          revision = revision + 1,
          updated_at = now()
      where id = $1 and tenant_id = $2 and revision = $7
@@ -184,6 +188,7 @@ export async function updateAgentChannelRow(
       JSON.stringify(input.config ?? {}),
       input.credentialsEncrypted,
       input.expectedRevision,
+      input.webhookSecretHash ?? null,
     ],
   );
 }

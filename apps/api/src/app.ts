@@ -152,6 +152,7 @@ import {
   mintVisitorToken,
   parseVisitorBearerToken,
   projectPublicTranscriptRow,
+  recordVerifiedInboundEvent,
   verifyVisitorToken,
   type ChannelUsageLimits,
   type VerifiedVisitorSession,
@@ -1228,6 +1229,13 @@ function matchPublicWidgetRoute(pathname: string): PublicWidgetRouteMatch | unde
 
 function isPublicWidgetPath(pathname: string): boolean {
   return matchPublicWidgetRoute(pathname) !== undefined;
+}
+
+const CHANNEL_WEBHOOK_PATH_PATTERN = /^\/v1\/webhooks\/channels\/([A-Za-z0-9_-]{1,256})$/;
+
+/** Exact provider webhook path used by auth exemptions and focused CORS rules. */
+function matchChannelWebhookPath(pathname: string): string | undefined {
+  return CHANNEL_WEBHOOK_PATH_PATTERN.exec(pathname)?.[1];
 }
 
 function hasBrowserRequestHint(request: FastifyRequest): boolean {
@@ -3252,6 +3260,20 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         outboundEffectsDisabled(deps.config) &&
         !["GET", "HEAD", "OPTIONS"].includes(request.method)
       ) {
+        return reply.code(503).send({
+          error: {
+            code: "OUTBOUND_EFFECTS_DISABLED",
+            message: "outbound effects are disabled for restore validation",
+          },
+        });
+      }
+      return;
+    }
+    if (
+      matchChannelWebhookPath(pairingPath) &&
+      (request.method === "GET" || request.method === "POST")
+    ) {
+      if (outboundEffectsDisabled(deps.config) && request.method === "POST") {
         return reply.code(503).send({
           error: {
             code: "OUTBOUND_EFFECTS_DISABLED",
@@ -24856,7 +24878,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       });
       reply.code(201);
       reply.header("etag", etagForRevision(channel.revision));
-      return { channel };
+      return {
+        channel,
+        ...(channel.webhookVerifyToken !== undefined
+          ? { webhookVerifyToken: channel.webhookVerifyToken }
+          : {}),
+      };
     } catch (error) {
       return channelError(error);
     }
@@ -24937,6 +24964,121 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     } catch (error) {
       return channelError(error);
     }
+  });
+
+  app.post("/v1/channels/:channelId/rotate-webhook-secret", async (request, reply) => {
+    const auth = request.auth!;
+    const { channelId } = request.params as { channelId: string };
+    const rawBody = request.body ?? {};
+    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+      throw new ApiHttpError(400, "INVALID_CHANNEL_REQUEST", "Request body must be an object.", {
+        fieldPath: "body",
+        retryable: false,
+      });
+    }
+    const body = rawBody as Record<string, unknown>;
+    const expected = parseExpectedRevision(request, body);
+    if (expected === undefined) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "If-Match or revision is required", {
+        fieldPath: "revision",
+        retryable: false,
+      });
+    }
+    const { scope } = await loadChannelAccess(
+      auth,
+      channelId,
+      "author",
+      requestedScope(request),
+    );
+    try {
+      const rotated = await channels.rotateWebhookSecret(
+        channelCallerFor(auth, scope),
+        channelId,
+        { ...body, expectedRevision: expected, revision: expected },
+      );
+      await auditScoped(
+        deps.db,
+        auth,
+        scope,
+        "channel.rotate_webhook_secret",
+        "agent_channel",
+        channelId,
+        { agentId: rotated.channel.agentId, revision: rotated.channel.revision },
+      );
+      reply.header("etag", etagForRevision(rotated.channel.revision));
+      return rotated;
+    } catch (error) {
+      return channelError(error);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Provider messaging webhooks (Phase 2B). Encapsulation keeps the raw JSON
+  // bytes intact for signature verification without changing ordinary routes.
+  // Workspace auth is exempted only for these exact GET/POST paths; every
+  // request is authenticated by the provider signature/secret before parsing,
+  // routed against the configured provider asset, and acknowledged only after
+  // durable persistence commits. Execution happens later in the worker.
+  // ---------------------------------------------------------------------------
+  app.register(async (webhookApp) => {
+    webhookApp.removeContentTypeParser("application/json");
+    webhookApp.addContentTypeParser(
+      "application/json",
+      { parseAs: "buffer", bodyLimit: 512 * 1024 },
+      (_request, body, done) => {
+        done(null, body);
+      },
+    );
+    webhookApp.get("/v1/webhooks/channels/:channelId", async (request, reply) => {
+      try {
+        const { channelId } = request.params as { channelId: string };
+        const challenge = await channels.verifyMessagingWebhookChallenge(
+          channelId,
+          request.query as Record<string, unknown>,
+        );
+        reply.header("cache-control", "no-store");
+        reply.header("x-content-type-options", "nosniff");
+        reply.type("text/plain; charset=utf-8");
+        return challenge;
+      } catch (error) {
+        return channelError(error);
+      }
+    });
+    webhookApp.post(
+      "/v1/webhooks/channels/:channelId",
+      { bodyLimit: 512 * 1024 },
+      async (request, reply) => {
+        try {
+          const { channelId } = request.params as { channelId: string };
+          const rawBody = request.body;
+          if (!Buffer.isBuffer(rawBody)) {
+            throw new ApiHttpError(
+              400,
+              "CHANNEL_WEBHOOK_INVALID",
+              "Invalid webhook content.",
+              { retryable: false },
+            );
+          }
+          const target = await channels.verifyMessagingWebhookSignature(
+            channelId,
+            rawBody,
+            request.headers,
+          );
+          const events = channels.normalizeMessagingWebhookPayload(target, rawBody);
+          for (const event of events) {
+            await recordVerifiedInboundEvent(deps.db, {
+              channelId: target.channel.id,
+              tenantId: target.channel.tenant_id,
+              event,
+            });
+          }
+          reply.header("cache-control", "no-store");
+          return { received: true };
+        } catch (error) {
+          return channelError(error);
+        }
+      },
+    );
   });
 
   // ---------------------------------------------------------------------------

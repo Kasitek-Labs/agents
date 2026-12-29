@@ -175,7 +175,7 @@ describe("channel management API (Phase 1A)", () => {
       headers: scopeA,
     });
     expect(catalogue.status).toBe(200);
-    expect(catalogue.body!.kinds).toHaveLength(1);
+    expect(catalogue.body!.kinds).toHaveLength(5);
     expect(catalogue.body!.kinds[0]).toMatchObject({
       kind: "website",
       implemented: true,
@@ -183,7 +183,13 @@ describe("channel management API (Phase 1A)", () => {
       requiresOrigins: true,
       supportsAppearance: true,
     });
-    expect(catalogue.body!.kinds.map((entry: any) => entry.kind)).not.toContain("whatsapp");
+    expect(catalogue.body!.kinds.map((entry: any) => entry.kind)).toEqual([
+      "website",
+      "whatsapp",
+      "facebook",
+      "instagram",
+      "telegram",
+    ]);
     expect(catalogue.body!.defaultWebsiteAppearance).toMatchObject({
       accent: "#3730a3",
       title: "Assistant",
@@ -405,13 +411,25 @@ describe("channel management API (Phase 1A)", () => {
     const unsupportedKind = await request(
       "POST",
       "/v1/agents/agent-a/channels",
-      { kind: "telegram" },
+      { kind: "sms" },
       { headers: scopeA },
     );
     expect(unsupportedKind.status).toBe(400);
     expect(unsupportedKind.body!.error).toMatchObject({
-      code: "CHANNEL_KIND_UNSUPPORTED",
+      code: "INVALID_CHANNEL_KIND",
       fieldPath: "kind",
+      retryable: false,
+    });
+    const missingRouting = await request(
+      "POST",
+      "/v1/agents/agent-a/channels",
+      { kind: "telegram" },
+      { headers: scopeA },
+    );
+    expect(missingRouting.status).toBe(400);
+    expect(missingRouting.body!.error).toMatchObject({
+      code: "INVALID_CHANNEL_CONFIG",
+      fieldPath: "routing",
       retryable: false,
     });
 
