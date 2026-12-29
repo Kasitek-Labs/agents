@@ -1313,6 +1313,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   const activity = new ActivityStore(deps.db);
   const runActivity = new RunActivityStore(deps.db);
   const memoryClients = createAgentsMemoryClientFactory(deps.db);
+  const pendingInlineRuns = new Set<Promise<unknown>>();
+  app.addHook("onClose", async () => {
+    await Promise.allSettled([...pendingInlineRuns]);
+  });
   app.addHook("onClose", async () => {
     await memoryClients.close();
   });
@@ -17457,8 +17461,22 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         model: effectiveModel ?? null,
       });
     }
+    const respondAsync =
+      body.async === true ||
+      body.stream === true ||
+      String(request.headers.prefer ?? "").toLowerCase().includes("respond-async");
     if (deps.config.executionMode === "inline") {
-      await executor.executeRun(runId);
+      if (respondAsync) {
+        const task: Promise<unknown> = executor
+          .executeRun(runId)
+          .catch((err) => request.log.error({ err, runId }, "inline async run failed"))
+          .finally(() => {
+            pendingInlineRuns.delete(task);
+          });
+        pendingInlineRuns.add(task);
+      } else {
+        await executor.executeRun(runId);
+      }
     }
     await auditScoped(deps.db, auth, scope, "run.submit", "run", runId, {
       sessionId,
@@ -17471,7 +17489,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       ...(draftPrepared
         ? { draftRevision: draftPrepared.draftRevision, draftConfigHash: draftPrepared.draftConfigHash }
         : {}),
-      ...(run ? { status: deps.config.executionMode === "inline" ? run.status : "accepted" } : {}),
+      ...(run
+        ? { status: deps.config.executionMode === "inline" && !respondAsync ? run.status : "accepted" }
+        : {}),
     });
   };
 
@@ -21214,7 +21234,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     const events = await deps.db.query(
       `select id, type, data, created_at from run_events
-       where run_id = $1 and type <> 'text.delta' order by id asc`,
+       where run_id = $1 and type not in ('text.delta', 'reasoning.delta') order by id asc`,
       [id],
     );
     return { run, events };
@@ -22279,7 +22299,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return {
       events: await deps.db.query(
         `select id, type, data, created_at from run_events
-         where run_id = $1 and type <> 'text.delta' order by id asc`,
+         where run_id = $1 and type not in ('text.delta', 'reasoning.delta') order by id asc`,
         [id],
       ),
     };
@@ -22288,6 +22308,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.get("/v1/runs/:id/events/stream", async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
+    const query = request.query as { view?: string };
     const run = (await resolveOwnedRun(auth, id, { allowAdminRead: true }))?.run;
     if (!run) {
       reply.code(404);
@@ -22307,6 +22328,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           return Boolean(await resolveOwnedRun(auth, id, { allowAdminRead: true }));
         },
         validateCursor: true,
+        ...(query.view === "activity"
+          ? {
+              eventTypes: RUN_ACTIVITY_EVENT_TYPES,
+              project: projectRunActivityEvent,
+            }
+          : {}),
       },
       sseCorsHeaders(request),
     );
@@ -24009,7 +24036,7 @@ function streamEvents(
     .catch(() => close(false));
   timers.poll = setInterval(() => {
     if (connected) void runSendLoop();
-  }, 250);
+  }, 60);
   timers.heartbeat = setInterval(() => {
     if (!closed) reply.raw.write(": ping\n\n");
   }, 15000);
