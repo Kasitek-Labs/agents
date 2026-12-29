@@ -4,7 +4,7 @@ import { testWorkerCount } from "./test/support/worker-database.js";
 export default defineConfig({
   test: {
     environment: "node",
-    timeout: 30000,
+    testTimeout: 30000,
     hookTimeout: 30000,
     exclude: ["**/node_modules/**", "dist/**", "sdk/**", "scripts/release/**/*.test.mjs"],
     globalSetup: ["./test/support/global-setup.ts"],

@@ -18,7 +18,7 @@ import {
 } from "../packages/core/src/run-activity.js";
 
 const sentinel = "PRIVATE_ARGUMENT_SENTINEL_145";
-const reasoningSentinel = "PRIVATE_REASONING_SENTINEL_145";
+const reasoningSentinel = "sk-live-private_reasoning_145";
 const outputSentinel = "PRIVATE_OUTPUT_SENTINEL_145";
 const memorySentinel = "PRIVATE_MEMORY_SENTINEL_145";
 
@@ -303,7 +303,11 @@ describe("safe run activity projection", () => {
     expect(JSON.stringify(servedProvider)).not.toContain(sentinel);
 
     expect(
-      safeRunActivityData("reasoning.delta", { runId: "r1", turn: 1, delta: reasoningSentinel }),
+      safeRunActivityData("reasoning.delta", {
+        runId: "r1",
+        turn: 1,
+        delta: `Checking ${reasoningSentinel} safely`,
+      }),
     ).toBeUndefined();
     expect(
       safeRunActivityData("tool_call.delta", {
