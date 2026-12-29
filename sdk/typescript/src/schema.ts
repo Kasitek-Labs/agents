@@ -2543,7 +2543,12 @@ export interface paths {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": {
+                            documents: components["schemas"]["KnowledgeDocument"][];
+                            nextCursor?: string;
+                        };
+                    };
                 };
                 /** @description unauthorized */
                 401: {
@@ -31356,6 +31361,8 @@ export interface components {
             sha256?: string;
             current_version?: number;
             status?: string;
+            /** @description Child chunks in the active index for the current document version. */
+            chunk_count?: number;
             metadata?: Record<string, never>;
             acl?: Record<string, never>;
             error?: string | null;

@@ -68,7 +68,7 @@ All routes require `Authorization: Bearer <api-key>`.
 | PUT | `/v1/knowledge-bases/{id}/upload-sessions/{sessionId}?part=N` | Upload bytes or a part |
 | POST | `/v1/knowledge-bases/{id}/upload-sessions/{sessionId}/complete` | Complete and enqueue ingestion |
 | POST | `/v1/knowledge-bases/{id}/upload-sessions/{sessionId}/cancel` | Cancel an upload |
-| GET | `/v1/knowledge-bases/{id}/documents` | List documents (cursor, status, search) |
+| GET | `/v1/knowledge-bases/{id}/documents` | List documents (cursor, status, search, active-index chunk count per document) |
 | GET | `/v1/knowledge-bases/{id}/documents/{documentId}` | Document and versions |
 | GET | `/v1/knowledge-bases/{id}/documents/{documentId}/chunks` | Chunk preview with parents |
 | GET | `/v1/knowledge-bases/{id}/documents/{documentId}/download` | Original document bytes |

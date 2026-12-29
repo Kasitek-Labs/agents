@@ -136,6 +136,11 @@
           "status": {
             "type": "string"
           },
+          "chunk_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Child chunks in the active index for the current document version."
+          },
           "metadata": {
             "type": "object"
           },
@@ -5452,7 +5457,26 @@
         ],
         "responses": {
           "200": {
-            "description": "ok"
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["documents"],
+                  "properties": {
+                    "documents": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/KnowledgeDocument"
+                      }
+                    },
+                    "nextCursor": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
           },
           "401": {
             "description": "unauthorized",
