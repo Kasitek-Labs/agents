@@ -204,10 +204,12 @@ export function websiteWidgetScript(
   let sendFailure=stored.sendFailure&&typeof stored.sendFailure==='object'&&typeof stored.sendFailure.body==='string'?{body:stored.sendFailure.body,message:typeof stored.sendFailure.message==='string'?stored.sendFailure.message:''}:null;
   let optimistic=null;
   let messages=[];
+  let retainedCompleted=[];
   let streaming=null;
   let appearance=preview?preview.appearance:Object.assign({},boot);
   let available=true,ready=false,loading=false,panelOpen=!!(preview&&preview.open),opening=false,changing=false,sending=false;
   let expired=false,limitReached=false,sessionStatus='active',activeRunId=null,responseStatus=null,respondingSince=null,respondingTimer=null;
+  let terminalRunIds=new Set();
   let streamController=null,streamTimer=null,streamGeneration=0,retryDelay=1000,lastEventId=cursor,seenIds=new Set(),seenOrder=[];
   let previewCounter=0;
   if(pending){optimistic={body:pending.body,clientRequestId:pending.clientRequestId,accepted:false}}
@@ -276,7 +278,7 @@ export function websiteWidgetScript(
     if(data.limits&&typeof data.limits==='object'){const maxChars=Number(data.limits.maxMessageChars);if(Number.isFinite(maxChars)&&maxChars>0)input.maxLength=Math.min(32768,Math.floor(maxChars));}
     if(isUnavailableInfo(data)){available=false;ready=false;status.textContent=UNAVAILABLE;eyebrow.textContent='Unavailable';eyebrow.hidden=!!(typeof appearance.subtitle==='string'&&appearance.subtitle.trim());stopStream();}
     else{available=true;if(!expired&&!limitReached&&!sendFailure){status.textContent='';}eyebrow.textContent='Powered by AI';}
-    controls();
+    renderLog();controls();
   }
   function normalizeMessage(value){
     const source=value&&typeof value==='object'?value:{};
@@ -289,6 +291,9 @@ export function websiteWidgetScript(
     else if(Array.isArray(source.content))body=source.content.map(part=>part&&typeof part==='object'&&typeof part.text==='string'?part.text:typeof part==='string'?part:'').join('');
     return{id:typeof source.id==='string'?source.id:typeof source.messageId==='string'?source.messageId:'',authorKind,displayKind:typeof source.displayKind==='string'?source.displayKind:authorKind,body,createdAt:typeof source.createdAt==='string'?source.createdAt:undefined,responseDurationMs:typeof source.responseDurationMs==='number'&&Number.isFinite(source.responseDurationMs)?source.responseDurationMs:undefined,cursor:typeof source.cursor==='string'?source.cursor:undefined};
   }
+  function sameMessage(left,right){if(!left||!right||left.authorKind!==right.authorKind)return false;if(left.id&&right.id&&left.id===right.id)return true;return left.body===right.body}
+  function rememberCompletedAssistant(message){if(!message||message.authorKind!=='assistant'||(!message.id&&!message.body))return;if(!retainedCompleted.some(item=>sameMessage(item,message)))retainedCompleted.push(message);if(retainedCompleted.length>50)retainedCompleted=retainedCompleted.slice(-50)}
+  function rememberTerminalRun(runId){if(typeof runId!=='string'||!runId)return;terminalRunIds.add(runId);if(terminalRunIds.size>100){const oldest=terminalRunIds.values().next().value;if(oldest)terminalRunIds.delete(oldest)}}
   function displayBody(body){return String(body).replace(/\[E(?:[a-f0-9]{32}|[0-9]+)\]/g,'').replace(/[ \t]+([.,;:!?])/g,'$1').replace(/([^ \t\n])[ \t]{2,}/g,'$1 ').trim()}
   function upsertMessage(message){if(!message||(!message.id&&!message.body))return;const index=message.id?messages.findIndex(item=>item.id===message.id):-1;if(index>=0)messages[index]=message;else messages.push(message);}
   function messageLabel(message){if(message.displayKind==='system'||message.authorKind==='system')return 'System';if(message.authorKind==='visitor')return 'You';if(message.authorKind==='human')return 'Support';return 'Assistant'}
@@ -407,19 +412,21 @@ export function websiteWidgetScript(
     if(kind==='message.completed'){
       const message=normalizeMessage(data.message&&typeof data.message==='object'?data.message:data);
       if(streaming&&(!streaming.id||!message.id||streaming.id===message.id||(data.messageId&&data.messageId===streaming.id)))streaming=null;
-      if(message.id||message.body)upsertMessage(message);
+      if(message.id||message.body){upsertMessage(message);if(message.authorKind==='assistant')rememberCompletedAssistant(message)}
       if(optimistic&&message.authorKind==='visitor'&&message.body===optimistic.body)optimistic=null;
       if(optimistic&&optimistic.messageId&&message.id===optimistic.messageId)optimistic=null;
       renderLog();controls();return;
     }
     if(kind==='run.completed'){
-      if(data.message&&typeof data.message==='object'){const message=normalizeMessage(data.message);if(message.id||message.body)upsertMessage(message);streaming=null}
-      else if(streaming&&streaming.body){upsertMessage({id:streaming.id||'',authorKind:'assistant',body:streaming.body});streaming=null}
+      rememberTerminalRun(typeof data.runId==='string'&&data.runId?data.runId:activeRunId);
+      if(data.message&&typeof data.message==='object'){const message=normalizeMessage(data.message);if(message.id||message.body){upsertMessage(message);if(message.authorKind==='assistant')rememberCompletedAssistant(message)}streaming=null}
+      else if(streaming&&streaming.body){const message={id:streaming.id||'',authorKind:'assistant',body:streaming.body};upsertMessage(message);rememberCompletedAssistant(message);streaming=null}
       activeRunId=null;responseStatus=null;respondingSince=null;
       if(typeof data.messageId==='string'&&optimistic&&optimistic.messageId===data.messageId)optimistic=null;
       status.textContent='';renderLog();controls();void refreshHistory();return;
     }
     if(kind==='run.failed'){
+      rememberTerminalRun(typeof data.runId==='string'&&data.runId?data.runId:activeRunId);
       activeRunId=null;responseStatus=null;respondingSince=null;streaming=null;
       const code=String(data.code||'').toUpperCase();
       const synthetic=Object.assign(new Error(typeof data.message==='string'?data.message:''),{status:0,code});
@@ -434,7 +441,7 @@ export function websiteWidgetScript(
     stopStream();
     const restored=pending?pending.body:sendFailure&&sendFailure.body?sendFailure.body:(keepTyped?input.value:'');
     sessionId=null;visitorToken=null;expiresAt=null;cursor=null;lastEventId=null;seenIds=new Set();seenOrder=[];
-    pending=null;sendFailure=null;optimistic=null;streaming=null;activeRunId=null;responseStatus=null;respondingSince=null;
+    pending=null;sendFailure=null;optimistic=null;streaming=null;activeRunId=null;responseStatus=null;respondingSince=null;retainedCompleted=[];terminalRunIds=new Set();
     ready=false;expired=true;limitReached=false;sessionStatus='active';messages=[];clearStored();
     if(restored)input.value=restored;
     status.textContent='Your chat session expired. Start a new chat to continue.';
@@ -456,7 +463,7 @@ export function websiteWidgetScript(
     expiresAt=typeof data.expiresAt==='string'?data.expiresAt:typeof session.expiresAt==='string'?session.expiresAt:null;
     cursor=typeof data.cursor==='string'?data.cursor:null;lastEventId=cursor;
     if(!sessionId||!visitorToken)throw new Error('Could not start chat.');
-    messages=[];streaming=null;optimistic=pending?{body:pending.body,clientRequestId:pending.clientRequestId,accepted:false}:null;seenIds=new Set();seenOrder=[];
+    messages=[];retainedCompleted=[];terminalRunIds=new Set();streaming=null;optimistic=pending?{body:pending.body,clientRequestId:pending.clientRequestId,accepted:false}:null;seenIds=new Set();seenOrder=[];
     activeRunId=null;responseStatus=null;respondingSince=null;expired=false;limitReached=false;sessionStatus='active';ready=true;sendFailure=null;
     save();
   }
@@ -472,7 +479,14 @@ export function websiteWidgetScript(
       if(!data.hasMore||!next||next===after)break;
       after=next;pages++;
     }
-    messages=collected;
+    const merged=collected.slice(),stillRetained=[];
+    for(const kept of retainedCompleted){
+      if(collected.some(item=>sameMessage(item,kept)))continue;
+      if(!merged.some(item=>sameMessage(item,kept)))merged.push(kept);
+      stillRetained.push(kept);
+    }
+    retainedCompleted=stillRetained;
+    messages=merged;
     if(streaming&&streaming.id&&messages.some(message=>message.id===streaming.id))streaming=null;
     if(optimistic&&optimistic.accepted){const lastVisitor=[...messages].reverse().find(message=>message.authorKind==='visitor');if(lastVisitor&&(lastVisitor.body===optimistic.body||(optimistic.messageId&&lastVisitor.id===optimistic.messageId)))optimistic=null}
     renderLog();controls();
@@ -509,7 +523,11 @@ export function websiteWidgetScript(
   async function sendPending(){
     if(!pending||sending||preview)return;
     if(!available||expired||limitReached)return;
-    if(!sessionId||!visitorToken){try{await createSession()}catch(error){sendFailure={body:pending.body,message:errorMessage(error,classifyError(error))};save();controls();return}}
+    if(!sessionId||!visitorToken){try{await createSession()}catch(error){
+      const kind=classifyError(error),message=errorMessage(error,kind);
+      if(kind==='unavailable'){const rejected=pending?pending.body:'';pending=null;optimistic=null;input.value=rejected;sendFailure={body:rejected,message};save();markUnavailable(error);return}
+      sendFailure={body:pending.body,message};save();controls();return
+    }}
     sending=true;sendFailure=null;optimistic={body:pending.body,clientRequestId:pending.clientRequestId,accepted:false};input.value='';save();renderLog();controls();
     try{
       let accepted;
@@ -517,7 +535,10 @@ export function websiteWidgetScript(
       catch(error){
         const kind=classifyError(error);
         if(kind==='expired'){expireSession(true);return}
-        if(kind==='unavailable'){markUnavailable(error);return}
+        if(kind==='unavailable'){
+          const rejected=pending?pending.body:'',message=errorMessage(error,kind);
+          pending=null;optimistic=null;input.value=rejected;sendFailure={body:rejected,message};save();markUnavailable(error);return;
+        }
         const message=errorMessage(error,kind);
         if(kind==='limit'){input.value=pending.body;pending=null;optimistic=null;limitReached=true;status.textContent=message;save();return}
         const statusCode=Number(error&&error.status)||0;
@@ -527,8 +548,10 @@ export function websiteWidgetScript(
         return;
       }
       const messageId=typeof accepted.messageId==='string'?accepted.messageId:accepted.message&&typeof accepted.message.id==='string'?accepted.message.id:null;
-      pending=null;optimistic={body:optimistic.body,clientRequestId:optimistic.clientRequestId,accepted:true,messageId:messageId||undefined,runId:typeof accepted.runId==='string'?accepted.runId:undefined};
-      activeRunId=typeof accepted.runId==='string'?accepted.runId:activeRunId;responseStatus='working';respondingSince=Date.now();sendFailure=null;save();renderLog();controls();startStream();
+      const acceptedRunId=typeof accepted.runId==='string'?accepted.runId:null;
+      pending=null;optimistic={body:optimistic.body,clientRequestId:optimistic.clientRequestId,accepted:true,messageId:messageId||undefined,runId:acceptedRunId||undefined};
+      if(!acceptedRunId||!terminalRunIds.has(acceptedRunId)){activeRunId=acceptedRunId||activeRunId;responseStatus='working';respondingSince=Date.now();}
+      sendFailure=null;save();renderLog();controls();startStream();
     }finally{sending=false;controls();if(!pending&&panelOpen&&!input.disabled)input.focus()}
   }
   async function startNewChat(preserveInput){
@@ -540,7 +563,7 @@ export function websiteWidgetScript(
     changing=true;stopStream();
     const kept=preserveInput?input.value:'';
     sessionId=null;visitorToken=null;expiresAt=null;cursor=null;lastEventId=null;seenIds=new Set();seenOrder=[];
-    pending=null;optimistic=null;streaming=null;sendFailure=null;messages=[];activeRunId=null;responseStatus=null;respondingSince=null;expired=false;limitReached=false;ready=false;sessionStatus='active';clearStored();status.textContent='';input.value=kept;
+    pending=null;optimistic=null;streaming=null;sendFailure=null;messages=[];retainedCompleted=[];terminalRunIds=new Set();activeRunId=null;responseStatus=null;respondingSince=null;expired=false;limitReached=false;ready=false;sessionStatus='active';clearStored();status.textContent='';input.value=kept;
     renderLog();controls();
     try{await createSession();await loadHistory();startStream();}
     catch(error){const kind=classifyError(error);if(kind==='unavailable'){markUnavailable(error);return}if(kind==='expired'){expireSession(true);return}status.textContent=errorMessage(error,kind);ready=false}

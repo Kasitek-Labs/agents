@@ -45,8 +45,6 @@ const TURNS = [
 ];
 
 const OBSERVATIONS = [];
-const RESPONDING_STUCK_AFTER = [];
-const UI_HISTORY_RELOAD_REQUIRED_AFTER = [];
 const phaseLog = [];
 let currentPhase = "bootstrap";
 
@@ -301,79 +299,15 @@ function messagesMatch(candidate, expected) {
 
 async function waitForSettledMessages(page, label, expected) {
   try {
-    try {
-      await waitForState(
-        page,
-        `${label} messages`,
-        (candidate) => messagesMatch(candidate, expected),
-        2500,
-      );
-    } catch {
-      const before = await parseWidgetState(page);
-      // The public SSE run.completed event can be observed before the assistant
-      // transcript row is committed. The widget refreshes history on that event,
-      // so the reply can be missing until the panel reconnects and reloads history.
-      await clickWidget(page, 'button[aria-label="Close"]');
-      await waitForState(
-        page,
-        `${label} close before history recovery`,
-        (candidate) => candidate.panelHidden === true && candidate.launcherHidden === false,
-      );
-      await clickWidget(page, ".launcher");
-      await waitForState(
-        page,
-        `${label} reopen for history recovery`,
-        (candidate) => candidate.panelHidden === false,
-      );
-      await waitForReady(page, `${label} ready after reopen`);
-      await waitForState(
-        page,
-        `${label} recovered history`,
-        (candidate) => messagesMatch(candidate, expected),
-        5000,
-      );
-      UI_HISTORY_RELOAD_REQUIRED_AFTER.push(label);
-      if (UI_HISTORY_RELOAD_REQUIRED_AFTER.length === 1) {
-        const visibleBefore = before.messages.map((message) => `${message.author}:${message.body}`);
-        note(
-          `After "${label}" the browser log settled at [${visibleBefore.join("; ")}] instead of the expected ` +
-            `${expected.length} messages; closing and reopening the panel (session resume + history reload) ` +
-            "recovered the server transcript. This is consistent with the widget's run.completed history refresh " +
-            "racing the assistant transcript commit.",
-        );
-      }
-    }
-    const settled = await waitForState(
+    return await waitForState(
       page,
-      `${label} settled`,
-      (candidate) =>
-        messagesMatch(candidate, expected) &&
-        candidate.messages.every((message) => !message.pending && !message.streaming),
-      2500,
-    );
-    if (settled.respondingHidden) return settled;
-    // Give the widget's Responding indicator its own short settle window; track
-    // whether it remains visible after the assistant reply is fully rendered.
-    const settledIndicator = await waitForState(
-      page,
-      `${label} responding indicator`,
+      `${label} settled with responding indicator cleared`,
       (candidate) =>
         messagesMatch(candidate, expected) &&
         candidate.messages.every((message) => !message.pending && !message.streaming) &&
         candidate.respondingHidden === true,
-      1500,
-    ).catch(() => null);
-    if (settledIndicator) return settledIndicator;
-    RESPONDING_STUCK_AFTER.push(label);
-    if (RESPONDING_STUCK_AFTER.length === 1) {
-      note(
-        "After the assistant reply rendered in the real browser, the Responding indicator stayed visible " +
-          "(`.responding` not hidden) even though the composer re-enabled and no message was pending/streaming; " +
-          "it did not clear within 1.5s. This appears to be a timing race between SSE run.completed and the " +
-          "accepted POST response in widget sendPending().",
-      );
-    }
-    return parseWidgetState(page);
+      5000,
+    );
   } catch (error) {
     const observed = await parseWidgetState(page);
     const recentNetwork = requestLogs.main
@@ -786,7 +720,12 @@ ${channel.embedSnippet}
   state = await waitForState(
     page,
     "paused send reflected in widget",
-    (candidate) => candidate.status.includes("This chat is paused.") && candidate.inputDisabled === true && candidate.sendDisabled === true,
+    (candidate) =>
+      candidate.status.includes("This chat is paused.") &&
+      candidate.inputDisabled === true &&
+      candidate.sendDisabled === true &&
+      candidate.messages.every((message) => !message.pending) &&
+      candidate.inputValue === "Should be blocked while paused",
   );
   assert(state.eyebrow === "Unavailable", "widget marks itself unavailable after paused send", state.eyebrow);
   assert(state.messages.every((message) => message.author !== "assistant" || message.body === thirdReply), "paused send produced no assistant reply", state.messages);
@@ -794,12 +733,18 @@ ${channel.embedSnippet}
   const pausedTranscript = await queryTranscript(db, secondSessionId);
   assert(pausedTranscript.length === 2, "paused send did not add a transcript row", pausedTranscript);
   const pendingAfterPause = state.messages.filter((message) => message.pending);
-  assert(pendingAfterPause.length === 1 && pendingAfterPause[0].body === "Should be blocked while paused", "blocked send stays as a pending optimistic message in the UI", state.messages);
+  assert(pendingAfterPause.length === 0, "blocked send is cleared from optimistic pending rows", state.messages);
+  assert(state.inputValue === "Should be blocked while paused", "rejected message stays as an explicit draft", state.inputValue);
   const pausedStorageRecord = JSON.parse((await readWidgetStorage(page))[storageKey]);
-  assert(pausedStorageRecord.pending?.body === "Should be blocked while paused", "blocked send remains in stored pending state", pausedStorageRecord);
+  assert(pausedStorageRecord.pending === null, "blocked send is not persisted as pending state", pausedStorageRecord);
+  assert(
+    pausedStorageRecord.sendFailure?.body === "Should be blocked while paused",
+    "blocked send draft is stored for explicit resubmit",
+    pausedStorageRecord,
+  );
   note(
-    `After a paused 503 the widget disables the composer and shows "${state.status.trim()}", but keeps the blocked message as an optimistic pending row ` +
-      `(data-pending-message=true) and persists it in localStorage.pending.`,
+    `After a paused 503 the widget disables the composer, shows "${state.status.trim()}", clears the optimistic pending row and localStorage.pending, ` +
+      `and keeps "${state.inputValue}" as a draft requiring explicit resubmit.`,
   );
 
   // A fresh visitor opening the widget while paused should never create a session.
@@ -875,22 +820,46 @@ ${channel.embedSnippet}
   assert(active.status === 200 && active.body.channel.status === "active", "admin resumed channel", active.body ?? active.raw);
   revision = active.body.channel.revision;
   assert(revision === 3, "unpause incremented channel revision", revision);
+  const messagePostsBeforeUnpauseReload = countResponses(
+    requestLogs.main,
+    (entry) => entry.method === "POST" && entry.path.endsWith(`/sessions/${secondSessionId}/messages`),
+  );
 
   await page.reload({ waitUntil: "domcontentloaded" });
   await waitForWidget(page);
   await openWidgetPanel(page, "Browser Support");
   state = await waitForReady(page, "session ready after unpause");
+  await waitForMessages(page, "history preserved without auto-send after unpause", [
+    { author: "visitor", body: "Isolated new conversation" },
+    { author: "assistant", body: thirdReply },
+  ]);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const messagePostsAfterUnpauseReload = countResponses(
+    requestLogs.main,
+    (entry) => entry.method === "POST" && entry.path.endsWith(`/sessions/${secondSessionId}/messages`),
+  );
+  assert(
+    messagePostsAfterUnpauseReload === messagePostsBeforeUnpauseReload,
+    "paused rejection was not silently sent after unpause and reload",
+    { before: messagePostsBeforeUnpauseReload, after: messagePostsAfterUnpauseReload },
+  );
+  assert(model.cursor === 3, "paused rejection did not auto-send through the scripted model", model.cursor);
+  assert(state.inputValue === "Should be blocked while paused", "rejected message draft is restored after reload", state.inputValue);
+  const unpauseStorage = JSON.parse((await readWidgetStorage(page))[storageKey]);
+  assert(unpauseStorage.pending === null, "restored conversation has no pending auto-send", unpauseStorage);
+
   const fourthReply = TURNS[3].content;
-  state = await waitForSettledMessages(page, "pending send delivered after unpause", [
+  await sendWidgetMessage(page, "Should be blocked while paused");
+  state = await waitForSettledMessages(page, "explicitly resubmitted message reply after unpause", [
     { author: "visitor", body: "Isolated new conversation" },
     { author: "assistant", body: thirdReply },
     { author: "visitor", body: "Should be blocked while paused" },
     { author: "assistant", body: fourthReply },
   ]);
   assert(state.status.trim() === "", "status cleared after unpause reload", state.status);
-  assert(model.cursor === 4, "pending message was sent through the scripted model after unpause", model.cursor);
+  assert(model.cursor === 4, "explicitly resubmitted message was sent through the scripted model", model.cursor);
   note(
-    "After unpause and reload, the widget resumed the stored conversation and automatically sent the pending message that was blocked while paused; its reply appeared and messaging continued.",
+    "After unpause and reload, the widget did not auto-send the paused rejection; it restored the rejected message as a draft and sent it only after an explicit resubmit, after which its reply appeared and messaging continued.",
   );
   await sendWidgetMessage(page, "Back online after unpause");
   const fifthReply = TURNS[4].content;
@@ -939,19 +908,15 @@ ${channel.embedSnippet}
   await waitForWidget(page);
   state = await waitForState(
     page,
-    "updated appearance applied after reload",
+    "updated appearance and greeting applied after reload",
     (candidate) =>
       candidate.title === "Updated Browser Assistant" &&
       candidate.accent === "#0f766e" &&
-      candidate.theme === "dark",
+      candidate.theme === "dark" &&
+      candidate.greeting === "Updated greeting from server",
   );
   assert(state.panelHidden === true, "updated widget starts closed", state);
-  if (state.greeting !== "Updated greeting from server") {
-    note(
-      `After reloading a cached widget.js, /config updated title/accent/theme, but the pre-open greeting DOM still read "${state.greeting}" ` +
-        '(expected "Updated greeting from server" from the new config) until the conversation log re-rendered.',
-    );
-  }
+  assert(state.greeting === "Updated greeting from server", "greeting updated from config before opening the panel", state.greeting);
   await openWidgetPanel(page, "Updated Browser Assistant");
   state = await waitForReady(page, "session ready with updated appearance");
   await waitForMessages(page, "history preserved across appearance update", [
@@ -981,7 +946,7 @@ ${channel.embedSnippet}
   const postUpdateAssets = await fetch(`${apiOrigin}/v1/public/widgets/${publicKey}/widget.js`);
   const postUpdateEtag = postUpdateAssets.headers.get("etag");
   assert(preUpdateEtag !== postUpdateEtag, "widget.js ETag changes with channel appearance", { preUpdateEtag, postUpdateEtag });
-  note("Appearance PATCH was reflected by /config and the reloaded widget (title, accent, dark theme) while preserving the session; widget.js ETag changed.");
+  note("Appearance PATCH was reflected by /config and the reloaded widget (title, accent, dark theme, and pre-open greeting) while preserving the session; widget.js ETag changed.");
 
   phase("disallowed origin in real browser");
   const runsBeforeBlocked = await db.query(
@@ -1189,10 +1154,6 @@ ${channel.embedSnippet}
     requestLogs: publicRequestCounts,
     pageErrors: { main: pageErrors.length, console: consoleErrors.length, paused: pausedErrors.length, blocked: blockedErrors.length, preview: previewErrors.length },
     phases: phaseLog,
-    uiObservations: {
-      respondingIndicatorRemainedVisibleAfterReply: RESPONDING_STUCK_AFTER,
-      historyReloadRequiredAfter: UI_HISTORY_RELOAD_REQUIRED_AFTER,
-    },
     observations: OBSERVATIONS,
     limitations: [
       "Runs against local buildApp() with executionMode=inline and a scripted model adapter; no external provider requests, outbound messaging credentials, or spend.",

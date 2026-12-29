@@ -812,3 +812,320 @@ describe("website widget public contract", () => {
     expect(widget.status()).toBe("Chat is paused");
   });
 });
+
+describe("website widget race regressions", () => {
+  it("keeps a completed assistant reply when run.completed refreshes stale visitor-only history", async () => {
+    const storage = new Map<string, string>();
+    const history: JsonRecord[] = [];
+    let stream: ReturnType<typeof sseResponse> | null = null;
+    let historyReads = 0;
+    let includeAssistant = false;
+    const fetch = async (url: string, init: RequestInit = {}) => {
+      if (url.endsWith("/config")) {
+        return jsonResponse({ appearance: { title: "Support", greeting: "Hello" }, available: true });
+      }
+      if (url.endsWith("/sessions") && init.method === "POST") {
+        return jsonResponse(
+          { sessionId: "s1", visitorToken: "wvt_1", expiresAt: new Date(Date.now() + 60_000).toISOString() },
+          201,
+        );
+      }
+      if (url.includes("/sessions/s1/messages") && (!init.method || init.method === "GET")) {
+        historyReads += 1;
+        return jsonResponse({
+          messages: includeAssistant
+            ? [...history, { id: "m2", authorKind: "assistant", body: "Completed reply" }]
+            : history.slice(),
+          hasMore: false,
+        });
+      }
+      if (url.endsWith("/sessions/s1/messages") && init.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        history.push({ id: "m-user", authorKind: "visitor", body: body.text });
+        return jsonResponse({ runId: "run1", messageId: "m-user" }, 202);
+      }
+      if (url.includes("/events/stream")) {
+        stream = sseResponse([], { keepOpen: true });
+        return stream.response;
+      }
+      throw new Error(`Unexpected request ${url}`);
+    };
+
+    const widget = mountWidget({
+      script: websiteWidgetScript("wk_test", { title: "Boot" }),
+      fetch: fetch as any,
+      storage,
+    });
+    await settle();
+    widget.launcher.onclick();
+    await settle();
+    widget.input.value = "Hello";
+    widget.form.onsubmit({ preventDefault() {} });
+    await settle();
+    expect(stream).toBeTruthy();
+    const readsBeforeTerminal = historyReads;
+    stream!.push(sseEvent("evt-1", "text.delta", { runId: "run1", messageId: "m2", delta: "Completed " }));
+    stream!.push(sseEvent("evt-2", "message.completed", { runId: "run1", messageId: "m2", content: "Completed reply" }));
+    stream!.push(sseEvent("evt-3", "run.completed", { runId: "run1" }));
+    await settle(16);
+
+    expect(historyReads).toBeGreaterThan(readsBeforeTerminal);
+    expect(widget.log().textContent).toContain("Completed reply");
+    expect(widget.log().querySelectorAll('.message[data-author="assistant"]')).toHaveLength(1);
+    expect(widget.responding().hidden).toBe(true);
+
+    includeAssistant = true;
+    stream!.push(sseEvent("evt-4", "resync", {}));
+    await settle(16);
+    expect(widget.log().querySelectorAll('.message[data-author="assistant"]')).toHaveLength(1);
+    expect(widget.log().querySelectorAll('.message[data-author="visitor"]')).toHaveLength(1);
+    expect(widget.log().textContent).toContain("Completed reply");
+  });
+
+  it("does not resurrect responding state when run.completed arrives before the POST response", async () => {
+    const storage = new Map<string, string>();
+    const history: JsonRecord[] = [];
+    let stream: ReturnType<typeof sseResponse> | null = null;
+    let resolveSend: (response: Response) => void = () => {};
+    const pendingSend = new Promise<Response>((resolve) => {
+      resolveSend = resolve;
+    });
+    const fetch = async (url: string, init: RequestInit = {}) => {
+      if (url.endsWith("/config")) {
+        return jsonResponse({ appearance: { title: "Support" }, available: true });
+      }
+      if (url.endsWith("/sessions") && init.method === "POST") {
+        return jsonResponse(
+          { sessionId: "s1", visitorToken: "wvt_1", expiresAt: new Date(Date.now() + 60_000).toISOString() },
+          201,
+        );
+      }
+      if (url.includes("/sessions/s1/messages") && (!init.method || init.method === "GET")) {
+        return jsonResponse({ messages: history.slice(), hasMore: false });
+      }
+      if (url.endsWith("/sessions/s1/messages") && init.method === "POST") {
+        history.push({ id: "m-user", authorKind: "visitor", body: "Race" });
+        return pendingSend;
+      }
+      if (url.includes("/events/stream")) {
+        stream = sseResponse([], { keepOpen: true });
+        return stream.response;
+      }
+      throw new Error(`Unexpected request ${url}`);
+    };
+
+    const widget = mountWidget({
+      script: websiteWidgetScript("wk_test", { title: "Boot" }),
+      fetch: fetch as any,
+      storage,
+    });
+    await settle();
+    widget.launcher.onclick();
+    await settle();
+    widget.input.value = "Race";
+    widget.form.onsubmit({ preventDefault() {} });
+    await settle();
+    expect(stream).toBeTruthy();
+
+    history.push({ id: "m-reply", authorKind: "assistant", body: "Fast reply" });
+    stream!.push(sseEvent("evt-1", "text.delta", { runId: "run1", messageId: "m-reply", delta: "Fast reply" }));
+    stream!.push(sseEvent("evt-2", "message.completed", { runId: "run1", messageId: "m-reply", content: "Fast reply" }));
+    stream!.push(sseEvent("evt-3", "run.completed", { runId: "run1" }));
+    await settle(16);
+    resolveSend(jsonResponse({ runId: "run1", messageId: "m-user" }, 202));
+    await settle(16);
+
+    expect(widget.responding().hidden).toBe(true);
+    expect(widget.log().textContent).toContain("Race");
+    expect(widget.log().textContent).toContain("Fast reply");
+    expect(widget.log().querySelectorAll('.message[data-author="visitor"]')).toHaveLength(1);
+    expect(widget.input.disabled).toBe(false);
+    expect(JSON.parse(storage.get(storageKey())!).pending).toBeNull();
+  });
+
+  it("clears a paused 503 rejection from pending state and requires explicit resubmit after unpause", async () => {
+    const storage = new Map<string, string>();
+    const sends: JsonRecord[] = [];
+    let paused = false;
+    let stream: ReturnType<typeof sseResponse> | null = null;
+    const history: JsonRecord[] = [];
+    const fetch = async (url: string, init: RequestInit = {}) => {
+      if (url.endsWith("/config")) {
+        return jsonResponse({
+          appearance: { title: "Support" },
+          available: !paused,
+          paused,
+          ...(paused ? { reason: "CHANNEL_PAUSED" } : {}),
+        });
+      }
+      if (url.endsWith("/sessions") && init.method === "POST") {
+        return jsonResponse(
+          { sessionId: "s1", visitorToken: "wvt_1", expiresAt: new Date(Date.now() + 60_000).toISOString() },
+          201,
+        );
+      }
+      if (url.endsWith("/sessions/s1") && (!init.method || init.method === "GET")) {
+        return jsonResponse({ session: { id: "s1", status: "active" }, activeRun: null, cursor: "e0" });
+      }
+      if (url.includes("/sessions/s1/messages") && (!init.method || init.method === "GET")) {
+        return jsonResponse({ messages: history.slice(), hasMore: false });
+      }
+      if (url.endsWith("/sessions/s1/messages") && init.method === "POST") {
+        sends.push(JSON.parse(String(init.body)));
+        if (paused) return errorResponse(503, "CHANNEL_PAUSED", "This chat is paused.");
+        history.push({ id: "m-user", authorKind: "visitor", body: "Blocked" });
+        return jsonResponse({ runId: "run2", messageId: "m-user" }, 202);
+      }
+      if (url.includes("/events/stream")) {
+        stream = sseResponse([], { keepOpen: true });
+        return stream.response;
+      }
+      throw new Error(`Unexpected request ${url}`);
+    };
+
+    const widget = mountWidget({
+      script: websiteWidgetScript("wk_test", { title: "Boot" }),
+      fetch: fetch as any,
+      storage,
+    });
+    await settle();
+    widget.launcher.onclick();
+    await settle();
+    widget.input.value = "Blocked";
+    paused = true;
+    widget.form.onsubmit({ preventDefault() {} });
+    await settle(16);
+
+    expect(sends).toHaveLength(1);
+    expect(widget.status()).toBe("This chat is paused.");
+    expect(widget.input.disabled).toBe(true);
+    expect(widget.input.value).toBe("Blocked");
+    expect(widget.log().querySelectorAll('[data-pending-message="true"]')).toHaveLength(0);
+    expect(widget.log().textContent).not.toContain("Blocked");
+    const rejectedStorage = JSON.parse(storage.get(storageKey())!);
+    expect(rejectedStorage.pending).toBeNull();
+    expect(rejectedStorage.sendFailure.body).toBe("Blocked");
+    const rejectedRequestId = sends[0]!.clientRequestId;
+
+    paused = false;
+    const reloadSends: JsonRecord[] = [];
+    const reloadFetch = async (url: string, init: RequestInit = {}) => {
+      if (url.endsWith("/config")) {
+        return jsonResponse({ appearance: { title: "Support" }, available: true });
+      }
+      if (url.endsWith("/sessions/s1") && (!init.method || init.method === "GET")) {
+        return jsonResponse({ session: { id: "s1", status: "active" }, activeRun: null, cursor: "e0" });
+      }
+      if (url.includes("/sessions/s1/messages") && (!init.method || init.method === "GET")) {
+        return jsonResponse({ messages: history.slice(), hasMore: false });
+      }
+      if (url.endsWith("/sessions/s1/messages") && init.method === "POST") {
+        reloadSends.push(JSON.parse(String(init.body)));
+        return jsonResponse({ runId: "run3" }, 202);
+      }
+      if (url.includes("/events/stream")) {
+        return sseResponse([], { keepOpen: true }).response;
+      }
+      throw new Error(`Unexpected reload request ${url}`);
+    };
+    const reloaded = mountWidget({
+      script: websiteWidgetScript("wk_test", { title: "Boot" }),
+      fetch: reloadFetch as any,
+      storage,
+    });
+    await settle();
+    reloaded.launcher.onclick();
+    await settle(16);
+    expect(reloadSends).toHaveLength(0);
+    expect(reloaded.input.value).toBe("Blocked");
+    expect(JSON.parse(storage.get(storageKey())!).pending).toBeNull();
+
+    reloaded.form.onsubmit({ preventDefault() {} });
+    await settle(16);
+    expect(reloadSends).toHaveLength(1);
+    expect(reloadSends[0]!.text).toBe("Blocked");
+    expect(reloadSends[0]!.clientRequestId).not.toBe(rejectedRequestId);
+    expect(JSON.parse(storage.get(storageKey())!).pending).toBeNull();
+  });
+
+  it("retains pending state and reuses the request id after an unknown network outcome", async () => {
+    const storage = new Map<string, string>();
+    const sends: JsonRecord[] = [];
+    const history: JsonRecord[] = [];
+    let attempts = 0;
+    const fetch = async (url: string, init: RequestInit = {}) => {
+      if (url.endsWith("/config")) {
+        return jsonResponse({ appearance: { title: "Support" }, available: true });
+      }
+      if (url.endsWith("/sessions") && init.method === "POST") {
+        return jsonResponse(
+          { sessionId: "s1", visitorToken: "wvt_1", expiresAt: new Date(Date.now() + 60_000).toISOString() },
+          201,
+        );
+      }
+      if (url.includes("/sessions/s1/messages") && (!init.method || init.method === "GET")) {
+        return jsonResponse({ messages: history.slice(), hasMore: false });
+      }
+      if (url.endsWith("/sessions/s1/messages") && init.method === "POST") {
+        attempts += 1;
+        sends.push(JSON.parse(String(init.body)));
+        if (attempts === 1) throw new TypeError("network down");
+        history.push({ id: "m-user", authorKind: "visitor", body: "Retry me" });
+        return jsonResponse({ runId: "run1", messageId: "m-user" }, 202);
+      }
+      if (url.includes("/events/stream")) {
+        return sseResponse([], { keepOpen: true }).response;
+      }
+      throw new Error(`Unexpected request ${url}`);
+    };
+
+    const widget = mountWidget({
+      script: websiteWidgetScript("wk_test", { title: "Boot" }),
+      fetch: fetch as any,
+      storage,
+    });
+    await settle();
+    widget.launcher.onclick();
+    await settle();
+    widget.input.value = "Retry me";
+    widget.form.onsubmit({ preventDefault() {} });
+    await settle(16);
+
+    expect(attempts).toBe(1);
+    expect(widget.sendError()).toBe("Could not send your message. Check your connection and try again.");
+    expect(widget.retryButton().hidden).toBe(false);
+    const stored = JSON.parse(storage.get(storageKey())!);
+    expect(stored.pending.body).toBe("Retry me");
+    expect(typeof stored.pending.clientRequestId).toBe("string");
+    const requestId = stored.pending.clientRequestId;
+
+    widget.retryButton().onclick();
+    await settle(16);
+    expect(attempts).toBe(2);
+    expect(sends).toHaveLength(2);
+    expect(sends[1]!.text).toBe("Retry me");
+    expect(sends[1]!.clientRequestId).toBe(requestId);
+    expect(JSON.parse(storage.get(storageKey())!).pending).toBeNull();
+  });
+
+  it("rerenders the greeting when /config supplies updated appearance before any conversation render", async () => {
+    let configCalls = 0;
+    const fetch = async (url: string) => {
+      if (url.endsWith("/config")) {
+        configCalls += 1;
+        return jsonResponse({
+          appearance: { title: "Fresh", greeting: "Updated greeting from config" },
+          available: true,
+        });
+      }
+      throw new Error(`Unexpected request ${url}`);
+    };
+    const widget = mountWidget({
+      script: websiteWidgetScript("wk_test", { title: "Boot", greeting: "Stale boot greeting" }),
+      fetch: fetch as any,
+    });
+    await settle(16);
+    expect(configCalls).toBe(1);
+    expect(widget.shadow.querySelector(".greeting")?.textContent).toBe("Updated greeting from config");
+  });
+});
