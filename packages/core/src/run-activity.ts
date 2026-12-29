@@ -19,7 +19,10 @@ import { redactSecrets } from "./security.js";
  *   `toolName`, `canDecide`, `summary`, `expiresAt`) and never raw arguments;
  * - `provider.resolved` and `provider.served` expose only safe model/binding
  *   identifiers (`model`, `actualModel`, `requestedModel`, `connectionId`,
- *   `presetId`), never credentials, protocol details or raw secrets.
+ *   `presetId`), never credentials, protocol details or raw secrets;
+ * - `message.completed` exposes only public assistant content and tool-call
+ *   boundaries (`content`, `turn`, `messageId`, `hasToolCalls`, `toolCallIds`),
+ *   never raw tool arguments, reasoning parts or private `reasoning.delta`.
  *
  * Everything here is additive: older servers never emit `tool.started`, and
  * an older projection only falls back to `tool.requested` ("Requested").
@@ -78,7 +81,7 @@ export const RUN_ACTIVITY_EVENT_TYPES = [
   "session.error",
   "session.closed",
   "session.handoff",
-  "reasoning.delta",
+  "message.completed",
   "text.delta",
 ] as const;
 
@@ -88,7 +91,7 @@ const EVENT_TYPE_SET: ReadonlySet<string> = new Set(RUN_ACTIVITY_EVENT_TYPES);
 
 /** Event types that can contribute to a compact transcript summary. */
 const SUMMARY_EVENT_TYPES = RUN_ACTIVITY_EVENT_TYPES.filter(
-  (type) => type !== "text.delta" && type !== "reasoning.delta",
+  (type) => type !== "text.delta",
 );
 
 export interface SafeRunActivityEvent {
@@ -207,13 +210,26 @@ export function safeRunActivityData(type: string, raw: unknown): Record<string, 
   const callId = typeof data.callId === "string" ? data.callId : undefined;
   const turn = finiteInteger(data.turn);
   switch (type) {
-    case "reasoning.delta": {
-      if (typeof data.delta !== "string") return undefined;
-      const redacted = redactSecrets(data.delta);
-      const delta = redacted.length <= 4_000 ? redacted : redacted.slice(0, 4_000);
+    case "message.completed": {
+      if (typeof data.role === "string" && data.role !== "assistant") return undefined;
+      if (typeof data.content !== "string") return undefined;
+      const rawToolCalls = Array.isArray(data.toolCalls) ? data.toolCalls : [];
+      const toolCallIds = rawToolCalls
+        .filter(isRecord)
+        .map((call) =>
+          typeof call.callId === "string"
+            ? call.callId
+            : typeof call.id === "string"
+              ? call.id
+              : undefined,
+        )
+        .filter((id): id is string => Boolean(id));
       return {
+        content: redactSecrets(data.content),
         ...(turn !== undefined ? { turn } : {}),
-        delta,
+        ...(typeof data.messageId === "string" ? { messageId: data.messageId } : {}),
+        hasToolCalls: rawToolCalls.length > 0,
+        toolCallIds,
       };
     }
     case "text.delta": {
