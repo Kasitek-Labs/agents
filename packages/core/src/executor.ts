@@ -1510,8 +1510,8 @@ export class LocalRunExecutor implements RunExecutor {
     const toolClosers: Array<() => Promise<void>> = [];
     // Text deltas are high-volume. Batch them into small transient run events
     // so the API's existing SSE tail can stream them without one row per token.
-    const streamTextFlushMs = 90;
-    const streamTextFlushChars = 2_000;
+    const streamTextFlushMs = 35;
+    const streamTextFlushChars = 80;
     let streamText = "";
     let streamTurn = 0;
     let streamMessageId: string | undefined;
