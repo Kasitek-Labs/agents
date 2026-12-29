@@ -1078,4 +1078,99 @@ describe("public history and event projections", () => {
       { statusCode: 400, code: "INVALID_PAGINATION_LIMIT" },
     );
   });
+
+  it("gates channel run.completed on the durable transcript commit marker", async () => {
+    await createSession("session-a");
+    await db.query(
+      `insert into runs(
+         id, tenant_id, session_id, principal_id, agent_id, agent_version_id, status, input
+       ) values
+         ('run-channel', 'tenant-a', 'session-a', 'channel-execution:channel-1',
+          'agent-a', 'version-a', 'completed', '{}'::jsonb),
+         ('run-cancelled', 'tenant-a', 'session-a', 'channel-execution:channel-1',
+          'agent-a', 'version-a', 'cancelled', '{}'::jsonb),
+         ('run-nonchannel', 'tenant-a', 'session-a', 'channel-principal',
+          'agent-a', 'version-a', 'completed', '{}'::jsonb)`,
+    );
+
+    const textId = await insertRunEvent({
+      runId: "run-channel",
+      type: "text.delta",
+      data: { runId: "run-channel", delta: "partial" },
+    });
+    const completedId = await insertRunEvent({
+      runId: "run-channel",
+      type: "run.completed",
+      data: { runId: "run-channel", finishReason: "stop" },
+    });
+    await insertRunEvent({
+      runId: "run-cancelled",
+      type: "run.completed",
+      data: { runId: "run-cancelled", finishReason: "stop" },
+    });
+    const nonChannelCompletedId = await insertRunEvent({
+      runId: "run-nonchannel",
+      type: "run.completed",
+      data: { runId: "run-nonchannel", finishReason: "stop" },
+    });
+
+    // The audited run.completed row exists immediately, but the channel
+    // completion remains behind the durable transcript commit barrier.
+    const channelBefore = await listPublicRunEvents(db, {
+      tenantId: "tenant-a",
+      sessionId: "session-a",
+      runId: "run-channel",
+    });
+    expect(channelBefore.events.map((event) => event.type)).toEqual(["text.delta"]);
+    const cursorBefore = await listPublicRunEvents(db, {
+      tenantId: "tenant-a",
+      sessionId: "session-a",
+      runId: "run-channel",
+      after: textId,
+    });
+    expect(cursorBefore.events).toEqual([]);
+    expect(cursorBefore.nextCursor).toBe(textId);
+
+    // Cancellation leaves committed_sequence null, so the stale terminal
+    // completion can never surface after the run was cancelled.
+    const cancelled = await listPublicRunEvents(db, {
+      tenantId: "tenant-a",
+      sessionId: "session-a",
+      runId: "run-cancelled",
+    });
+    expect(cancelled.events).toEqual([]);
+
+    // Non-channel public semantics are unchanged even without a transcript marker.
+    const nonChannel = await listPublicRunEvents(db, {
+      tenantId: "tenant-a",
+      sessionId: "session-a",
+      runId: "run-nonchannel",
+    });
+    expect(nonChannel.events.map((event) => event.id)).toEqual([nonChannelCompletedId]);
+
+    // commitTranscript writes the final transcript and the run marker in one
+    // transaction; only after both commit does the public completion appear.
+    await db.tx(async (client) => {
+      await client.query(
+        `insert into session_transcript(
+           session_id, sequence, message_id, run_id, role, payload, ui_visible
+         ) values
+           ('session-a', 1, 'm-user', 'run-channel', 'user',
+            '{"id":"m-user","role":"user","content":"hello"}'::jsonb, true),
+           ('session-a', 2, 'm-assistant', 'run-channel', 'assistant',
+            '{"id":"m-assistant","role":"assistant","content":"answer"}'::jsonb, true)`,
+      );
+      await client.query(
+        `update runs set committed_sequence = 2 where id = 'run-channel'`,
+      );
+    });
+
+    const channelAfter = await listPublicRunEvents(db, {
+      tenantId: "tenant-a",
+      sessionId: "session-a",
+      runId: "run-channel",
+      after: textId,
+    });
+    expect(channelAfter.events.map((event) => event.id)).toEqual([completedId]);
+  });
 });

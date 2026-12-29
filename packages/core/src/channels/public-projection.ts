@@ -1,3 +1,4 @@
+import { CHANNEL_EXECUTION_PRINCIPAL_PREFIX } from "../chat.js";
 import { redactSecrets } from "../security.js";
 import { ChannelError } from "./contracts.js";
 import type { ChannelQueryExecutor } from "./store.js";
@@ -459,9 +460,33 @@ export async function listPublicRunEvents(
        and e.id > $3
        and e.type = any($4::text[])
        and ($5::text is null or e.run_id = $5)
+       and (
+         -- Channel completion is a public projection barrier: the audited
+         -- run.completed event is written immediately, but visitors must not
+         -- observe it until commitTranscript durably records both the final
+         -- transcript messages and runs.committed_sequence in the same
+         -- transaction. Non-channel runs keep their existing semantics.
+         e.type <> 'run.completed'
+         or not exists (
+           select 1
+           from runs r
+           where r.id = e.run_id
+             and r.tenant_id = e.tenant_id
+             and r.principal_id like $7
+             and r.committed_sequence is null
+         )
+       )
      order by e.id asc
      limit $6`,
-    [tenantId, sessionId, cursor, [...PUBLIC_RUN_EVENT_TYPES], runId, limit + 1],
+    [
+      tenantId,
+      sessionId,
+      cursor,
+      [...PUBLIC_RUN_EVENT_TYPES],
+      runId,
+      limit + 1,
+      `${CHANNEL_EXECUTION_PRINCIPAL_PREFIX}%`,
+    ],
   );
 
   const hasMore = rows.length > limit;

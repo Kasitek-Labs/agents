@@ -6,6 +6,8 @@ import { createDatabase, migrate, resetDatabase, type Database } from "../packag
 import { createPublicWebsiteClient } from "../sdk/typescript/src/public-client.js";
 import { seedIdentity } from "../packages/core/src/auth.js";
 import { channelExecutionGrants } from "../packages/core/src/executor.js";
+import { listPublicRunEvents } from "../packages/core/src/channels/index.js";
+import { PgSessionTranscriptStore } from "../packages/core/src/session-transcript.js";
 import type { ServerConfig } from "../packages/core/src/config.js";
 
 const databaseUrl = process.env.DATABASE_URL;
@@ -600,6 +602,118 @@ describe("public website conversation API (Phase 1B)", () => {
     const revoked = await publicRequest("GET", pathA, { token: visitorB.visitorToken });
     expect(revoked.status).toBe(401);
     expect(revoked.body?.error.code).toBe("INVALID_VISITOR_TOKEN");
+  });
+
+  it("does not publish channel run.completed until the transcript commit is durable", async () => {
+    const channel = await createChannel();
+    const key = channel.publicKey as string;
+    model = createScriptedModelAdapter([{ content: "committed answer" }]);
+    const visitor = await createVisitor(key);
+    const path = publicPath(key, `/sessions/${encodeURIComponent(visitor.sessionId)}`);
+
+    const originalCommit = PgSessionTranscriptStore.prototype.commitMessages;
+    let entered!: () => void;
+    const enteredCommit = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let blocked = false;
+    const patchedCommit: typeof originalCommit = async function (client, params) {
+      if (!blocked && params.sessionId === visitor.sessionId) {
+        blocked = true;
+        entered();
+        await gate;
+      }
+      return originalCommit.call(this, client, params);
+    };
+    PgSessionTranscriptStore.prototype.commitMessages = patchedCommit;
+
+    let pending: ReturnType<typeof sendMessage> | undefined;
+    let baseUrl: string | undefined;
+    try {
+      pending = sendMessage(key, visitor.sessionId, visitor.visitorToken, "hello", "req-barrier");
+      await Promise.race([
+        enteredCommit,
+        new Promise<never>((_, reject) => {
+          setTimeout(() => reject(new Error("transcript commit did not start")), 4000);
+        }),
+      ]);
+      expect(blocked).toBe(true);
+
+      const run = await db.one<{
+        id: string;
+        status: string;
+        committed_sequence: string | null;
+      }>(
+        `select id, status, committed_sequence from runs where session_id = $1`,
+        [visitor.sessionId],
+      );
+      expect(run?.status).toBe("completed");
+      expect(run?.committed_sequence).toBeNull();
+
+      // The internal execution audit event is already durable.
+      const audit = await db.query<{ type: string }>(
+        `select type from run_events where run_id = $1 order by id`,
+        [run!.id],
+      );
+      expect(audit.map((row) => row.type)).toContain("run.completed");
+
+      // Neither the read model behind SSE nor the public history exposes a
+      // terminal completion before the assistant transcript is committed.
+      const premature = await listPublicRunEvents(db, {
+        tenantId: "tenant-a",
+        sessionId: visitor.sessionId,
+        limit: 100,
+      });
+      expect(premature.events.map((event) => event.type)).not.toContain("run.completed");
+      const historyBefore = await publicRequest("GET", `${path}/messages`, {
+        token: visitor.visitorToken,
+      });
+      expect(historyBefore.status).toBe(200);
+      expect(historyBefore.body.messages.map((m: any) => m.content)).toEqual(["hello"]);
+
+      baseUrl = await app.listen({ host: "127.0.0.1", port: 0 });
+      const headers = { authorization: `Bearer ${visitor.visitorToken}`, origin: ORIGIN };
+      const prematureSse = await readSseUntil(
+        baseUrl,
+        `${path}/events/stream`,
+        headers,
+        (buffer) => buffer.includes("event: message.completed"),
+      );
+      expect(prematureSse).toContain("event: message.completed");
+      expect(prematureSse).not.toContain("event: run.completed");
+    } finally {
+      release();
+      PgSessionTranscriptStore.prototype.commitMessages = originalCommit;
+      await pending?.catch(() => undefined);
+    }
+
+    const completed = await pending!;
+    expect(completed.status, JSON.stringify(completed.body)).toBe(200);
+    const historyAfter = await publicRequest("GET", `${path}/messages`, {
+      token: visitor.visitorToken,
+    });
+    expect(historyAfter.status).toBe(200);
+    expect(historyAfter.body.messages.map((m: any) => m.content)).toEqual([
+      "hello",
+      "committed answer",
+    ]);
+    const eventsAfter = await listPublicRunEvents(db, {
+      tenantId: "tenant-a",
+      sessionId: visitor.sessionId,
+      limit: 100,
+    });
+    expect(eventsAfter.events.map((event) => event.type)).toContain("run.completed");
+    const completedSse = await readSseUntil(
+      baseUrl!,
+      `${path}/events/stream`,
+      { authorization: `Bearer ${visitor.visitorToken}`, origin: ORIGIN },
+      (buffer) => buffer.includes("event: run.completed"),
+    );
+    expect(completedSse).toContain("event: run.completed");
   });
 
   it("blocks paused/unpublished turns, preserves replays and follows deploys with rollback", async () => {
