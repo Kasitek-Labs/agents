@@ -448,12 +448,14 @@ import {
   executorFor,
   executorForClient,
   fetchProviderModelsForPreset,
+  findConnectionModelDescriptor,
   getDefaultBindingRow,
   getProviderConnectionRow,
   getProviderConnectionView,
   listConnectionModels,
   listProviderConnections,
   recordProviderConnectionAudit,
+  resolveDefaultCredential,
   rotateProviderConnectionKeyInTransaction,
   setDefaultProviderBinding,
   setProviderConnectionStatus,
@@ -472,6 +474,7 @@ import {
   isActiveRunStatus,
   normalizeChatModelInput,
   shortChatTitle,
+  type ChatModelInput,
 } from "../../../packages/core/src/chat.js";
 import { WebSearchService } from "../../../packages/core/src/web-search/service.js";
 import { builtinToolCatalogue } from "../../../packages/core/src/builtin-tools.js";
@@ -812,8 +815,8 @@ async function validateDeploymentModelOverride(
   tenantId: string,
   deploymentId: string,
   modelName: string | null | undefined,
-): Promise<void> {
-  if (!modelName) return;
+): Promise<string | null> {
+  if (!modelName) return null;
   const deployment = await exec.one<{ config: AgentVersionConfig }>(
     `select av.config
      from deployments d
@@ -823,13 +826,79 @@ async function validateDeploymentModelOverride(
   );
   const config = deployment?.config;
   const connectionId = typeof config?.model?.connectionId === "string" ? config.model.connectionId.trim() : "";
-  if (!config || !connectionId) return;
+  if (!config || !connectionId) return null;
   await validateAgentModelBinding(
     exec,
     tenantId,
     { ...config, model: { ...config.model, model: modelName } },
     { requireActive: true },
   );
+  return connectionId;
+}
+
+/**
+ * Reject reasoning effort selections that are not explicitly advertised by
+ * provider model metadata for the selected connection/model. Omission remains
+ * automatic and never requires discovery.
+ */
+async function validateModelReasoningEffort(params: {
+  exec: Executor;
+  tenantId: string;
+  connectionId: string | null | undefined;
+  model: string;
+  reasoningEffort: string | null | undefined;
+  secret: string;
+  policy: ReturnType<typeof resolveProviderEndpointPolicy>;
+}): Promise<void> {
+  const reasoningEffort =
+    typeof params.reasoningEffort === "string" ? params.reasoningEffort.trim() : "";
+  if (!reasoningEffort) return;
+  const reject = (supported: string[], connectionId?: string): never => {
+    throw new ApiHttpError(
+      400,
+      "INVALID_REASONING_EFFORT",
+      `model "${params.model}" does not support reasoning effort "${reasoningEffort}"`,
+      {
+        fieldPath: "model.reasoningEffort",
+        retryable: false,
+        details: {
+          model: params.model,
+          requested: reasoningEffort,
+          supportedReasoningEfforts: supported,
+          ...(connectionId ? { connectionId } : {}),
+        },
+      },
+    );
+  };
+  let connectionId =
+    typeof params.connectionId === "string" ? params.connectionId.trim() : "";
+  if (!connectionId) {
+    const credential = await resolveDefaultCredential(
+      params.exec,
+      params.tenantId,
+      params.secret,
+    ).catch(() => undefined);
+    connectionId = credential?.connectionId ?? "";
+  }
+  if (!connectionId) reject([]);
+  let descriptor: Awaited<ReturnType<typeof findConnectionModelDescriptor>>;
+  try {
+    descriptor = await findConnectionModelDescriptor({
+      exec: params.exec,
+      tenantId: params.tenantId,
+      connectionId,
+      modelId: params.model,
+      secret: params.secret,
+      policy: params.policy,
+    });
+  } catch (error) {
+    if (error instanceof ProviderError && error.code === "UNSUPPORTED_MODEL_LISTING") {
+      reject([], connectionId);
+    }
+    throw error;
+  }
+  const supported = descriptor?.reasoningEfforts ?? [];
+  if (!supported.includes(reasoningEffort)) reject(supported, connectionId);
 }
 
 function applyUiSecurityHeaders(reply: FastifyReply): void {
@@ -1644,6 +1713,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     deploymentPinned: row.deployment_pinned === true,
     model: row.model ?? null,
     modelConnectionId: row.model_connection_id ?? null,
+    reasoningEffort: row.reasoning_effort ?? null,
     runState: row.latest_run_status ?? row.run_state ?? null,
     latestRunStatus: row.latest_run_status ?? row.run_state ?? null,
     ...extras,
@@ -6313,7 +6383,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (!mode) {
       throw new ApiHttpError(400, "INVALID_DRAFT_TEST", 'mode must be "fixture" or "live"', { fieldPath: "mode", retryable: false });
     }
-    let modelOverride: { connectionId: string; model: string } | null = null;
+    let modelOverride: { connectionId: string; model: string; reasoningEffort?: string } | null = null;
     if (body.model !== undefined && body.model !== null) {
       if (typeof body.model !== "object" || Array.isArray(body.model)) {
         throw new ApiHttpError(400, "INVALID_DRAFT_TEST", "model override must contain connectionId and model", {
@@ -6330,7 +6400,29 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           retryable: false,
         });
       }
-      modelOverride = { connectionId, model: modelName };
+      if (
+        raw.reasoningEffort !== undefined &&
+        raw.reasoningEffort !== null &&
+        typeof raw.reasoningEffort !== "string"
+      ) {
+        throw new ApiHttpError(400, "INVALID_DRAFT_TEST", "reasoningEffort must be a string", {
+          fieldPath: "model.reasoningEffort",
+          retryable: false,
+        });
+      }
+      const reasoningEffort =
+        typeof raw.reasoningEffort === "string" ? raw.reasoningEffort.trim() : "";
+      if (typeof raw.reasoningEffort === "string" && (!reasoningEffort || reasoningEffort.length > 64)) {
+        throw new ApiHttpError(400, "INVALID_DRAFT_TEST", "reasoningEffort must be a non-empty string", {
+          fieldPath: "model.reasoningEffort",
+          retryable: false,
+        });
+      }
+      modelOverride = {
+        connectionId,
+        model: modelName,
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+      };
     }
     const content = typeof body.content === "string" && body.content.trim() ? body.content.trim() : "Hello";
     if (mode === "live" && body.live !== true) {
@@ -6399,12 +6491,29 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       delete overriddenModel.contextWindow;
       delete overriddenModel.maxOutputTokens;
       delete overriddenModel.capabilities;
+      if (modelOverride.reasoningEffort) {
+        overriddenModel.reasoningEffort = modelOverride.reasoningEffort;
+      } else {
+        delete overriddenModel.reasoningEffort;
+      }
       const validated = await validateAgentModelBinding(
         executorFor(deps.db),
         scope.tenantId,
         { ...executionConfig, model: overriddenModel },
         { requireActive: true },
       );
+      await validateModelReasoningEffort({
+        exec: executorFor(deps.db),
+        tenantId: scope.tenantId,
+        connectionId:
+          typeof validated.model.connectionId === "string"
+            ? validated.model.connectionId
+            : modelOverride.connectionId,
+        model: modelOverride.model,
+        reasoningEffort: modelOverride.reasoningEffort,
+        secret: secretsKeyFor(deps.config),
+        policy: providerPolicy(),
+      });
       executionConfig = structuredClone(validated);
     }
     const sideEffects: Array<{ tool: string; mode: string }> = [];
@@ -16954,7 +17063,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     body: Record<string, any>;
     request: FastifyRequest;
     clientRequestId?: string;
-    modelInput?: { model: string; connectionId?: string | null } | null;
+    modelInput?: ChatModelInput | null;
     retryOf?: RunRow;
     reusePrompt?: { messageId: string; sequence: number; content: string };
     /** Keep the prompt in context but out of the visible transcript. */
@@ -16970,7 +17079,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     auth: AuthContext,
     session: Record<string, any>,
     body: Record<string, any>,
-    modelInput: { model: string; connectionId?: string | null } | null | undefined,
+    modelInput: ChatModelInput | null | undefined,
   ): Promise<{
     draft: Record<string, any>;
     executionConfig: AgentVersionConfig;
@@ -17019,12 +17128,29 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       delete overriddenModel.contextWindow;
       delete overriddenModel.maxOutputTokens;
       delete overriddenModel.capabilities;
+      if (modelInput.reasoningEffort) {
+        overriddenModel.reasoningEffort = modelInput.reasoningEffort;
+      } else {
+        delete overriddenModel.reasoningEffort;
+      }
       const validated = await validateAgentModelBinding(
         executorFor(deps.db),
         scope.tenantId,
         { ...executionConfig, model: overriddenModel },
         { requireActive: true },
       );
+      await validateModelReasoningEffort({
+        exec: executorFor(deps.db),
+        tenantId: scope.tenantId,
+        connectionId:
+          typeof validated.model.connectionId === "string"
+            ? validated.model.connectionId
+            : modelInput.connectionId ?? null,
+        model: modelInput.model,
+        reasoningEffort: modelInput.reasoningEffort,
+        secret: secretsKeyFor(deps.config),
+        policy: providerPolicy(),
+      });
       executionConfig = structuredClone(validated);
     }
     // Drafts never write to production memory.
@@ -17222,11 +17348,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (mode === "draft") {
       requireDraftTestPermission(auth, scope);
     }
-    let modelInput: { model: string; connectionId?: string | null } | null | undefined = input.modelInput;
+    let modelInput: ChatModelInput | null | undefined = input.modelInput;
     if (modelInput === undefined && body.model !== undefined) {
       const normalized = normalizeChatModelInput(body.model);
       if (normalized === "invalid") {
-        throw new ApiHttpError(400, "INVALID_MODEL", "model must be a non-empty string or { connectionId, model }", {
+        throw new ApiHttpError(400, "INVALID_MODEL", "model must be a non-empty string or { connectionId, model, reasoningEffort? }", {
           fieldPath: "model",
           retryable: false,
         });
@@ -17237,6 +17363,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     let effectiveModel = modelInput?.model ?? session.model ?? undefined;
     let effectiveConnectionId =
       modelInput?.connectionId !== undefined ? modelInput.connectionId : session.model_connection_id ?? null;
+    let effectiveReasoningEffort: string | null =
+      modelInput?.model !== undefined
+        ? modelInput.reasoningEffort ?? null
+        : session.reasoning_effort ?? null;
     let clearedModelOverride = false;
 
     await assertBudgetAvailable(scope);
@@ -17268,12 +17398,21 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             retryable: false,
           });
         }
-        await validateDeploymentModelOverride(
+        const validatedConnection = await validateDeploymentModelOverride(
           executorFor(deps.db),
           scope.tenantId,
           resolvedDeployment.id,
           modelInput.model,
         );
+        await validateModelReasoningEffort({
+          exec: executorFor(deps.db),
+          tenantId: scope.tenantId,
+          connectionId: validatedConnection ?? modelInput.connectionId ?? null,
+          model: modelInput.model,
+          reasoningEffort: modelInput.reasoningEffort,
+          secret: secretsKeyFor(deps.config),
+          policy: providerPolicy(),
+        });
       } else if (session.model) {
         // A chat-level model override only survives a deployment change when
         // it belongs to the new deployment's provider connection. Otherwise
@@ -17287,7 +17426,31 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
               ? resolvedDeployment.config.model.model
               : undefined;
           effectiveConnectionId = expectedConnection;
+          effectiveReasoningEffort = null;
+        } else if (effectiveReasoningEffort) {
+          await validateModelReasoningEffort({
+            exec: executorFor(deps.db),
+            tenantId: scope.tenantId,
+            connectionId: expectedConnection || sessionConnection || null,
+            model: session.model,
+            reasoningEffort: effectiveReasoningEffort,
+            secret: secretsKeyFor(deps.config),
+            policy: providerPolicy(),
+          });
         }
+      } else if (effectiveReasoningEffort) {
+        await validateModelReasoningEffort({
+          exec: executorFor(deps.db),
+          tenantId: scope.tenantId,
+          connectionId: expectedConnection || null,
+          model:
+            typeof resolvedDeployment.config?.model?.model === "string"
+              ? resolvedDeployment.config.model.model
+              : "",
+          reasoningEffort: effectiveReasoningEffort,
+          secret: secretsKeyFor(deps.config),
+          policy: providerPolicy(),
+        });
       }
       pinnedVersionId = resolvedDeployment.version_id;
       runDeploymentId = resolvedDeployment.id;
@@ -17295,6 +17458,20 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       runVersionSource = resolvedDeployment.source;
     } else {
       draftPrepared = await prepareDraftExecution(scope, auth, session, body, modelInput);
+      if (!modelInput?.model && effectiveReasoningEffort) {
+        await validateModelReasoningEffort({
+          exec: executorFor(deps.db),
+          tenantId: scope.tenantId,
+          connectionId:
+            typeof draftPrepared.executionConfig.model.connectionId === "string"
+              ? draftPrepared.executionConfig.model.connectionId
+              : null,
+          model: effectiveModel ?? draftPrepared.executionConfig.model.model,
+          reasoningEffort: effectiveReasoningEffort,
+          secret: secretsKeyFor(deps.config),
+          policy: providerPolicy(),
+        });
+      }
     }
 
     const runId = randomUUID();
@@ -17321,6 +17498,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         return chatTurnResponse(scope.tenantId, existing.session_id, existing.run_id, {
           idempotent: true,
           model: effectiveModel ?? null,
+          reasoningEffort: effectiveReasoningEffort,
         });
       }
     }
@@ -17333,6 +17511,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         return chatTurnResponse(scope.tenantId, sessionId, existing.run_id, {
           idempotent: true,
           model: effectiveModel ?? null,
+          reasoningEffort: effectiveReasoningEffort,
         });
       }
     }
@@ -17398,7 +17577,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         }
         if (clearedModelOverride) {
           await client.query(
-            `update sessions set model = null, model_connection_id = null, updated_at = now()
+            `update sessions set model = null, model_connection_id = null, reasoning_effort = null, updated_at = now()
              where session_id = $1 and tenant_id = $2`,
             [sessionId, scope.tenantId],
           );
@@ -17481,6 +17660,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
               prompt: content,
               ...(runModel ? { model: runModel } : {}),
               ...(effectiveConnectionId ? { modelConnectionId: effectiveConnectionId } : {}),
+              ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
               ...(typeof request.headers.traceparent === "string" ? { traceparent: request.headers.traceparent } : {}),
               ...(mode === "draft" && draftPrepared
                 ? {
@@ -17558,6 +17738,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           `update sessions set
              model = case when $3::boolean then $4 else model end,
              model_connection_id = case when $5::boolean then $6 else model_connection_id end,
+             reasoning_effort = case when $11::boolean then $12 else reasoning_effort end,
              title = case when title_manual = false then coalesce(nullif(title, ''), $2) else title end,
              draft_id = coalesce($7, draft_id),
              draft_revision = coalesce($8, draft_revision),
@@ -17576,6 +17757,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             draftPrepared?.draftRevision ?? null,
             draftPrepared?.draftConfigHash ?? null,
             scope.tenantId,
+            modelInput?.model !== undefined,
+            modelInput?.reasoningEffort ?? null,
           ],
         );
       });
@@ -17588,6 +17771,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return chatTurnResponse(scope.tenantId, sessionId, actualRunId, {
         idempotent: true,
         model: effectiveModel ?? null,
+        reasoningEffort: effectiveReasoningEffort,
       });
     }
     if (deps.config.executionMode === "inline") {
@@ -17601,6 +17785,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const run = await deps.db.one<RunRow>(`select * from runs where id = $1`, [runId]);
     return chatTurnResponse(scope.tenantId, sessionId, runId, {
       model: effectiveModel ?? null,
+      reasoningEffort: effectiveReasoningEffort,
       ...(draftPrepared
         ? { draftRevision: draftPrepared.draftRevision, draftConfigHash: draftPrepared.draftConfigHash }
         : {}),
@@ -17630,7 +17815,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const normalizedModel = body.model !== undefined ? normalizeChatModelInput(body.model) : undefined;
     if (normalizedModel === "invalid") {
       reply.code(400);
-      return { error: { code: "INVALID_MODEL", message: "model must be a non-empty string or { connectionId, model }" } };
+      return { error: { code: "INVALID_MODEL", message: "model must be a non-empty string or { connectionId, model, reasoningEffort? }" } };
     }
     const modelSelection = normalizedModel ?? null;
     let agentId: string | undefined = typeof body.agentId === "string" && body.agentId ? body.agentId : undefined;
@@ -17866,8 +18051,50 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         return { error: { code: "NOT_FOUND", message: "deployment not found" } };
       }
       if (modelSelection?.model) {
-        await validateDeploymentModelOverride(executorFor(deps.db), scope.tenantId, deployment.id, modelSelection.model);
+        const validatedConnection = await validateDeploymentModelOverride(
+          executorFor(deps.db),
+          scope.tenantId,
+          deployment.id,
+          modelSelection.model,
+        );
+        await validateModelReasoningEffort({
+          exec: executorFor(deps.db),
+          tenantId: scope.tenantId,
+          connectionId: validatedConnection ?? modelSelection.connectionId ?? null,
+          model: modelSelection.model,
+          reasoningEffort: modelSelection.reasoningEffort,
+          secret: secretsKeyFor(deps.config),
+          policy: providerPolicy(),
+        });
       }
+    } else if (mode === "draft" && modelSelection?.model && draftRow) {
+      const draftConfig = draftRow.config as AgentVersionConfig;
+      const connectionId = modelSelection.connectionId ?? draftConfig.model.connectionId;
+      const validated = await validateAgentModelBinding(
+        executorFor(deps.db),
+        scope.tenantId,
+        {
+          ...draftConfig,
+          model: {
+            ...draftConfig.model,
+            ...(connectionId ? { connectionId } : {}),
+            model: modelSelection.model,
+          },
+        },
+        { requireActive: true },
+      );
+      await validateModelReasoningEffort({
+        exec: executorFor(deps.db),
+        tenantId: scope.tenantId,
+        connectionId:
+          typeof validated.model.connectionId === "string"
+            ? validated.model.connectionId
+            : connectionId ?? null,
+        model: modelSelection.model,
+        reasoningEffort: modelSelection.reasoningEffort,
+        secret: secretsKeyFor(deps.config),
+        policy: providerPolicy(),
+      });
     }
 
     const owner = chatOwnerForAuth(auth);
@@ -17909,6 +18136,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       activeAgentId: mode === "live" ? deployment!.agent_id : agentId!,
       model: modelSelection?.model ?? null,
       modelConnectionId: modelSelection?.connectionId ?? null,
+      reasoningEffort: modelSelection?.reasoningEffort ?? null,
       title: requestedTitle,
       titleManual: Boolean(requestedTitle),
       mode,
@@ -17945,6 +18173,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       deploymentId: deployment?.id ?? null,
       deploymentPinned,
       model: modelSelection?.model ?? null,
+      reasoningEffort: session.reasoning_effort ?? null,
       title: session.title ?? null,
       projectId: scope.projectId,
       environmentId: scope.environmentId,
@@ -18410,12 +18639,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(400);
       return { error: { code: "INVALID_ARCHIVE", message: "archived must be a boolean" } };
     }
-    let modelSelection: { model: string; connectionId?: string | null } | null | undefined;
+    let modelSelection: ChatModelInput | null | undefined;
     if (hasModel) {
       const normalized = normalizeChatModelInput(body.model);
       if (normalized === "invalid") {
         reply.code(400);
-        return { error: { code: "INVALID_MODEL", message: "model must be a non-empty string, null or { connectionId, model }" } };
+        return { error: { code: "INVALID_MODEL", message: "model must be a non-empty string, null or { connectionId, model, reasoningEffort? }" } };
       }
       modelSelection = normalized ?? null;
     }
@@ -18439,7 +18668,21 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             retryable: false,
           });
         }
-        await validateDeploymentModelOverride(executorFor(deps.db), scope.tenantId, deployment.id, modelSelection.model);
+        const validatedConnection = await validateDeploymentModelOverride(
+          executorFor(deps.db),
+          scope.tenantId,
+          deployment.id,
+          modelSelection.model,
+        );
+        await validateModelReasoningEffort({
+          exec: executorFor(deps.db),
+          tenantId: scope.tenantId,
+          connectionId: validatedConnection ?? modelSelection.connectionId ?? expectedConnection ?? null,
+          model: modelSelection.model,
+          reasoningEffort: modelSelection.reasoningEffort,
+          secret: secretsKeyFor(deps.config),
+          policy: providerPolicy(),
+        });
       } else if (row.mode === "draft") {
         const draft = await deps.db.one<{ config: AgentVersionConfig }>(
           `select config from agent_drafts
@@ -18449,7 +18692,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         );
         if (draft) {
           const connectionId = modelSelection.connectionId ?? draft.config.model.connectionId;
-          await validateAgentModelBinding(
+          const validated = await validateAgentModelBinding(
             executorFor(deps.db),
             scope.tenantId,
             {
@@ -18462,6 +18705,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             },
             { requireActive: true },
           );
+          await validateModelReasoningEffort({
+            exec: executorFor(deps.db),
+            tenantId: scope.tenantId,
+            connectionId:
+              typeof validated.model.connectionId === "string"
+                ? validated.model.connectionId
+                : connectionId ?? null,
+            model: modelSelection.model,
+            reasoningEffort: modelSelection.reasoningEffort,
+            secret: secretsKeyFor(deps.config),
+            policy: providerPolicy(),
+          });
         }
       }
     }
@@ -18470,6 +18725,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         `update sessions set
            model = case when $3::boolean then $4 else model end,
            model_connection_id = case when $5::boolean then $6 else model_connection_id end,
+           reasoning_effort = case when $12::boolean then $13 else reasoning_effort end,
            title = case when $7::boolean then $8 else title end,
            title_manual = case when $7::boolean then true else title_manual end,
            archived_at = case when $9::boolean then (case when $10::boolean then now() else null end) else archived_at end,
@@ -18490,6 +18746,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           hasArchived,
           body.archived === true,
           expectedRevision ?? null,
+          hasModel,
+          modelSelection?.reasoningEffort ?? null,
         ],
       );
       if (!result.rows[0] && expectedRevision === undefined) {
@@ -18510,6 +18768,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     await auditScoped(deps.db, auth, scope, "session.update", "session", id, {
       title: hasTitle,
       model: hasModel,
+      reasoningEffort: hasModel ? modelSelection?.reasoningEffort ?? null : undefined,
       archived: hasArchived ? body.archived : undefined,
     });
     return { session: serializeChatSession(updated), revision: Number(updated.revision) };
@@ -21269,10 +21528,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
            fork_session_id, fork_boundary_sequence, deployment_id, active_agent_id,
            parent_agent_id, model, model_connection_id, title, title_manual, head_sequence, descriptor,
            project_id, environment_id, mode, owner_principal_id, owner_kind, origin, revision,
-           last_activity_at, draft_id, draft_revision, draft_config_hash, deployment_pinned
+           last_activity_at, draft_id, draft_revision, draft_config_hash, deployment_pinned, reasoning_effort
          ) values (
            $1, $2, 'fork', 'user', $3, $4, $3, $5, $6, $7, $8, $9, $10, $11, $12, $5, $13::jsonb,
-           $14, $15, $16, $17, $18, $19, 1, now(), $20, $21, $22, $23
+           $14, $15, $16, $17, $18, $19, 1, now(), $20, $21, $22, $23, $24
          )`,
         [
           forkId,
@@ -21306,6 +21565,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           source.draft_revision ?? null,
           source.draft_config_hash ?? null,
           source.deployment_pinned === true,
+          source.reasoning_effort ?? null,
         ],
       );
       await client.query(

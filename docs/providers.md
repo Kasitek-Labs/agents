@@ -126,11 +126,31 @@ manual refresh invalidate it. Upstream discovery is bounded (10 s timeout, at mo
   published versions, deployments and workspace default stay unchanged; requests
   without `model` use the draft binding.
 - Live session model overrides (`POST /v1/sessions`,
-  `POST /v1/sessions/:id/messages`, `PATCH /v1/sessions/:id`) accept only a model
-  ID and keep the pinned deployment's connection binding fixed. Bound deployments
-  validate the tenant-owned active connection, capabilities and managed free-model
-  restrictions; `PATCH` with `model: null` clears the per-session override. Unbound
-  legacy deployments keep their existing compatibility path.
+  `POST /v1/sessions/:id/messages`, `PATCH /v1/sessions/:id`) accept a model ID
+  or `{ model, connectionId?, reasoningEffort? }` and keep the pinned deployment's
+  connection binding fixed. Bound deployments validate the tenant-owned active
+  connection, capabilities and managed free-model restrictions; `PATCH` with
+  `model: null` clears the per-session override. Unbound legacy deployments keep
+  their existing compatibility path.
+- Model discovery returns `reasoningEfforts?: string[]` only when the provider
+  publishes explicit per-model effort metadata: OpenRouter
+  `reasoning.supported_efforts` (excluding `none` when `mandatory: true`),
+  Anthropic `capabilities.effort`, and DeepSeek `effort.supported_levels`.
+  OpenAI `/models`, Google model listings and other providers do not expose
+  per-model effort enums, so the field is omitted rather than fabricated. The
+  managed `kasitek-auto` catalogue preserves `reasoningEfforts` returned by the
+  Cloud gateway.
+- Session selection `reasoningEffort` is persisted on `sessions.reasoning_effort`
+  (migration `0078_session_reasoning_effort`), surfaced as
+  `session.reasoningEffort: string | null` on chat reads, and omitted/null means
+  the provider/model default. Non-empty values must be explicitly advertised for
+  the selected connection/model or the request fails `400 INVALID_REASONING_EFFORT`.
+  Draft sandbox `POST /v1/agent-drafts/:id/test-runs` and durable Draft chats use
+  the same validation. At execution the selection resolves to runtime
+  `ModelConfig.reasoningEffort` / `ModelRequest.reasoningEffort` and adapters map
+  it to OpenAI Chat `reasoning_effort`, OpenAI Responses `reasoning.effort`,
+  Anthropic Messages `output_config.effort`, or Gemini
+  `generationConfig.thinkingConfig.thinkingLevel`; omission sends none of these.
 - `createProviderAwareModelFactory` resolves explicit bindings to that exact
   tenant-owned connection at execution time for inline, queue and engine workers.
   A missing, disabled or decrypt-failed binding throws an actionable

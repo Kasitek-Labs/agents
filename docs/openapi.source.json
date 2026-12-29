@@ -2870,6 +2870,13 @@
               "null"
             ]
           },
+          "reasoningEffort": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Selected provider reasoning effort level; null means the provider/model default."
+          },
           "draftId": {
             "type": [
               "string",
@@ -3131,6 +3138,13 @@
                   },
                   "model": {
                     "type": "string"
+                  },
+                  "reasoningEffort": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default."
                   }
                 },
                 "required": [
@@ -3200,6 +3214,13 @@
                   },
                   "model": {
                     "type": "string"
+                  },
+                  "reasoningEffort": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default."
                   }
                 },
                 "required": [
@@ -3255,6 +3276,13 @@
                   },
                   "model": {
                     "type": "string"
+                  },
+                  "reasoningEffort": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default."
                   }
                 },
                 "required": [
@@ -3290,6 +3318,13 @@
                   },
                   "model": {
                     "type": "string"
+                  },
+                  "reasoningEffort": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default."
                   }
                 },
                 "required": [
@@ -15175,6 +15210,13 @@
                       },
                       "model": {
                         "type": "string"
+                      },
+                      "reasoningEffort": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default."
                       }
                     },
                     "required": [

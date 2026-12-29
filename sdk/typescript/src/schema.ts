@@ -11379,6 +11379,8 @@ export interface paths {
                         model?: {
                             connectionId: string;
                             model: string;
+                            /** @description Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default. */
+                            reasoningEffort?: string | null;
                         };
                     };
                 };
@@ -32189,6 +32191,8 @@ export interface components {
             environmentId?: string | null;
             model?: string | null;
             modelConnectionId?: string | null;
+            /** @description Selected provider reasoning effort level; null means the provider/model default. */
+            reasoningEffort?: string | null;
             draftId?: string | null;
             draftRevision?: number | null;
             draftConfigHash?: string | null;
@@ -32260,6 +32264,8 @@ export interface components {
             model?: string | {
                 connectionId?: string | null;
                 model: string;
+                /** @description Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default. */
+                reasoningEffort?: string | null;
             } | null;
             title?: string | null;
             memorySubject?: {
@@ -32277,6 +32283,8 @@ export interface components {
             model?: string | {
                 connectionId?: string | null;
                 model: string;
+                /** @description Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default. */
+                reasoningEffort?: string | null;
             } | null;
             archived?: boolean;
             expectedRevision?: number;
@@ -32289,6 +32297,8 @@ export interface components {
             model?: string | {
                 connectionId?: string | null;
                 model: string;
+                /** @description Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default. */
+                reasoningEffort?: string | null;
             };
         };
         ChatRetryRequest: {
@@ -32297,6 +32307,8 @@ export interface components {
             model?: string | {
                 connectionId?: string | null;
                 model: string;
+                /** @description Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default. */
+                reasoningEffort?: string | null;
             };
         };
         ChatContinueRequest: {

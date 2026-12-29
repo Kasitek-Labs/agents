@@ -525,7 +525,7 @@ packages:
         optional: true
 
   '@kasitek/runtime@file:vendor/kasitek-runtime-0.1.0.tgz':
-    resolution: {integrity: sha512-WaXgN5nPF5mL4QVSvJizCNmy7mW02KJ5O+wfkIbSwYRYqXy60IOVHWgLV5CcOlmEn6OfrZ+g78Yh+oy1JexbCw==, tarball: file:vendor/kasitek-runtime-0.1.0.tgz}
+    resolution: {integrity: sha512-/X6PqmzmWGxCC1Pq60rHqv1gcO1PpXa1en0Ja/78eROJzcl02BZHSDJTnV5s+4f1MLZcUySd+2yzMCtsMh9HZw==, tarball: file:vendor/kasitek-runtime-0.1.0.tgz}
     version: 0.1.0
     engines: {node: '>=24'}
 
