@@ -21234,7 +21234,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
     const events = await deps.db.query(
       `select id, type, data, created_at from run_events
-       where run_id = $1 and type <> 'text.delta' order by id asc`,
+       where run_id = $1 and type not in ('text.delta', 'reasoning.delta') order by id asc`,
       [id],
     );
     return { run, events };
@@ -22299,7 +22299,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return {
       events: await deps.db.query(
         `select id, type, data, created_at from run_events
-         where run_id = $1 and type <> 'text.delta' order by id asc`,
+         where run_id = $1 and type not in ('text.delta', 'reasoning.delta') order by id asc`,
         [id],
       ),
     };

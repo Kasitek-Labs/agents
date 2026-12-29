@@ -1516,6 +1516,9 @@ export class LocalRunExecutor implements RunExecutor {
     let streamTurn = 0;
     let streamMessageId: string | undefined;
     let streamTimer: ReturnType<typeof setTimeout> | undefined;
+    let streamReasoning = "";
+    let streamReasoningTurn = 0;
+    let streamReasoningTimer: ReturnType<typeof setTimeout> | undefined;
     let eventWriteChain: Promise<unknown> = Promise.resolve();
     const enqueueEvent = (type: string, data: Record<string, unknown>) => {
       const write = eventWriteChain.then(() => this.appendEvent(run, type, data, claim));
@@ -1535,6 +1538,21 @@ export class LocalRunExecutor implements RunExecutor {
         runId: run.id,
         turn: streamTurn,
         ...(streamMessageId ? { messageId: streamMessageId } : {}),
+        delta,
+      });
+    };
+    const flushStreamReasoning = () => {
+      if (streamReasoningTimer) {
+        clearTimeout(streamReasoningTimer);
+        streamReasoningTimer = undefined;
+      }
+      if (!streamReasoning) return;
+      const delta = streamReasoning;
+      streamReasoning = "";
+      enqueueEvent("reasoning.delta", {
+        type: "reasoning.delta",
+        runId: run.id,
+        turn: streamReasoningTurn,
         delta,
       });
     };
@@ -1695,8 +1713,27 @@ export class LocalRunExecutor implements RunExecutor {
           return;
         }
         tracker?.observe(event);
+        if (event.type === "reasoning.delta") {
+          if (event.runId !== run.id) return;
+          flushStreamText();
+          if (streamReasoning && event.turn !== streamReasoningTurn) {
+            flushStreamReasoning();
+          }
+          streamReasoningTurn = event.turn;
+          streamReasoning += event.delta;
+          if (streamReasoning.length >= streamTextFlushChars) {
+            flushStreamReasoning();
+          } else if (!streamReasoningTimer) {
+            streamReasoningTimer = setTimeout(() => {
+              streamReasoningTimer = undefined;
+              flushStreamReasoning();
+            }, streamTextFlushMs);
+          }
+          return;
+        }
         if (event.type === "text.delta") {
           if (event.runId !== run.id) return;
+          flushStreamReasoning();
           if (event.messageId && streamMessageId && event.messageId !== streamMessageId) {
             flushStreamText();
           }
@@ -1713,6 +1750,7 @@ export class LocalRunExecutor implements RunExecutor {
           }
           return;
         }
+        flushStreamReasoning();
         flushStreamText();
         if (event.type === "message.started" && event.runId === run.id) {
           streamMessageId = event.messageId;
@@ -1958,6 +1996,7 @@ export class LocalRunExecutor implements RunExecutor {
       // Flush asynchronous event/status projections before writing the
       // terminal or waiting status. Otherwise a slow `run.started` projection
       // can race and overwrite `waiting` with `running` after the transaction.
+      flushStreamReasoning();
       flushStreamText();
       await eventWriteChain.catch(() => undefined);
       await Promise.allSettled(pendingEvents);
@@ -2005,6 +2044,7 @@ export class LocalRunExecutor implements RunExecutor {
             ? providerError.details.category
             : providerError.code.toLowerCase())
         : undefined;
+      flushStreamReasoning();
       flushStreamText();
       await eventWriteChain.catch(() => undefined);
       await Promise.allSettled(pendingEvents);
@@ -2042,6 +2082,7 @@ export class LocalRunExecutor implements RunExecutor {
             : {}),
       }, claim);
     } finally {
+      flushStreamReasoning();
       flushStreamText();
       await Promise.allSettled(toolClosers.map((close) => close()));
       await eventWriteChain.catch(() => undefined);
