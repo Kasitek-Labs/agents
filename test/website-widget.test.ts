@@ -602,6 +602,37 @@ describe("website widget public contract", () => {
     expect(JSON.parse(storage.get(storageKey())!).sessionId).toBe("new-session");
   });
 
+  it("loads older history using backward cursors in chronological order", async () => {
+    const fetch = async (url: string, init: RequestInit = {}) => {
+      if (url.endsWith("/config")) return jsonResponse({ appearance: {}, available: true });
+      if (url.endsWith("/sessions") && init.method === "POST") {
+        return jsonResponse({ sessionId: "s1", visitorToken: "wvt_1" }, 201);
+      }
+      if (url.includes("/events/stream")) return sseResponse([], { keepOpen: true }).response;
+      if (url.endsWith("/messages?before=2")) {
+        return jsonResponse({
+          messages: [{ id: "old", role: "user", content: "Earlier question" }],
+          hasMore: false,
+        });
+      }
+      if (url.endsWith("/messages")) {
+        return jsonResponse({
+          messages: [{ id: "new", role: "assistant", content: "Later answer" }],
+          hasMore: true, nextCursor: "2",
+        });
+      }
+      throw new Error(`Unexpected request ${url}`);
+    };
+    const widget = mountWidget({ script: websiteWidgetScript("wk_test"), fetch: fetch as any });
+    await settle();
+    widget.launcher.onclick();
+    await settle();
+    const text = widget.log().textContent;
+    expect(text).toContain("Earlier question");
+    expect(text).toContain("Later answer");
+    expect(text.indexOf("Earlier question")).toBeLessThan(text.indexOf("Later answer"));
+  });
+
   it("honors paused/unavailable state and blocks session creation", async () => {
     const requests: string[] = [];
     const fetch = async (url: string) => {

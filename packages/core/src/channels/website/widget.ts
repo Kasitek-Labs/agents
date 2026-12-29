@@ -464,10 +464,10 @@ export function websiteWidgetScript(
     if(!sessionId||!visitorToken)return;
     const collected=[];let after=null,pages=0;
     while(pages<20){
-      const query=after?'?after='+encodeURIComponent(after):'';
+      const query=after?'?before='+encodeURIComponent(after):'';
       const data=await request('/sessions/'+encodeURIComponent(sessionId)+'/messages'+query,{auth:true});
       const list=Array.isArray(data.messages)?data.messages:Array.isArray(data.items)?data.items:[];
-      for(const item of list){const message=normalizeMessage(item);if(!message.id&&!message.body)continue;const index=message.id?collected.findIndex(existing=>existing.id===message.id):-1;if(index>=0)collected[index]=message;else collected.push(message)}
+      for(const item of list.slice().reverse()){const message=normalizeMessage(item);if(!message.id&&!message.body)continue;const index=message.id?collected.findIndex(existing=>existing.id===message.id):-1;if(index>=0)collected[index]=message;else collected.unshift(message)}
       const next=typeof data.nextCursor==='string'?data.nextCursor:typeof data.next==='string'?data.next:null;
       if(!data.hasMore||!next||next===after)break;
       after=next;pages++;
