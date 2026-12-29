@@ -3491,6 +3491,462 @@
             }
           }
         ]
+      },
+      "ChannelAppearance": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "accent": {
+            "type": "string",
+            "pattern": "^#[0-9a-fA-F]{6}$"
+          },
+          "title": {
+            "type": "string"
+          },
+          "subtitle": {
+            "type": "string"
+          },
+          "theme": {
+            "type": "string",
+            "enum": [
+              "light",
+              "dark"
+            ]
+          },
+          "greeting": {
+            "type": "string"
+          },
+          "launcherLabel": {
+            "type": "string"
+          },
+          "position": {
+            "type": "string",
+            "enum": [
+              "bottom-right",
+              "bottom-left"
+            ]
+          },
+          "quickReplies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 5
+          },
+          "avatarUrl": {
+            "type": "string"
+          },
+          "launcherSize": {
+            "type": "integer",
+            "minimum": 44,
+            "maximum": 96
+          },
+          "windowWidth": {
+            "type": "integer",
+            "minimum": 300,
+            "maximum": 600
+          },
+          "windowHeight": {
+            "type": "integer",
+            "minimum": 360,
+            "maximum": 800
+          },
+          "borderRadius": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 28
+          },
+          "launcherOffset": {
+            "type": "integer",
+            "minimum": 8,
+            "maximum": 48
+          },
+          "showBranding": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ChannelConfig": {
+        "type": "object",
+        "properties": {
+          "appearance": {
+            "$ref": "#/components/schemas/ChannelAppearance"
+          },
+          "allowedOrigins": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20
+          },
+          "limits": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": false
+      },
+      "ChannelReadiness": {
+        "type": "object",
+        "required": [
+          "ready",
+          "reason",
+          "credentialsConfigured",
+          "lastEventAt"
+        ],
+        "properties": {
+          "ready": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "AGENT_NOT_DEPLOYED",
+              "CHANNEL_PAUSED",
+              "MISSING_CREDENTIALS",
+              "MISSING_ORIGINS",
+              "PUBLIC_URL_UNSET",
+              null
+            ]
+          },
+          "credentialsConfigured": {
+            "type": "boolean"
+          },
+          "lastEventAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "AgentChannel": {
+        "type": "object",
+        "required": [
+          "id",
+          "tenantId",
+          "projectId",
+          "environmentId",
+          "agentId",
+          "kind",
+          "name",
+          "status",
+          "publicKey",
+          "revision",
+          "config",
+          "credentialsConfigured",
+          "webhookSecretConfigured",
+          "lastEventAt",
+          "readiness",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "tenantId": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "environmentId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "agentId": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "website",
+              "whatsapp",
+              "facebook",
+              "instagram",
+              "telegram"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "paused"
+            ]
+          },
+          "publicKey": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "config": {
+            "$ref": "#/components/schemas/ChannelConfig"
+          },
+          "credentialsConfigured": {
+            "type": "boolean"
+          },
+          "webhookSecretConfigured": {
+            "type": "boolean"
+          },
+          "lastEventAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "readiness": {
+            "$ref": "#/components/schemas/ChannelReadiness"
+          },
+          "scriptUrl": {
+            "type": "string"
+          },
+          "embedSnippet": {
+            "type": "string"
+          },
+          "webhookUrl": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "ChannelCatalogue": {
+        "type": "object",
+        "required": [
+          "kinds",
+          "defaultWebsiteAppearance",
+          "defaultAppearance",
+          "defaultLimits",
+          "limits",
+          "allowedOrigins"
+        ],
+        "properties": {
+          "kinds": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "kind",
+                "name",
+                "label",
+                "description",
+                "implemented",
+                "setup",
+                "assetLabel",
+                "requiresCredentials",
+                "requiresOrigins",
+                "supportsAppearance",
+                "capabilities",
+                "restrictions",
+                "configurableLimits"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "implemented": {
+                  "type": "boolean"
+                },
+                "setup": {
+                  "type": "string"
+                },
+                "assetLabel": {
+                  "type": "string"
+                },
+                "requiresCredentials": {
+                  "type": "boolean"
+                },
+                "requiresOrigins": {
+                  "type": "boolean"
+                },
+                "supportsAppearance": {
+                  "type": "boolean"
+                },
+                "capabilities": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "restrictions": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "configurableLimits": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "defaultWebsiteAppearance": {
+            "$ref": "#/components/schemas/ChannelAppearance"
+          },
+          "defaultAppearance": {
+            "$ref": "#/components/schemas/ChannelAppearance"
+          },
+          "defaultLimits": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "limits": {
+            "type": "object",
+            "properties": {
+              "defaults": {
+                "type": "object",
+                "additionalProperties": true
+              },
+              "bounds": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          },
+          "allowedOrigins": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      },
+      "ChannelCreateRequest": {
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "website"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "paused"
+            ]
+          },
+          "config": {
+            "$ref": "#/components/schemas/ChannelConfig"
+          },
+          "appearance": {
+            "$ref": "#/components/schemas/ChannelAppearance"
+          },
+          "allowedOrigins": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20
+          },
+          "limits": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "credentials": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Write-only provider credentials; never returned by reads."
+          }
+        }
+      },
+      "ChannelUpdateRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "paused"
+            ]
+          },
+          "config": {
+            "$ref": "#/components/schemas/ChannelConfig"
+          },
+          "appearance": {
+            "$ref": "#/components/schemas/ChannelAppearance"
+          },
+          "allowedOrigins": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20
+          },
+          "limits": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "credentials": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description": "Write-only credential patch; null clears stored credentials."
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
       }
     }
   },
@@ -35335,6 +35791,453 @@
           },
           "409": {
             "description": "connection name conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/channels/catalogue": {
+      "get": {
+        "tags": [
+          "Channels"
+        ],
+        "summary": "Read implemented channel kinds, capabilities, limits and default website appearance",
+        "responses": {
+          "200": {
+            "description": "Channel catalogue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelCatalogue"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "quota or rate limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/agents/{id}/channels": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "tags": [
+          "Channels"
+        ],
+        "summary": "List channels bound to an agent in workspace scope",
+        "responses": {
+          "200": {
+            "description": "Agent channels",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "channels"
+                  ],
+                  "properties": {
+                    "channels": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/AgentChannel"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "agent not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Channels"
+        ],
+        "summary": "Create a channel bound to an agent (configuration is allowed before deployment)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChannelCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Channel created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "channel"
+                  ],
+                  "properties": {
+                    "channel": {
+                      "$ref": "#/components/schemas/AgentChannel"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid channel kind, origin, appearance or credentials with field errors",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "agent not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "quota or rate limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/channels/{channelId}": {
+      "parameters": [
+        {
+          "name": "channelId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "tags": [
+          "Channels"
+        ],
+        "summary": "Read a channel, its generated embed/webhook URLs and readiness",
+        "responses": {
+          "200": {
+            "description": "Channel detail",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "channel"
+                  ],
+                  "properties": {
+                    "channel": {
+                      "$ref": "#/components/schemas/AgentChannel"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "channel not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "Channels"
+        ],
+        "summary": "Update channel configuration with optimistic revision or If-Match checks",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Expected channel revision, for example \"2\"."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChannelUpdateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Channel updated",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "channel"
+                  ],
+                  "properties": {
+                    "channel": {
+                      "$ref": "#/components/schemas/AgentChannel"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid revision, appearance, origin, limits or credentials with field errors",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "channel not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "revision conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Channels"
+        ],
+        "summary": "Delete a channel and revoke its public identifiers",
+        "responses": {
+          "200": {
+            "description": "Channel deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "deleted"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "deleted": {
+                      "type": "boolean",
+                      "const": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "channel not found",
             "content": {
               "application/json": {
                 "schema": {

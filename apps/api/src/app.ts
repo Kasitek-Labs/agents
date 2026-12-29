@@ -135,6 +135,10 @@ import {
   validateFrontendRegistration,
 } from "../../../packages/core/src/frontend-tools.js";
 import {
+  ChannelError,
+  createChannelService,
+} from "../../../packages/core/src/channels/index.js";
+import {
   archiveCatalogResource,
   commitEvaluationImport,
   exportEvaluationSuite,
@@ -2040,6 +2044,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const path = new URL(rawUrl, "http://local").pathname;
     if (path === "/v1/auth/me") return undefined;
     if (path.startsWith("/v1/agents")) return method === "GET" ? "agents:read" : "agents:write";
+    if (path.startsWith("/v1/channels")) return method === "GET" ? "agents:read" : "agents:write";
     if (path.startsWith("/v1/tools")) return method === "GET" ? "tools:read" : "tools:write";
     if (path.startsWith("/v1/knowledge")) return method === "GET" ? "knowledge:read" : "knowledge:write";
     if (path.startsWith("/v1/memory")) return method === "GET" ? "memory:read" : "memory:write";
@@ -24263,6 +24268,249 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       };
     } catch (error) {
       return memoryControlError(reply, error);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Agent channel management (Phase 1A): scoped CRUD for channel configuration,
+  // readiness and generated embed/webhook URLs. Public widget and webhook
+  // execution routes are intentionally separate and not registered here.
+  // ---------------------------------------------------------------------------
+
+  const channels = createChannelService(deps.db, deps.config);
+  const channelCallerFor = (auth: AuthContext, scope: ResolvedScope) => ({
+    tenantId: scope.tenantId,
+    principalId: auth.principalId,
+    grants: scope.via === "operator-grant" ? scope.grantPermissions : auth.grants,
+    role: scope.via === "operator-grant" ? ("user" as const) : auth.role,
+    scopedGrants: scope.via === "operator-grant" ? true : auth.scopedGrants,
+    restrictedProjectId: auth.restrictedProjectId ?? null,
+  });
+  const channelError = (error: unknown): never => {
+    if (error instanceof ChannelError) {
+      const details =
+        error.details && Object.keys(error.details).length > 0 ? error.details : undefined;
+      throw new ApiHttpError(error.statusCode, error.code, error.message, {
+        retryable: error.retryable,
+        ...(error.fieldPath !== undefined ? { fieldPath: error.fieldPath } : {}),
+        ...(details !== undefined ? { details } : {}),
+      });
+    }
+    throw error;
+  };
+  const channelPermissionsFor = (auth: AuthContext, scope: ResolvedScope) =>
+    workspacePermissions(
+      auth,
+      scope.via === "operator-grant"
+        ? { via: "operator-grant", grantPermissions: scope.grantPermissions }
+        : {},
+    );
+  const loadChannelAgentAccess = async (
+    auth: AuthContext,
+    agentId: string,
+    action: "read" | "author",
+    requested: ReturnType<typeof requestedScope>,
+  ): Promise<{ agent: WorkspaceAgentBaseRow; scope: ResolvedScope }> => {
+    let scope = await resolveScope(
+      deps.db,
+      auth,
+      action === "read" ? "agents:read" : "agents:write",
+      requested,
+    );
+    const agent = await deps.db.one<WorkspaceAgentBaseRow>(
+      `select id, tenant_id, name, project_id, environment_id, lifecycle_mode,
+              created_via, created_at, updated_at
+       from agents where id = $1 and tenant_id = $2`,
+      [agentId, scope.tenantId],
+    );
+    if (!agent) {
+      throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
+    }
+    if (agent.lifecycle_mode && scope.via === "member") {
+      const resolved = await resolveWorkspaceAgentScope(auth, agent);
+      assertWorkspaceAction(resolved.permissions, action);
+      scope = resolved.scope;
+    } else {
+      if (!resourceInScope(agent, scope)) {
+        throw new ApiHttpError(404, "NOT_FOUND", "agent not found", { retryable: false });
+      }
+      if (!channelPermissionsFor(auth, scope)[action]) {
+        workspaceActionDenied(action);
+      }
+    }
+    return { agent, scope };
+  };
+  const loadChannelAccess = async (
+    auth: AuthContext,
+    channelId: string,
+    action: "read" | "author",
+    requested: ReturnType<typeof requestedScope>,
+  ): Promise<{ agent: WorkspaceAgentBaseRow; scope: ResolvedScope }> => {
+    const initialScope = await resolveScope(
+      deps.db,
+      auth,
+      action === "read" ? "agents:read" : "agents:write",
+      requested,
+    );
+    const row = await deps.db.one<{
+      id: string;
+      tenant_id: string;
+      agent_id: string;
+      project_id: string | null;
+      environment_id: string | null;
+    }>(
+      `select id, tenant_id, agent_id, project_id, environment_id
+       from agent_channels where id = $1 and tenant_id = $2`,
+      [channelId, initialScope.tenantId],
+    );
+    if (!row) {
+      throw new ApiHttpError(404, "NOT_FOUND", "channel not found", { retryable: false });
+    }
+    const { agent, scope } = await loadChannelAgentAccess(auth, row.agent_id, action, requested);
+    if (
+      (row.project_id ?? null) !== (agent.project_id ?? null) ||
+      (row.environment_id ?? null) !== (agent.environment_id ?? null) ||
+      !resourceInScope(row, scope)
+    ) {
+      throw new ApiHttpError(404, "NOT_FOUND", "channel not found", { retryable: false });
+    }
+    return { agent, scope };
+  };
+  const channelInAgentScope = (
+    channel: { projectId: string | null; environmentId: string | null },
+    agent: WorkspaceAgentBaseRow,
+  ): boolean =>
+    (channel.projectId ?? null) === (agent.project_id ?? null) &&
+    (channel.environmentId ?? null) === (agent.environment_id ?? null);
+
+  app.get("/v1/channels/catalogue", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    if (!channelPermissionsFor(auth, scope).read) {
+      workspaceActionDenied("read");
+    }
+    return channels.catalogue();
+  });
+
+  app.get("/v1/agents/:id/channels", async (request) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const { agent, scope } = await loadChannelAgentAccess(
+      auth,
+      id,
+      "read",
+      requestedScope(request),
+    );
+    try {
+      const list = await channels.listChannels(channelCallerFor(auth, scope), agent.id);
+      return { channels: list.filter((channel) => channelInAgentScope(channel, agent)) };
+    } catch (error) {
+      return channelError(error);
+    }
+  });
+
+  app.post("/v1/agents/:id/channels", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const { agent, scope } = await loadChannelAgentAccess(
+      auth,
+      id,
+      "author",
+      requestedScope(request),
+    );
+    try {
+      const channel = await channels.createChannel(
+        channelCallerFor(auth, scope),
+        agent.id,
+        request.body,
+      );
+      await auditScoped(deps.db, auth, scope, "channel.create", "agent_channel", channel.id, {
+        agentId: agent.id,
+        kind: channel.kind,
+        name: channel.name,
+      });
+      reply.code(201);
+      reply.header("etag", etagForRevision(channel.revision));
+      return { channel };
+    } catch (error) {
+      return channelError(error);
+    }
+  });
+
+  app.get("/v1/channels/:channelId", async (request, reply) => {
+    const auth = request.auth!;
+    const { channelId } = request.params as { channelId: string };
+    const { scope } = await loadChannelAccess(auth, channelId, "read", requestedScope(request));
+    try {
+      const channel = await channels.getChannel(channelCallerFor(auth, scope), channelId);
+      reply.header("etag", etagForRevision(channel.revision));
+      return { channel };
+    } catch (error) {
+      return channelError(error);
+    }
+  });
+
+  app.patch("/v1/channels/:channelId", async (request, reply) => {
+    const auth = request.auth!;
+    const { channelId } = request.params as { channelId: string };
+    const rawBody = request.body;
+    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+      throw new ApiHttpError(400, "INVALID_CHANNEL_REQUEST", "Request body must be an object.", {
+        fieldPath: "body",
+        retryable: false,
+      });
+    }
+    const body = rawBody as Record<string, unknown>;
+    const expected = parseExpectedRevision(request, body);
+    if (expected === undefined) {
+      throw new ApiHttpError(400, "REVISION_REQUIRED", "If-Match or revision is required", {
+        fieldPath: "revision",
+        retryable: false,
+      });
+    }
+    const { scope } = await loadChannelAccess(
+      auth,
+      channelId,
+      "author",
+      requestedScope(request),
+    );
+    try {
+      const input = { ...body, expectedRevision: expected, revision: expected };
+      const channel = await channels.updateChannel(
+        channelCallerFor(auth, scope),
+        channelId,
+        input,
+      );
+      await auditScoped(deps.db, auth, scope, "channel.update", "agent_channel", channel.id, {
+        agentId: channel.agentId,
+        name: channel.name,
+        status: channel.status,
+        revision: channel.revision,
+      });
+      reply.header("etag", etagForRevision(channel.revision));
+      return { channel };
+    } catch (error) {
+      return channelError(error);
+    }
+  });
+
+  app.delete("/v1/channels/:channelId", async (request) => {
+    const auth = request.auth!;
+    const { channelId } = request.params as { channelId: string };
+    const { agent, scope } = await loadChannelAccess(
+      auth,
+      channelId,
+      "author",
+      requestedScope(request),
+    );
+    try {
+      const result = await channels.deleteChannel(channelCallerFor(auth, scope), channelId);
+      await auditScoped(deps.db, auth, scope, "channel.delete", "agent_channel", channelId, {
+        agentId: agent.id,
+      });
+      return result;
+    } catch (error) {
+      return channelError(error);
     }
   });
 
