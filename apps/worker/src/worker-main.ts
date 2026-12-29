@@ -8,6 +8,7 @@ import { tracerFromEnv } from "../../../packages/core/src/telemetry.js";
 import { createKnowledgeService } from "../../../packages/core/src/knowledge/index.js";
 import { createMcpConnectionService } from "../../../packages/core/src/mcp/index.js";
 import { WebhookDispatcher } from "../../../packages/core/src/webhooks.js";
+import { ChannelDeliveryRuntime } from "../../../packages/core/src/channels/delivery.js";
 import { reconcileEvaluationWorker } from "../../../packages/core/src/evaluations/worker.js";
 import { heartbeatWorker, markWorkerStopped } from "../../../packages/core/src/operations.js";
 
@@ -44,6 +45,10 @@ const webhookDispatcher = new WebhookDispatcher(
   secretsKeyFor(config),
   `${config.workerId}-webhooks`,
 );
+const channelDelivery = new ChannelDeliveryRuntime(db, {
+  secretsKey: secretsKeyFor(config),
+  workerId: `${config.workerId}-channels`,
+});
 async function startEvaluationReconciler(signal: AbortSignal, intervalMs = 30_000): Promise<void> {
   while (!signal.aborted) {
     await reconcileEvaluationWorker(db, { owner: `${config.workerId}-evaluations` }).catch(() => undefined);
@@ -98,6 +103,7 @@ await Promise.all([
   worker.start(controller.signal),
   startWorkerHeartbeat(controller.signal),
   outboundDisabled ? Promise.resolve() : webhookDispatcher.start(controller.signal),
+  outboundDisabled ? Promise.resolve() : channelDelivery.start(controller.signal),
   outboundDisabled ? Promise.resolve() : startEvaluationReconciler(controller.signal),
   knowledgeStart,
 ]);

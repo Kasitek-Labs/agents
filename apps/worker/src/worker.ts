@@ -1,6 +1,7 @@
 import type { Database } from "../../../packages/db/src/db.js";
 import type { LocalRunExecutor } from "../../../packages/core/src/executor.js";
 import { releaseChannelSpendReservation } from "../../../packages/core/src/channels/spend.js";
+import { processChannelRunReplies } from "../../../packages/core/src/channels/delivery.js";
 import {
   createTraceparent,
   parseTraceparent,
@@ -154,6 +155,7 @@ export class LocalWorker {
         signal: controller.signal,
         ...(span ? { traceparent: createTraceparent(span.traceId, span.spanId) } : {}),
       });
+      await processChannelRunReplies(this.db, { runId: job.run_id }).catch(() => undefined);
       if (!(await ownsClaim())) return true;
       const run = await this.db.one<{ status: string }>(`select status from runs where id = $1`, [job.run_id]);
       if (run?.status === "failed" && job.attempts < 3) {
