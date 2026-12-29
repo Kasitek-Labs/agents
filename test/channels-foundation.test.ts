@@ -652,6 +652,18 @@ describe("channel management service", () => {
     ]);
   });
 
+  it("rejects corrupted stored configuration without substituting defaults", async () => {
+    const channel = await service.createChannel(adminCaller, "agent-a", { kind: "website" });
+    await db.query(
+      "update agent_channels set config_json = jsonb_set(config_json, '{limits}', 'false'::jsonb) where id = $1",
+      [channel.id],
+    );
+    await expect(service.getChannel(adminCaller, channel.id)).rejects.toMatchObject({
+      statusCode: 500,
+      code: "CHANNEL_CONFIG_INVALID",
+    });
+  });
+
   it("enforces tenant consistency on direct channel inserts", async () => {
     await expect(
       db.query(

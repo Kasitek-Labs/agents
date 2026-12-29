@@ -17,7 +17,6 @@ import {
   isChannelKind,
   isChannelStatus,
   isImplementedChannelKind,
-  normalizeAllowedOrigin,
   normalizeChannelPublicBaseUrl,
   validateAllowedOriginsInput,
   websiteAppearancePatchSchema,
@@ -452,34 +451,19 @@ function parseCredentialsObject(
 }
 
 function parseStoredConfig(kind: ChannelKind, raw: unknown): ChannelConfigView {
-  const object = isPlainObject(raw) ? raw : {};
-  const limitsParsed = channelUsageLimitsSchema.safeParse(object.limits);
-  const limits = limitsParsed.success
-    ? limitsParsed.data
-    : channelUsageLimitsSchema.parse({});
-  const allowedOrigins: string[] = [];
-  if (Array.isArray(object.allowedOrigins)) {
-    const seen = new Set<string>();
-    for (const candidate of object.allowedOrigins) {
-      try {
-        const normalized = normalizeAllowedOrigin(candidate);
-        if (!seen.has(normalized)) {
-          seen.add(normalized);
-          allowedOrigins.push(normalized);
-        }
-      } catch {
-        // Ignore malformed legacy entries on read; writes always validate.
-      }
-    }
-  }
+  const invalid = () => new ChannelError(
+    500, "CHANNEL_CONFIG_INVALID", "Stored channel configuration is invalid.",
+  );
+  if (!isPlainObject(raw)) throw invalid();
+  const limits = channelUsageLimitsSchema.safeParse(raw.limits);
+  const origins = validateAllowedOriginsInput(raw.allowedOrigins, "allowedOrigins");
+  if (!limits.success || origins.errors.length > 0) throw invalid();
   if (kind === "website") {
-    const appearanceParsed = websiteAppearanceSchema.safeParse(object.appearance);
-    const appearance = appearanceParsed.success
-      ? appearanceParsed.data
-      : websiteAppearanceSchema.parse({});
-    return { appearance, allowedOrigins, limits };
+    const appearance = websiteAppearanceSchema.safeParse(raw.appearance);
+    if (!appearance.success) throw invalid();
+    return { appearance: appearance.data, allowedOrigins: origins.origins, limits: limits.data };
   }
-  return { allowedOrigins, limits };
+  return { allowedOrigins: origins.origins, limits: limits.data };
 }
 
 function parseExpectedRevision(input: unknown): number {
