@@ -3737,6 +3737,23 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     left join ownership_links own on own.resource_type = 'agent' and own.resource_id = a.id
   `;
 
+  const extractConfigModelBinding = (
+    config: unknown,
+  ): { model: string | null; connectionId: string | null } => {
+    if (!config || typeof config !== "object" || Array.isArray(config)) {
+      return { model: null, connectionId: null };
+    }
+    const rawModel = (config as Record<string, unknown>).model;
+    if (rawModel && typeof rawModel === "object" && !Array.isArray(rawModel)) {
+      const modelObj = rawModel as Record<string, unknown>;
+      const model = typeof modelObj.model === "string" ? modelObj.model.trim() || null : null;
+      const connectionId =
+        typeof modelObj.connectionId === "string" ? modelObj.connectionId.trim() || null : null;
+      return { model, connectionId };
+    }
+    return { model: null, connectionId: null };
+  };
+
   const serializeWorkspaceAgentSummary = (
     row: Record<string, unknown>,
     permissions: ReturnType<typeof workspacePermissions>,
@@ -3748,6 +3765,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const project = isolatedGroupId
       ? { id: isolatedGroupId, name: String(row.project_name ?? "") }
       : null;
+    const liveBinding = extractConfigModelBinding(row.live_version_config);
     const live =
       row.live_deployment_id && row.live_version_id
         ? {
@@ -3757,6 +3775,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
             pointerRevision: Number(row.live_pointer_revision ?? 0),
             paused: Boolean(row.live_paused),
             updatedAt: isoOrNull(row.live_updated_at),
+            model: liveBinding.model,
+            connectionId: liveBinding.connectionId,
           }
         : null;
     const liveConfigHash = row.live_version_config_hash ? String(row.live_version_config_hash) : null;
@@ -3917,12 +3937,13 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       | null = summary.live ?? null;
     if (summary.live?.versionId) {
       const liveVersion = await deps.db.one<{
-        config: { model?: { model?: string; connectionId?: string } };
+        config: unknown;
       }>(`select config from agent_versions where id = $1`, [summary.live.versionId]);
+      const liveBinding = extractConfigModelBinding(liveVersion?.config);
       liveDetail = {
         ...summary.live,
-        model: liveVersion?.config?.model?.model ?? null,
-        connectionId: liveVersion?.config?.model?.connectionId ?? null,
+        model: liveBinding.model ?? summary.live.model,
+        connectionId: liveBinding.connectionId ?? summary.live.connectionId,
       };
     }
     return {
