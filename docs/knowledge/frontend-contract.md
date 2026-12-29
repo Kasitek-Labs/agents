@@ -29,7 +29,7 @@ Validation: name required, chunk size 100–4000, overlap < chunk size. Show ser
 
 Data: `GET /v1/knowledge-bases/{id}/documents?limit=&cursor=&status=&q=`, `GET /v1/knowledge-bases/{id}/documents/{documentId}`
 
-Columns: filename, MIME, size, version, status, language, updated time, error. Status values: `pending`, `parsing`, `chunking`, `embedding`, `indexing`, `ready`, `failed`, `quarantined`, `deleted`.
+Columns: filename, MIME, size, version, status, language, indexed chunk count for the current document version, updated time, error. The list response includes `chunk_count`, counting child chunks in the active index. Status values: `pending`, `parsing`, `chunking`, `embedding`, `indexing`, `ready`, `failed`, `quarantined`, `deleted`.
 
 Actions: preview chunks, download original, reindex, delete, upload new version.
 

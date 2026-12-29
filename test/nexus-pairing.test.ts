@@ -24,6 +24,7 @@ import {
   PAIRING_PERMISSION_PRESETS,
   runStartupEnrollment,
 } from "../packages/core/src/nexus-pairing.js";
+import { NexusBrowserApprovalService } from "../packages/core/src/nexus-browser-approval.js";
 import { createScriptedModelAdapter } from "@kasitek/runtime";
 
 const execFileAsync = promisify(execFile);
@@ -1359,6 +1360,19 @@ describe("Nexus cloud-initiated server enrollment", () => {
     });
   }
 
+  async function createUiSession(apiKey: string): Promise<{ cookie: string; csrfToken: string }> {
+    const response = await app.inject({
+      method: "POST",
+      url: "/ui/session",
+      payload: { apiKey },
+    });
+    expect(response.statusCode, response.body).toBe(200);
+    const setCookie = response.headers["set-cookie"];
+    const raw = Array.isArray(setCookie) ? setCookie[0] : setCookie;
+    if (!raw) throw new Error("UI session did not set a cookie");
+    return { cookie: raw.split(";")[0]!, csrfToken: response.json().csrfToken as string };
+  }
+
   beforeAll(async () => {
     enrollKey = await makeCloudKey();
     enrollJwks = { keys: [{ ...enrollKey.publicJwk, kid: enrollKey.kid, alg: "ES256", use: "sig" }] };
@@ -1513,7 +1527,8 @@ describe("Nexus cloud-initiated server enrollment", () => {
       protocolVersion: "1.0",
       modes: ["enrollment", "code"],
       enrollmentSupported: true,
-      interactiveApprovalSupported: false,
+      interactiveApprovalSupported: true,
+      interactiveApprovalPath: "/ui/nexus/connect",
       serverId,
       serverOrigin: null,
       keyThumbprint: expect.any(String),
@@ -2044,6 +2059,291 @@ describe("Nexus cloud-initiated server enrollment", () => {
     });
     expect(rowMismatch.statusCode).toBe(409);
     expect(rowMismatch.json().error.code).toBe("PAIRING_SERVER_MISMATCH");
+  });
+
+  it("serves the browser approval handoff page with strict browser security headers", async () => {
+    const page = await app.inject({
+      method: "GET",
+      url: "/ui/nexus/connect?token=nxe_should_not_reflect",
+    });
+    expect(page.statusCode).toBe(200);
+    expect(page.headers["cache-control"]).toBe("no-store");
+    expect(page.headers["referrer-policy"]).toBe("no-referrer");
+    expect(page.headers["content-security-policy"]).toContain("script-src 'self'");
+    expect(page.headers["content-security-policy"]).toContain("frame-ancestors 'none'");
+    expect(page.body).toContain("/ui/nexus/connect.js");
+    expect(page.body).not.toContain("nxe_should_not_reflect");
+    const script = await app.inject({ method: "GET", url: "/ui/nexus/connect.js" });
+    expect(script.statusCode).toBe(200);
+    expect(script.body).toContain("history.replaceState");
+    expect(script.body).toContain("/ui/nexus/connect/inspect");
+    expect(script.body).toContain("/ui/register");
+    expect(script.body).not.toContain("nxe_");
+  });
+
+  it("approves browser enrollment with admin session, CSRF, bounded permissions, replay safety and activation", async () => {
+    const enrollment = makeEnrollment({
+      requestedPermissions: ["agents:read", "runs:read", "agents:write"],
+    });
+    const admin = await createUiSession("admin-key");
+    const user = await createUiSession("user-key");
+    const otherAdmin = await createUiSession("admin-key");
+    const originHeaders = { origin: "http://127.0.0.1:3100", host: "127.0.0.1:3100" };
+    const adminHeadersForUi = {
+      ...originHeaders,
+      cookie: admin.cookie,
+      "x-csrf-token": admin.csrfToken,
+    };
+    const inspectPayload = {
+      cloudIssuer: enrollIssuer,
+      token: enrollment.token,
+      workspaceId: "spoofed-workspace",
+      issuer: "https://evil.example",
+      requestedPermissions: ["providers:manage", "agents:write"],
+      serverOrigin: "https://evil.example",
+    };
+
+    const noCookie = await app.inject({
+      method: "POST",
+      url: "/ui/nexus/connect/inspect",
+      headers: originHeaders,
+      payload: inspectPayload,
+    });
+    expect(noCookie.statusCode).toBe(401);
+
+    const nonAdmin = await app.inject({
+      method: "POST",
+      url: "/ui/nexus/connect/inspect",
+      headers: {
+        ...originHeaders,
+        cookie: user.cookie,
+        "x-csrf-token": user.csrfToken,
+      },
+      payload: inspectPayload,
+    });
+    expect(nonAdmin.statusCode).toBe(403);
+
+    const badCsrf = await app.inject({
+      method: "POST",
+      url: "/ui/nexus/connect/inspect",
+      headers: {
+        ...originHeaders,
+        cookie: admin.cookie,
+        "x-csrf-token": "wrong-csrf",
+      },
+      payload: inspectPayload,
+    });
+    expect(badCsrf.statusCode).toBe(403);
+    expect(badCsrf.json().error.code).toBe("CSRF_FAILED");
+
+    const badOrigin = await app.inject({
+      method: "POST",
+      url: "/ui/nexus/connect/inspect",
+      headers: {
+        ...adminHeadersForUi,
+        origin: "https://evil.example",
+      },
+      payload: inspectPayload,
+    });
+    expect(badOrigin.statusCode).toBe(403);
+    expect(badOrigin.json().error.code).toBe("ORIGIN_DENIED");
+
+    const inspected = await app.inject({
+      method: "POST",
+      url: "/ui/nexus/connect/inspect",
+      headers: adminHeadersForUi,
+      payload: inspectPayload,
+    });
+    expect(inspected.statusCode, inspected.body).toBe(200);
+    expect(inspected.body).not.toContain(enrollment.token);
+    const inspection = inspected.json();
+    expect(inspection.transactionId).toMatch(/^nxc_/);
+    expect(inspection.enrollment.enrollmentId).toBe(enrollment.enrollmentId);
+    expect(inspection.enrollment.issuer).toBe(enrollIssuer);
+    expect(inspection.enrollment.workspaceId).toBe(enrollment.workspaceId);
+    expect(inspection.enrollment.workspaceName).toBe(enrollment.workspaceName);
+    expect(inspection.enrollment.requestedPermissions).toEqual(enrollment.requestedPermissions);
+    expect(inspection.enrollment.serverOrigin).toBe("http://127.0.0.1:3100");
+    expect(inspectCalls).toBe(1);
+    expect(claimCalls).toBe(0);
+    expect(
+      await db.one(`select id from nexus_pairings where enrollment_id = $1`, [enrollment.enrollmentId]),
+    ).toBeUndefined();
+
+    const excessive = await app.inject({
+      method: "POST",
+      url: "/ui/nexus/connect/approve",
+      headers: adminHeadersForUi,
+      payload: {
+        transactionId: inspection.transactionId,
+        permissions: ["agents:read", "sessions:write"],
+      },
+    });
+    expect(excessive.statusCode).toBe(400);
+    expect(excessive.json().error.code).toBe("INVALID_PERMISSIONS");
+
+    const empty = await app.inject({
+      method: "POST",
+      url: "/ui/nexus/connect/approve",
+      headers: adminHeadersForUi,
+      payload: { transactionId: inspection.transactionId, permissions: [] },
+    });
+    expect(empty.statusCode).toBe(400);
+
+    const otherSessionApprove = await app.inject({
+      method: "POST",
+      url: "/ui/nexus/connect/approve",
+      headers: {
+        ...originHeaders,
+        cookie: otherAdmin.cookie,
+        "x-csrf-token": otherAdmin.csrfToken,
+      },
+      payload: {
+        transactionId: inspection.transactionId,
+        permissions: ["agents:read"],
+      },
+    });
+    expect(otherSessionApprove.statusCode).toBe(403);
+    expect(otherSessionApprove.json().error.code).toBe("TRANSACTION_FORBIDDEN");
+
+    const approved = await app.inject({
+      method: "POST",
+      url: "/ui/nexus/connect/approve",
+      headers: adminHeadersForUi,
+      payload: {
+        transactionId: inspection.transactionId,
+        permissions: ["agents:read", "runs:read"],
+      },
+    });
+    expect(approved.statusCode, approved.body).toBe(200);
+    expect(approved.body).not.toContain(enrollment.token);
+    const claimed = approved.json();
+    expect(claimed.status).toBe("awaiting_confirmation");
+    expect(claimed.enrollmentId).toBe(enrollment.enrollmentId);
+    expect(claimed.approvedPermissions).toEqual(["agents:read", "runs:read"]);
+    expect(claimed.approvalUrl).toBe(enrollment.approvalUrl);
+    expect(claimCalls).toBe(1);
+    expect(enrollment.lastClaimBody?.approved_permissions).toEqual(["agents:read", "runs:read"]);
+    const row = await db.one<{
+      status: string;
+      permission_ceiling: string[];
+      enrollment_token_hash: string;
+    }>(
+      `select status, permission_ceiling, enrollment_token_hash from nexus_pairings where id = $1`,
+      [claimed.pairingId],
+    );
+    expect(row?.status).toBe("pending");
+    expect(row?.permission_ceiling).toEqual(["agents:read", "runs:read"]);
+    expect(row?.enrollment_token_hash).toBe(sha256Hex(enrollment.token));
+
+    const replay = await app.inject({
+      method: "POST",
+      url: "/ui/nexus/connect/approve",
+      headers: adminHeadersForUi,
+      payload: {
+        transactionId: inspection.transactionId,
+        permissions: ["agents:read"],
+      },
+    });
+    expect(replay.statusCode).toBe(409);
+    expect(replay.json().error.code).toBe("TRANSACTION_USED");
+    expect(claimCalls).toBe(1);
+
+    const browser = await makeBrowserKey();
+    const grant = await signEnrollGrant({
+      enrollment,
+      pairingId: claimed.pairingId,
+      serverId,
+      serverOrigin: "http://127.0.0.1:3100",
+      browserKey: browser,
+      permissions: ["agents:read", "runs:read"],
+    });
+    const activated = await activateEnrollment({
+      enrollmentId: enrollment.enrollmentId,
+      pairingId: claimed.pairingId,
+      grant,
+      browserKey: browser,
+    });
+    expect(activated.statusCode, activated.body).toBe(200);
+    expect(activated.json().pairing.status).toBe("active");
+  });
+
+  it("denies, cancels, binds and expires browser approval transactions safely", async () => {
+    const admin = await createUiSession("admin-key");
+    const originHeaders = { origin: "http://127.0.0.1:3100", host: "127.0.0.1:3100" };
+    const adminHeadersForUi = {
+      ...originHeaders,
+      cookie: admin.cookie,
+      "x-csrf-token": admin.csrfToken,
+    };
+    const deniedEnrollment = makeEnrollment({
+      requestedPermissions: ["agents:read", "runs:read"],
+    });
+    const inspected = await app.inject({
+      method: "POST",
+      url: "/ui/nexus/connect/inspect",
+      headers: adminHeadersForUi,
+      payload: { cloudIssuer: enrollIssuer, token: deniedEnrollment.token },
+    });
+    expect(inspected.statusCode, inspected.body).toBe(200);
+    const transactionId = inspected.json().transactionId as string;
+
+    const denied = await app.inject({
+      method: "POST",
+      url: "/ui/nexus/connect/deny",
+      headers: adminHeadersForUi,
+      payload: { transactionId },
+    });
+    expect(denied.statusCode, denied.body).toBe(200);
+    expect(denied.json()).toEqual({ status: "denied" });
+    expect(claimCalls).toBe(0);
+    expect(
+      await db.one(`select id from nexus_pairings where enrollment_id = $1`, [deniedEnrollment.enrollmentId]),
+    ).toBeUndefined();
+
+    const denyReplay = await app.inject({
+      method: "POST",
+      url: "/ui/nexus/connect/deny",
+      headers: adminHeadersForUi,
+      payload: { transactionId },
+    });
+    expect(denyReplay.statusCode).toBe(409);
+    expect(denyReplay.json().error.code).toBe("TRANSACTION_USED");
+
+    const approveAfterDeny = await app.inject({
+      method: "POST",
+      url: "/ui/nexus/connect/approve",
+      headers: adminHeadersForUi,
+      payload: { transactionId, permissions: ["agents:read"] },
+    });
+    expect(approveAfterDeny.statusCode).toBe(409);
+    expect(claimCalls).toBe(0);
+
+    const expiringEnrollment = makeEnrollment({
+      requestedPermissions: ["agents:read"],
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    let nowMs = Date.now();
+    const service = new NexusBrowserApprovalService(db, config(), { now: () => nowMs });
+    const serviceSession = {
+      id: "ui-session-expiry-test",
+      tenantId: "tenant-pairing",
+      principalId: "principal-admin",
+      role: "admin" as const,
+    };
+    const serviceInspection = await service.inspect(serviceSession, {
+      cloudIssuer: enrollIssuer,
+      token: expiringEnrollment.token,
+      serverOrigin: "http://127.0.0.1:3100",
+    });
+    nowMs += 5 * 60_000 + 1;
+    await expect(
+      service.approve(serviceSession, {
+        transactionId: serviceInspection.transactionId,
+        permissions: ["agents:read"],
+      }),
+    ).rejects.toMatchObject({ statusCode: 410, code: "TRANSACTION_EXPIRED" });
+    expect(claimCalls).toBe(0);
   });
 
   it("runs one-time startup enrollment idempotently and validates enrollment env config", async () => {

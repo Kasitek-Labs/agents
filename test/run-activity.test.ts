@@ -265,7 +265,8 @@ describe("safe run activity projection", () => {
     expect(RUN_ACTIVITY_EVENT_TYPES).toContain("text.delta");
     expect(RUN_ACTIVITY_EVENT_TYPES).toContain("provider.resolved");
     expect(RUN_ACTIVITY_EVENT_TYPES).toContain("provider.served");
-    expect(RUN_ACTIVITY_EVENT_TYPES).toContain("reasoning.delta");
+    expect(RUN_ACTIVITY_EVENT_TYPES).toContain("message.completed");
+    expect(RUN_ACTIVITY_EVENT_TYPES).not.toContain("reasoning.delta");
     expect(RUN_ACTIVITY_EVENT_TYPES).not.toContain("tool_call.delta");
 
     const resolvedProvider = safeRunActivityData("provider.resolved", {
@@ -301,13 +302,13 @@ describe("safe run activity projection", () => {
     });
     expect(JSON.stringify(servedProvider)).not.toContain(sentinel);
 
-    const reasoning = safeRunActivityData("reasoning.delta", {
-      runId: "r1",
-      turn: 1,
-      delta: `Checking ${reasoningSentinel} safely`,
-    });
-    expect(reasoning).toEqual({ turn: 1, delta: "Checking sk-[REDACTED] safely" });
-    expect(JSON.stringify(reasoning)).not.toContain(reasoningSentinel);
+    expect(
+      safeRunActivityData("reasoning.delta", {
+        runId: "r1",
+        turn: 1,
+        delta: `Checking ${reasoningSentinel} safely`,
+      }),
+    ).toBeUndefined();
     expect(
       safeRunActivityData("tool_call.delta", {
         runId: "r1",
@@ -395,6 +396,51 @@ describe("safe run activity projection", () => {
     });
     expect(JSON.stringify(approval)).not.toContain(sentinel);
 
+    const completedMessage = safeRunActivityData("message.completed", {
+      runId: "r1",
+      turn: 2,
+      messageId: "msg-2",
+      role: "assistant",
+      content: "Checking the report before writing it.",
+      parts: [{ type: "reasoning", text: reasoningSentinel }],
+      reasoning: reasoningSentinel,
+      toolCalls: [
+        { callId: "c1", name: "write_report", arguments: { note: sentinel } },
+        { id: "c2", name: "lookup_source", arguments: { query: sentinel } },
+      ],
+    });
+    expect(completedMessage).toEqual({
+      content: "Checking the report before writing it.",
+      turn: 2,
+      messageId: "msg-2",
+      hasToolCalls: true,
+      toolCallIds: ["c1", "c2"],
+    });
+    expect(JSON.stringify(completedMessage)).not.toContain(sentinel);
+    expect(JSON.stringify(completedMessage)).not.toContain(reasoningSentinel);
+    expect(
+      safeRunActivityData("message.completed", {
+        turn: 3,
+        messageId: "msg-3",
+        role: "assistant",
+        content: "Final answer.",
+        toolCalls: [],
+      }),
+    ).toEqual({
+      content: "Final answer.",
+      turn: 3,
+      messageId: "msg-3",
+      hasToolCalls: false,
+      toolCallIds: [],
+    });
+    expect(
+      safeRunActivityData("message.completed", {
+        turn: 1,
+        messageId: "msg-user",
+        role: "user",
+        content: "private input",
+      }),
+    ).toBeUndefined();
     expect(safeRunActivityData("text.delta", { runId: "r1", delta: "visible answer" })).toEqual({
       delta: "visible answer",
     });
@@ -597,7 +643,8 @@ describe("run activity endpoints and SSE", () => {
          ($1, $2, $3, 'memory.written', $6::jsonb),
          ($1, $2, $3, 'tool.completed', $7::jsonb),
          ($1, $2, $3, 'tool.started', $8::jsonb),
-         ($1, $2, $3, 'text.delta', $9::jsonb)`,
+         ($1, $2, $3, 'text.delta', $9::jsonb),
+         ($1, $2, $3, 'message.completed', $10::jsonb)`,
       [
         "tenant-a",
         runId,
@@ -623,6 +670,17 @@ describe("run activity endpoints and SSE", () => {
           toolSource: "builtin",
         }),
         JSON.stringify({ runId, turn: 1, messageId: "msg-1", delta: "Hello activity" }),
+        JSON.stringify({
+          runId,
+          turn: 1,
+          messageId: "msg-1",
+          role: "assistant",
+          content: "Public progress update",
+          reasoning: reasoningSentinel,
+          toolCalls: [
+            { callId: "c-progress", name: "lookup_source", arguments: { note: sentinel } },
+          ],
+        }),
       ],
     );
 
@@ -670,12 +728,26 @@ describe("run activity endpoints and SSE", () => {
     expect(sessionDetail.body.latestRun).not.toHaveProperty("principal_id");
     expect(JSON.stringify(sessionDetail.body)).not.toContain(sentinel);
 
-    // includeDeltas=0 omits text.delta chunks while retaining step events.
+    // includeDeltas=0 omits text.delta chunks while retaining step events and
+    // completed message boundaries.
     const noDeltas = await request("GET", `/v1/runs/${runId}/activity?view=activity&includeDeltas=0`);
     expect(noDeltas.status).toBe(200);
     expect(noDeltas.body.events.some((event: SafeRunActivityEvent) => event.type === "text.delta")).toBe(false);
     expect(noDeltas.body.events.some((event: SafeRunActivityEvent) => event.type === "tool.started")).toBe(true);
-    expect(waitingActivity.body.events.some((event: SafeRunActivityEvent) => event.type === "reasoning.delta" && event.data.delta === "sk-[REDACTED]")).toBe(true);
+    const noDeltasCompleted = noDeltas.body.events.find(
+      (event: SafeRunActivityEvent) =>
+        event.type === "message.completed" && event.data.messageId === "msg-1",
+    );
+    expect(noDeltasCompleted?.data).toEqual({
+      content: "Public progress update",
+      turn: 1,
+      messageId: "msg-1",
+      hasToolCalls: true,
+      toolCallIds: ["c-progress"],
+    });
+    expect(JSON.stringify(noDeltas.body)).not.toContain(sentinel);
+    expect(JSON.stringify(noDeltas.body)).not.toContain(reasoningSentinel);
+    expect(waitingText).not.toContain("reasoning.delta");
     expect(waitingText).not.toContain("tool_call.delta");
     expect(waitingText).not.toContain("memory.written");
     expect(waitingActivity.body.events.some((event: SafeRunActivityEvent) => event.type === "tool.started" && event.data.callId === "c-started" && event.data.attempt === 2 && event.data.timestampMs === startedAt)).toBe(true);

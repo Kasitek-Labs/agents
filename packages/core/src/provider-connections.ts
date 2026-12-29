@@ -1336,10 +1336,64 @@ function asNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Normalize explicitly advertised effort levels. Never adds defaults or
+ * provider families: only values present in provider metadata are returned.
+ */
+function advertisedReasoningEfforts(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (typeof entry !== "string") continue;
+    const effort = entry.trim();
+    if (!effort || effort.length > 64 || seen.has(effort)) continue;
+    seen.add(effort);
+    out.push(effort);
+    if (out.length >= 16) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function openRouterReasoningEfforts(model: Record<string, unknown>): string[] | undefined {
+  const reasoning = isPlainRecord(model.reasoning) ? model.reasoning : undefined;
+  if (!reasoning) return undefined;
+  const efforts = advertisedReasoningEfforts(reasoning.supported_efforts);
+  if (!efforts) return undefined;
+  // OpenRouter documents mandatory models as rejecting effort "none".
+  return reasoning.mandatory === true ? efforts.filter((effort) => effort !== "none") : efforts;
+}
+
+function deepSeekReasoningEfforts(model: Record<string, unknown>): string[] | undefined {
+  const effort = isPlainRecord(model.effort) ? model.effort : undefined;
+  return effort ? advertisedReasoningEfforts(effort.supported_levels) : undefined;
+}
+
+function anthropicReasoningEfforts(row: Record<string, unknown>): string[] | undefined {
+  const capabilities = isPlainRecord(row.capabilities) ? row.capabilities : undefined;
+  const effort = capabilities && isPlainRecord(capabilities.effort) ? capabilities.effort : undefined;
+  if (!effort || effort.supported !== true) return undefined;
+  const levels = ["low", "medium", "high", "xhigh", "max"].filter((level) => {
+    const support = effort[level];
+    return isPlainRecord(support) && support.supported === true;
+  });
+  return levels.length > 0 ? levels : undefined;
+}
+
 function mapOpenAiModelRow(
   model: Record<string, unknown>,
   catalogue: ProviderCataloguePreset,
 ): ProviderModel {
+  const reasoningEfforts =
+    catalogue.brandId === "openrouter"
+      ? openRouterReasoningEfforts(model)
+      : catalogue.brandId === "deepseek"
+        ? deepSeekReasoningEfforts(model)
+        : undefined;
   return {
     id: String(model.id ?? ""),
     ...(typeof model.name === "string" ? { name: model.name } : {}),
@@ -1351,6 +1405,7 @@ function mapOpenAiModelRow(
     ...(asNumber(model.maxOutputTokens) !== undefined
       ? { maxOutputTokens: asNumber(model.maxOutputTokens) }
       : {}),
+    ...(reasoningEfforts ? { reasoningEfforts } : {}),
     ...(catalogue.brandId === "openrouter" && model.pricing && typeof model.pricing === "object"
       ? (() => {
           const pricing = model.pricing as Record<string, unknown>;
@@ -1454,6 +1509,7 @@ export async function fetchManagedInferenceModels(params: {
     const requiresUpgrade =
       typeof record.requiresUpgrade === "boolean" ? record.requiresUpgrade : undefined;
     const pricing = managedModelPricing(record.pricing);
+    const reasoningEfforts = advertisedReasoningEfforts(record.reasoningEfforts);
     models.push({
       id,
       name,
@@ -1463,6 +1519,7 @@ export async function fetchManagedInferenceModels(params: {
       ...(requiresCredits !== undefined ? { requiresCredits } : {}),
       ...(requiresUpgrade !== undefined ? { requiresUpgrade } : {}),
       ...(pricing ? { pricing } : {}),
+      ...(reasoningEfforts ? { reasoningEfforts } : {}),
       ...(contextLength !== undefined ? { contextLength } : {}),
     });
   }
@@ -1545,6 +1602,7 @@ export async function fetchProviderModelsForPreset(
       for (const row of payload.data) {
         const id = String(row.id ?? "");
         if (!id) continue;
+        const reasoningEfforts = anthropicReasoningEfforts(row);
         rawModels.push({
           id,
           ...(typeof row.display_name === "string" ? { name: row.display_name } : {}),
@@ -1552,6 +1610,7 @@ export async function fetchProviderModelsForPreset(
           ...(asNumber(row.max_output_tokens) !== undefined
             ? { maxOutputTokens: asNumber(row.max_output_tokens) }
             : {}),
+          ...(reasoningEfforts ? { reasoningEfforts } : {}),
         });
       }
       if (!payload.has_more || !payload.last_id || rawModels.length >= maxModels) break;
@@ -1656,6 +1715,41 @@ function decodeCursor(cursor: string | undefined, total: number): number {
 
 function encodeCursor(offset: number): string {
   return Buffer.from(JSON.stringify({ o: offset }), "utf8").toString("base64url");
+}
+
+/**
+ * Find a single model's discovered descriptor for a provider connection.
+ * Uses the normal cached model listing so validation and the picker agree on
+ * the same advertised metadata. Returns undefined when the model is not
+ * present in the discovered catalogue.
+ */
+export async function findConnectionModelDescriptor(params: {
+  exec: Executor;
+  tenantId: string;
+  connectionId: string;
+  modelId: string;
+  secret: string;
+  policy: ProviderEndpointPolicy;
+  fetchImpl?: typeof fetch;
+}): Promise<ProviderModel | undefined> {
+  let cursor: string | undefined;
+  for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
+    const page = await listConnectionModels({
+      exec: params.exec,
+      tenantId: params.tenantId,
+      connectionId: params.connectionId,
+      secret: params.secret,
+      policy: params.policy,
+      limit: 500,
+      ...(cursor ? { cursor } : {}),
+      ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+    });
+    const match = page.models.find((model) => model.id === params.modelId);
+    if (match) return match;
+    if (!page.pagination.nextCursor) return undefined;
+    cursor = page.pagination.nextCursor;
+  }
+  return undefined;
 }
 
 export interface ListConnectionModelsParams {

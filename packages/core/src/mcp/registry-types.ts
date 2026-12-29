@@ -68,7 +68,6 @@ export interface McpRegistryServerRecord {
 export interface McpRegistrySyncConfig {
   enabled: boolean;
   baseUrl: string;
-  intervalMs: number;
   overlapMs: number;
   pageLimit: number;
   maxPages: number;
@@ -81,6 +80,8 @@ export interface McpRegistrySyncConfig {
 export interface McpRegistrySyncStatus {
   indexId: string;
   enabled: boolean;
+  /** True while a sync currently holds the registry lease (or an in-process trigger is starting). */
+  syncing: boolean;
   freshness: "disabled" | "never_synced" | "fresh" | "stale";
   activeGeneration: string | null;
   checkpoint: string | null;
@@ -105,6 +106,14 @@ export interface McpRegistrySyncResult {
   durationMs: number;
   skippedReason?: string;
   error?: string;
+}
+
+export type McpCatalogueSyncTriggerReason = "started" | "in_progress" | "disabled";
+
+export interface McpCatalogueSyncTriggerResult {
+  accepted: boolean;
+  reason: McpCatalogueSyncTriggerReason;
+  status: McpRegistrySyncStatus;
 }
 
 export interface McpCatalogueSearchParams {

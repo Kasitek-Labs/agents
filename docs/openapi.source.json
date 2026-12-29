@@ -136,6 +136,11 @@
           "status": {
             "type": "string"
           },
+          "chunk_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Child chunks in the active index for the current document version."
+          },
           "metadata": {
             "type": "object"
           },
@@ -2870,6 +2875,13 @@
               "null"
             ]
           },
+          "reasoningEffort": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Selected provider reasoning effort level; null means the provider/model default."
+          },
           "draftId": {
             "type": [
               "string",
@@ -3131,6 +3143,13 @@
                   },
                   "model": {
                     "type": "string"
+                  },
+                  "reasoningEffort": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default."
                   }
                 },
                 "required": [
@@ -3200,6 +3219,13 @@
                   },
                   "model": {
                     "type": "string"
+                  },
+                  "reasoningEffort": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default."
                   }
                 },
                 "required": [
@@ -3255,6 +3281,13 @@
                   },
                   "model": {
                     "type": "string"
+                  },
+                  "reasoningEffort": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default."
                   }
                 },
                 "required": [
@@ -3290,6 +3323,13 @@
                   },
                   "model": {
                     "type": "string"
+                  },
+                  "reasoningEffort": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default."
                   }
                 },
                 "required": [
@@ -5417,7 +5457,26 @@
         ],
         "responses": {
           "200": {
-            "description": "ok"
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["documents"],
+                  "properties": {
+                    "documents": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/KnowledgeDocument"
+                      }
+                    },
+                    "nextCursor": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
           },
           "401": {
             "description": "unauthorized",
@@ -7897,7 +7956,8 @@
     },
     "/v1/mcp/catalogue/status": {
       "get": {
-        "summary": "Get Official MCP Registry sync status and freshness",
+        "summary": "Get Official MCP Registry sync status, syncing flag, and freshness",
+        "description": "Returns { status: McpRegistrySyncStatus }. status.syncing is true while a background or manual sync holds the registry lease or an in-process trigger is starting; poll briefly until false. There is no periodic refresh scheduler.",
         "responses": {
           "200": {
             "description": "Registry sync status",
@@ -7920,7 +7980,8 @@
     },
     "/v1/mcp/catalogue/sync": {
       "post": {
-        "summary": "Trigger an incremental refresh or full rebuild of the Official MCP Registry index (admin)",
+        "summary": "Manually refresh the Official MCP Registry index (admin, awaited) or trigger an app-open background refresh (any authenticated user; body background:true)",
+        "description": "On-demand catalogue refresh only; there are no scheduled startup or timer syncs. With { \"background\": true } the call returns immediately with 202 { accepted:true, reason:\"started\", status } or 200 { accepted:false, reason:\"in_progress\"|\"disabled\", status }; background triggers always use mode auto, honor MCP_REGISTRY_SYNC_ENABLED=false, and are coalesced by the in-process guard and DB lease; every returned status includes status.syncing (true when accepted or already in progress, false when disabled/idle). Without background, admin/providers:manage triggers an awaited sync (force:true) and receives { result, status }.",
         "requestBody": {
           "required": false,
           "content": {
@@ -7928,7 +7989,8 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "mode": { "type": "string", "enum": ["auto", "incremental", "rebuild"] }
+                  "mode": { "type": "string", "enum": ["auto", "incremental", "rebuild"] },
+                  "background": { "type": "boolean", "description": "When true, return immediately and run an auto-mode sync in the background (ignores mode)." }
                 }
               }
             }
@@ -7936,15 +7998,30 @@
         },
         "responses": {
           "200": {
-            "description": "Registry sync result and updated status",
+            "description": "Manual sync result/status, or background trigger skipped/coalesced response",
             "content": {
               "application/json": {
                 "schema": { "type": "object", "additionalProperties": true }
               }
             }
           },
+          "202": {
+            "description": "Background sync accepted and started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "accepted": { "type": "boolean" },
+                    "reason": { "type": "string", "enum": ["started"] },
+                    "status": { "type": "object", "additionalProperties": true }
+                  }
+                }
+              }
+            }
+          },
           "403": {
-            "description": "forbidden",
+            "description": "forbidden (manual sync requires admin/providers:manage)",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/Error" }
@@ -15157,6 +15234,13 @@
                       },
                       "model": {
                         "type": "string"
+                      },
+                      "reasoningEffort": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default."
                       }
                     },
                     "required": [

@@ -9,6 +9,7 @@ Chats extend the existing unified `sessions` row and `session_transcript` instea
 - `sessions.session_id` is the stable user-facing chat ID.
 - Migration `0070_persistent_chat.sql` adds chat metadata to `sessions`: mode (`live`/`draft`), stable owner, origin, `title_manual`, archive/delete state, optimistic `revision`, `last_activity_at`, draft snapshot references and model connection override.
 - Migration `0072_chat_deployment_follow.sql` adds `sessions.deployment_pinned` and per-run deployment provenance (`runs.deployment_id`, `runs.agent_version`, `runs.version_source`).
+- Migration `0078_session_reasoning_effort.sql` adds `sessions.reasoning_effort` for the model picker's selected reasoning effort; null means automatic/provider default and each turn records the effective value in `runs.input.reasoningEffort`.
 - `session_transcript` remains the single authoritative message transcript. Draft and Live chats use the same ordered transcript contract.
 - `runs` records per-turn provenance: client request ID, attempt/retry link, resolved model/provider metadata, draft revision/config hash, mode, agent version reference, deployment reference and version source. Provider secrets and internal model traces are not stored in transcripts or provider metadata.
 - `chat_requests` stores owner-scoped client request receipts so a lost create/send response replays the same chat and turn.
@@ -53,7 +54,9 @@ Compatibility details:
 - Retry reuses the existing user turn row, restores it to context, and records a new run with `attempt + 1` and `retry_of_run_id`; user text is not duplicated.
 - Stop/delete cancel active provider work, stop late events from restoring deleted chats, and remove deleted chats from history, search and context immediately.
 - Live chats follow the active deployment on each new turn. `409 DEPLOYMENT_UNAVAILABLE` means a pinned or active deployment is no longer resolvable in scope; history remains readable.
+- Chat model selections may include a provider-advertised `reasoningEffort`. Omitting it (or clearing it with a model selection) selects automatic/provider default. Reads expose `session.reasoningEffort: string | null`; unsupported effort levels or efforts on models without advertised levels return `400 INVALID_REASONING_EFFORT`. Switching a chat to a different deployment connection clears both the model override and its reasoning effort.
 - `409 CHAT_BUSY` still applies while a run is active, so a deployment change cannot race an in-flight turn in the same chat.
+- Safe chat activity projection (`GET /v1/runs/{id}/activity?view=activity` and the `view=activity` SSE streams) exposes `message.completed` boundaries with public assistant `content`, `turn`, `messageId`, `hasToolCalls` and `toolCallIds` only (no raw tool arguments or reasoning), and never projects private `reasoning.delta`. Historical `includeDeltas=0` responses omit `text.delta` chunks while retaining `message.completed` boundaries.
 - The SDK exposes `createChat`, `listChats`, `searchChats`, `getChat`, `updateChat`, `archiveChat`, `restoreChat`, `deleteChat`, `sendChatMessage`, `retryChat`, `continueChat`, `stopChat`, `streamChatEvents` and a standalone `sdk/typescript/examples/persistent-chat.ts` example that starts two chats and resumes one from a new process.
 
 ## Output length and manual continuation

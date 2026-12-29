@@ -30,9 +30,12 @@ const CURSOR_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_PAGE_LIMIT = 24;
 const MAX_PAGE_LIMIT = 100;
 const MAX_ERROR_LENGTH = 500;
+/** Successful catalogue snapshots are considered stale after 24 hours. */
+export const REGISTRY_STALE_AFTER_MS = 24 * 60 * 60 * 1000;
 
 interface SyncStateRow {
   index_id: string;
+  syncing: boolean;
   active_generation: string | null;
   checkpoint: Date | string | null;
   last_started_at: Date | string | null;
@@ -229,6 +232,22 @@ export async function renewRegistryLease(
     [indexId, owner, safeTtlMs],
   );
   return row !== undefined;
+}
+
+export async function isRegistryLeaseHeld(db: Database, indexId: string): Promise<boolean> {
+  const row = await db.one<{ held: boolean }>(
+    `
+      select (
+        lease_owner is not null
+        and lease_expires_at is not null
+        and lease_expires_at > now()
+      ) as held
+      from mcp_registry_sync_state
+      where index_id = $1
+    `,
+    [indexId],
+  );
+  return row?.held === true;
 }
 
 export async function releaseRegistryLease(
@@ -534,6 +553,151 @@ export async function applyIncrementalRegistrySync(
   });
 }
 
+export function createRegistryStagingGeneration(): string {
+  return `gen_${randomUUID().slice(0, 12)}`;
+}
+
+export async function discardInactiveRegistryGenerations(db: Database, indexId: string): Promise<void> {
+  await db.query(
+    `
+      delete from mcp_registry_servers
+      where index_id = $1
+        and generation <> coalesce(
+          (select active_generation from mcp_registry_sync_state where index_id = $1),
+          ''
+        )
+    `,
+    [indexId],
+  );
+}
+
+export async function stageRegistryRecordBatch(
+  db: Database,
+  indexId: string,
+  generation: string,
+  records: readonly McpRegistryServerRecord[],
+): Promise<void> {
+  const deduped = deduplicateBatchRecords(records);
+  if (deduped.length === 0) return;
+
+  await db.tx(async (client) => {
+    const latestRecords = deduped.filter((record) => record.isLatest);
+    if (latestRecords.length > 0) {
+      await client.query(
+        `
+          update mcp_registry_servers s
+          set is_latest = false
+          from unnest($3::text[], $4::text[]) as incoming(registry_name, version)
+          where s.index_id = $1
+            and s.generation = $2
+            and s.registry_name = incoming.registry_name
+            and s.version <> incoming.version
+            and s.is_latest = true
+        `,
+        [
+          indexId,
+          generation,
+          latestRecords.map((record) => record.registryName),
+          latestRecords.map((record) => record.version),
+        ],
+      );
+    }
+    for (const record of deduped) {
+      await upsertServerRecord(client, indexId, generation, record);
+    }
+  });
+}
+
+export async function discardRegistryStagingGeneration(
+  db: Database,
+  indexId: string,
+  generation: string,
+): Promise<void> {
+  await db.query(
+    `
+      delete from mcp_registry_servers
+      where index_id = $1
+        and generation = $2
+        and generation <> coalesce(
+          (select active_generation from mcp_registry_sync_state where index_id = $1),
+          ''
+        )
+    `,
+    [indexId, generation],
+  );
+}
+
+export async function publishStagedRegistryRebuild(
+  db: Database,
+  indexId: string,
+  generation: string,
+  checkpoint: Date,
+  durationMs: number,
+): Promise<{ generation: string; counts: RegistryCounts; recordsProcessed: number }> {
+  const safeDurationMs = clampDurationMs(durationMs);
+
+  return db.tx(async (client) => {
+    await ensureSyncStateRow(client, indexId);
+    await client.query(
+      `select index_id from mcp_registry_sync_state where index_id = $1 for update`,
+      [indexId],
+    );
+
+    const stagedCountResult = await client.query<{ count: number }>(
+      `select count(*)::int as count from mcp_registry_servers where index_id = $1 and generation = $2`,
+      [indexId, generation],
+    );
+    const stagedCount = stagedCountResult.rows[0]?.count ?? 0;
+
+    const deletedRows = await client.query<RegistryServerRow>(
+      `
+        select *
+        from mcp_registry_servers
+        where index_id = $1
+          and generation = $2
+          and upstream_status = 'deleted'
+      `,
+      [indexId, generation],
+    );
+    await flagDeletedConnections(client, deletedRows.rows.map(mapServerRow));
+
+    const counts = await computeGenerationCounts(client, indexId, generation);
+
+    await client.query(
+      `
+        update mcp_registry_sync_state
+        set active_generation = $2,
+            checkpoint = $3,
+            last_succeeded_at = now(),
+            last_duration_ms = $4,
+            last_error = null,
+            last_error_at = null,
+            server_count = $5,
+            compatible_count = $6,
+            curated_matched_count = $7,
+            updated_at = now()
+        where index_id = $1
+      `,
+      [
+        indexId,
+        generation,
+        checkpoint.toISOString(),
+        safeDurationMs,
+        counts.total,
+        counts.compatible,
+        counts.curatedMatched,
+      ],
+    );
+
+    await client.query(
+      `delete from mcp_registry_servers where index_id = $1 and generation <> $2`,
+      [indexId, generation],
+    );
+
+    return { generation, counts, recordsProcessed: stagedCount };
+  });
+}
+
 export async function applyFullRegistryRebuild(
   db: Database,
   indexId: string,
@@ -624,12 +788,17 @@ export async function recordRegistrySyncFailure(
 export async function getRegistrySyncStatus(
   db: Database,
   indexId: string,
-  config: Pick<McpRegistrySyncConfig, "enabled" | "intervalMs">,
+  config: Pick<McpRegistrySyncConfig, "enabled">,
 ): Promise<McpRegistrySyncStatus> {
   const row = await db.one<SyncStateRow>(
     `
       select
         index_id,
+        (
+          lease_owner is not null
+          and lease_expires_at is not null
+          and lease_expires_at > now()
+        ) as syncing,
         active_generation,
         checkpoint,
         last_started_at,
@@ -654,12 +823,13 @@ export async function getRegistrySyncStatus(
     freshness = "never_synced";
   } else {
     const ageMs = Date.now() - Date.parse(lastSucceededAt);
-    freshness = ageMs <= config.intervalMs * 2 ? "fresh" : "stale";
+    freshness = ageMs <= REGISTRY_STALE_AFTER_MS ? "fresh" : "stale";
   }
 
   return {
     indexId,
     enabled: config.enabled,
+    syncing: row?.syncing === true,
     freshness,
     activeGeneration: row?.active_generation ?? null,
     checkpoint: toIsoString(row?.checkpoint),
@@ -1070,7 +1240,7 @@ export async function searchCombinedCatalogue(
   curatedEntries: readonly McpCatalogueEntry[],
   mappings: readonly McpCuratedRegistryMapping[],
   params: McpCatalogueSearchParams,
-  syncConfig: Pick<McpRegistrySyncConfig, "enabled" | "intervalMs">,
+  syncConfig: Pick<McpRegistrySyncConfig, "enabled">,
 ): Promise<McpCatalogueSearchResult> {
   const normalizedQ = params.q?.trim().toLowerCase() ?? "";
   const normalizedCategory = params.category?.trim().toLowerCase() ?? "";
@@ -1164,7 +1334,7 @@ export async function getCombinedCatalogueListing(
   curatedEntries: readonly McpCatalogueEntry[],
   mappings: readonly McpCuratedRegistryMapping[],
   stableId: string,
-  _syncConfig: Pick<McpRegistrySyncConfig, "enabled" | "intervalMs">,
+  _syncConfig: Pick<McpRegistrySyncConfig, "enabled">,
 ): Promise<McpCatalogueListingDetail | undefined> {
   const listings = await buildCombinedListings(db, indexId, curatedEntries, mappings);
   return listings.find((entry) => entry.id === stableId);

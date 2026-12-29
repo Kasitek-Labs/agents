@@ -197,6 +197,8 @@ export interface AgentVersionConfig {
     connectionId?: string;
     maxOutputTokens?: number;
     temperature?: number;
+    /** Provider reasoning effort level resolved from a chat selection or draft override. */
+    reasoningEffort?: string;
     /** Ordered fallback models tried once each after the primary fails (AGT-58). */
     fallbacks?: readonly ModelFallback[];
     /** Require structured-output support from the served model. */

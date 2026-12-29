@@ -387,6 +387,7 @@ export interface Session {
   mode?: "live" | "draft";
   model?: string | null;
   modelConnectionId?: string | null;
+  reasoningEffort?: string | null;
   title?: string | null;
   titleManual?: boolean;
   archivedAt?: string | null;
@@ -406,6 +407,8 @@ export interface Session {
 export interface ChatModelSelection {
   connectionId?: string | null;
   model: string;
+  /** Omit or null for the provider/model default. */
+  reasoningEffort?: string | null;
 }
 
 export interface ChatTurn {
@@ -417,6 +420,7 @@ export interface ChatTurn {
   attempt?: number;
   idempotent?: boolean;
   model?: string | null;
+  reasoningEffort?: string | null;
   draftRevision?: number | null;
   draftConfigHash?: string | null;
   [key: string]: unknown;
@@ -2711,7 +2715,7 @@ export class AgentServerClient {
       mode?: "fixture" | "live";
       content?: string;
       live?: boolean;
-      model?: { connectionId: string; model: string };
+      model?: { connectionId: string; model: string; reasoningEffort?: string | null };
     } = {},
   ) {
     return this.request<{ testRun: AgentDraftTestRun }>(

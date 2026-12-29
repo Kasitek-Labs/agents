@@ -23,6 +23,7 @@ export interface SessionRow {
   active_agent_id: string | null;
   parent_agent_id: string | null;
   model: string | null;
+  reasoning_effort: string | null;
   title: string | null;
   head_sequence: string | number;
   compaction_sequence: string | number;
@@ -104,6 +105,7 @@ export interface CreateRootSessionInput {
   parentAgentId?: string;
   model?: string | null;
   modelConnectionId?: string | null;
+  reasoningEffort?: string | null;
   title?: string | null;
   titleManual?: boolean;
   projectId?: string | null;
@@ -168,13 +170,13 @@ export class PgSessionTranscriptStore {
     const row = await this.db.one<SessionRow>(
       `insert into sessions(
          session_id, tenant_id, kind, visibility, root_session_id, deployment_id,
-         active_agent_id, parent_agent_id, model, title, descriptor, created_at, updated_at,
+         active_agent_id, parent_agent_id, model, reasoning_effort, title, descriptor, created_at, updated_at,
          project_id, environment_id, memory_subject_type, memory_subject_id, memory_temporary,
          mode, owner_principal_id, owner_kind, origin, title_manual, archived_at, revision,
          last_activity_at, draft_id, draft_revision, draft_config_hash, model_connection_id,
          deployment_pinned, deployment_pinned_at
        ) values (
-         $1, $2, 'root', 'user', $1, $3, $4, $5, $6, $7,
+         $1, $2, 'root', 'user', $1, $3, $4, $5, $6, $7, $8,
          jsonb_build_object(
            'sessionId', $1::text,
            'agentId', $4::text,
@@ -182,16 +184,17 @@ export class PgSessionTranscriptStore {
            'createdAtMs', (extract(epoch from now()) * 1000)::bigint,
            'updatedAtMs', (extract(epoch from now()) * 1000)::bigint
          ),
-         now(), now(), $8, $9, $10, $11, $12,
-         $13, $14, $15, $16, $17, null, 1,
-         now(), $18, $19, $20, $21,
-         $22, case when $22 then now() else null end
+         now(), now(), $9, $10, $11, $12, $13,
+         $14, $15, $16, $17, $18, null, 1,
+         now(), $19, $20, $21, $22,
+         $23, case when $23 then now() else null end
        )
        on conflict (session_id) do update set
          kind = 'root', visibility = 'user', root_session_id = excluded.root_session_id,
          deployment_id = excluded.deployment_id, active_agent_id = excluded.active_agent_id,
          parent_agent_id = excluded.parent_agent_id,
          model = coalesce(excluded.model, sessions.model),
+         reasoning_effort = coalesce(excluded.reasoning_effort, sessions.reasoning_effort),
          title = coalesce(excluded.title, sessions.title),
          project_id = coalesce(excluded.project_id, sessions.project_id),
          environment_id = coalesce(excluded.environment_id, sessions.environment_id),
@@ -219,6 +222,7 @@ export class PgSessionTranscriptStore {
         input.activeAgentId,
         input.parentAgentId ?? null,
         input.model ?? null,
+        input.reasoningEffort ?? null,
         input.title ?? null,
         input.projectId ?? null,
         input.environmentId ?? null,
@@ -271,6 +275,7 @@ export class PgSessionTranscriptStore {
     patch: {
       model?: string | null;
       modelConnectionId?: string | null;
+      reasoningEffort?: string | null;
       title?: string | null;
       titleManual?: boolean;
       activeAgentId?: string | null;
@@ -284,6 +289,7 @@ export class PgSessionTranscriptStore {
       `update sessions set
          model = case when $3::boolean then $4 else model end,
          model_connection_id = case when $5::boolean then $6 else model_connection_id end,
+         reasoning_effort = case when $21::boolean then $22 else reasoning_effort end,
          title = case when $7::boolean then $8 else title end,
          title_manual = case when $9::boolean then $10 else title_manual end,
          active_agent_id = coalesce($11, active_agent_id),
@@ -315,6 +321,8 @@ export class PgSessionTranscriptStore {
         patch.draftRevision ?? null,
         patch.draftConfigHash !== undefined,
         patch.draftConfigHash ?? null,
+        patch.reasoningEffort !== undefined,
+        patch.reasoningEffort ?? null,
       ],
     );
   }

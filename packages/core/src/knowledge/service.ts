@@ -93,6 +93,10 @@ export interface KnowledgeDocumentRow {
   updated_at: Date;
 }
 
+export interface KnowledgeDocumentListRow extends KnowledgeDocumentRow {
+  chunk_count: number;
+}
+
 export interface KnowledgeVersionRow {
   id: string;
   tenant_id: string;
@@ -1347,7 +1351,7 @@ export class KnowledgeService {
       identity?: { principalId: string; grants: readonly string[] };
       includeExpired?: boolean;
     } = {},
-  ): Promise<{ documents: KnowledgeDocumentRow[]; nextCursor?: string }> {
+  ): Promise<{ documents: KnowledgeDocumentListRow[]; nextCursor?: string }> {
     const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
     const cursor = decodeCursor(options.cursor);
     // AGT-59: when an identity is supplied, listing only surfaces documents
@@ -1366,8 +1370,17 @@ export class KnowledgeService {
            )
          )`
       : "";
-    const rows = await this.db.query<KnowledgeDocumentRow>(
-      `select * from knowledge_documents
+    const rows = await this.db.query<KnowledgeDocumentListRow>(
+      `select d.*,
+         (select count(*)::int
+          from knowledge_chunks c
+          join knowledge_document_versions dv on dv.id = c.document_version_id
+          join knowledge_bases kb on kb.id = c.kb_id
+          where c.tenant_id = d.tenant_id and c.kb_id = d.kb_id and c.document_id = d.id
+            and dv.version = d.current_version
+            and c.index_version = kb.active_index_version
+            and c.metadata->>'kind' = 'child') as chunk_count
+       from knowledge_documents d
        where tenant_id = $1 and kb_id = $2
          and ($3::text is null or status = $3)
          and ($4::text is null or filename ilike '%' || $4 || '%')

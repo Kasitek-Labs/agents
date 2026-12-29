@@ -1,6 +1,6 @@
 # Headless management parity matrix
 
-> Status: current as of 2026-12-19 (headless server; bundled console retired)
+> Status: current as of 2026-12-29 (headless server; bundled console retired)
 
 This matrix records every route registered by `apps/api/src/app.ts` against the published contract in [`docs/openapi.json`](../openapi.json), and inventories the retained browser/protocol endpoints. It is enforced by [`test/headless-parity.test.ts`](../../test/headless-parity.test.ts) and the reviewed exception list in [`headless-parity-baseline.json`](headless-parity-baseline.json). The bundled React console and `@kasitek/agents-ui` package were retired; see [UI retirement](ui-retirement.md).
 
@@ -16,9 +16,9 @@ This matrix records every route registered by `apps/api/src/app.ts` against the 
 
 | Measure | Count |
 |---|---:|
-| Unique registered method/path pairs (GET/POST/PUT/PATCH/DELETE) | 442 |
-| Documented OpenAPI operations | 426 |
-| Reviewed non-public exceptions | 16 |
+| Unique registered method/path pairs (GET/POST/PUT/PATCH/DELETE) | 499 |
+| Documented OpenAPI operations | 477 |
+| Reviewed non-public exceptions | 22 |
 | Registered public operations missing from OpenAPI | 0 |
 | Documented operations missing from the live router | 0 |
 | Retired console proxy `/ui/api/*` routes | 0 |
@@ -43,13 +43,13 @@ These were the eleven candidates identified in the planning baseline. Each exist
 
 ## Reviewed non-public routes
 
-The reviewed baseline is [`headless-parity-baseline.json`](headless-parity-baseline.json). It contains 16 method/path pairs in three categories:
+The reviewed baseline is [`headless-parity-baseline.json`](headless-parity-baseline.json). It contains 22 method/path pairs in three categories:
 
 | Disposition | Count | Routes |
 |---|---:|---|
 | `internal` | 1 | `GET /metrics` |
 | `transport` | 2 | `POST /oauth/token`, `POST /oauth/revoke` |
-| `browser-adapter` | 13 | `GET /ui/activity/stream`, `GET /ui/run-events/stream`, `GET /ui/evaluations/runs/{id}/events/stream`, `GET /ui/run-timelines/{id}/stream`, `GET /ui/auth/config`, `POST /ui/login`, `POST /ui/register`, `POST /ui/account/password`, `POST /ui/account/forgot-password`, `POST /ui/account/reset-password`, `GET /ui/oauth/authorize`, `GET /ui/oauth/login.js`, `GET /ui/oauth/styles.css` |
+| `browser-adapter` | 19 | `GET /ui/activity/stream`, `GET /ui/run-events/stream`, `GET /ui/evaluations/runs/{id}/events/stream`, `GET /ui/run-timelines/{id}/stream`, `GET /ui/auth/config`, `POST /ui/login`, `POST /ui/register`, `POST /ui/account/password`, `POST /ui/account/forgot-password`, `POST /ui/account/reset-password`, `GET /ui/oauth/authorize`, `GET /ui/oauth/login.js`, `GET /ui/oauth/styles.css`, `GET /ui/nexus/connect`, `GET /ui/nexus/connect.js`, `GET /ui/nexus/connect.css`, `POST /ui/nexus/connect/inspect`, `POST /ui/nexus/connect/approve`, `POST /ui/nexus/connect/deny` |
 
 Owners: `internal` → `agents-ops`; `transport` → `agents-oauth`; `browser-adapter` → `agents-console`.
 
@@ -57,6 +57,7 @@ Owners: `internal` → `agents-ops`; `transport` → `agents-oauth`; `browser-ad
 
 * The `/ui/api/*` console proxy, `/ui`, `/ui/`, `/ui/assets/{file}` and SPA fallback were removed; they return JSON 404. `GET /ui/session` remains documented in OpenAPI.
 * Live streams use `/ui/run-events/stream` and `/ui/activity/stream` with cookie session or Bearer auth. Their public equivalents are `GET /v1/runs/{id}/events/stream`, `GET /v1/sessions/{id}/events/stream` and `GET /v1/activity/stream` / `GET /v1/sessions/{id}/activity`.
+* The `/ui/nexus/connect` HTML/JS/CSS page and its `inspect`/`approve`/`deny` POST steps are a narrow, intentionally local UI exception for one-time Nexus enrollment handoff; they require a local administrator UI session, CSRF and same-origin checks, are rate-limited, and are not a general management API. See [Secure Nexus server pairing](../operations/secure-pairing.md).
 * Hosted Nexus calls public `/v1` operations directly (browser-direct or through the cloud control-plane gateway); the server does not add a UI-only authority layer.
 * The parity test's fixture verification now checks that adding an undocumented route is reported and that the retired `/ui/api/*` proxy is absent.
 
@@ -86,7 +87,7 @@ Documented in `docs/openapi.source.json` and the generated SDK operation list:
 * Enterprise identity: `/v1/enterprise/identity-providers*` provider/revision/status/rollback/group-mapping/exchange/reconcile routes
 * Secret resolvers: `/v1/secret-resolvers*` resolver/revision/rotate/test/status/rollback routes; `/v1/secret-refs` accepts optional resolver/scope fields
 
-The reviewed baseline stays at 16 non-public routes (`GET /metrics` remains an internal Prometheus scrape adapter, now scoped and tenant-labelled). The federated code exchange route is the only unauthenticated `/v1` enterprise path; it is documented in OpenAPI and guarded by the enterprise identity feature flag plus provider/revision/mapping checks.
+The reviewed baseline has 22 non-public routes (`GET /metrics` remains an internal Prometheus scrape adapter, now scoped and tenant-labelled). The federated code exchange route is the only unauthenticated `/v1` enterprise path; it is documented in OpenAPI and guarded by the enterprise identity feature flag plus provider/revision/mapping checks.
 
 ## Ecosystem and package surfaces
 

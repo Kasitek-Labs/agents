@@ -2543,7 +2543,12 @@ export interface paths {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": {
+                            documents: components["schemas"]["KnowledgeDocument"][];
+                            nextCursor?: string;
+                        };
+                    };
                 };
                 /** @description unauthorized */
                 401: {
@@ -5071,7 +5076,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get Official MCP Registry sync status and freshness */
+        /**
+         * Get Official MCP Registry sync status, syncing flag, and freshness
+         * @description Returns { status: McpRegistrySyncStatus }. status.syncing is true while a background or manual sync holds the registry lease or an in-process trigger is starting; poll briefly until false. There is no periodic refresh scheduler.
+         */
         get: {
             parameters: {
                 query?: never;
@@ -5120,7 +5128,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Trigger an incremental refresh or full rebuild of the Official MCP Registry index (admin) */
+        /**
+         * Manually refresh the Official MCP Registry index (admin, awaited) or trigger an app-open background refresh (any authenticated user; body background:true)
+         * @description On-demand catalogue refresh only; there are no scheduled startup or timer syncs. With { "background": true } the call returns immediately with 202 { accepted:true, reason:"started", status } or 200 { accepted:false, reason:"in_progress"|"disabled", status }; background triggers always use mode auto, honor MCP_REGISTRY_SYNC_ENABLED=false, and are coalesced by the in-process guard and DB lease; every returned status includes status.syncing (true when accepted or already in progress, false when disabled/idle). Without background, admin/providers:manage triggers an awaited sync (force:true) and receives { result, status }.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -5133,11 +5144,13 @@ export interface paths {
                     "application/json": {
                         /** @enum {string} */
                         mode?: "auto" | "incremental" | "rebuild";
+                        /** @description When true, return immediately and run an auto-mode sync in the background (ignores mode). */
+                        background?: boolean;
                     };
                 };
             };
             responses: {
-                /** @description Registry sync result and updated status */
+                /** @description Manual sync result/status, or background trigger skipped/coalesced response */
                 200: {
                     headers: {
                         [name: string]: unknown;
@@ -5148,7 +5161,23 @@ export interface paths {
                         };
                     };
                 };
-                /** @description forbidden */
+                /** @description Background sync accepted and started */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            accepted?: boolean;
+                            /** @enum {string} */
+                            reason?: "started";
+                            status?: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+                /** @description forbidden (manual sync requires admin/providers:manage) */
                 403: {
                     headers: {
                         [name: string]: unknown;
@@ -11355,6 +11384,8 @@ export interface paths {
                         model?: {
                             connectionId: string;
                             model: string;
+                            /** @description Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default. */
+                            reasoningEffort?: string | null;
                         };
                     };
                 };
@@ -31330,6 +31361,8 @@ export interface components {
             sha256?: string;
             current_version?: number;
             status?: string;
+            /** @description Child chunks in the active index for the current document version. */
+            chunk_count?: number;
             metadata?: Record<string, never>;
             acl?: Record<string, never>;
             error?: string | null;
@@ -32165,6 +32198,8 @@ export interface components {
             environmentId?: string | null;
             model?: string | null;
             modelConnectionId?: string | null;
+            /** @description Selected provider reasoning effort level; null means the provider/model default. */
+            reasoningEffort?: string | null;
             draftId?: string | null;
             draftRevision?: number | null;
             draftConfigHash?: string | null;
@@ -32236,6 +32271,8 @@ export interface components {
             model?: string | {
                 connectionId?: string | null;
                 model: string;
+                /** @description Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default. */
+                reasoningEffort?: string | null;
             } | null;
             title?: string | null;
             memorySubject?: {
@@ -32253,6 +32290,8 @@ export interface components {
             model?: string | {
                 connectionId?: string | null;
                 model: string;
+                /** @description Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default. */
+                reasoningEffort?: string | null;
             } | null;
             archived?: boolean;
             expectedRevision?: number;
@@ -32265,6 +32304,8 @@ export interface components {
             model?: string | {
                 connectionId?: string | null;
                 model: string;
+                /** @description Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default. */
+                reasoningEffort?: string | null;
             };
         };
         ChatRetryRequest: {
@@ -32273,6 +32314,8 @@ export interface components {
             model?: string | {
                 connectionId?: string | null;
                 model: string;
+                /** @description Optional provider-advertised reasoning effort level. Omit (or null) for automatic provider/model default. */
+                reasoningEffort?: string | null;
             };
         };
         ChatContinueRequest: {

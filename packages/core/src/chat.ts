@@ -107,9 +107,16 @@ export function decodeChatCursor(value: string): ChatCursor | undefined {
   }
 }
 
+export interface ChatModelInput {
+  model: string;
+  connectionId?: string | null;
+  /** Omitted means automatic: use the provider/model default. */
+  reasoningEffort?: string;
+}
+
 export function normalizeChatModelInput(
   value: unknown,
-): { model: string; connectionId?: string | null } | undefined | "invalid" {
+): ChatModelInput | undefined | "invalid" {
   if (value === null) return undefined;
   if (typeof value === "string") {
     const model = value.trim();
@@ -117,18 +124,35 @@ export function normalizeChatModelInput(
     return { model };
   }
   if (value && typeof value === "object" && !Array.isArray(value)) {
-    const record = value as { model?: unknown; connectionId?: unknown };
+    const record = value as { model?: unknown; connectionId?: unknown; reasoningEffort?: unknown };
     if (typeof record.model !== "string") return "invalid";
     const model = record.model.trim();
     if (!model || model.length > 200) return "invalid";
     if (record.connectionId !== undefined && record.connectionId !== null && typeof record.connectionId !== "string") {
       return "invalid";
     }
+    if (
+      record.reasoningEffort !== undefined &&
+      record.reasoningEffort !== null &&
+      typeof record.reasoningEffort !== "string"
+    ) {
+      return "invalid";
+    }
+    let reasoningEffort: string | undefined;
+    if (typeof record.reasoningEffort === "string") {
+      const effort = record.reasoningEffort.trim();
+      if (!effort || effort.length > 64) return "invalid";
+      reasoningEffort = effort;
+    }
     const connectionId =
       typeof record.connectionId === "string" && record.connectionId.trim()
         ? record.connectionId.trim().slice(0, 200)
         : null;
-    return { model, ...(connectionId ? { connectionId } : {}) };
+    return {
+      model,
+      ...(connectionId ? { connectionId } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+    };
   }
   return "invalid";
 }

@@ -1398,6 +1398,14 @@ export class LocalRunExecutor implements RunExecutor {
         capabilities: undefined,
       };
     }
+    const runReasoningEffort =
+      typeof run.input?.reasoningEffort === "string" ? run.input.reasoningEffort.trim() : "";
+    if (runReasoningEffort) {
+      version.config.model = {
+        ...version.config.model,
+        reasoningEffort: runReasoningEffort,
+      };
+    }
 
     const principal = await db.one<{ grants: string[] }>(
       `select grants from principals where id = $1`,
@@ -2137,6 +2145,14 @@ export class LocalRunExecutor implements RunExecutor {
         contextWindow: undefined,
         maxOutputTokens: undefined,
         capabilities: undefined,
+      };
+    }
+    const runReasoningEffort =
+      typeof run.input?.reasoningEffort === "string" ? run.input.reasoningEffort.trim() : "";
+    if (runReasoningEffort) {
+      version.config.model = {
+        ...version.config.model,
+        reasoningEffort: runReasoningEffort,
       };
     }
     const resumeIsolated = evaluationIsolationRequested(run.input);

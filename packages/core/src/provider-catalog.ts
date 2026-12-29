@@ -92,6 +92,12 @@ export interface ProviderModel {
   free?: boolean;
   /** Managed gateway model tier (`free`, `free_credit`, `paid`), when advertised. */
   tier?: "free" | "free_credit" | "paid";
+  /**
+   * Reasoning effort levels explicitly supported by this model, in the
+   * provider's advertised order. Omitted when the provider does not publish
+   * per-model effort metadata; callers must not invent options.
+   */
+  reasoningEfforts?: string[];
   /** Whether the workspace can call this model right now, when advertised. */
   available?: boolean;
   requiresCredits?: boolean;
