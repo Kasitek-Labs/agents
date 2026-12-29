@@ -1589,9 +1589,12 @@ describe("agent server", () => {
     const sessionId = created.body.sessionId as string;
 
     const waitFor = async (needle: string) => {
-      for (let attempt = 0; attempt < 80; attempt += 1) {
+      for (let attempt = 0; attempt < 240; attempt += 1) {
         const current = await request("GET", `/v1/sessions/${sessionId}`);
-        if (current.body.messages.some((message: { content: string }) => message.content === needle)) {
+        if (
+          current.body.session.status === "completed" &&
+          current.body.messages.some((message: { content: string }) => message.content === needle)
+        ) {
           return current.body;
         }
         await new Promise((resolve) => setTimeout(resolve, 25));
