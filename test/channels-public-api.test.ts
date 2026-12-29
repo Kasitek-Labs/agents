@@ -5,6 +5,7 @@ import { buildApp } from "../apps/api/src/app.js";
 import { createDatabase, migrate, resetDatabase, type Database } from "../packages/db/src/db.js";
 import { createPublicWebsiteClient } from "../sdk/typescript/src/public-client.js";
 import { seedIdentity } from "../packages/core/src/auth.js";
+import { channelExecutionGrants } from "../packages/core/src/executor.js";
 import type { ServerConfig } from "../packages/core/src/config.js";
 
 const databaseUrl = process.env.DATABASE_URL;
@@ -980,5 +981,245 @@ describe("public website conversation API (Phase 1B)", () => {
     expect(history.status).toBe(200);
     expect(history.body.messages.map((m: any) => m.role)).toEqual(["user", "assistant"]);
     expect(history.body.messages[1].content).toBe("finished after approval");
+  });
+
+  it("atomically reserves channel spend, reconciles retries and handles month rollover", async () => {
+    const channel = await createChannel({
+      name: "Spend atomic",
+      limits: {
+        monthlySpendCapUsd: 0.01,
+        maxConcurrentRuns: 5,
+        maxVisitorMessagesPerConversation: 10,
+        maxMessageChars: 100,
+      },
+    });
+    const key = channel.publicKey as string;
+    model = createScriptedModelAdapter([
+      { content: "first", delayMs: 250, usage: { inputTokens: 10, outputTokens: 5, costUsd: 0.004 } },
+      { content: "second", usage: { inputTokens: 10, outputTokens: 5, costUsd: 0.004 } },
+      { content: "third", usage: { inputTokens: 10, outputTokens: 5, costUsd: 0 } },
+    ]);
+    const visitorOne = await createVisitor(key);
+    const visitorTwo = await createVisitor(key);
+    const firstPending = sendMessage(key, visitorOne.sessionId, visitorOne.visitorToken, "one", "budget-c1");
+    let activeRun: { id: string } | undefined;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      activeRun = await db.one<{ id: string }>(
+        `select id from runs where session_id = $1 and status = any($2::text[]) limit 1`,
+        [visitorOne.sessionId, ["accepted", "queued", "running"]],
+      );
+      if (activeRun) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(activeRun?.id).toBeTruthy();
+
+    // An idempotent replay while the first run is active reuses the original
+    // run and does not create a second reservation or consume capacity.
+    const replayDuring = await sendMessage(key, visitorOne.sessionId, visitorOne.visitorToken, "one", "budget-c1");
+    expect(replayDuring.status, JSON.stringify(replayDuring.body)).toBe(200);
+    expect(replayDuring.body).toMatchObject({ runId: activeRun!.id, idempotent: true });
+    const replayReservations = await db.one<{ count: number }>(
+      `select count(*)::int as count from channel_spend_reservations where run_id = $1`,
+      [activeRun!.id],
+    );
+    expect(replayReservations?.count).toBe(1);
+
+    // Concurrent submission is blocked by the first run's active reservation.
+    const blockedConcurrent = await sendMessage(
+      key,
+      visitorTwo.sessionId,
+      visitorTwo.visitorToken,
+      "two",
+      "budget-c2",
+    );
+    expect(blockedConcurrent.status, JSON.stringify(blockedConcurrent.body)).toBe(429);
+    expect(blockedConcurrent.body?.error.code).toBe("CHANNEL_USAGE_LIMIT");
+    expect(blockedConcurrent.body?.error.details?.reservedUsd).toBeCloseTo(0.01, 6);
+
+    const first = await firstPending;
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    expect(first.body.status).toBe("completed");
+    const settled = await db.one<Record<string, any>>(
+      `select status, reserved_usd, actual_usd from channel_spend_reservations where run_id = $1`,
+      [first.body.runId],
+    );
+    expect(settled?.status).toBe("settled");
+    expect(Number(settled?.reserved_usd)).toBeCloseTo(0.01, 6);
+    expect(Number(settled?.actual_usd)).toBeCloseTo(0.004, 6);
+
+    // The released capacity allows the second visitor after reconciliation.
+    const second = await sendMessage(
+      key,
+      visitorTwo.sessionId,
+      visitorTwo.visitorToken,
+      "two",
+      "budget-c2",
+    );
+    expect(second.status, JSON.stringify(second.body)).toBe(200);
+    expect(second.body.status).toBe("completed");
+
+    // Prior-month usage is outside the current monthly cap window.
+    await db.query(
+      `insert into usage_cost_records(
+         id, tenant_id, run_id, agent_id, deployment_id, kind, model, provider,
+         input_tokens, output_tokens, cost_usd, duration_ms, created_at
+       ) values ('usage-old-month', 'tenant-a', $1, 'agent-a', 'deployment-a', 'model', 'scripted',
+                 'test', 10, 5, 0.01, 50, date_trunc('month', now()) - interval '1 day')`,
+      [first.body.runId],
+    );
+    const third = await sendMessage(key, visitorOne.sessionId, visitorOne.visitorToken, "three", "budget-c3");
+    expect(third.status, JSON.stringify(third.body)).toBe(200);
+    expect(third.body.status).toBe("completed");
+
+    // Current-month usage at the cap blocks further submissions.
+    await db.query(
+      `insert into usage_cost_records(
+         id, tenant_id, run_id, agent_id, deployment_id, kind, model, provider,
+         input_tokens, output_tokens, cost_usd, duration_ms
+       ) values ('usage-current-month', 'tenant-a', $1, 'agent-a', 'deployment-a', 'model', 'scripted',
+                 'test', 10, 5, 0.002, 50)`,
+      [second.body.runId],
+    );
+    const overCap = await sendMessage(key, visitorTwo.sessionId, visitorTwo.visitorToken, "over", "budget-c4");
+    expect(overCap.status).toBe(429);
+    expect(overCap.body?.error.code).toBe("CHANNEL_USAGE_LIMIT");
+  });
+
+  it("releases channel spend reservations on terminal failure and bounds one run's cost", async () => {
+    const failureChannel = await createChannel({
+      name: "Spend failure",
+      limits: {
+        monthlySpendCapUsd: 0.001,
+        maxConcurrentRuns: 2,
+        maxVisitorMessagesPerConversation: 10,
+        maxMessageChars: 100,
+      },
+    });
+    const failureKey = failureChannel.publicKey as string;
+    model = createScriptedModelAdapter([
+      { error: new Error("scripted failure") },
+      { content: "recovered" },
+    ]);
+    const failureVisitor = await createVisitor(failureKey);
+    const failed = await sendMessage(failureKey, failureVisitor.sessionId, failureVisitor.visitorToken, "fail", "fail-1");
+    expect(failed.status, JSON.stringify(failed.body)).toBe(200);
+    const failedRun = await db.one<{ status: string }>(`select status from runs where id = $1`, [failed.body.runId]);
+    expect(failedRun?.status).toBe("failed");
+    const released = await db.one<{ status: string }>(
+      `select status from channel_spend_reservations where run_id = $1`,
+      [failed.body.runId],
+    );
+    expect(released?.status).toBe("released");
+    const afterFailure = await sendMessage(
+      failureKey,
+      failureVisitor.sessionId,
+      failureVisitor.visitorToken,
+      "again",
+      "fail-2",
+    );
+    expect(afterFailure.status, JSON.stringify(afterFailure.body)).toBe(200);
+    expect(afterFailure.body.status).toBe("completed");
+
+    const agentConfig = {
+      instructions: "use the budgeted tool",
+      model: { model: "scripted" },
+      tools: [
+        {
+          name: "budget_tool",
+          description: "echo tool",
+          kind: "echo",
+          inputSchema: { type: "object", properties: {} },
+        },
+      ],
+    };
+    await db.query(
+      `insert into agent_versions(id, agent_id, version, config, config_hash, published)
+       values ('version-budget', 'agent-a', 2, $1::jsonb, 'hash-budget', true)`,
+      [JSON.stringify(agentConfig)],
+    );
+    await db.query(
+      `insert into deployments(id, tenant_id, agent_id, version_id, name, project_id, environment_id)
+       values ('deployment-budget', 'tenant-a', 'agent-a', 'version-budget', 'Budget Live', 'project-a', 'env-a')`,
+    );
+    await db.query(
+      `update environment_pointers set deployment_id = 'deployment-budget', revision = 2 where id = 'pointer-a'`,
+    );
+    const budgetChannel = await createChannel({
+      name: "Spend single run",
+      limits: {
+        monthlySpendCapUsd: 0.004,
+        maxConcurrentRuns: 2,
+        maxVisitorMessagesPerConversation: 10,
+        maxMessageChars: 100,
+      },
+    });
+    const budgetKey = budgetChannel.publicKey as string;
+    model = createScriptedModelAdapter([
+      {
+        content: "",
+        toolCalls: [{ callId: "budget-call", name: "budget_tool", arguments: {} }],
+        usage: { inputTokens: 10, outputTokens: 5, costUsd: 0.004 },
+      },
+      { content: "must not be reached", usage: { inputTokens: 10, outputTokens: 5, costUsd: 0.004 } },
+    ]);
+    const budgetVisitor = await createVisitor(budgetKey);
+    const budgeted = await sendMessage(
+      budgetKey,
+      budgetVisitor.sessionId,
+      budgetVisitor.visitorToken,
+      "spend",
+      "budget-single-1",
+    );
+    expect(budgeted.status, JSON.stringify(budgeted.body)).toBe(200);
+    expect(budgeted.body.status).toBe("completed");
+    expect(model.calls).toHaveLength(1);
+    const runCost = await db.one<{ total: string | number }>(
+      `select coalesce(sum(cost_usd), 0) as total from usage_cost_records where run_id = $1`,
+      [budgeted.body.runId],
+    );
+    expect(Number(runCost?.total)).toBeCloseTo(0.004, 6);
+    const overBudget = await sendMessage(
+      budgetKey,
+      budgetVisitor.sessionId,
+      budgetVisitor.visitorToken,
+      "more",
+      "budget-single-2",
+    );
+    expect(overBudget.status).toBe(429);
+    expect(overBudget.body?.error.code).toBe("CHANNEL_USAGE_LIMIT");
+  });
+
+  it("grants channel tool authority only from immutable deployment bindings", async () => {
+    await db.query(
+      `insert into tools(id, tenant_id, name, kind, schema, config)
+       values ('grant-tool', 'tenant-a', 'grant_tool', 'echo', '{}'::jsonb, '{}'::jsonb)`,
+    );
+    await db.query(
+      `insert into tool_versions(id, tool_id, version, schema, config, config_hash)
+       values
+         ('grant-tool-v1', 'grant-tool', 1, '{}'::jsonb, '{"requiredGrants":["deployment:bound"]}'::jsonb, 'grant-h1'),
+         ('grant-tool-v2', 'grant-tool', 2, '{}'::jsonb, '{"requiredGrants":["deployment:mutable"]}'::jsonb, 'grant-h2')`,
+    );
+    await db.query(
+      `insert into agent_versions(id, agent_id, version, config, config_hash, published)
+       values ('version-grants', 'agent-a', 3,
+               '{"instructions":"x","model":{"model":"scripted"},"toolIds":["grant-tool"]}'::jsonb,
+               'hash-grants', true)`,
+    );
+    const unboundConfig = {
+      instructions: "x",
+      model: { model: "scripted" },
+      toolIds: ["grant-tool"],
+    };
+    expect(
+      await channelExecutionGrants(db, "tenant-a", "version-grants", unboundConfig as never),
+    ).toEqual([]);
+    await db.query(
+      `insert into agent_version_tools(version_id, tool_id, tool_version_id, grants)
+       values ('version-grants', 'grant-tool', 'grant-tool-v1', '["binding:fallback"]'::jsonb)`,
+    );
+    expect(
+      await channelExecutionGrants(db, "tenant-a", "version-grants", unboundConfig as never),
+    ).toEqual(["deployment:bound"]);
   });
 });

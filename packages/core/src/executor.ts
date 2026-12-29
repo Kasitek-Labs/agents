@@ -57,6 +57,10 @@ import { parseTraceparent } from "./telemetry.js";
 import { GenAiSpanTracker } from "./genai-observability.js";
 import { recordUsageCosts, type UsageCostRecordInput } from "./usage.js";
 import {
+  releaseChannelSpendReservation,
+  settleChannelSpendReservation,
+} from "./channels/spend.js";
+import {
   BudgetExhaustedError,
   assertTenantBudgetAvailable,
   recordOperationMetricSample,
@@ -591,7 +595,13 @@ export async function loadTools(
   config: AgentVersionConfig,
   agentVersionId?: string,
   mcp?: McpConnectionService,
-  options: { sandboxIsolation?: boolean; displays?: McpDisplays; config?: ServerConfig } = {},
+  options: {
+    sandboxIsolation?: boolean;
+    displays?: McpDisplays;
+    config?: ServerConfig;
+    /** Only use immutable agent_version_tools bindings (no latest-version fallback). */
+    immutableBindings?: boolean;
+  } = {},
 ): Promise<LoadedTools> {
   const sandboxIsolation = options.sandboxIsolation === true;
   const alwaysByName = new Map<string, ToolConfig>();
@@ -724,7 +734,7 @@ export async function loadTools(
         return finish();
       }
     }
-    if (!config.toolIds?.length) {
+    if (!config.toolIds?.length || options.immutableBindings === true) {
       return finish();
     }
     const rows = await db.query<ToolRow>(
@@ -759,6 +769,26 @@ function configRequiredGrants(value: unknown): string[] | undefined {
 }
 
 /**
+ * Apply the channel admission reservation as a per-run cost ceiling without
+ * mutating the immutable deployed version. Existing per-run limits still win
+ * when they are tighter than the remaining channel capacity.
+ */
+function applyRunSpendBudget(
+  config: AgentVersionConfig,
+  input: Record<string, unknown> | null | undefined,
+): AgentVersionConfig {
+  const raw = input && typeof input === "object" ? input.channelSpendBudgetUsd : undefined;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return config;
+  const limits = (config.limits ?? {}) as Record<string, unknown>;
+  const configured =
+    typeof limits.maxCostUsd === "number" && Number.isFinite(limits.maxCostUsd)
+      ? limits.maxCostUsd
+      : undefined;
+  const maxCostUsd = configured !== undefined ? Math.min(configured, raw) : raw;
+  return { ...config, limits: { ...limits, maxCostUsd } };
+}
+
+/**
  * Restricted execution authority for a channel-origin run. The deployment
  * (its version config and bound tools) is the sole source of grants; the
  * creator's principal grants and personal credentials are never consulted.
@@ -781,7 +811,6 @@ export async function channelExecutionGrants(
     const mcpGrants = (tool as { mcp?: { requiredGrants?: unknown } }).mcp?.requiredGrants;
     add(stringList(mcpGrants));
   }
-  let boundCount = 0;
   if (agentVersionId) {
     const bound = await db.query<{ grants: unknown; config: unknown }>(
       `select avt.grants, tv.config
@@ -791,7 +820,6 @@ export async function channelExecutionGrants(
        where avt.version_id = $1`,
       [agentVersionId, tenantId],
     );
-    boundCount = bound.length;
     for (const row of bound) {
       const declared = configRequiredGrants(row.config);
       add(declared !== undefined ? declared : stringList(row.grants));
@@ -800,17 +828,8 @@ export async function channelExecutionGrants(
       add(stringList(mcpGrants));
     }
   }
-  if (boundCount === 0 && config.toolIds?.length) {
-    const rows = await db.query<{ config: unknown }>(
-      `select tv.config
-       from tools t
-       join tool_versions tv on tv.tool_id = t.id
-       where t.tenant_id = $1 and t.id = any($2::text[])
-         and tv.version = (select max(version) from tool_versions where tool_id = t.id)`,
-      [tenantId, config.toolIds],
-    );
-    for (const row of rows) add(configRequiredGrants(row.config));
-  }
+  // Unbound config.toolIds have no immutable tool-version snapshot. Do not
+  // consult the tenant's latest mutable version for deployment authority.
   if (config.builtinTools?.includes("web_search") || config.builtinTools?.includes("web_fetch")) {
     grants.add("web:search");
   }
@@ -1502,6 +1521,7 @@ export class LocalRunExecutor implements RunExecutor {
         reasoningEffort: runReasoningEffort,
       };
     }
+    version.config = applyRunSpendBudget(version.config, run.input);
 
     const channelExecution = isChannelExecutionPrincipalId(run.principal_id);
     const channelLinked = channelExecution
@@ -1527,6 +1547,9 @@ export class LocalRunExecutor implements RunExecutor {
           JSON.stringify({ code: "ACCESS_DENIED", reasonCode: "MISSING_IDENTITY" }),
         ],
       );
+      if (this.options.config.executionMode === "inline") {
+        await releaseChannelSpendReservation(db, run.id).catch(() => undefined);
+      }
       await this.appendEvent(
         run,
         "run.failed",
@@ -1681,7 +1704,12 @@ export class LocalRunExecutor implements RunExecutor {
         version.config,
         run.agent_version_id,
         this.options.mcp,
-        { sandboxIsolation: evaluationIsolated, displays, config: this.options.config },
+        {
+          sandboxIsolation: evaluationIsolated,
+          displays,
+          config: this.options.config,
+          immutableBindings: channelExecution,
+        },
       );
       toolClosers.push(loadedTools.close);
       const effectiveTools = evaluationIsolated
@@ -2183,6 +2211,9 @@ export class LocalRunExecutor implements RunExecutor {
           }),
         ],
       );
+      if (this.options.config.executionMode === "inline") {
+        await releaseChannelSpendReservation(db, run.id).catch(() => undefined);
+      }
       await this.appendEvent(run, "run.failed", {
         message,
         ...(providerError
@@ -2263,14 +2294,20 @@ export class LocalRunExecutor implements RunExecutor {
         reasoningEffort: runReasoningEffort,
       };
     }
+    version.config = applyRunSpendBudget(version.config, run.input);
     const resumeIsolated = evaluationIsolationRequested(run.input);
+    const resumeChannelExecution = isChannelExecutionPrincipalId(run.principal_id);
     const loadedTools = await loadTools(
       db,
       run.tenant_id,
       version.config,
       run.agent_version_id,
       this.options.mcp,
-      { sandboxIsolation: resumeIsolated, config: this.options.config },
+      {
+        sandboxIsolation: resumeIsolated,
+        config: this.options.config,
+        immutableBindings: resumeChannelExecution,
+      },
     );
     const effectiveResumeTools = resumeIsolated
       ? filterLoadedToolsForIsolation(loadedTools)
@@ -2297,7 +2334,6 @@ export class LocalRunExecutor implements RunExecutor {
             [run.session_id, run.tenant_id],
           )
         : undefined;
-      const resumeChannelExecution = isChannelExecutionPrincipalId(run.principal_id);
       const resumeChannelLinked = resumeChannelExecution
         ? await channelExecutionConversationExists(
             db,
@@ -2313,6 +2349,9 @@ export class LocalRunExecutor implements RunExecutor {
           `update runs set status = 'failed', error = $2::jsonb, updated_at = now() where id = $1`,
           [run.id, JSON.stringify({ code: "ACCESS_DENIED", reasonCode: "MISSING_IDENTITY" })],
         );
+        if (this.options.config.executionMode === "inline") {
+          await releaseChannelSpendReservation(db, run.id).catch(() => undefined);
+        }
         await this.appendEvent(run, "run.failed", {
           message: "MISSING_IDENTITY: A verified caller identity is required.",
         }).catch(() => undefined);
@@ -2983,6 +3022,9 @@ export class LocalRunExecutor implements RunExecutor {
               }),
             ],
           );
+          if (this.options.config.executionMode === "inline") {
+            await releaseChannelSpendReservation(client, run.id);
+          }
           pendingApprovals.splice(0);
           return true;
         }
@@ -3039,6 +3081,19 @@ export class LocalRunExecutor implements RunExecutor {
            where run_id = $1 and status = 'pending'`,
           [run.id],
         );
+      }
+      const finalRun = await client.query<{ status: string }>(
+        `select status from runs where id = $1`,
+        [run.id],
+      );
+      const finalStatus = finalRun.rows[0]?.status;
+      if (finalStatus === "completed" || finalStatus === "handoff") {
+        await settleChannelSpendReservation(client, { runId: run.id, status: "settled" });
+      } else if (
+        this.options.config.executionMode === "inline" &&
+        (finalStatus === "failed" || finalStatus === "cancelled")
+      ) {
+        await settleChannelSpendReservation(client, { runId: run.id, status: "released" });
       }
       return true;
     });

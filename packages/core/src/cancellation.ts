@@ -1,5 +1,6 @@
 import type { Database } from "../../db/src/db.js";
 import type { RunRow } from "../../contracts/src/types.js";
+import { releaseChannelSpendReservationsForRuns } from "./channels/spend.js";
 
 /**
  * Cancel every active descendant session for a run's session tree.
@@ -27,15 +28,20 @@ export async function cancelDescendantSessions(
   );
   if (sessions.length > 0) {
     const ids = sessions.map((session) => session.session_id);
-    await db.query(
+    const cancelledRuns = await db.query<{ id: string }>(
       `update runs set status = 'cancelled', error = $3::jsonb, updated_at = now()
        where tenant_id = $1 and session_id = any($2::text[])
-         and status not in ('completed', 'failed', 'cancelled')`,
+         and status not in ('completed', 'failed', 'cancelled')
+       returning id`,
       [
         run.tenant_id,
         ids,
         JSON.stringify({ code: "SESSION_CANCELLED", message: reason }),
       ],
+    );
+    await releaseChannelSpendReservationsForRuns(
+      db,
+      cancelledRuns.map((row) => row.id),
     );
     await db.query(
       `update outbox_jobs set status = 'done', updated_at = now()

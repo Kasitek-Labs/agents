@@ -5,6 +5,7 @@ import type { LocalRunExecutor } from "./executor.js";
 import type { RunExecutor } from "./run-executor.js";
 import { EngineHttpClient, type JsonValue } from "./engine-client.js";
 import { EngineRunSession } from "./engine-run-session.js";
+import { releaseChannelSpendReservation } from "./channels/spend.js";
 
 /** Advertised execution-mode durability matrix used by workflow preflight. */
 export function executionModeCapabilities(
@@ -229,6 +230,7 @@ export class EngineWorker {
       );
       if (run?.status === "waiting" || run?.status === "paused") return true;
       if (run?.status === "failed") {
+        await releaseChannelSpendReservation(this.db, runId).catch(() => undefined);
         await session.fail({ code: "SERVER_RUN_FAILED", message: "Server run failed", retryable: false });
       } else {
         await session.complete((run?.output ?? { status: run?.status ?? "completed" }) as JsonValue);

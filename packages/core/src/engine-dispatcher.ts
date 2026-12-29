@@ -1,5 +1,6 @@
 import type { Database } from "../../db/src/db.js";
 import { EngineApiError, type EngineBudget, type EngineContract } from "./engine-client.js";
+import { releaseChannelSpendReservation } from "./channels/spend.js";
 
 export interface EngineSubmitter {
   submit(
@@ -218,6 +219,7 @@ export class EngineDispatcher {
             }),
           ],
         );
+        await releaseChannelSpendReservation(this.db, job.run_id).catch(() => undefined);
         return true;
       }
 
@@ -243,8 +245,13 @@ export class EngineDispatcher {
     workloadVersion: string;
     traceparent?: string;
   }> {
-    const row = await this.db.one<{ config: unknown; version: number; traceparent: string | null }>(
-      `select av.config, av.version, r.input->>'traceparent' as traceparent
+    const row = await this.db.one<{
+      config: unknown;
+      version: number;
+      traceparent: string | null;
+      input: Record<string, unknown> | null;
+    }>(
+      `select av.config, av.version, r.input, r.input->>'traceparent' as traceparent
        from runs r
        join agent_versions av on av.id = r.agent_version_id
        where r.id = $1`,
@@ -253,9 +260,23 @@ export class EngineDispatcher {
     const limits = (row?.config as { limits?: Record<string, unknown> } | undefined)?.limits;
     const maxTokens =
       typeof limits?.maxTotalTokens === "number" ? limits.maxTotalTokens : undefined;
+    const configuredMaxCostUsd =
+      typeof limits?.maxCostUsd === "number" && Number.isFinite(limits.maxCostUsd)
+        ? limits.maxCostUsd
+        : undefined;
+    const reservedBudgetUsd =
+      typeof row?.input?.channelSpendBudgetUsd === "number" &&
+      Number.isFinite(row.input.channelSpendBudgetUsd) &&
+      row.input.channelSpendBudgetUsd >= 0
+        ? row.input.channelSpendBudgetUsd
+        : undefined;
+    const effectiveMaxCostUsd =
+      configuredMaxCostUsd !== undefined && reservedBudgetUsd !== undefined
+        ? Math.min(configuredMaxCostUsd, reservedBudgetUsd)
+        : configuredMaxCostUsd ?? reservedBudgetUsd;
     const maxCostMicros =
-      typeof limits?.maxCostUsd === "number"
-        ? Math.max(0, Math.round(limits.maxCostUsd * 1_000_000))
+      effectiveMaxCostUsd !== undefined
+        ? Math.max(0, Math.round(effectiveMaxCostUsd * 1_000_000))
         : undefined;
     const budget =
       maxTokens !== undefined || maxCostMicros !== undefined

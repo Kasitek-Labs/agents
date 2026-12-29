@@ -139,10 +139,14 @@ import {
   PUBLIC_HISTORY_DEFAULT_LIMIT,
   PUBLIC_HISTORY_MAX_LIMIT,
   assertAllowedChannelOrigin,
+  checkChannelSpendCapacity,
+  configuredPerRunSpendLimit,
   createChannelService,
   generateChannelConversationId,
   insertChannelConversationRow,
+  insertChannelSpendReservation,
   listPublicHistory,
+  releaseChannelSpendReservationsForRuns,
   listPublicRunEvents,
   loadPublicWebsiteChannel,
   mintVisitorToken,
@@ -17776,6 +17780,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     let promptSequence: number | undefined;
     let promptMessageId: string | undefined;
     let actualRunId: string = runId;
+    let channelSpendBudgetUsd: number | undefined;
     const correlation = requestCorrelation(request);
     try {
       await deps.db.tx(async (client) => {
@@ -17913,31 +17918,30 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           }
           const spendCap = limits.monthlySpendCapUsd;
           if (spendCap !== null && spendCap !== undefined) {
-            const spend = await client.query<{ total: string | number | null }>(
-              `select coalesce(sum(u.cost_usd), 0) as total
-               from usage_cost_records u
-               join runs r on r.id = u.run_id and r.tenant_id = u.tenant_id
-               join sessions s on s.session_id = r.session_id and s.tenant_id = r.tenant_id
-               join channel_conversations cc
-                 on cc.tenant_id = r.tenant_id
-                and cc.session_id = coalesce(s.root_session_id, s.session_id)
-               where u.tenant_id = $1
-                 and cc.channel_id = $2
-                 and u.created_at >= date_trunc('month', now())`,
-              [scope.tenantId, input.channelGuard.channelId],
-            );
-            const spentUsd = Number(spend.rows[0]?.total ?? 0) || 0;
-            if (spentUsd >= spendCap) {
+            const capacity = await checkChannelSpendCapacity(client, {
+              tenantId: scope.tenantId,
+              channelId: input.channelGuard.channelId,
+              capUsd: spendCap,
+              perRunLimitUsd: configuredPerRunSpendLimit(resolvedDeployment?.config),
+            });
+            if (!capacity.allowed) {
               throw new ApiHttpError(
                 429,
                 "CHANNEL_USAGE_LIMIT",
                 "The chat usage limit has been reached.",
                 {
                   retryable: false,
-                  details: { limitUsd: spendCap, spentUsd, scope: "channel_spend" },
+                  details: {
+                    limitUsd: spendCap,
+                    spentUsd: capacity.spentUsd,
+                    reservedUsd: capacity.reservedExistingUsd,
+                    committedUsd: capacity.committedUsd,
+                    scope: "channel_spend",
+                  },
                 },
               );
             }
+            channelSpendBudgetUsd = capacity.reservedUsd;
           }
         }
         // Keep the chat's origin deployment in step with the pointer for
@@ -18038,6 +18042,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
               ...(runModel ? { model: runModel } : {}),
               ...(effectiveConnectionId ? { modelConnectionId: effectiveConnectionId } : {}),
               ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
+              ...(channelSpendBudgetUsd !== undefined
+                ? { channelSpendBudgetUsd }
+                : {}),
               ...(typeof request.headers.traceparent === "string" ? { traceparent: request.headers.traceparent } : {}),
               ...(mode === "draft" && draftPrepared
                 ? {
@@ -18094,6 +18101,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           promptSequence = prompt.sequence;
         }
         await client.query(`update runs set base_sequence = $2 where id = $1`, [runId, promptSequence]);
+        if (input.channelGuard && channelSpendBudgetUsd !== undefined) {
+          await insertChannelSpendReservation(client, {
+            tenantId: scope.tenantId,
+            channelId: input.channelGuard.channelId,
+            runId,
+            reservedUsd: channelSpendBudgetUsd,
+          });
+        }
         await client.query(`insert into outbox_jobs(tenant_id, run_id) values ($1, $2)`, [scope.tenantId, runId]);
         if (deps.config.executionMode === "queue" || deps.config.executionMode === "engine") {
           await client.query(`update runs set status = 'queued', updated_at = now() where id = $1`, [runId]);
@@ -19268,6 +19283,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           [...ACTIVE_RUN_STATUSES],
         ],
       );
+      await releaseChannelSpendReservationsForRuns(
+        client,
+        runs.rows.map((run) => run.id),
+      );
       await client.query(
         `update approval_requests set status = 'cancelled', updated_at = now()
          where tenant_id = $1 and run_id in (
@@ -19557,6 +19576,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         [active.id, access.scope.tenantId],
       );
       if (updated.rows.length === 0) return false;
+      await releaseChannelSpendReservationsForRuns(client, [active.id]);
       await client.query(
         `update approval_requests set status = 'cancelled', updated_at = now()
          where run_id = $1 and status = 'pending'`,
@@ -19740,11 +19760,15 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       );
       if (!active) return { sessionId: id, status: "idle", stopped: false };
       await deps.db.tx(async (client) => {
-        await client.query(
+        const updated = await client.query(
           `update runs set status = 'cancelled', pending_approvals = '[]'::jsonb, updated_at = now()
-           where id = $1 and tenant_id = $2 and status not in ('completed', 'failed', 'cancelled', 'handoff')`,
+           where id = $1 and tenant_id = $2 and status not in ('completed', 'failed', 'cancelled', 'handoff')
+           returning id`,
           [active.id, access.scope.tenantId],
         );
+        if (updated.rows.length > 0) {
+          await releaseChannelSpendReservationsForRuns(client, [active.id]);
+        }
         await client.query(
           `update approval_requests set status = 'cancelled', updated_at = now()
            where run_id = $1 and status = 'pending'`,
@@ -22049,6 +22073,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         [id],
       );
       if (updated.rows.length === 0) return false;
+      await releaseChannelSpendReservationsForRuns(client, [id]);
       await client.query(
         `update approval_requests set status = 'cancelled', updated_at = now()
          where run_id = $1 and status = 'pending'`,

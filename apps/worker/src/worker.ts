@@ -1,5 +1,6 @@
 import type { Database } from "../../../packages/db/src/db.js";
 import type { LocalRunExecutor } from "../../../packages/core/src/executor.js";
+import { releaseChannelSpendReservation } from "../../../packages/core/src/channels/spend.js";
 import {
   createTraceparent,
   parseTraceparent,
@@ -234,6 +235,7 @@ export class LocalWorker {
        where id = $1 and status not in ('completed', 'failed', 'cancelled')`,
       [runId, JSON.stringify({ code: "DEAD_LETTER", message })],
     );
+    await releaseChannelSpendReservation(this.db, runId).catch(() => undefined);
     await this.db.query(
       `insert into run_events(tenant_id, run_id, session_id, type, data)
        select tenant_id, id, session_id, 'run.dead_letter',
