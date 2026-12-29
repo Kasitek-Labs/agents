@@ -17603,34 +17603,6 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       throw new ApiHttpError(400, "INVALID_MESSAGE", "content is required", { retryable: false });
     }
     const sessionId = String(session.session_id);
-    // Operator retries and continuations of channel sessions retain channel
-    // admission limits and execution authority.
-    if (session.origin === "channel" && !input.channelGuard) {
-      const conversation = await deps.db.one<{
-        id: string; channel_id: string; public_key: string;
-      }>(
-        `select cc.id, cc.channel_id, c.public_key
-         from channel_conversations cc
-         join agent_channels c on c.id = cc.channel_id and c.tenant_id = cc.tenant_id
-         where cc.tenant_id = $1 and cc.session_id = $2`,
-        [scope.tenantId, session.root_session_id ?? sessionId],
-      );
-      if (!conversation) {
-        throw new ApiHttpError(404, "NOT_FOUND", "Channel conversation not found", { retryable: false });
-      }
-      const loaded = await loadPublicWebsiteChannel(deps.db, conversation.public_key);
-      input.channelGuard = {
-        channelId: conversation.channel_id,
-        conversationId: conversation.id,
-        limits: loaded.config.limits,
-        executionPrincipalId: channelExecutionPrincipalId(conversation.channel_id),
-      };
-      input.owner = channelChatOwner({
-        tenantId: scope.tenantId,
-        channelId: conversation.channel_id,
-        conversationId: conversation.id,
-      });
-    }
     const owner = input.owner ?? chatOwnerForAuth(auth);
     const mode: "live" | "draft" = session.mode === "draft" ? "draft" : "live";
     if (mode === "draft") {
