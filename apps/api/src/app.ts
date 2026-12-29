@@ -18578,7 +18578,16 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
          and (sequence <= $2 or include_in_context = false)`,
       [id, Number(row.compaction_sequence ?? 0)],
     );
+    const contextUsage = await deps.db.one<{ data: { estimatedInputTokens?: number; contextWindow?: number } }>(
+      `select data from run_events where session_id = $1 and tenant_id = $2
+       and type = 'context.usage' order by id desc limit 1`,
+      [id, scope.tenantId],
+    );
     const context = {
+      ...(contextUsage?.data ? { usage: {
+        estimatedInputTokens: contextUsage.data.estimatedInputTokens,
+        contextWindow: contextUsage.data.contextWindow,
+      } } : {}),
       headSequence: Number(row.head_sequence ?? 0),
       compactionSequence: Number(row.compaction_sequence ?? 0),
       compacted: Number(row.compaction_sequence ?? 0) > 0,
