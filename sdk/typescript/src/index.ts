@@ -1249,11 +1249,17 @@ export interface AgentChannel {
   updatedAt: string | null;
 }
 
+export interface ChannelConfigInput {
+  appearance?: WebsiteAppearancePatch;
+  allowedOrigins?: string[];
+  limits?: ChannelUsageLimitsPatch;
+}
+
 export interface CreateAgentChannelInput {
   kind: ChannelKind;
   name?: string;
   status?: ChannelStatus;
-  config?: Record<string, unknown>;
+  config?: ChannelConfigInput;
   appearance?: WebsiteAppearancePatch;
   allowedOrigins?: string[];
   limits?: ChannelUsageLimitsPatch;
@@ -1263,7 +1269,7 @@ export interface CreateAgentChannelInput {
 export interface UpdateChannelInput {
   name?: string;
   status?: ChannelStatus;
-  config?: Record<string, unknown>;
+  config?: ChannelConfigInput;
   appearance?: WebsiteAppearancePatch;
   allowedOrigins?: string[];
   limits?: ChannelUsageLimitsPatch;

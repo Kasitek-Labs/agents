@@ -34,6 +34,35 @@ for await (const event of client.streamRunEvents(runId, { lastEventId })) {
 }
 ```
 
+## Channel management
+
+Use management credentials on your backend to configure website channels.
+The catalogue supplies supported kinds, appearance defaults and limit settings.
+Updates require the current revision, supplied in the body or through
+`ifMatch`. A stale revision returns a conflict.
+
+```ts
+const catalogue = await client.getChannelCatalogue();
+const { channel } = await client.createAgentChannel(agentId, {
+  kind: "website",
+  name: "Customer support",
+  config: {
+    appearance: { title: "How can we help?" },
+    allowedOrigins: ["https://www.example.com"],
+  },
+});
+const { channel: paused } = await client.updateChannel(channel.id, {
+  revision: channel.revision,
+  status: "paused",
+});
+console.log(paused.readiness);
+```
+
+The channel response includes generated installation details and configuration
+readiness. This release provides management operations. Public conversations,
+runtime limit enforcement and the installable widget are being implemented
+separately. Keep management credentials out of website scripts.
+
 ## Agent-centric workspace lifecycle
 
 Unscoped `createAgent` calls use the Draft/Live workspace contract. Each agent
