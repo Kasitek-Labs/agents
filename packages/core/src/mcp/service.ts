@@ -694,7 +694,12 @@ export class McpConnectionService {
         source,
         workspaceConfigured: Boolean(workspace),
         deploymentConfigured,
-        callbackUrl: mcpOAuthCallbackUrl(this.config),
+        callbackUrl:
+          family.id === "meta"
+            ? normalizeChannelPublicBaseUrl(this.config.publicBaseUrl)
+              ? `${normalizeChannelPublicBaseUrl(this.config.publicBaseUrl)}/v1/channels/meta/oauth/callback`
+              : mcpOAuthCallbackUrl(this.config)
+            : mcpOAuthCallbackUrl(this.config),
         ...(family.supportsEmbeddedSignup
           ? {
               supportsEmbeddedSignup: true,

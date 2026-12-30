@@ -3271,6 +3271,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.addHook("preHandler", async (request, reply) => {
     if (request.method === "GET" && (request.url === "/v1/telemetry" || request.url.startsWith("/v1/telemetry?"))) return;
     if (request.url.startsWith("/v1/mcp/oauth/callback")) return;
+    if (request.url.startsWith("/v1/channels/meta/oauth/callback")) return;
     if (request.url.startsWith("/v1/client-portal/")) return;
     const pairingPath = request.url.split("?")[0] ?? request.url;
     if (isPublicWidgetPath(pairingPath)) {
@@ -24980,6 +24981,93 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       );
       await auditScoped(deps.db, auth, scope, "channel.create", "agent_channel", channel.id, {
         agentId: agent.id,
+        kind: channel.kind,
+        name: channel.name,
+        oauthAppSource: channel.oauthAppSource ?? null,
+      });
+      reply.code(201);
+      reply.header("etag", etagForRevision(channel.revision));
+      return { channel };
+    } catch (error) {
+      return channelError(error);
+    }
+  });
+
+  app.post("/v1/agents/:id/channels/meta/oauth/start", async (request) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const { agent, scope } = await loadChannelAgentAccess(
+      auth,
+      id,
+      "author",
+      requestedScope(request),
+    );
+    try {
+      return await channels.startMetaChannelOAuth(
+        channelCallerFor(auth, scope),
+        agent.id,
+        request.body,
+      );
+    } catch (error) {
+      return channelError(error);
+    }
+  });
+
+  app.get("/v1/channels/meta/oauth/callback", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    reply.header(
+      "content-security-policy",
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
+    );
+    try {
+      const result = await channels.completeMetaChannelOAuthCallback(
+        request.query as Record<string, unknown>,
+      );
+      const label = result.kind === "facebook" ? "Facebook Pages" : "Instagram accounts";
+      reply.code(200).type("text/html; charset=utf-8");
+      return renderMcpOAuthCallbackPage({
+        ok: true,
+        title: "Facebook connected",
+        detail:
+          result.assetCount > 0
+            ? `Found ${result.assetCount} ${label}. Return to Nexus to pick which one to connect.`
+            : `No eligible ${label} were returned. Return to Nexus and try again.`,
+      });
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Facebook login could not be completed.";
+      reply.code(400).type("text/html; charset=utf-8");
+      return renderMcpOAuthCallbackPage({
+        ok: false,
+        title: "Connection failed",
+        detail: message,
+      });
+    }
+  });
+
+  app.get("/v1/channels/meta/oauth/sessions/:state", async (request) => {
+    const auth = request.auth!;
+    const { state } = request.params as { state: string };
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    try {
+      return await channels.getMetaChannelOAuthSession(channelCallerFor(auth, scope), state);
+    } catch (error) {
+      return channelError(error);
+    }
+  });
+
+  app.post("/v1/channels/meta/oauth/sessions/:state/select", async (request, reply) => {
+    const auth = request.auth!;
+    const { state } = request.params as { state: string };
+    const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    try {
+      const channel = await channels.selectMetaChannelOAuthAsset(
+        channelCallerFor(auth, scope),
+        state,
+        request.body,
+      );
+      await auditScoped(deps.db, auth, scope, "channel.create", "agent_channel", channel.id, {
+        agentId: channel.agentId,
         kind: channel.kind,
         name: channel.name,
         oauthAppSource: channel.oauthAppSource ?? null,

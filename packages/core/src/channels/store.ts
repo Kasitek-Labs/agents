@@ -374,3 +374,99 @@ export async function touchChannelConversationRow(
     [id, tenantId, patch.status ?? null, patch.lastMessageAt ?? null],
   );
 }
+
+export interface ChannelMetaOAuthSessionRow {
+  state: string;
+  tenant_id: string;
+  agent_id: string;
+  kind: "facebook" | "instagram";
+  oauth_app_source: "deployment" | "workspace";
+  oauth_app_id: string;
+  status: "pending" | "ready" | "completed" | "failed";
+  assets_encrypted: string | null;
+  error_message: string | null;
+  created_by: string | null;
+  expires_at: Date | string;
+  created_at: Date | string;
+  updated_at: Date | string;
+}
+
+export async function insertMetaOAuthSessionRow(
+  exec: ChannelQueryExecutor,
+  input: {
+    state: string;
+    tenantId: string;
+    agentId: string;
+    kind: "facebook" | "instagram";
+    oauthAppSource: "deployment" | "workspace";
+    oauthAppId: string;
+    createdBy?: string | null;
+    expiresAt: Date;
+  },
+): Promise<ChannelMetaOAuthSessionRow> {
+  const row = await exec.one<ChannelMetaOAuthSessionRow>(
+    `insert into channel_meta_oauth_sessions(
+       state, tenant_id, agent_id, kind, oauth_app_source, oauth_app_id,
+       status, created_by, expires_at
+     ) values ($1, $2, $3, $4, $5, $6, 'pending', $7, $8)
+     returning *`,
+    [
+      input.state,
+      input.tenantId,
+      input.agentId,
+      input.kind,
+      input.oauthAppSource,
+      input.oauthAppId,
+      input.createdBy ?? null,
+      input.expiresAt.toISOString(),
+    ],
+  );
+  return row!;
+}
+
+export async function getMetaOAuthSessionByState(
+  exec: ChannelQueryExecutor,
+  state: string,
+): Promise<ChannelMetaOAuthSessionRow | undefined> {
+  return exec.one<ChannelMetaOAuthSessionRow>(
+    `select * from channel_meta_oauth_sessions where state = $1`,
+    [state],
+  );
+}
+
+export async function getTenantMetaOAuthSession(
+  exec: ChannelQueryExecutor,
+  tenantId: string,
+  state: string,
+): Promise<ChannelMetaOAuthSessionRow | undefined> {
+  return exec.one<ChannelMetaOAuthSessionRow>(
+    `select * from channel_meta_oauth_sessions where state = $1 and tenant_id = $2`,
+    [state, tenantId],
+  );
+}
+
+export async function updateMetaOAuthSessionRow(
+  exec: ChannelQueryExecutor,
+  input: {
+    state: string;
+    status: "pending" | "ready" | "completed" | "failed";
+    assetsEncrypted?: string | null;
+    errorMessage?: string | null;
+  },
+): Promise<ChannelMetaOAuthSessionRow | undefined> {
+  return exec.one<ChannelMetaOAuthSessionRow>(
+    `update channel_meta_oauth_sessions
+     set status = $2,
+         assets_encrypted = $3,
+         error_message = $4,
+         updated_at = now()
+     where state = $1
+     returning *`,
+    [
+      input.state,
+      input.status,
+      input.assetsEncrypted ?? null,
+      input.errorMessage ?? null,
+    ],
+  );
+}

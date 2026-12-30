@@ -315,7 +315,27 @@ export interface ChannelMetaOAuthStatus {
   appId: string | null;
   embeddedSignupConfigId: string | null;
   embeddedSignupReady: boolean;
+  oauthReady: boolean;
+  oauthCallbackUrl: string | null;
   webhookUrl: string | null;
+}
+
+export interface MetaChannelOAuthAsset {
+  assetId: string;
+  pageId: string;
+  name: string;
+  subtitle?: string | null;
+  alreadyConnected: boolean;
+}
+
+export interface MetaChannelOAuthSessionView {
+  state: string;
+  kind: "facebook" | "instagram";
+  agentId: string;
+  status: "pending" | "ready" | "completed" | "failed";
+  assets: MetaChannelOAuthAsset[];
+  errorMessage: string | null;
+  expiresAt: string;
 }
 
 export interface ChannelView {

@@ -2411,6 +2411,14 @@ function pairedPermissionCandidates(method: string, pathname: string): readonly 
         /^\/v1\/channels\/[^/]+$/.test(pathname)
       )) return ["agents:read"];
       if (
+        read &&
+        /^\/v1\/channels\/meta\/oauth\/sessions\/[^/]+$/.test(pathname)
+      ) return ["agents:author", "agents:write"];
+      if (
+        method === "POST" &&
+        /^\/v1\/channels\/meta\/oauth\/sessions\/[^/]+\/select$/.test(pathname)
+      ) return ["agents:author", "agents:write"];
+      if (
         (method === "PATCH" || method === "DELETE") &&
         /^\/v1\/channels\/[^/]+$/.test(pathname)
       ) return ["agents:author", "agents:write"];

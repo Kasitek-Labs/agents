@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { Database } from "../../../db/src/db.js";
 import type { ServerConfig } from "../config.js";
 import { workspacePermissions } from "../access.js";
@@ -50,6 +51,8 @@ import {
   type ChannelUpdateInput,
   type ChannelUsageLimits,
   type ChannelView,
+  type MetaChannelOAuthAsset,
+  type MetaChannelOAuthSessionView,
   type WebsiteAppearance,
 } from "./contracts.js";
 import {
@@ -59,10 +62,14 @@ import {
   generateChannelId,
   generateChannelPublicKey,
   getAgentChannelRow,
+  getMetaOAuthSessionByState,
+  getTenantMetaOAuthSession,
   insertAgentChannelRow,
+  insertMetaOAuthSessionRow,
   listAgentChannelRows,
   listTenantChannelRows,
   updateAgentChannelRow,
+  updateMetaOAuthSessionRow,
   type AgentChannelRow,
   type ChannelQueryExecutor,
 } from "./store.js";
@@ -709,6 +716,9 @@ export class ChannelService {
     const webhookUrl = resolved
       ? resolved.webhookUrl ?? this.metaWebhookUrl(resolved.source, tenantId)
       : this.metaWebhookUrl("workspace", tenantId);
+    const oauthCallbackUrl = this.publicBaseUrl
+      ? `${this.publicBaseUrl}/v1/channels/meta/oauth/callback`
+      : null;
     const meta: ChannelMetaOAuthStatus = resolved
       ? {
           configured: true,
@@ -716,6 +726,8 @@ export class ChannelService {
           appId: resolved.appId,
           embeddedSignupConfigId: resolved.embeddedSignupConfigId,
           embeddedSignupReady: Boolean(resolved.appId && resolved.embeddedSignupConfigId),
+          oauthReady: Boolean(resolved.appId && oauthCallbackUrl),
+          oauthCallbackUrl,
           webhookUrl: webhookUrl ?? null,
         }
       : {
@@ -724,6 +736,8 @@ export class ChannelService {
           appId: null,
           embeddedSignupConfigId: null,
           embeddedSignupReady: false,
+          oauthReady: false,
+          oauthCallbackUrl,
           webhookUrl: webhookUrl ?? null,
         };
     return {
@@ -1949,6 +1963,456 @@ export class ChannelService {
     throw new ChannelError(409, "CHANNEL_KEY_CONFLICT", "Could not allocate a unique channel key.");
   }
 
+  async startMetaChannelOAuth(
+    caller: ChannelCaller,
+    agentId: string,
+    input: unknown,
+  ): Promise<{
+    state: string;
+    authorizationUrl: string;
+    kind: "facebook" | "instagram";
+    expiresAt: string;
+  }> {
+    const agent = await this.loadAuthorizedAgent(caller, agentId, "author");
+    if (!isPlainObject(input) || (input.kind !== "facebook" && input.kind !== "instagram")) {
+      throw new ChannelError(
+        400,
+        "INVALID_CHANNEL_REQUEST",
+        'kind must be "facebook" or "instagram".',
+        { fieldPath: "kind" },
+      );
+    }
+    const kind = input.kind;
+    const metaApp =
+      (await this.metaOAuthAppResolver?.resolveMetaOAuthApp(agent.tenant_id)) ?? null;
+    if (!metaApp) {
+      throw new ChannelError(
+        409,
+        "META_OAUTH_APP_NOT_CONFIGURED",
+        "Meta OAuth app is not configured. Add it in Connections → OAuth apps.",
+      );
+    }
+    if (!this.publicBaseUrl) {
+      throw new ChannelError(
+        409,
+        "PUBLIC_URL_UNSET",
+        "PUBLIC_BASE_URL must be set on the server for Facebook login.",
+      );
+    }
+    const redirectUri = `${this.publicBaseUrl}/v1/channels/meta/oauth/callback`;
+    const state = `meta_${randomBytes(24).toString("base64url")}`;
+    const expiresAt = new Date(Date.now() + 10 * 60_000);
+    await insertMetaOAuthSessionRow(this.db, {
+      state,
+      tenantId: agent.tenant_id,
+      agentId: agent.id,
+      kind,
+      oauthAppSource: metaApp.source,
+      oauthAppId: metaApp.appId,
+      createdBy: caller.principalId ?? null,
+      expiresAt,
+    });
+    const scopes =
+      kind === "facebook"
+        ? "pages_show_list,pages_messaging,pages_manage_metadata"
+        : "pages_show_list,pages_manage_metadata,instagram_basic,instagram_manage_messages";
+    const authUrl = new URL("https://www.facebook.com/v24.0/dialog/oauth");
+    authUrl.searchParams.set("client_id", metaApp.appId);
+    authUrl.searchParams.set("redirect_uri", redirectUri);
+    authUrl.searchParams.set("state", state);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("scope", scopes);
+    return {
+      state,
+      authorizationUrl: authUrl.toString(),
+      kind,
+      expiresAt: expiresAt.toISOString(),
+    };
+  }
+
+  async completeMetaChannelOAuthCallback(
+    query: Readonly<Record<string, unknown>>,
+  ): Promise<{
+    tenantId: string;
+    agentId: string;
+    kind: "facebook" | "instagram";
+    assetCount: number;
+  }> {
+    const state = typeof query.state === "string" ? query.state.trim() : "";
+    if (!state) {
+      throw new ChannelError(400, "META_OAUTH_STATE_INVALID", "OAuth state is required.");
+    }
+    const session = await getMetaOAuthSessionByState(this.db, state);
+    const expiresMs = session ? new Date(session.expires_at).getTime() : 0;
+    if (!session || session.status !== "pending" || !Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+      throw new ChannelError(
+        400,
+        "META_OAUTH_STATE_INVALID",
+        "Facebook login session expired or was already used. Start again from Nexus.",
+      );
+    }
+    if (typeof query.error === "string" && query.error.trim()) {
+      const detail =
+        typeof query.error_description === "string" && query.error_description.trim()
+          ? query.error_description.trim().slice(0, 200)
+          : query.error.trim().slice(0, 120);
+      await updateMetaOAuthSessionRow(this.db, {
+        state,
+        status: "failed",
+        assetsEncrypted: null,
+        errorMessage: detail,
+      });
+      throw new ChannelError(400, "META_OAUTH_DENIED", detail);
+    }
+    const code = typeof query.code === "string" ? query.code.trim() : "";
+    if (!code) {
+      await updateMetaOAuthSessionRow(this.db, {
+        state,
+        status: "failed",
+        assetsEncrypted: null,
+        errorMessage: "Authorization code missing.",
+      });
+      throw new ChannelError(400, "META_OAUTH_STATE_INVALID", "Authorization code missing.");
+    }
+    const metaApp =
+      (await this.metaOAuthAppResolver?.resolveMetaOAuthAppBySource(
+        session.oauth_app_source,
+        session.tenant_id,
+      )) ?? null;
+    if (!metaApp || metaApp.appId !== session.oauth_app_id) {
+      await updateMetaOAuthSessionRow(this.db, {
+        state,
+        status: "failed",
+        assetsEncrypted: null,
+        errorMessage: "Meta OAuth app changed or was removed. Start again from Nexus.",
+      });
+      throw new ChannelError(
+        409,
+        "META_OAUTH_APP_NOT_CONFIGURED",
+        "Meta OAuth app changed or was removed. Start again from Nexus.",
+      );
+    }
+    if (!this.publicBaseUrl) {
+      throw new ChannelError(
+        409,
+        "PUBLIC_URL_UNSET",
+        "PUBLIC_BASE_URL must be set on the server for Facebook login.",
+      );
+    }
+    const redirectUri = `${this.publicBaseUrl}/v1/channels/meta/oauth/callback`;
+    const graphBase = "https://graph.facebook.com/v24.0";
+    const scrubSecrets = [metaApp.appSecret, code];
+    try {
+      const oauthQuery = `client_id=${encodeURIComponent(metaApp.appId)}&client_secret=${encodeURIComponent(metaApp.appSecret)}`;
+      const exchanged = await this.fetchMetaGraphJson(
+        `${graphBase}/oauth/access_token?${oauthQuery}&redirect_uri=${encodeURIComponent(redirectUri)}&code=${encodeURIComponent(code)}`,
+        { method: "GET" },
+        scrubSecrets,
+      );
+      const shortToken =
+        typeof exchanged.access_token === "string" ? exchanged.access_token.trim() : "";
+      if (!shortToken) {
+        throw new ChannelError(
+          502,
+          "META_OAUTH_FAILED",
+          "Meta OAuth exchange did not return an access token.",
+        );
+      }
+      scrubSecrets.push(shortToken);
+      let userToken = shortToken;
+      try {
+        const upgraded = await this.fetchMetaGraphJson(
+          `${graphBase}/oauth/access_token?grant_type=fb_exchange_token&${oauthQuery}&fb_exchange_token=${encodeURIComponent(shortToken)}`,
+          { method: "GET" },
+          scrubSecrets,
+        );
+        if (typeof upgraded.access_token === "string" && upgraded.access_token.trim()) {
+          userToken = upgraded.access_token.trim();
+          scrubSecrets.push(userToken);
+        }
+      } catch {
+        // Keep short-lived token when long-lived exchange is unavailable.
+      }
+      const accountsPayload = await this.fetchMetaGraphJson(
+        `${graphBase}/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,name}&limit=100&access_token=${encodeURIComponent(userToken)}`,
+        { method: "GET" },
+        scrubSecrets,
+      );
+      const rawPages = Array.isArray(accountsPayload.data) ? accountsPayload.data : [];
+      const candidates: StoredMetaOAuthAsset[] = [];
+      for (const rawPage of rawPages) {
+        if (!isPlainObject(rawPage)) continue;
+        const pageId = typeof rawPage.id === "string" ? rawPage.id.trim() : "";
+        const pageToken =
+          typeof rawPage.access_token === "string" ? rawPage.access_token.trim() : "";
+        const pageName =
+          typeof rawPage.name === "string" && rawPage.name.trim() ? rawPage.name.trim() : pageId;
+        if (!pageId || !pageToken) continue;
+        if (session.kind === "facebook") {
+          candidates.push({
+            assetId: pageId,
+            pageId,
+            name: pageName,
+            subtitle: null,
+            accessToken: pageToken,
+          });
+        } else {
+          const ig = isPlainObject(rawPage.instagram_business_account)
+            ? rawPage.instagram_business_account
+            : null;
+          const igId = ig && typeof ig.id === "string" ? ig.id.trim() : "";
+          if (!igId) continue;
+          const igUsername =
+            ig && typeof ig.username === "string" && ig.username.trim()
+              ? `@${ig.username.trim()}`
+              : null;
+          const igName =
+            igUsername ??
+            (ig && typeof ig.name === "string" && ig.name.trim() ? ig.name.trim() : igId);
+          candidates.push({
+            assetId: igId,
+            pageId,
+            name: igName,
+            subtitle: pageName,
+            accessToken: pageToken,
+          });
+        }
+      }
+      await updateMetaOAuthSessionRow(this.db, {
+        state,
+        status: "ready",
+        assetsEncrypted: encryptUiSecret(this.secretsKey, JSON.stringify(candidates)),
+        errorMessage: null,
+      });
+      return {
+        tenantId: session.tenant_id,
+        agentId: session.agent_id,
+        kind: session.kind,
+        assetCount: candidates.length,
+      };
+    } catch (error) {
+      let message =
+        error instanceof Error ? error.message : "Failed to complete Facebook login.";
+      for (const secret of scrubSecrets) {
+        if (secret) message = message.split(secret).join("[REDACTED]");
+      }
+      await updateMetaOAuthSessionRow(this.db, {
+        state,
+        status: "failed",
+        assetsEncrypted: null,
+        errorMessage: message.slice(0, 240),
+      });
+      throw error;
+    }
+  }
+
+  private decryptMetaOAuthAssets(encrypted: string | null): StoredMetaOAuthAsset[] {
+    if (!encrypted) return [];
+    try {
+      const parsed = JSON.parse(decryptUiSecret(this.secretsKey, encrypted)) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter(
+        (entry): entry is StoredMetaOAuthAsset =>
+          isPlainObject(entry) &&
+          typeof entry.assetId === "string" &&
+          typeof entry.pageId === "string" &&
+          typeof entry.name === "string" &&
+          typeof entry.accessToken === "string",
+      );
+    } catch {
+      throw new ChannelError(
+        500,
+        "META_OAUTH_SESSION_INVALID",
+        "Facebook login session data could not be read.",
+      );
+    }
+  }
+
+  async getMetaChannelOAuthSession(
+    caller: ChannelCaller,
+    state: string,
+  ): Promise<MetaChannelOAuthSessionView> {
+    this.assertAction(caller, "author");
+    const session = await getTenantMetaOAuthSession(this.db, caller.tenantId, state);
+    if (!session) {
+      throw new ChannelError(404, "NOT_FOUND", "OAuth session not found.");
+    }
+    await this.loadAuthorizedAgent(caller, session.agent_id, "author");
+    const expiresIso = iso(session.expires_at) ?? new Date(0).toISOString();
+    const expired = new Date(expiresIso).getTime() <= Date.now();
+    if (expired && (session.status === "pending" || session.status === "ready")) {
+      return {
+        state: session.state,
+        kind: session.kind,
+        agentId: session.agent_id,
+        status: "failed",
+        assets: [],
+        errorMessage: "Facebook login session expired. Try again.",
+        expiresAt: expiresIso,
+      };
+    }
+    let assets: MetaChannelOAuthAsset[] = [];
+    if (session.status === "ready") {
+      const stored = this.decryptMetaOAuthAssets(session.assets_encrypted);
+      const existing = await findMetaOAuthChannels(this.db, {
+        source: session.oauth_app_source,
+        tenantId: session.tenant_id,
+        kind: session.kind,
+        assetIds: stored.map((item) => item.assetId),
+      });
+      const connectedIds = new Set<string>();
+      for (const row of existing) {
+        const cfg = parseStoredConfig(row.kind, row.config_json);
+        if (session.kind === "facebook" && cfg.routing?.kind === "facebook") {
+          connectedIds.add(cfg.routing.pageId);
+        } else if (session.kind === "instagram" && cfg.routing?.kind === "instagram") {
+          connectedIds.add(cfg.routing.accountId);
+        }
+      }
+      assets = stored.map((item) => ({
+        assetId: item.assetId,
+        pageId: item.pageId,
+        name: item.name,
+        subtitle: item.subtitle ?? null,
+        alreadyConnected: connectedIds.has(item.assetId),
+      }));
+    }
+    return {
+      state: session.state,
+      kind: session.kind,
+      agentId: session.agent_id,
+      status: session.status,
+      assets,
+      errorMessage: session.error_message ?? null,
+      expiresAt: expiresIso,
+    };
+  }
+
+  async selectMetaChannelOAuthAsset(
+    caller: ChannelCaller,
+    state: string,
+    input: unknown,
+  ): Promise<ChannelView> {
+    this.assertAction(caller, "author");
+    if (!isPlainObject(input)) {
+      throw new ChannelError(400, "INVALID_CHANNEL_REQUEST", "Request body must be an object.");
+    }
+    const assetId = typeof input.assetId === "string" ? input.assetId.trim() : "";
+    if (!assetId) {
+      throw new ChannelError(400, "INVALID_CHANNEL_REQUEST", "assetId is required.", {
+        fieldPath: "assetId",
+      });
+    }
+    const customName =
+      typeof input.name === "string" && input.name.trim().length > 0
+        ? input.name.trim().slice(0, 120)
+        : undefined;
+    const session = await getTenantMetaOAuthSession(this.db, caller.tenantId, state);
+    if (!session) {
+      throw new ChannelError(404, "NOT_FOUND", "OAuth session not found.");
+    }
+    const agent = await this.loadAuthorizedAgent(caller, session.agent_id, "author");
+    const expiresMs = new Date(session.expires_at).getTime();
+    if (session.status !== "ready" || !Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+      throw new ChannelError(
+        409,
+        "META_OAUTH_STATE_INVALID",
+        "Facebook login session is not ready or has expired. Try again.",
+      );
+    }
+    const candidates = this.decryptMetaOAuthAssets(session.assets_encrypted);
+    const candidate = candidates.find((entry) => entry.assetId === assetId);
+    if (!candidate) {
+      throw new ChannelError(404, "NOT_FOUND", "Selected account was not found in this login session.");
+    }
+
+    const subscribedFields =
+      session.kind === "facebook"
+        ? ["messages", "messaging_postbacks", "message_deliveries", "message_reads"]
+        : ["messages", "messaging_postbacks"];
+    await this.fetchMetaGraphJson(
+      `https://graph.facebook.com/v24.0/${encodeURIComponent(candidate.pageId)}/subscribed_apps`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          subscribed_fields: subscribedFields,
+          access_token: candidate.accessToken,
+        }),
+      },
+      [candidate.accessToken],
+    );
+
+    const routing: MessagingRoutingConfig =
+      session.kind === "facebook"
+        ? { kind: "facebook", pageId: candidate.pageId, mode: "meta", apiVersion: "v24.0" }
+        : {
+            kind: "instagram",
+            accountId: candidate.assetId,
+            pageId: candidate.pageId,
+            mode: "meta",
+            apiVersion: "v24.0",
+          };
+    const config: ChannelConfigView = {
+      allowedOrigins: [],
+      limits: channelUsageLimitsSchema.parse({}),
+      routing,
+    };
+    const credentialsEncrypted = this.encryptCredentials({ accessToken: candidate.accessToken });
+    const name = customName ?? candidate.name ?? defaultChannelName(session.kind);
+
+    let createdRow: AgentChannelRow | undefined;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        createdRow = await insertAgentChannelRow(this.db, {
+          id: generateChannelId(),
+          tenantId: agent.tenant_id,
+          projectId: agent.project_id ?? null,
+          environmentId: agent.environment_id ?? null,
+          agentId: agent.id,
+          kind: session.kind,
+          name,
+          status: "active",
+          publicKey: generateChannelPublicKey(),
+          config,
+          credentialsEncrypted,
+          webhookSecretHash: null,
+          oauthAppSource: session.oauth_app_source,
+        });
+        break;
+      } catch (error) {
+        if (isUniqueViolation(error)) {
+          const constraint = String((error as { constraint?: unknown }).constraint ?? "");
+          if (
+            constraint.includes("meta_deployment_facebook_unique") ||
+            constraint.includes("meta_workspace_facebook_unique") ||
+            constraint.includes("meta_deployment_instagram_unique") ||
+            constraint.includes("meta_workspace_instagram_unique")
+          ) {
+            throw new ChannelError(
+              409,
+              "CHANNEL_ROUTING_CONFLICT",
+              "This account is already connected to another channel on this Meta app.",
+              { fieldPath: "assetId" },
+            );
+          }
+          if (attempt < 3) continue;
+        }
+        throw error;
+      }
+    }
+    if (!createdRow) {
+      throw new ChannelError(409, "CHANNEL_KEY_CONFLICT", "Could not allocate a unique channel key.");
+    }
+    await updateMetaOAuthSessionRow(this.db, {
+      state,
+      status: "completed",
+      assetsEncrypted: null,
+      errorMessage: null,
+    });
+    return this.serializeChannel(createdRow);
+  }
+
   async verifyMetaAppWebhookChallenge(
     source: "deployment" | "workspace",
     query: Readonly<Record<string, unknown>>,
@@ -2152,6 +2616,14 @@ export class ChannelService {
       throw error;
     }
   }
+}
+
+interface StoredMetaOAuthAsset {
+  assetId: string;
+  pageId: string;
+  name: string;
+  subtitle?: string | null;
+  accessToken: string;
 }
 
 export interface MessagingWebhookTarget {

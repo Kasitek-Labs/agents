@@ -531,4 +531,224 @@ describe("Meta OAuth app, Embedded Signup, workspace channels and app-level webh
     );
     expect(events).toEqual([{ external_event_id: "wamid.ws.1" }]);
   });
+
+  it("supports Facebook Messenger and Instagram DM 1-click OAuth, asset selection and webhook routing", async () => {
+    const subscribedPaths: string[] = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/oauth/access_token")) {
+        return new Response(JSON.stringify({ access_token: "fb-user-tok-1" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/me/accounts")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "page-101",
+                name: "Acme Page",
+                access_token: "page-secret-token-101",
+                instagram_business_account: {
+                  id: "ig-202",
+                  username: "acme_hq",
+                  name: "Acme IG",
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/page-101/subscribed_apps") && init?.method === "POST") {
+        subscribedPaths.push(url.split("?")[0]!);
+        return new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: `Unexpected: ${url}` } }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    app = buildApp({
+      db,
+      config: makeConfig({
+        clientId: DEPLOY_APP_ID,
+        clientSecret: DEPLOY_APP_SECRET,
+        embeddedSignupConfigId: DEPLOY_CONFIG_ID,
+        webhookVerifyToken: DEPLOY_VERIFY_TOKEN,
+      }),
+      modelFactory: createDeterministicModelFactory(),
+      metaFetch: mockFetch,
+    });
+    await app.ready();
+
+    const catalogue = await api("GET", "/v1/channels/catalogue");
+    expect(catalogue.body!.oauthApps.meta).toMatchObject({
+      oauthReady: true,
+      oauthCallbackUrl: `${PUBLIC_BASE_URL}/v1/channels/meta/oauth/callback`,
+    });
+
+    // Facebook Messenger flow
+    const fbStart = await api("POST", "/v1/agents/agent-a/channels/meta/oauth/start", {
+      payload: { kind: "facebook" },
+    });
+    expect(fbStart.status).toBe(200);
+    expect(fbStart.body!.authorizationUrl).toContain("https://www.facebook.com/v24.0/dialog/oauth");
+    expect(fbStart.body!.authorizationUrl).toContain(encodeURIComponent(`${PUBLIC_BASE_URL}/v1/channels/meta/oauth/callback`));
+    const fbState = fbStart.body!.state as string;
+
+    const fbCallback = await app.inject({
+      method: "GET",
+      url: `/v1/channels/meta/oauth/callback?state=${encodeURIComponent(fbState)}&code=fb-code-1`,
+    });
+    expect(fbCallback.statusCode).toBe(200);
+    expect(fbCallback.body).toContain("Facebook connected");
+
+    const fbSession = await api("GET", `/v1/channels/meta/oauth/sessions/${encodeURIComponent(fbState)}`);
+    expect(fbSession.status).toBe(200);
+    expect(fbSession.body).toMatchObject({
+      status: "ready",
+      kind: "facebook",
+      assets: [{ assetId: "page-101", pageId: "page-101", name: "Acme Page", alreadyConnected: false }],
+    });
+    expect(JSON.stringify(fbSession.body)).not.toContain("page-secret-token-101");
+    expect(JSON.stringify(fbSession.body)).not.toContain("fb-user-tok-1");
+
+    const fbSelected = await api("POST", `/v1/channels/meta/oauth/sessions/${encodeURIComponent(fbState)}/select`, {
+      payload: { assetId: "page-101" },
+    });
+    expect(fbSelected.status).toBe(201);
+    const fbChannel = fbSelected.body!.channel as Record<string, any>;
+    expect(fbChannel).toMatchObject({
+      kind: "facebook",
+      name: "Acme Page",
+      oauthAppSource: "deployment",
+      credentialsConfigured: true,
+      webhookUrl: `${PUBLIC_BASE_URL}/v1/webhooks/meta`,
+    });
+
+    // Instagram DM flow
+    const igStart = await api("POST", "/v1/agents/agent-a/channels/meta/oauth/start", {
+      payload: { kind: "instagram" },
+    });
+    const igState = igStart.body!.state as string;
+    const igCallback = await app.inject({
+      method: "GET",
+      url: `/v1/channels/meta/oauth/callback?state=${encodeURIComponent(igState)}&code=ig-code-1`,
+    });
+    expect(igCallback.statusCode).toBe(200);
+
+    const igSession = await api("GET", `/v1/channels/meta/oauth/sessions/${encodeURIComponent(igState)}`);
+    expect(igSession.body!.assets).toEqual([
+      {
+        assetId: "ig-202",
+        pageId: "page-101",
+        name: "@acme_hq",
+        subtitle: "Acme Page",
+        alreadyConnected: false,
+      },
+    ]);
+    expect(JSON.stringify(igSession.body)).not.toContain("page-secret-token-101");
+
+    const igSelected = await api("POST", `/v1/channels/meta/oauth/sessions/${encodeURIComponent(igState)}/select`, {
+      payload: { assetId: "ig-202" },
+    });
+    expect(igSelected.status).toBe(201);
+    const igChannel = igSelected.body!.channel as Record<string, any>;
+    expect(igChannel).toMatchObject({
+      kind: "instagram",
+      name: "@acme_hq",
+      oauthAppSource: "deployment",
+      credentialsConfigured: true,
+    });
+    expect(subscribedPaths).toHaveLength(2);
+
+    // Duplicate Page on same Meta app returns 409 CHANNEL_ROUTING_CONFLICT
+    const dupStart = await api("POST", "/v1/agents/agent-a/channels/meta/oauth/start", {
+      payload: { kind: "facebook" },
+    });
+    const dupState = dupStart.body!.state as string;
+    await app.inject({
+      method: "GET",
+      url: `/v1/channels/meta/oauth/callback?state=${encodeURIComponent(dupState)}&code=fb-code-2`,
+    });
+    const dupSession = await api("GET", `/v1/channels/meta/oauth/sessions/${encodeURIComponent(dupState)}`);
+    expect(dupSession.body!.assets[0].alreadyConnected).toBe(true);
+    const dupSelect = await api("POST", `/v1/channels/meta/oauth/sessions/${encodeURIComponent(dupState)}/select`, {
+      payload: { assetId: "page-101" },
+    });
+    expect(dupSelect.status).toBe(409);
+    expect(dupSelect.body!.error.code).toBe("CHANNEL_ROUTING_CONFLICT");
+
+    // App-level webhook dispatches both Messenger and Instagram payloads to the right channel
+    const pageWebhook = JSON.stringify({
+      object: "page",
+      entry: [
+        {
+          id: "page-101",
+          messaging: [
+            {
+              sender: { id: "psid-1" },
+              recipient: { id: "page-101" },
+              timestamp: 1760000000000,
+              message: { mid: "mid.fb.1", text: "Hi Messenger" },
+            },
+          ],
+        },
+      ],
+    });
+    const fbHookRes = await app.inject({
+      method: "POST",
+      url: "/v1/webhooks/meta",
+      headers: {
+        "content-type": "application/json",
+        "x-hub-signature-256": signedMeta(pageWebhook, DEPLOY_APP_SECRET),
+      },
+      payload: pageWebhook,
+    });
+    expect(fbHookRes.statusCode).toBe(200);
+
+    const igWebhook = JSON.stringify({
+      object: "instagram",
+      entry: [
+        {
+          id: "ig-202",
+          messaging: [
+            {
+              sender: { id: "igsid-1" },
+              recipient: { id: "ig-202" },
+              timestamp: 1760000001000,
+              message: { mid: "mid.ig.1", text: "Hi Instagram" },
+            },
+          ],
+        },
+      ],
+    });
+    const igHookRes = await app.inject({
+      method: "POST",
+      url: "/v1/webhooks/meta",
+      headers: {
+        "content-type": "application/json",
+        "x-hub-signature-256": signedMeta(igWebhook, DEPLOY_APP_SECRET),
+      },
+      payload: igWebhook,
+    });
+    expect(igHookRes.statusCode).toBe(200);
+
+    const fbEvents = await db.query(
+      `select channel_id from channel_delivery_events where channel_id = $1`,
+      [fbChannel.id],
+    );
+    const igEvents = await db.query(
+      `select channel_id from channel_delivery_events where channel_id = $1`,
+      [igChannel.id],
+    );
+    expect(fbEvents).toHaveLength(1);
+    expect(igEvents).toHaveLength(1);
+  });
 });
