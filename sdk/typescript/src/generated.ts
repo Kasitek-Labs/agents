@@ -2408,6 +2408,11 @@ export const openapiOperations = [
   },
   {
     "method": "GET",
+    "path": "/v1/channels/meta/oauth/callback",
+    "description": null
+  },
+  {
+    "method": "GET",
     "path": "/v1/channels/meta/oauth/sessions/{state}",
     "description": null
   },
@@ -2454,6 +2459,26 @@ export const openapiOperations = [
   {
     "method": "POST",
     "path": "/v1/webhooks/channels/{channelId}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/webhooks/meta",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhooks/meta",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/webhooks/meta/workspaces/{tenantId}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhooks/meta/workspaces/{tenantId}",
     "description": null
   },
   {
