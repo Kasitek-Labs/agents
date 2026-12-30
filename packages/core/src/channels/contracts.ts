@@ -309,18 +309,29 @@ export interface ChannelReadiness {
   lastEventAt: string | null;
 }
 
+export interface ChannelMetaOAuthStatus {
+  configured: boolean;
+  source: "workspace" | "deployment" | "none";
+  appId: string | null;
+  embeddedSignupConfigId: string | null;
+  embeddedSignupReady: boolean;
+  webhookUrl: string | null;
+}
+
 export interface ChannelView {
   id: string;
   tenantId: string;
   projectId: string | null;
   environmentId: string | null;
   agentId: string;
+  agentName?: string;
   kind: ChannelKind;
   name: string;
   status: ChannelStatus;
   publicKey: string;
   revision: number;
   config: ChannelConfigView;
+  oauthAppSource?: "deployment" | "workspace" | null;
   credentialsConfigured: boolean;
   webhookSecretConfigured: boolean;
   /** Masked hints for stored credential fields; raw values are never returned. */
@@ -380,6 +391,9 @@ export interface ChannelCatalogue {
     max: number;
     exactOnly: true;
     schemes: string[];
+  };
+  oauthApps?: {
+    meta: ChannelMetaOAuthStatus;
   };
 }
 

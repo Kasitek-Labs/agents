@@ -47,6 +47,7 @@ export interface AgentChannelRow {
   config_json: unknown;
   credentials_encrypted: string | null;
   webhook_secret_hash: string | null;
+  oauth_app_source: "deployment" | "workspace" | null;
   last_event_at: Date | string | null;
   created_at: Date | string | null;
   updated_at: Date | string | null;
@@ -111,6 +112,64 @@ export async function getAgentChannelRow(
   );
 }
 
+export interface AgentChannelWithAgentRow extends AgentChannelRow {
+  agent_name: string;
+}
+
+export async function listTenantChannelRows(
+  exec: ChannelQueryExecutor,
+  tenantId: string,
+  options: { restrictedProjectId?: string | null } = {},
+): Promise<AgentChannelWithAgentRow[]> {
+  return exec.query<AgentChannelWithAgentRow>(
+    `select c.*, a.name as agent_name
+     from agent_channels c
+     join agents a
+       on a.id = c.agent_id
+      and a.tenant_id = c.tenant_id
+     where c.tenant_id = $1
+       and ($2::text is null or c.project_id = $2)
+     order by c.created_at asc, c.id asc`,
+    [tenantId, options.restrictedProjectId ?? null],
+  );
+}
+
+export async function findMetaOAuthChannels(
+  exec: ChannelQueryExecutor,
+  options: {
+    source: "deployment" | "workspace";
+    tenantId?: string;
+    kind: "whatsapp" | "facebook" | "instagram";
+    assetIds: string[];
+  },
+): Promise<AgentChannelRow[]> {
+  if (options.assetIds.length === 0) return [];
+  const routingKey =
+    options.kind === "whatsapp"
+      ? "phoneNumberId"
+      : options.kind === "facebook"
+        ? "pageId"
+        : "accountId";
+  if (options.source === "workspace") {
+    if (!options.tenantId) return [];
+    return exec.query<AgentChannelRow>(
+      `select * from agent_channels
+       where tenant_id = $1
+         and kind = $2
+         and oauth_app_source = 'workspace'
+         and (config_json->'routing'->>$3) = any($4::text[])`,
+      [options.tenantId, options.kind, routingKey, options.assetIds],
+    );
+  }
+  return exec.query<AgentChannelRow>(
+    `select * from agent_channels
+     where kind = $1
+       and oauth_app_source = 'deployment'
+       and (config_json->'routing'->>$2) = any($3::text[])`,
+    [options.kind, routingKey, options.assetIds],
+  );
+}
+
 export interface InsertAgentChannelInput {
   id: string;
   tenantId: string;
@@ -124,6 +183,7 @@ export interface InsertAgentChannelInput {
   config: unknown;
   credentialsEncrypted: string | null;
   webhookSecretHash?: string | null;
+  oauthAppSource?: "deployment" | "workspace" | null;
 }
 
 export async function insertAgentChannelRow(
@@ -133,8 +193,9 @@ export async function insertAgentChannelRow(
   const row = await exec.one<AgentChannelRow>(
     `insert into agent_channels(
        id, tenant_id, project_id, environment_id, agent_id, kind, name, status,
-       public_key, revision, config_json, credentials_encrypted, webhook_secret_hash
-     ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10::jsonb, $11, $12)
+       public_key, revision, config_json, credentials_encrypted, webhook_secret_hash,
+       oauth_app_source
+     ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10::jsonb, $11, $12, $13)
      returning *`,
     [
       input.id,
@@ -149,6 +210,7 @@ export async function insertAgentChannelRow(
       JSON.stringify(input.config ?? {}),
       input.credentialsEncrypted,
       input.webhookSecretHash ?? null,
+      input.oauthAppSource ?? null,
     ],
   );
   return row!;
@@ -163,6 +225,7 @@ export interface UpdateAgentChannelInput {
   config: unknown;
   credentialsEncrypted: string | null;
   webhookSecretHash?: string | null;
+  oauthAppSource?: "deployment" | "workspace" | null;
 }
 
 export async function updateAgentChannelRow(
@@ -176,6 +239,7 @@ export async function updateAgentChannelRow(
          config_json = $5::jsonb,
          credentials_encrypted = $6,
          webhook_secret_hash = $8,
+         oauth_app_source = $9,
          revision = revision + 1,
          updated_at = now()
      where id = $1 and tenant_id = $2 and revision = $7
@@ -189,6 +253,7 @@ export async function updateAgentChannelRow(
       input.credentialsEncrypted,
       input.expectedRevision,
       input.webhookSecretHash ?? null,
+      input.oauthAppSource ?? null,
     ],
   );
 }

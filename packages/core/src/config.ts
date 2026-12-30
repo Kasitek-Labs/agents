@@ -342,6 +342,10 @@ const envSchema = z.object({
   PAYPAL_OAUTH_CLIENT_SECRET: z.preprocess(emptyToUndefined, z.string().optional()),
   BOX_OAUTH_CLIENT_ID: z.preprocess(emptyToUndefined, z.string().optional()),
   BOX_OAUTH_CLIENT_SECRET: z.preprocess(emptyToUndefined, z.string().optional()),
+  META_OAUTH_CLIENT_ID: z.preprocess(emptyToUndefined, z.string().optional()),
+  META_OAUTH_CLIENT_SECRET: z.preprocess(emptyToUndefined, z.string().optional()),
+  META_WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID: z.preprocess(emptyToUndefined, z.string().optional()),
+  META_WEBHOOK_VERIFY_TOKEN: z.preprocess(emptyToUndefined, z.string().optional()),
   PROVIDER_ALLOW_LOCAL_ENDPOINTS: z.enum(["true", "false"]).default("false"),
   KASITEK_INFERENCE_URL: z.preprocess(
     emptyToUndefined,
@@ -456,7 +460,16 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
     if ((clientId && !clientSecret) || (!clientId && clientSecret)) {
       throw new Error(`${names.clientId} and ${names.clientSecret} must be configured together`);
     }
-    if (clientId && clientSecret) oauthApps[family.id] = { clientId, clientSecret };
+    if (clientId && clientSecret) {
+      const appConfig: McpOAuthAppConfig = { clientId, clientSecret };
+      if (family.id === "meta") {
+        const embeddedSignupConfigId = parsed.META_WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID?.trim();
+        const webhookVerifyToken = parsed.META_WEBHOOK_VERIFY_TOKEN?.trim();
+        if (embeddedSignupConfigId) appConfig.embeddedSignupConfigId = embeddedSignupConfigId;
+        if (webhookVerifyToken) appConfig.webhookVerifyToken = webhookVerifyToken;
+      }
+      oauthApps[family.id] = appConfig;
+    }
   }
   const mcpEnabled = parsed.MCP_CONNECTIONS_ENABLED === "true";
   if (production && (mcpEnabled || Object.keys(oauthApps).length > 0)) {

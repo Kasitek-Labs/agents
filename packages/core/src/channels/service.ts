@@ -43,6 +43,7 @@ import {
   type ChannelCreateInput,
   type ChannelFieldError,
   type ChannelKind,
+  type ChannelMetaOAuthStatus,
   type ChannelReadiness,
   type ChannelReadinessReason,
   type ChannelStatus,
@@ -54,15 +55,34 @@ import {
 import {
   deleteAgentChannelRow,
   executorForClient,
+  findMetaOAuthChannels,
   generateChannelId,
   generateChannelPublicKey,
   getAgentChannelRow,
   insertAgentChannelRow,
   listAgentChannelRows,
+  listTenantChannelRows,
   updateAgentChannelRow,
   type AgentChannelRow,
   type ChannelQueryExecutor,
 } from "./store.js";
+
+export interface ResolvedMetaOAuthAppContext {
+  source: "workspace" | "deployment";
+  appId: string;
+  appSecret: string;
+  embeddedSignupConfigId: string | null;
+  webhookSecretHash: string | null;
+  webhookUrl: string | null;
+}
+
+export interface MetaOAuthAppResolver {
+  resolveMetaOAuthApp(tenantId: string): Promise<ResolvedMetaOAuthAppContext | null>;
+  resolveMetaOAuthAppBySource(
+    source: "deployment" | "workspace",
+    tenantId?: string,
+  ): Promise<ResolvedMetaOAuthAppContext | null>;
+}
 
 export type ChannelServiceConfig = Partial<Pick<ServerConfig, "secretsKey" | "ui">> & {
   publicBaseUrl?: string | null;
@@ -73,6 +93,10 @@ export interface ChannelServiceOptions {
   publicBaseUrl?: string | null;
   /** Overrides the connection/secrets encryption key. */
   secretsKey?: string;
+  /** Optional resolver for deployment/workspace Meta OAuth apps. */
+  metaOAuthAppResolver?: MetaOAuthAppResolver;
+  /** Optional injectable fetch for Meta Graph API calls (tests). */
+  metaFetch?: typeof fetch;
 }
 
 export interface ChannelCaller {
@@ -654,6 +678,8 @@ export class ChannelService {
   private readonly db: ChannelServiceDatabase;
   private readonly secretsKey: string;
   private readonly publicBaseUrl: string | undefined;
+  private readonly metaOAuthAppResolver: MetaOAuthAppResolver | undefined;
+  private readonly metaFetch: typeof fetch;
 
   constructor(
     db: ChannelServiceDatabase,
@@ -669,10 +695,51 @@ export class ChannelService {
     const rawPublicBaseUrl =
       options.publicBaseUrl !== undefined ? options.publicBaseUrl : config.publicBaseUrl;
     this.publicBaseUrl = normalizeChannelPublicBaseUrl(rawPublicBaseUrl);
+    this.metaOAuthAppResolver = options.metaOAuthAppResolver;
+    this.metaFetch = options.metaFetch ?? fetch;
   }
 
   catalogue(): ChannelCatalogue {
     return channelCatalogue();
+  }
+
+  async catalogueForTenant(tenantId: string): Promise<ChannelCatalogue> {
+    const base = channelCatalogue();
+    const resolved = await this.metaOAuthAppResolver?.resolveMetaOAuthApp(tenantId) ?? null;
+    const webhookUrl = resolved
+      ? resolved.webhookUrl ?? this.metaWebhookUrl(resolved.source, tenantId)
+      : this.metaWebhookUrl("workspace", tenantId);
+    const meta: ChannelMetaOAuthStatus = resolved
+      ? {
+          configured: true,
+          source: resolved.source,
+          appId: resolved.appId,
+          embeddedSignupConfigId: resolved.embeddedSignupConfigId,
+          embeddedSignupReady: Boolean(resolved.appId && resolved.embeddedSignupConfigId),
+          webhookUrl: webhookUrl ?? null,
+        }
+      : {
+          configured: false,
+          source: "none",
+          appId: null,
+          embeddedSignupConfigId: null,
+          embeddedSignupReady: false,
+          webhookUrl: webhookUrl ?? null,
+        };
+    return {
+      ...base,
+      oauthApps: { meta },
+    };
+  }
+
+  private metaWebhookUrl(
+    source: "deployment" | "workspace",
+    tenantId?: string,
+  ): string | undefined {
+    if (!this.publicBaseUrl) return undefined;
+    if (source === "deployment") return `${this.publicBaseUrl}/v1/webhooks/meta`;
+    if (!tenantId) return undefined;
+    return `${this.publicBaseUrl}/v1/webhooks/meta/workspaces/${encodeURIComponent(tenantId)}`;
   }
 
   private permissionsFor(caller: ChannelCaller) {
@@ -761,6 +828,10 @@ export class ChannelService {
         embedSnippet: `<script async src="${scriptUrl}"></script>`,
       };
     }
+    if (row.oauth_app_source === "deployment" || row.oauth_app_source === "workspace") {
+      const webhookUrl = this.metaWebhookUrl(row.oauth_app_source, row.tenant_id);
+      return webhookUrl ? { webhookUrl } : {};
+    }
     return {
       webhookUrl: `${this.publicBaseUrl}/v1/webhooks/channels/${encodeURIComponent(row.id)}`,
     };
@@ -769,7 +840,7 @@ export class ChannelService {
   private async serializeChannel(
     row: AgentChannelRow,
     exec: ChannelQueryExecutor = this.db,
-    oneTime?: { webhookVerifyToken?: string },
+    oneTime?: { webhookVerifyToken?: string; agentName?: string },
   ): Promise<ChannelView> {
     const config = parseStoredConfig(row.kind, row.config_json);
     const live = await this.hasLiveDeployment(exec, row);
@@ -777,11 +848,27 @@ export class ChannelService {
       row.credentials_encrypted !== null && row.credentials_encrypted !== undefined
         ? this.decryptCredentialsRow(row.credentials_encrypted)
         : {};
+    const oauthSource =
+      row.oauth_app_source === "deployment" || row.oauth_app_source === "workspace"
+        ? row.oauth_app_source
+        : null;
+    const boundMetaApp =
+      oauthSource !== null
+        ? await this.metaOAuthAppResolver?.resolveMetaOAuthAppBySource(oauthSource, row.tenant_id) ?? null
+        : null;
     const credentialsConfigured = isMessagingChannelKind(row.kind)
-      ? MESSAGING_REQUIRED_CREDENTIALS[row.kind].every(
-          (key) => typeof storedCredentials[key] === "string" && storedCredentials[key]!.length > 0,
-        ) && Boolean(row.webhook_secret_hash)
+      ? oauthSource !== null
+        ? typeof storedCredentials.accessToken === "string" &&
+          storedCredentials.accessToken.length > 0 &&
+          Boolean(boundMetaApp)
+        : MESSAGING_REQUIRED_CREDENTIALS[row.kind].every(
+            (key) => typeof storedCredentials[key] === "string" && storedCredentials[key]!.length > 0,
+          ) && Boolean(row.webhook_secret_hash)
       : Boolean(row.credentials_encrypted);
+    const webhookSecretConfigured =
+      oauthSource !== null
+        ? Boolean(boundMetaApp?.webhookSecretHash)
+        : Boolean(row.webhook_secret_hash);
     const credentialHints: Record<string, string> = {};
     for (const key of Object.keys(storedCredentials).sort()) {
       credentialHints[key] = maskChannelCredentialHint(storedCredentials[key]!);
@@ -806,24 +893,29 @@ export class ChannelService {
       lastEventAt,
     };
     const urls = this.channelUrls(row);
+    const resolvedWebhookUrl =
+      oauthSource !== null ? boundMetaApp?.webhookUrl ?? urls.webhookUrl : urls.webhookUrl;
     return {
       id: row.id,
       tenantId: row.tenant_id,
       projectId: row.project_id ?? null,
       environmentId: row.environment_id ?? null,
       agentId: row.agent_id,
+      ...(oneTime?.agentName !== undefined ? { agentName: oneTime.agentName } : {}),
       kind: row.kind,
       name: row.name,
       status: row.status,
       publicKey: row.public_key,
       revision: Number(row.revision),
       config,
+      oauthAppSource: oauthSource,
       credentialsConfigured,
-      webhookSecretConfigured: Boolean(row.webhook_secret_hash),
+      webhookSecretConfigured,
       credentialHints,
       lastEventAt,
       readiness,
       ...urls,
+      ...(resolvedWebhookUrl ? { webhookUrl: resolvedWebhookUrl } : {}),
       ...(oneTime?.webhookVerifyToken !== undefined
         ? { webhookVerifyToken: oneTime.webhookVerifyToken }
         : {}),
@@ -879,6 +971,18 @@ export class ChannelService {
     }
     if (Object.keys(current).length === 0) return null;
     return this.encryptCredentials(current);
+  }
+
+  async listWorkspaceChannels(caller: ChannelCaller): Promise<ChannelView[]> {
+    this.assertAction(caller, "read");
+    const rows = await listTenantChannelRows(this.db, caller.tenantId, {
+      restrictedProjectId: caller.restrictedProjectId ?? null,
+    });
+    const views: ChannelView[] = [];
+    for (const row of rows) {
+      views.push(await this.serializeChannel(row, this.db, { agentName: row.agent_name }));
+    }
+    return views;
   }
 
   async listChannels(caller: ChannelCaller, agentId: string): Promise<ChannelView[]> {
@@ -1110,6 +1214,14 @@ export class ChannelService {
         throw new ChannelError(404, "NOT_FOUND", "channel not found");
       }
       this.assertChannelScope(caller, row, "author");
+      if (row.oauth_app_source === "deployment" || row.oauth_app_source === "workspace") {
+        throw new ChannelError(
+          400,
+          "WEBHOOK_SECRET_MANAGED_BY_OAUTH_APP",
+          "Webhook verify token is managed on the Meta OAuth app in Connections → OAuth apps.",
+          { fieldPath: "channelId" },
+        );
+      }
       if (Number(row.revision) !== expectedRevision) {
         throw new ChannelError(
           409,
@@ -1249,6 +1361,20 @@ export class ChannelService {
           "rotateWebhookSecret cannot be combined with credentials.verifyToken.",
         );
       }
+      const switchingToManual =
+        (row.oauth_app_source === "deployment" || row.oauth_app_source === "workspace") &&
+        typeof credentialPatch?.appSecret === "string";
+      if (
+        (rotateVerifyToken || verifyTokenProvided) &&
+        (row.oauth_app_source === "deployment" || row.oauth_app_source === "workspace") &&
+        !switchingToManual
+      ) {
+        collector.add(
+          "request",
+          "rotateWebhookSecret",
+          "Webhook verify token is managed on the Meta OAuth app in Connections → OAuth apps.",
+        );
+      }
 
       collector.throwIfAny();
       if (!name || !status || !limits || !allowedOrigins) {
@@ -1267,6 +1393,8 @@ export class ChannelService {
       } else if (credentialPatch && body.credentials !== undefined) {
         credentialsEncrypted = this.mergeCredentials(row.credentials_encrypted, credentialPatch);
       }
+      const nextOAuthAppSource =
+        switchingToManual || clearCredentials ? null : (row.oauth_app_source ?? null);
       let webhookSecretHash = row.webhook_secret_hash;
       let generatedVerifyToken: string | undefined;
       if (rotateVerifyToken) {
@@ -1279,6 +1407,9 @@ export class ChannelService {
             : verifyTokenPatch !== undefined
               ? hashChannelVerifyToken(verifyTokenPatch)
               : row.webhook_secret_hash;
+      } else if (switchingToManual && !webhookSecretHash) {
+        generatedVerifyToken = generateChannelVerifyToken();
+        webhookSecretHash = hashChannelVerifyToken(generatedVerifyToken);
       }
 
       const updated = await updateAgentChannelRow(exec, {
@@ -1290,6 +1421,7 @@ export class ChannelService {
         config,
         credentialsEncrypted,
         webhookSecretHash,
+        oauthAppSource: nextOAuthAppSource,
       });
       if (!updated) {
         const current = await getAgentChannelRow(exec, row.tenant_id, row.id);
@@ -1356,6 +1488,14 @@ export class ChannelService {
           400,
           "WEBHOOK_SECRET_UNSUPPORTED",
           "Webhook secret rotation is only supported for messaging channels.",
+          { fieldPath: "channelId" },
+        );
+      }
+      if (row.oauth_app_source === "deployment" || row.oauth_app_source === "workspace") {
+        throw new ChannelError(
+          400,
+          "WEBHOOK_SECRET_MANAGED_BY_OAUTH_APP",
+          "Webhook verify token is managed on the Meta OAuth app in Connections → OAuth apps.",
           { fieldPath: "channelId" },
         );
       }
@@ -1515,6 +1655,476 @@ export class ChannelService {
       throw error;
     }
     return target;
+  }
+
+  private async fetchMetaGraphJson(
+    url: string,
+    init: RequestInit,
+    secretsToScrub: string[],
+  ): Promise<Record<string, unknown>> {
+    const scrub = (text: string): string => {
+      let cleaned = text;
+      for (const secret of secretsToScrub) {
+        if (secret) cleaned = cleaned.split(secret).join("[REDACTED]");
+      }
+      return cleaned.slice(0, 240);
+    };
+    let response: Response;
+    try {
+      response = await this.metaFetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (error) {
+      throw new ChannelError(
+        502,
+        "META_EMBEDDED_SIGNUP_FAILED",
+        scrub(
+          `Meta Graph API request failed: ${error instanceof Error ? error.message : "network error"}`,
+        ),
+      );
+    }
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      throw new ChannelError(
+        502,
+        "META_EMBEDDED_SIGNUP_FAILED",
+        `Meta Graph API returned an unreadable response (HTTP ${response.status}).`,
+      );
+    }
+    if (!response.ok) {
+      const message =
+        body &&
+        typeof body === "object" &&
+        (body as { error?: { message?: unknown } }).error &&
+        typeof (body as { error?: { message?: unknown } }).error?.message === "string"
+          ? (body as { error: { message: string } }).error.message
+          : `HTTP ${response.status}`;
+      throw new ChannelError(
+        502,
+        "META_EMBEDDED_SIGNUP_FAILED",
+        scrub(`Meta Graph API error: ${message}`),
+      );
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new ChannelError(
+        502,
+        "META_EMBEDDED_SIGNUP_FAILED",
+        "Meta Graph API returned an unexpected payload.",
+      );
+    }
+    return body as Record<string, unknown>;
+  }
+
+  async completeWhatsappEmbeddedSignup(
+    caller: ChannelCaller,
+    agentId: string,
+    input: unknown,
+  ): Promise<ChannelView> {
+    const agent = await this.loadAuthorizedAgent(caller, agentId, "author");
+    if (!isPlainObject(input)) {
+      throw new ChannelError(400, "INVALID_CHANNEL_REQUEST", "Request body must be an object.");
+    }
+    const allowedKeys = new Set(["code", "wabaId", "phoneNumberId", "name", "apiVersion"]);
+    for (const key of Object.keys(input)) {
+      if (!allowedKeys.has(key)) {
+        throw new ChannelError(400, "INVALID_CHANNEL_REQUEST", `Unknown field "${key}".`, {
+          fieldPath: key,
+        });
+      }
+    }
+    const code = typeof input.code === "string" ? input.code.trim() : "";
+    if (!code) {
+      throw new ChannelError(
+        400,
+        "INVALID_CHANNEL_REQUEST",
+        "Embedded signup authorization code is required.",
+        { fieldPath: "code" },
+      );
+    }
+    const apiVersion =
+      typeof input.apiVersion === "string" && input.apiVersion.trim().length > 0
+        ? input.apiVersion.trim()
+        : "v24.0";
+    if (!/^v\d+\.\d+$/.test(apiVersion)) {
+      throw new ChannelError(
+        400,
+        "INVALID_CHANNEL_CONFIG",
+        "apiVersion must match the Graph API version format (example v24.0).",
+        { fieldPath: "apiVersion" },
+      );
+    }
+    const optionalId = (raw: unknown, fieldPath: string): string | undefined => {
+      if (raw === undefined || raw === null || raw === "") return undefined;
+      if (typeof raw !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(raw.trim())) {
+        throw new ChannelError(400, "INVALID_CHANNEL_CONFIG", `${fieldPath} is invalid.`, {
+          fieldPath,
+        });
+      }
+      return raw.trim();
+    };
+    const requestedWabaId = optionalId(input.wabaId, "wabaId");
+    const requestedPhoneNumberId = optionalId(input.phoneNumberId, "phoneNumberId");
+    const customName =
+      typeof input.name === "string" && input.name.trim().length > 0
+        ? input.name.trim().slice(0, 120)
+        : undefined;
+
+    const metaApp =
+      (await this.metaOAuthAppResolver?.resolveMetaOAuthApp(agent.tenant_id)) ?? null;
+    if (!metaApp) {
+      throw new ChannelError(
+        409,
+        "META_OAUTH_APP_NOT_CONFIGURED",
+        "Meta OAuth app is not configured. Add it in Connections → OAuth apps.",
+      );
+    }
+
+    const graphBase = `https://graph.facebook.com/${apiVersion}`;
+    const scrubSecrets = [metaApp.appSecret, code];
+    const oauthQuery = `client_id=${encodeURIComponent(metaApp.appId)}&client_secret=${encodeURIComponent(metaApp.appSecret)}`;
+
+    const exchanged = await this.fetchMetaGraphJson(
+      `${graphBase}/oauth/access_token?${oauthQuery}&code=${encodeURIComponent(code)}`,
+      { method: "GET" },
+      scrubSecrets,
+    );
+    const shortToken =
+      typeof exchanged.access_token === "string" ? exchanged.access_token.trim() : "";
+    if (!shortToken) {
+      throw new ChannelError(
+        502,
+        "META_EMBEDDED_SIGNUP_FAILED",
+        "Meta OAuth exchange did not return an access token.",
+      );
+    }
+    scrubSecrets.push(shortToken);
+    let accessToken = shortToken;
+    try {
+      const upgraded = await this.fetchMetaGraphJson(
+        `${graphBase}/oauth/access_token?grant_type=fb_exchange_token&${oauthQuery}&fb_exchange_token=${encodeURIComponent(shortToken)}`,
+        { method: "GET" },
+        scrubSecrets,
+      );
+      if (typeof upgraded.access_token === "string" && upgraded.access_token.trim()) {
+        accessToken = upgraded.access_token.trim();
+        scrubSecrets.push(accessToken);
+      }
+    } catch {
+      // System/business tokens returned by Embedded Signup may not support fb_exchange_token.
+    }
+
+    let wabaId = requestedWabaId;
+    if (!wabaId) {
+      const debugPayload = await this.fetchMetaGraphJson(
+        `${graphBase}/debug_token?input_token=${encodeURIComponent(accessToken)}&access_token=${encodeURIComponent(`${metaApp.appId}|${metaApp.appSecret}`)}`,
+        { method: "GET" },
+        scrubSecrets,
+      );
+      const data = isPlainObject(debugPayload.data) ? debugPayload.data : {};
+      const granularScopes = Array.isArray(data.granular_scopes) ? data.granular_scopes : [];
+      for (const entry of granularScopes) {
+        if (!isPlainObject(entry)) continue;
+        const scopeName = entry.scope;
+        if (
+          scopeName !== "whatsapp_business_management" &&
+          scopeName !== "whatsapp_business_messaging"
+        ) {
+          continue;
+        }
+        const targetIds = Array.isArray(entry.target_ids) ? entry.target_ids : [];
+        const first = targetIds.find((id): id is string => typeof id === "string" && id.trim().length > 0);
+        if (first) {
+          wabaId = first.trim();
+          break;
+        }
+      }
+    }
+    if (!wabaId) {
+      throw new ChannelError(
+        400,
+        "META_EMBEDDED_SIGNUP_FAILED",
+        "No WhatsApp Business Account found for this Meta login.",
+      );
+    }
+
+    let phoneNumberId = requestedPhoneNumberId;
+    let displayPhoneNumber: string | undefined;
+    let verifiedName: string | undefined;
+    if (!phoneNumberId) {
+      const phonesPayload = await this.fetchMetaGraphJson(
+        `${graphBase}/${encodeURIComponent(wabaId)}/phone_numbers?fields=id,display_phone_number,verified_name&access_token=${encodeURIComponent(accessToken)}`,
+        { method: "GET" },
+        scrubSecrets,
+      );
+      const list = Array.isArray(phonesPayload.data) ? phonesPayload.data : [];
+      const first = list.find((item): item is Record<string, unknown> => isPlainObject(item) && typeof item.id === "string" && item.id.trim().length > 0);
+      if (!first) {
+        throw new ChannelError(
+          400,
+          "META_EMBEDDED_SIGNUP_FAILED",
+          "No phone numbers found under the selected WhatsApp Business Account.",
+        );
+      }
+      phoneNumberId = (first.id as string).trim();
+    }
+
+    const phone = await this.fetchMetaGraphJson(
+      `${graphBase}/${encodeURIComponent(phoneNumberId)}?fields=id,display_phone_number,verified_name&access_token=${encodeURIComponent(accessToken)}`,
+      { method: "GET" },
+      scrubSecrets,
+    );
+    if (typeof phone.display_phone_number === "string" && phone.display_phone_number.trim()) {
+      displayPhoneNumber = phone.display_phone_number.trim();
+    }
+    if (typeof phone.verified_name === "string" && phone.verified_name.trim()) {
+      verifiedName = phone.verified_name.trim();
+    }
+
+    await this.fetchMetaGraphJson(
+      `${graphBase}/${encodeURIComponent(wabaId)}/subscribed_apps`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          subscribed_fields: ["messages"],
+          access_token: accessToken,
+        }),
+      },
+      scrubSecrets,
+    );
+
+    const name = customName ?? verifiedName ?? displayPhoneNumber ?? defaultChannelName("whatsapp");
+    const routing: MessagingRoutingConfig = {
+      kind: "whatsapp",
+      phoneNumberId,
+      apiVersion,
+    };
+    const config: ChannelConfigView = {
+      allowedOrigins: [],
+      limits: channelUsageLimitsSchema.parse({}),
+      routing,
+    };
+    const credentialsEncrypted = this.encryptCredentials({ accessToken });
+
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        const row = await insertAgentChannelRow(this.db, {
+          id: generateChannelId(),
+          tenantId: agent.tenant_id,
+          projectId: agent.project_id ?? null,
+          environmentId: agent.environment_id ?? null,
+          agentId: agent.id,
+          kind: "whatsapp",
+          name,
+          status: "active",
+          publicKey: generateChannelPublicKey(),
+          config,
+          credentialsEncrypted,
+          webhookSecretHash: null,
+          oauthAppSource: metaApp.source,
+        });
+        return await this.serializeChannel(row);
+      } catch (error) {
+        if (isUniqueViolation(error)) {
+          const constraint = String((error as { constraint?: unknown }).constraint ?? "");
+          if (
+            constraint.includes("meta_deployment_whatsapp_unique") ||
+            constraint.includes("meta_workspace_whatsapp_unique")
+          ) {
+            throw new ChannelError(
+              409,
+              "CHANNEL_ROUTING_CONFLICT",
+              "This WhatsApp phone number is already connected to another channel on this Meta app.",
+              { fieldPath: "phoneNumberId" },
+            );
+          }
+          if (attempt < 3) continue;
+        }
+        throw error;
+      }
+    }
+    throw new ChannelError(409, "CHANNEL_KEY_CONFLICT", "Could not allocate a unique channel key.");
+  }
+
+  async verifyMetaAppWebhookChallenge(
+    source: "deployment" | "workspace",
+    query: Readonly<Record<string, unknown>>,
+    tenantId?: string,
+  ): Promise<string> {
+    const app =
+      (await this.metaOAuthAppResolver?.resolveMetaOAuthAppBySource(source, tenantId)) ?? null;
+    const mode = typeof query["hub.mode"] === "string" ? query["hub.mode"] : undefined;
+    const verifyToken =
+      typeof query["hub.verify_token"] === "string" ? query["hub.verify_token"] : undefined;
+    const challenge =
+      typeof query["hub.challenge"] === "string" ? query["hub.challenge"] : undefined;
+    if (
+      !app ||
+      !app.webhookSecretHash ||
+      mode !== "subscribe" ||
+      !verifyToken ||
+      !challenge ||
+      challenge.length > 4096 ||
+      !verifyChannelVerifyTokenHash(verifyToken, app.webhookSecretHash)
+    ) {
+      throw new ChannelError(
+        403,
+        "CHANNEL_WEBHOOK_CHALLENGE_INVALID",
+        "Channel webhook verification failed.",
+      );
+    }
+    return challenge;
+  }
+
+  async verifyAndNormalizeMetaAppWebhook(
+    source: "deployment" | "workspace",
+    rawBody: Uint8Array,
+    headers: Readonly<Record<string, string | string[] | undefined>>,
+    tenantId?: string,
+  ): Promise<
+    Array<{
+      channel: AgentChannelRow;
+      events: ReturnType<ReturnType<typeof messagingChannelAdapter>["normalize"]>;
+    }>
+  > {
+    const app =
+      (await this.metaOAuthAppResolver?.resolveMetaOAuthAppBySource(source, tenantId)) ?? null;
+    if (!app) {
+      throw new ChannelError(
+        source === "deployment" ? 503 : 404,
+        source === "deployment" ? "CHANNEL_WEBHOOK_UNAVAILABLE" : "CHANNEL_WEBHOOK_NOT_FOUND",
+        source === "deployment"
+          ? "Meta OAuth app webhook is not configured."
+          : "Meta OAuth app webhook not found.",
+      );
+    }
+    const normalizedHeaders: Record<string, string | undefined> = {};
+    for (const [key, value] of Object.entries(headers)) {
+      normalizedHeaders[key] = Array.isArray(value) ? value[0] : value;
+    }
+    try {
+      messagingChannelAdapter("whatsapp").verifyWebhook({
+        rawBody,
+        headers: normalizedHeaders,
+        secrets: { appSecret: app.appSecret },
+      });
+    } catch (error) {
+      if (error instanceof ChannelAdapterError) {
+        throw new ChannelError(
+          error.status >= 400 && error.status < 600 ? error.status : 403,
+          error.code,
+          "Channel webhook verification failed.",
+        );
+      }
+      throw error;
+    }
+    let payload: unknown;
+    try {
+      payload = JSON.parse(Buffer.from(rawBody).toString("utf8"));
+    } catch {
+      throw new ChannelError(400, "CHANNEL_WEBHOOK_INVALID", "Invalid webhook content.");
+    }
+    if (!isPlainObject(payload)) return [];
+    const objectType = payload.object;
+    const rawEntries = Array.isArray(payload.entry) ? payload.entry : [];
+    const results: Array<{
+      channel: AgentChannelRow;
+      events: ReturnType<ReturnType<typeof messagingChannelAdapter>["normalize"]>;
+    }> = [];
+
+    if (objectType === "whatsapp_business_account") {
+      const assetIds = new Set<string>();
+      for (const rawEntry of rawEntries) {
+        if (!isPlainObject(rawEntry)) continue;
+        const changes = Array.isArray(rawEntry.changes) ? rawEntry.changes : [];
+        for (const rawChange of changes) {
+          if (!isPlainObject(rawChange)) continue;
+          const value = isPlainObject(rawChange.value) ? rawChange.value : {};
+          const metadata = isPlainObject(value.metadata) ? value.metadata : {};
+          if (typeof metadata.phone_number_id === "string" && metadata.phone_number_id.trim()) {
+            assetIds.add(metadata.phone_number_id.trim());
+          }
+        }
+      }
+      if (assetIds.size === 0) return [];
+      const matched = await findMetaOAuthChannels(this.db, {
+        source,
+        tenantId,
+        kind: "whatsapp",
+        assetIds: [...assetIds],
+      });
+      for (const channel of matched) {
+        const config = parseStoredConfig(channel.kind, channel.config_json);
+        if (config.routing?.kind !== "whatsapp") continue;
+        const targetPhone = config.routing.phoneNumberId;
+        const filteredEntries = rawEntries
+          .filter(isPlainObject)
+          .map((entry) => ({
+            ...entry,
+            changes: (Array.isArray(entry.changes) ? entry.changes : []).filter((change) => {
+              if (!isPlainObject(change)) return false;
+              const value = isPlainObject(change.value) ? change.value : {};
+              const metadata = isPlainObject(value.metadata) ? value.metadata : {};
+              return metadata.phone_number_id === targetPhone;
+            }),
+          }))
+          .filter((entry) => entry.changes.length > 0);
+        if (filteredEntries.length === 0) continue;
+        const events = messagingChannelAdapter("whatsapp").normalize(
+          { ...payload, entry: filteredEntries },
+          { routing: config.routing },
+        );
+        if (events.length > 0) results.push({ channel, events });
+      }
+      return results;
+    }
+
+    if (objectType === "page" || objectType === "instagram") {
+      const kind = objectType === "page" ? "facebook" : "instagram";
+      const assetIds = [
+        ...new Set(
+          rawEntries
+            .filter(isPlainObject)
+            .map((entry) => (typeof entry.id === "string" ? entry.id.trim() : ""))
+            .filter(Boolean),
+        ),
+      ];
+      if (assetIds.length === 0) return [];
+      const matched = await findMetaOAuthChannels(this.db, {
+        source,
+        tenantId,
+        kind,
+        assetIds,
+      });
+      for (const channel of matched) {
+        const config = parseStoredConfig(channel.kind, channel.config_json);
+        const routing = config.routing;
+        const targetAsset =
+          kind === "facebook"
+            ? routing?.kind === "facebook"
+              ? routing.pageId
+              : undefined
+            : routing?.kind === "instagram"
+              ? routing.accountId
+              : undefined;
+        if (!targetAsset || !routing) continue;
+        const filteredEntries = rawEntries.filter(
+          (entry) => isPlainObject(entry) && entry.id === targetAsset,
+        );
+        if (filteredEntries.length === 0) continue;
+        const events = messagingChannelAdapter(kind).normalize(
+          { ...payload, entry: filteredEntries },
+          { routing },
+        );
+        if (events.length > 0) results.push({ channel, events });
+      }
+      return results;
+    }
+
+    return [];
   }
 
   normalizeMessagingWebhookPayload(

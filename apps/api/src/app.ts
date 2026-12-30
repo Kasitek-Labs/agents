@@ -634,6 +634,8 @@ export interface AppDependencies {
   mailer?: Mailer;
   /** Optional fetch implementation for Cloud JWKS verification in isolated tests. */
   pairingFetch?: typeof fetch;
+  /** Optional fetch implementation for Meta Graph API calls in isolated tests. */
+  metaFetch?: typeof fetch;
   /** Optional anonymous product telemetry client override. */
   productTelemetry?: ProductTelemetryClient;
 }
@@ -1232,10 +1234,26 @@ function isPublicWidgetPath(pathname: string): boolean {
 }
 
 const CHANNEL_WEBHOOK_PATH_PATTERN = /^\/v1\/webhooks\/channels\/([A-Za-z0-9_-]{1,256})$/;
+const META_DEPLOYMENT_WEBHOOK_PATH = "/v1/webhooks/meta";
+const META_WORKSPACE_WEBHOOK_PATH_PATTERN = /^\/v1\/webhooks\/meta\/workspaces\/([^/]{1,256})$/;
 
 /** Exact provider webhook path used by auth exemptions and focused CORS rules. */
 function matchChannelWebhookPath(pathname: string): string | undefined {
   return CHANNEL_WEBHOOK_PATH_PATTERN.exec(pathname)?.[1];
+}
+
+function matchMetaAppWebhookPath(
+  pathname: string,
+): { source: "deployment" | "workspace"; tenantId?: string } | undefined {
+  if (pathname === META_DEPLOYMENT_WEBHOOK_PATH) return { source: "deployment" };
+  const match = META_WORKSPACE_WEBHOOK_PATH_PATTERN.exec(pathname);
+  if (!match?.[1]) return undefined;
+  try {
+    const tenantId = decodeURIComponent(match[1]);
+    return tenantId ? { source: "workspace", tenantId } : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function hasBrowserRequestHint(request: FastifyRequest): boolean {
@@ -3270,7 +3288,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return;
     }
     if (
-      matchChannelWebhookPath(pairingPath) &&
+      (matchChannelWebhookPath(pairingPath) || matchMetaAppWebhookPath(pairingPath)) &&
       (request.method === "GET" || request.method === "POST")
     ) {
       if (outboundEffectsDisabled(deps.config) && request.method === "POST") {
@@ -15661,18 +15679,47 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const auth = request.auth!;
     if (!canManageProviders(auth)) return oauthAppAccessError(reply);
     const { provider } = request.params as { provider: string };
-    const body = (request.body ?? {}) as { clientId?: string; clientSecret?: string };
+    const body = (request.body ?? {}) as {
+      clientId?: string;
+      clientSecret?: string;
+      embeddedSignupConfigId?: string | null;
+      webhookVerifyToken?: string;
+    };
     try {
       const result = await mcp.upsertOAuthApp(
         auth.tenantId,
         provider,
-        { clientId: body.clientId, clientSecret: body.clientSecret },
+        {
+          clientId: body.clientId,
+          clientSecret: body.clientSecret,
+          embeddedSignupConfigId: body.embeddedSignupConfigId,
+          webhookVerifyToken: body.webhookVerifyToken,
+        },
         auth.principalId,
       );
       await audit(deps.db, auth, "mcp.oauth_app.update", "oauth_app", result.app.family, {
         provider: result.app.family,
         clientIdChanged: result.clientIdChanged,
         secretChanged: result.secretChanged,
+      });
+      return result;
+    } catch (error) {
+      return mcpError(reply, error);
+    }
+  });
+
+  app.post("/v1/mcp/oauth-apps/:provider/rotate-webhook-secret", async (request, reply) => {
+    const auth = request.auth!;
+    if (!canManageProviders(auth)) return oauthAppAccessError(reply);
+    const { provider } = request.params as { provider: string };
+    try {
+      const result = await mcp.rotateOAuthAppWebhookSecret(
+        auth.tenantId,
+        provider,
+        auth.principalId,
+      );
+      await audit(deps.db, auth, "mcp.oauth_app.rotate_webhook_secret", "oauth_app", result.app.family, {
+        provider: result.app.family,
       });
       return result;
     } catch (error) {
@@ -24708,7 +24755,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   // execution routes are intentionally separate and not registered here.
   // ---------------------------------------------------------------------------
 
-  const channels = createChannelService(deps.db, deps.config);
+  const channels = createChannelService(deps.db, deps.config, {
+    metaOAuthAppResolver: {
+      resolveMetaOAuthApp: (tenantId) => mcp.resolveMetaOAuthApp(tenantId),
+      resolveMetaOAuthAppBySource: (source, tenantId) =>
+        mcp.resolveMetaOAuthAppBySource(source, tenantId),
+    },
+    ...(deps.metaFetch ? { metaFetch: deps.metaFetch } : {}),
+  });
   const channelCallerFor = (auth: AuthContext, scope: ResolvedScope) => ({
     tenantId: scope.tenantId,
     principalId: auth.principalId,
@@ -24814,13 +24868,33 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     (channel.projectId ?? null) === (agent.project_id ?? null) &&
     (channel.environmentId ?? null) === (agent.environment_id ?? null);
 
+  app.get("/v1/channels", async (request) => {
+    const auth = request.auth!;
+    const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
+    if (!channelPermissionsFor(auth, scope).read) {
+      workspaceActionDenied("read");
+    }
+    try {
+      const caller = channelCallerFor(auth, scope);
+      const list = await channels.listWorkspaceChannels({
+        ...caller,
+        restrictedProjectId:
+          caller.restrictedProjectId ??
+          (scope.via === "operator-grant" ? (scope.projectId ?? null) : null),
+      });
+      return { channels: list };
+    } catch (error) {
+      return channelError(error);
+    }
+  });
+
   app.get("/v1/channels/catalogue", async (request) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:read", requestedScope(request));
     if (!channelPermissionsFor(auth, scope).read) {
       workspaceActionDenied("read");
     }
-    return channels.catalogue();
+    return channels.catalogueForTenant(scope.tenantId);
   });
 
   // Management-only preview asset: the same standalone widget renderer in
@@ -24884,6 +24958,35 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
           ? { webhookVerifyToken: channel.webhookVerifyToken }
           : {}),
       };
+    } catch (error) {
+      return channelError(error);
+    }
+  });
+
+  app.post("/v1/agents/:id/channels/whatsapp/embedded-signup", async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const { agent, scope } = await loadChannelAgentAccess(
+      auth,
+      id,
+      "author",
+      requestedScope(request),
+    );
+    try {
+      const channel = await channels.completeWhatsappEmbeddedSignup(
+        channelCallerFor(auth, scope),
+        agent.id,
+        request.body,
+      );
+      await auditScoped(deps.db, auth, scope, "channel.create", "agent_channel", channel.id, {
+        agentId: agent.id,
+        kind: channel.kind,
+        name: channel.name,
+        oauthAppSource: channel.oauthAppSource ?? null,
+      });
+      reply.code(201);
+      reply.header("etag", etagForRevision(channel.revision));
+      return { channel };
     } catch (error) {
       return channelError(error);
     }
@@ -25071,6 +25174,112 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
               tenantId: target.channel.tenant_id,
               event,
             });
+          }
+          reply.header("cache-control", "no-store");
+          return { received: true };
+        } catch (error) {
+          return channelError(error);
+        }
+      },
+    );
+
+    webhookApp.get("/v1/webhooks/meta", async (request, reply) => {
+      try {
+        const challenge = await channels.verifyMetaAppWebhookChallenge(
+          "deployment",
+          request.query as Record<string, unknown>,
+        );
+        reply.header("cache-control", "no-store");
+        reply.header("x-content-type-options", "nosniff");
+        reply.type("text/plain; charset=utf-8");
+        return challenge;
+      } catch (error) {
+        return channelError(error);
+      }
+    });
+
+    webhookApp.post(
+      "/v1/webhooks/meta",
+      { bodyLimit: 512 * 1024 },
+      async (request, reply) => {
+        try {
+          const rawBody = request.body;
+          if (!Buffer.isBuffer(rawBody)) {
+            throw new ApiHttpError(
+              400,
+              "CHANNEL_WEBHOOK_INVALID",
+              "Invalid webhook content.",
+              { retryable: false },
+            );
+          }
+          const batches = await channels.verifyAndNormalizeMetaAppWebhook(
+            "deployment",
+            rawBody,
+            request.headers,
+          );
+          for (const batch of batches) {
+            for (const event of batch.events) {
+              await recordVerifiedInboundEvent(deps.db, {
+                channelId: batch.channel.id,
+                tenantId: batch.channel.tenant_id,
+                event,
+              });
+            }
+          }
+          reply.header("cache-control", "no-store");
+          return { received: true };
+        } catch (error) {
+          return channelError(error);
+        }
+      },
+    );
+
+    webhookApp.get("/v1/webhooks/meta/workspaces/:tenantId", async (request, reply) => {
+      try {
+        const { tenantId } = request.params as { tenantId: string };
+        const challenge = await channels.verifyMetaAppWebhookChallenge(
+          "workspace",
+          request.query as Record<string, unknown>,
+          tenantId,
+        );
+        reply.header("cache-control", "no-store");
+        reply.header("x-content-type-options", "nosniff");
+        reply.type("text/plain; charset=utf-8");
+        return challenge;
+      } catch (error) {
+        return channelError(error);
+      }
+    });
+
+    webhookApp.post(
+      "/v1/webhooks/meta/workspaces/:tenantId",
+      { bodyLimit: 512 * 1024 },
+      async (request, reply) => {
+        try {
+          const { tenantId } = request.params as { tenantId: string };
+          const rawBody = request.body;
+          if (!Buffer.isBuffer(rawBody)) {
+            throw new ApiHttpError(
+              400,
+              "CHANNEL_WEBHOOK_INVALID",
+              "Invalid webhook content.",
+              { retryable: false },
+            );
+          }
+          const batches = await channels.verifyAndNormalizeMetaAppWebhook(
+            "workspace",
+            rawBody,
+            request.headers,
+            tenantId,
+          );
+          for (const batch of batches) {
+            for (const event of batch.events) {
+              await recordVerifiedInboundEvent(deps.db, {
+                channelId: batch.channel.id,
+                tenantId: batch.channel.tenant_id,
+                event,
+              });
+            }
           }
           reply.header("cache-control", "no-store");
           return { received: true };

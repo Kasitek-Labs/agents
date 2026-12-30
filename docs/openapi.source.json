@@ -478,6 +478,20 @@
           "agentId": {
             "type": "string"
           },
+          "agentName": {
+            "type": "string"
+          },
+          "oauthAppSource": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "deployment",
+              "workspace",
+              null
+            ]
+          },
           "kind": {
             "type": "string",
             "enum": [
@@ -3476,6 +3490,40 @@
           },
           "callbackUrl": {
             "type": "string"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "tools",
+              "channels"
+            ]
+          },
+          "supportsEmbeddedSignup": {
+            "type": "boolean"
+          },
+          "supportsWebhook": {
+            "type": "boolean"
+          },
+          "embeddedSignupConfigId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "webhookUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspaceWebhookUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "webhookSecretConfigured": {
+            "type": "boolean"
           }
         }
       },
@@ -3717,6 +3765,20 @@
           "agentId": {
             "type": "string"
           },
+          "agentName": {
+            "type": "string"
+          },
+          "oauthAppSource": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "deployment",
+              "workspace",
+              null
+            ]
+          },
           "kind": {
             "type": "string",
             "enum": [
@@ -3915,6 +3977,48 @@
           "allowedOrigins": {
             "type": "object",
             "additionalProperties": true
+          },
+          "oauthApps": {
+            "type": "object",
+            "properties": {
+              "meta": {
+                "type": "object",
+                "properties": {
+                  "configured": {
+                    "type": "boolean"
+                  },
+                  "source": {
+                    "type": "string",
+                    "enum": [
+                      "workspace",
+                      "deployment",
+                      "none"
+                    ]
+                  },
+                  "appId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "embeddedSignupConfigId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "embeddedSignupReady": {
+                    "type": "boolean"
+                  },
+                  "webhookUrl": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
           }
         }
       },
@@ -9102,6 +9206,16 @@
                   "clientSecret": {
                     "type": "string",
                     "writeOnly": true
+                  },
+                  "embeddedSignupConfigId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "webhookVerifyToken": {
+                    "type": "string",
+                    "writeOnly": true
                   }
                 }
               }
@@ -9124,6 +9238,9 @@
                     },
                     "secretChanged": {
                       "type": "boolean"
+                    },
+                    "webhookVerifyToken": {
+                      "type": "string"
                     }
                   }
                 }
@@ -36366,6 +36483,194 @@
           },
           "429": {
             "description": "quota or rate limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/mcp/oauth-apps/{provider}/rotate-webhook-secret": {
+      "post": {
+        "summary": "Rotate the webhook verify token for a workspace OAuth app override",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Webhook verify token rotated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "app": {
+                      "$ref": "#/components/schemas/McpOAuthAppAdmin"
+                    },
+                    "webhookVerifyToken": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/channels": {
+      "get": {
+        "tags": [
+          "Channels"
+        ],
+        "summary": "List all channels in the current workspace scope",
+        "responses": {
+          "200": {
+            "description": "Workspace channels",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "channels": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Channel"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/agents/{id}/channels/whatsapp/embedded-signup": {
+      "post": {
+        "tags": [
+          "Channels"
+        ],
+        "summary": "Complete WhatsApp Cloud API Embedded Signup using the configured Meta OAuth app",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "code"
+                ],
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "wabaId": {
+                    "type": "string"
+                  },
+                  "phoneNumberId": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "apiVersion": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "WhatsApp channel created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "channel": {
+                      "$ref": "#/components/schemas/Channel"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Meta OAuth app not configured or routing conflict",
             "content": {
               "application/json": {
                 "schema": {

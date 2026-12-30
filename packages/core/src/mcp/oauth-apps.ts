@@ -10,9 +10,12 @@ export interface McpOAuthFamilyProvider {
   name: string;
 }
 
+export type McpOAuthFamilyCategory = "tools" | "channels";
+
 export interface McpOAuthFamilyDefinition {
   id: string;
   name: string;
+  category?: McpOAuthFamilyCategory;
   description: string;
   setupNote: string;
   docsUrl: string;
@@ -20,15 +23,36 @@ export interface McpOAuthFamilyDefinition {
   providers: McpOAuthFamilyProvider[];
   tokenEndpointAuthMethod: McpOAuthTokenEndpointAuthMethod;
   envPrefix: string;
+  supportsEmbeddedSignup?: boolean;
+  supportsWebhook?: boolean;
 }
 
 export const MCP_OAUTH_FAMILIES: readonly McpOAuthFamilyDefinition[] = [
+  {
+    id: "meta",
+    name: "Meta",
+    category: "channels",
+    description: "WhatsApp Cloud API, Facebook Messenger and Instagram DM.",
+    setupNote:
+      "Configure a Meta app in Connections → OAuth apps (or set META_OAUTH_CLIENT_ID / META_OAUTH_CLIENT_SECRET on the server) and add the Embedded Signup Config ID for 1-click WhatsApp onboarding.",
+    docsUrl: "https://developers.facebook.com/docs/whatsapp/embedded-signup",
+    scopes: [],
+    providers: [
+      { id: "whatsapp", name: "WhatsApp" },
+      { id: "facebook", name: "Messenger" },
+      { id: "instagram", name: "Instagram" },
+    ],
+    tokenEndpointAuthMethod: "client_secret_post",
+    envPrefix: "META",
+    supportsEmbeddedSignup: true,
+    supportsWebhook: true,
+  },
   {
     id: "google",
     name: "Google",
     description: "Gmail, Google Calendar and Google Drive.",
     setupNote:
-      "Create a Google Cloud OAuth 2.0 Web application client with “Use this client for an AI-powered agent” enabled. Register the callback URL shown in Settings → OAuth apps.",
+      "Create a Google Cloud OAuth 2.0 Web application client with “Use this client for an AI-powered agent” enabled. Register the callback URL shown in Connections → OAuth apps.",
     docsUrl: "https://developers.google.com/workspace/guides/configure-mcp-servers",
     scopes: [],
     providers: [
@@ -43,7 +67,7 @@ export const MCP_OAUTH_FAMILIES: readonly McpOAuthFamilyDefinition[] = [
     id: "slack",
     name: "Slack",
     description: "Slack messages and channels.",
-    setupNote: "Configure a Slack OAuth app with the MCP feature enabled in Settings → OAuth apps.",
+    setupNote: "Configure a Slack OAuth app with the MCP feature enabled in Connections → OAuth apps.",
     docsUrl: "https://docs.slack.dev/ai/slack-mcp-server",
     scopes: [],
     providers: [{ id: "slack", name: "Slack" }],
@@ -55,7 +79,7 @@ export const MCP_OAUTH_FAMILIES: readonly McpOAuthFamilyDefinition[] = [
     name: "GitHub",
     description: "GitHub issues, pull requests, CI and repositories.",
     setupNote:
-      "Requires GitHub Copilot access. Configure a GitHub OAuth app in Settings → OAuth apps or use a bearer connection with a personal access token.",
+      "Requires GitHub Copilot access. Configure a GitHub OAuth app in Connections → OAuth apps or use a bearer connection with a personal access token.",
     docsUrl:
       "https://docs.github.com/en/copilot/how-tos/copilot-in-your-ide/customize-copilot/extend-copilot-with-tools-and-context/set-up-the-github-mcp-server",
     scopes: [],
@@ -67,7 +91,7 @@ export const MCP_OAUTH_FAMILIES: readonly McpOAuthFamilyDefinition[] = [
     id: "asana",
     name: "Asana",
     description: "Asana projects and tasks.",
-    setupNote: "Configure an Asana OAuth app in Settings → OAuth apps.",
+    setupNote: "Configure an Asana OAuth app in Connections → OAuth apps.",
     docsUrl: "https://developers.asana.com/docs/using-asanas-mcp-server",
     scopes: [],
     providers: [{ id: "asana", name: "Asana" }],
@@ -78,7 +102,7 @@ export const MCP_OAUTH_FAMILIES: readonly McpOAuthFamilyDefinition[] = [
     id: "paypal",
     name: "PayPal",
     description: "PayPal payments, invoices, subscriptions and disputes.",
-    setupNote: "Configure a PayPal OAuth app with MCP features enabled in Settings → OAuth apps.",
+    setupNote: "Configure a PayPal OAuth app with MCP features enabled in Connections → OAuth apps.",
     docsUrl: "https://developer.paypal.com/community/blog/paypal-mcp-server/",
     scopes: [],
     providers: [{ id: "paypal", name: "PayPal" }],
@@ -90,7 +114,7 @@ export const MCP_OAUTH_FAMILIES: readonly McpOAuthFamilyDefinition[] = [
     name: "Box",
     description: "Box files, folders and Box AI content.",
     setupNote:
-      "Configure a Box OAuth app for the remote MCP server in Settings → OAuth apps and register the callback URL shown there.",
+      "Configure a Box OAuth app for the remote MCP server in Connections → OAuth apps and register the callback URL shown there.",
     docsUrl: "https://developer.box.com/guides/box-mcp/remote/",
     scopes: [],
     providers: [{ id: "box", name: "Box" }],

@@ -2405,6 +2405,7 @@ function pairedPermissionCandidates(method: string, pathname: string): readonly 
       return agentRoutePermissions(read, pathname);
     case "channels":
       if (read && (
+        pathname === "/v1/channels" ||
         pathname === "/v1/channels/catalogue" ||
         pathname === "/v1/channels/preview/widget.js" ||
         /^\/v1\/channels\/[^/]+$/.test(pathname)

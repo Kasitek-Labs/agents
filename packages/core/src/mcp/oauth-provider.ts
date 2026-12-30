@@ -159,7 +159,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
       throw (
         this.options.resolutionError ??
         new McpClientRegistrationRequired(
-          "This provider requires an OAuth app. Configure it in Settings → OAuth apps or deployment configuration.",
+          "This provider requires an OAuth app. Configure it in Connections → OAuth apps or deployment configuration.",
           { callbackUrl: this.redirectUrl },
         )
       );
