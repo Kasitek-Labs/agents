@@ -288,7 +288,7 @@ test("reconnects from Last-Event-ID without duplicate delivery and stops on run 
       ],
       { keepOpen: true },
     );
-    queueMicrotask(() => stream.close());
+    globalThis.queueMicrotask(() => stream.close());
     return stream.response;
   });
   await client.startSession();
@@ -339,7 +339,7 @@ test("cursor expiry triggers resync callback and reconnects without redelivering
         ],
         { keepOpen: true },
       );
-      queueMicrotask(() => stream.close());
+      globalThis.queueMicrotask(() => stream.close());
       return stream.response;
     }
     throw new Error(`unexpected request ${url}`);

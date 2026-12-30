@@ -26,6 +26,7 @@ import {
   channelUsageLimitsSchema,
   defaultChannelUsageLimits,
   generateChannelVerifyToken,
+  hasControlCharacter,
   hashChannelVerifyToken,
   isChannelKind,
   isChannelStatus,
@@ -290,7 +291,7 @@ function parseName(
     return undefined;
   }
   const trimmed = value.trim();
-  if (!trimmed || trimmed.length > 120 || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+  if (!trimmed || trimmed.length > 120 || hasControlCharacter(trimmed)) {
     collector.add("name", fieldPath, "name must be 1-120 characters without control characters.");
     return undefined;
   }
@@ -488,7 +489,7 @@ function parseCredentialsObject(
       typeof entry !== "string" ||
       !entry.trim() ||
       entry.length > MAX_CHANNEL_CREDENTIAL_LENGTH ||
-      /[\u0000-\u001f\u007f]/.test(entry)
+      hasControlCharacter(entry)
     ) {
       collector.add(
         "credentials",

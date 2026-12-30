@@ -5322,6 +5322,8 @@ export interface paths {
                     "application/json": {
                         clientId?: string;
                         clientSecret?: string;
+                        embeddedSignupConfigId?: string | null;
+                        webhookVerifyToken?: string;
                     };
                 };
             };
@@ -5336,6 +5338,7 @@ export interface paths {
                             app?: components["schemas"]["McpOAuthAppAdmin"];
                             clientIdChanged?: boolean;
                             secretChanged?: boolean;
+                            webhookVerifyToken?: string;
                         };
                     };
                 };
@@ -31328,6 +31331,342 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/mcp/oauth-apps/{provider}/rotate-webhook-secret": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rotate the webhook verify token for a workspace OAuth app override */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    provider: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Webhook verify token rotated */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            app?: components["schemas"]["McpOAuthAppAdmin"];
+                            webhookVerifyToken?: string;
+                        };
+                    };
+                };
+                /** @description forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/channels": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List all channels in the current workspace scope */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Workspace channels */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            channels?: components["schemas"]["AgentChannel"][];
+                        };
+                    };
+                };
+                /** @description unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/agents/{id}/channels/whatsapp/embedded-signup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Complete WhatsApp Cloud API Embedded Signup using the configured Meta OAuth app */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        code: string;
+                        wabaId?: string;
+                        phoneNumberId?: string;
+                        name?: string;
+                        apiVersion?: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description WhatsApp channel created */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            channel?: components["schemas"]["AgentChannel"];
+                        };
+                    };
+                };
+                /** @description invalid request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Meta OAuth app not configured or routing conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/agents/{id}/channels/meta/oauth/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start Facebook OAuth for Messenger or Instagram DM channel setup */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        /** @enum {string} */
+                        kind: "facebook" | "instagram";
+                    };
+                };
+            };
+            responses: {
+                /** @description OAuth start payload */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            state?: string;
+                            authorizationUrl?: string;
+                            /** @enum {string} */
+                            kind?: "facebook" | "instagram";
+                            expiresAt?: string;
+                        };
+                    };
+                };
+                /** @description Meta OAuth app not configured or public URL unset */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/channels/meta/oauth/sessions/{state}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read a Meta OAuth channel setup session and discovered assets */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    state: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OAuth session status */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            state?: string;
+                            kind?: string;
+                            agentId?: string;
+                            status?: string;
+                            assets?: Record<string, never>[];
+                            errorMessage?: string | null;
+                            expiresAt?: string;
+                        };
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/channels/meta/oauth/sessions/{state}/select": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Connect a selected Facebook Page or Instagram account from an OAuth session */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    state: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        assetId: string;
+                        name?: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description Channel created */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            channel?: components["schemas"]["AgentChannel"];
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/channels/catalogue": {
         parameters: {
             query?: never;
@@ -32915,6 +33254,9 @@ export interface components {
             runId?: string;
             sessionId?: string;
             agentId?: string;
+            agentName?: string;
+            /** @enum {string|null} */
+            oauthAppSource?: "deployment" | "workspace" | null;
             /** @enum {string} */
             kind: "run" | "model" | "tool" | "knowledge" | "approval" | "child" | "engine" | "session" | "system";
             type: string;
@@ -33789,6 +34131,14 @@ export interface components {
             workspaceConfigured?: boolean;
             deploymentConfigured?: boolean;
             callbackUrl?: string;
+            /** @enum {string} */
+            category?: "tools" | "channels";
+            supportsEmbeddedSignup?: boolean;
+            supportsWebhook?: boolean;
+            embeddedSignupConfigId?: string | null;
+            webhookUrl?: string | null;
+            workspaceWebhookUrl?: string | null;
+            webhookSecretConfigured?: boolean;
         };
         McpOAuthAppAdmin: components["schemas"]["McpOAuthAppStatus"] & {
             clientId?: string | null;
@@ -33845,6 +34195,9 @@ export interface components {
             projectId: string | null;
             environmentId: string | null;
             agentId: string;
+            agentName?: string;
+            /** @enum {string|null} */
+            oauthAppSource?: "deployment" | "workspace" | null;
             /** @enum {string} */
             kind: "website" | "whatsapp" | "facebook" | "instagram" | "telegram";
             name: string;
@@ -33911,6 +34264,19 @@ export interface components {
             };
             allowedOrigins: {
                 [key: string]: unknown;
+            };
+            oauthApps?: {
+                meta?: {
+                    configured?: boolean;
+                    /** @enum {string} */
+                    source?: "workspace" | "deployment" | "none";
+                    appId?: string | null;
+                    embeddedSignupConfigId?: string | null;
+                    embeddedSignupReady?: boolean;
+                    oauthReady?: boolean;
+                    oauthCallbackUrl?: string | null;
+                    webhookUrl?: string | null;
+                };
             };
         };
         ChannelCreateRequest: {

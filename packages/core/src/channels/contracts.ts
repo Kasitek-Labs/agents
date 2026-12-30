@@ -283,7 +283,7 @@ export function validateMessagingCredentialValue(
     if (!value.trim()) {
       return `${key} must be a non-empty string.`;
     }
-    if (/[\r\n\u0000-\u001f\u007f]/.test(value)) {
+    if (hasControlCharacter(value)) {
       return `${key} must not contain control characters.`;
     }
     return undefined;
@@ -705,8 +705,12 @@ function isLoopbackHostname(hostname: string): boolean {
   return false;
 }
 
-function hasControlCharacter(value: string): boolean {
-  return /[\u0000-\u001f\u007f]/.test(value);
+export function hasControlCharacter(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
 }
 
 /** Validate and normalize an exact HTTP(S) origin for the widget allowlist. */

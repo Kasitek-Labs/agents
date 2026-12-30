@@ -2387,6 +2387,36 @@ export const openapiOperations = [
     "description": null
   },
   {
+    "method": "POST",
+    "path": "/v1/mcp/oauth-apps/{provider}/rotate-webhook-secret",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/channels",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agents/{id}/channels/whatsapp/embedded-signup",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agents/{id}/channels/meta/oauth/start",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/channels/meta/oauth/sessions/{state}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/channels/meta/oauth/sessions/{state}/select",
+    "description": null
+  },
+  {
     "method": "GET",
     "path": "/v1/channels/catalogue",
     "description": null

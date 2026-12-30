@@ -41,7 +41,9 @@ function verifyTarballIdentity(tarballPath, pkg) {
   try {
     packed = JSON.parse(extracted.stdout);
   } catch (error) {
-    throw new Error(`Packed package/package.json in ${tarballPath} is malformed JSON: ${error.message}`);
+    throw new Error(`Packed package/package.json in ${tarballPath} is malformed JSON: ${error.message}`, {
+      cause: error,
+    });
   }
   if (!packed || typeof packed !== "object" || Array.isArray(packed)) {
     throw new Error(`Packed package/package.json in ${tarballPath} is malformed`);

@@ -36575,7 +36575,7 @@
                     "channels": {
                       "type": "array",
                       "items": {
-                        "$ref": "#/components/schemas/Channel"
+                        "$ref": "#/components/schemas/AgentChannel"
                       }
                     }
                   }
@@ -36661,7 +36661,7 @@
                   "type": "object",
                   "properties": {
                     "channel": {
-                      "$ref": "#/components/schemas/Channel"
+                      "$ref": "#/components/schemas/AgentChannel"
                     }
                   }
                 }
@@ -36876,7 +36876,7 @@
                   "type": "object",
                   "properties": {
                     "channel": {
-                      "$ref": "#/components/schemas/Channel"
+                      "$ref": "#/components/schemas/AgentChannel"
                     }
                   }
                 }
