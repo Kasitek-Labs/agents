@@ -2,6 +2,7 @@ import type { Database } from "../../../packages/db/src/db.js";
 import type { LocalRunExecutor } from "../../../packages/core/src/executor.js";
 import { releaseChannelSpendReservation } from "../../../packages/core/src/channels/spend.js";
 import { processChannelRunReplies } from "../../../packages/core/src/channels/delivery.js";
+import { recoverPendingChannelTranscripts } from "../../../packages/core/src/channels/transcript-recovery.js";
 import {
   createTraceparent,
   parseTraceparent,
@@ -74,6 +75,12 @@ export class LocalWorker {
 
   private async doRunOnce(): Promise<boolean> {
     await this.reclaimExpiredLeases();
+    const recovered = await recoverPendingChannelTranscripts(this.db, {
+      limit: 20,
+      onRecovered: async (run) => {
+        await processChannelRunReplies(this.db, { runId: run.id }).catch(() => undefined);
+      },
+    }).catch(() => 0);
     const job = await this.db.one<{ id: string; run_id: string; attempts: number }>(
       `with ready as (
          select j.id from outbox_jobs j
@@ -101,7 +108,7 @@ export class LocalWorker {
        returning j.id, j.run_id, j.attempts`,
       [this.workerId],
     );
-    if (!job) return false;
+    if (!job) return recovered > 0;
     this.activeJobId = job.id;
     const trace = await this.db.one<{ traceparent: string | null }>(
       `select input->>'traceparent' as traceparent from runs where id = $1`,

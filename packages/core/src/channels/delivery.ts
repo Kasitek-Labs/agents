@@ -25,6 +25,7 @@ import {
   type ChannelKind,
   type ChannelUsageLimits,
 } from "./contracts.js";
+import { recoverPendingChannelTranscripts } from "./transcript-recovery.js";
 import {
   channelDeliveryBackoffMs,
   channelReplyDeliveryKey,
@@ -2330,6 +2331,9 @@ export async function runChannelDeliveryTick(
   options: ProcessOutboundOptions = {},
 ): Promise<ChannelDeliveryTickSummary> {
   const now = asDate(options.now);
+  await recoverPendingChannelTranscripts(db, {
+    limit: options.limit ?? 50,
+  }).catch(() => 0);
   const synced = await syncChannelInboundRunOutcomes(db, { now });
   const replies = await processChannelRunReplies(db, { now, limit: options.limit });
   const inbound = await processDueChannelInboundEvents(db, {

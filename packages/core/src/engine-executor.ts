@@ -6,6 +6,7 @@ import type { RunExecutor } from "./run-executor.js";
 import { EngineHttpClient, type JsonValue } from "./engine-client.js";
 import { EngineRunSession } from "./engine-run-session.js";
 import { releaseChannelSpendReservation } from "./channels/spend.js";
+import { recoverPendingChannelTranscripts } from "./channels/transcript-recovery.js";
 
 /** Advertised execution-mode durability matrix used by workflow preflight. */
 export function executionModeCapabilities(
@@ -214,8 +215,9 @@ export class EngineWorker {
   ) {}
 
   async runOnce(): Promise<boolean> {
+    const recovered = await recoverPendingChannelTranscripts(this.db).catch(() => 0);
     const lease = await this.client.runSessionLease(this.workerId, 30_000, this.leaseWaitMs);
-    if (!lease) return false;
+    if (!lease) return recovered > 0;
     const execution = await this.client.get(lease.execution_id);
     const input = execution.input as { runId?: string } | null;
     const runId = input?.runId ?? lease.execution_id;

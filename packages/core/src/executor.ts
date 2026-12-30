@@ -61,6 +61,11 @@ import {
   settleChannelSpendReservation,
 } from "./channels/spend.js";
 import {
+  channelRunNeedsTranscriptRecovery,
+  commitRunTranscript,
+  reconstructPersistedRunOutcome,
+} from "./channels/transcript-recovery.js";
+import {
   BudgetExhaustedError,
   assertTenantBudgetAvailable,
   recordOperationMetricSample,
@@ -923,36 +928,6 @@ function createSystemHealthPort(options: {
   };
 }
 
-function collectWebSources(messages: readonly Message[]): Array<{ title?: string; url: string }> {
-  const byUrl = new Map<string, { title?: string; url: string }>();
-  for (const message of messages) {
-    if (message.role !== "tool") continue;
-    if (message.toolName !== "web_search" && message.toolName !== "web_fetch") continue;
-    const content = message.content;
-    if (!content || typeof content !== "object" || Array.isArray(content)) continue;
-    const record = content as Record<string, unknown>;
-    const sources = Array.isArray(record.sources) ? record.sources : [];
-    for (const source of sources) {
-      if (!source || typeof source !== "object" || Array.isArray(source)) continue;
-      const row = source as Record<string, unknown>;
-      const url = typeof row.url === "string" ? row.url : "";
-      if (!url) continue;
-      const title = typeof row.title === "string" ? row.title : undefined;
-      if (!byUrl.has(url)) byUrl.set(url, { ...(title ? { title } : {}), url });
-    }
-    const results = Array.isArray(record.results) ? record.results : [];
-    for (const result of results) {
-      if (!result || typeof result !== "object" || Array.isArray(result)) continue;
-      const row = result as Record<string, unknown>;
-      const url = typeof row.url === "string" ? row.url : "";
-      if (!url) continue;
-      const title = typeof row.title === "string" ? row.title : undefined;
-      if (!byUrl.has(url)) byUrl.set(url, { ...(title ? { title } : {}), url });
-    }
-  }
-  return [...byUrl.values()].slice(0, 20);
-}
-
 function transcriptText(value: unknown): string {
   if (typeof value === "string") return value;
   if (value === null || value === undefined) return "";
@@ -1466,7 +1441,18 @@ export class LocalRunExecutor implements RunExecutor {
     const { db } = this.options;
     const run = await db.one<RunRow>(`select * from runs where id = $1`, [runId]);
     if (!run) throw new Error(`Unknown run ${runId}`);
-    if (["completed", "failed", "cancelled", "handoff"].includes(run.status)) return;
+    if (["completed", "failed", "cancelled", "handoff"].includes(run.status)) {
+      if (channelRunNeedsTranscriptRecovery(run)) {
+        const claim = options.claim;
+        if (claim && !(await this.claimValid(claim))) throw new RunClaimLostError(runId);
+        const outcome = reconstructPersistedRunOutcome(run);
+        if (outcome) {
+          const transcriptStore = new PgSessionTranscriptStore(db, run.tenant_id);
+          await this.commitTranscript(run, transcriptStore, outcome);
+        }
+      }
+      return;
+    }
     // AGT-73: sandbox evaluation turns run with local-only tools, no
     // knowledge/retrieval, no memory writes and no outbound notifications.
     const evaluationIsolated = evaluationIsolationRequested(run.input);
@@ -2192,8 +2178,11 @@ export class LocalRunExecutor implements RunExecutor {
       flushStreamText();
       await eventWriteChain.catch(() => undefined);
       await Promise.allSettled(pendingEvents);
-      await db.query(
-        `update runs set status = 'failed', error = $2::jsonb, updated_at = now() where id = $1`,
+      const failed = await db.query<{ id: string }>(
+        `update runs set status = 'failed', error = $2::jsonb, updated_at = now()
+         where id = $1
+           and status not in ('completed', 'failed', 'cancelled', 'handoff')
+         returning id`,
         [
           runId,
           JSON.stringify({
@@ -2211,23 +2200,25 @@ export class LocalRunExecutor implements RunExecutor {
           }),
         ],
       );
-      if (this.options.config.executionMode === "inline") {
-        await releaseChannelSpendReservation(db, run.id).catch(() => undefined);
+      if (failed.length > 0) {
+        if (this.options.config.executionMode === "inline") {
+          await releaseChannelSpendReservation(db, run.id).catch(() => undefined);
+        }
+        await this.appendEvent(run, "run.failed", {
+          message,
+          ...(providerError
+            ? {
+                code: providerError.code,
+                failureCategory: providerFailureCategory ?? providerError.code.toLowerCase(),
+                ...(typeof providerError.details.connectionId === "string"
+                  ? { connectionId: providerError.details.connectionId }
+                  : {}),
+              }
+            : mcpError
+              ? { code: mcpError.code }
+              : {}),
+        }, claim);
       }
-      await this.appendEvent(run, "run.failed", {
-        message,
-        ...(providerError
-          ? {
-              code: providerError.code,
-              failureCategory: providerFailureCategory ?? providerError.code.toLowerCase(),
-              ...(typeof providerError.details.connectionId === "string"
-                ? { connectionId: providerError.details.connectionId }
-                : {}),
-            }
-          : mcpError
-            ? { code: mcpError.code }
-            : {}),
-      }, claim);
     } finally {
       flushStreamReasoning();
       flushStreamText();
@@ -2766,117 +2757,8 @@ export class LocalRunExecutor implements RunExecutor {
     run: RunRow,
     store: PgSessionTranscriptStore,
     outcome: RunOutcome,
-  ): Promise<void> {
-    if (!run.session_id) return;
-    const session = await store.getSession(run.session_id);
-    if (!session || session.deleted_at) return;
-    const { db } = this.options;
-    await db.tx(async (client) => {
-      // Lock the run row and re-read its terminal status. A client cancel can
-      // land between the outcome commit and this transaction; in that case the
-      // completed transcript must never be written over the cancellation.
-      const current = await client.query<{ status: string }>(
-        `select status from runs where id = $1 for update`,
-        [run.id],
-      );
-      const status = current.rows[0]?.status;
-      if (!status) return;
-      if (status === "cancelled" || status === "failed") {
-        await store.excludeFailedTurn(client, run.session_id!, run.id);
-        return;
-      }
-      if (status !== "completed" && status !== "handoff") return;
-      if (outcome.status !== "Completed" && outcome.status !== "Handoff") return;
-
-      const sources = collectWebSources(outcome.state.messages);
-      const finishReason = outcome.status === "Completed" ? outcome.finishReason : undefined;
-      // A provider length stop is persisted on the final assistant message so
-      // clients can offer a manual continuation after reload. The metadata is
-      // only consumed when that message has visible text and no pending tool
-      // calls (see commitMessages), which keeps it to genuine resumable text.
-      const finalAssistantMetadata = {
-        ...(sources.length > 0 ? { sources } : {}),
-        ...(finishReason ? { finishReason } : {}),
-        ...(finishReason === "max_tokens" ? { truncated: true, resumable: true } : {}),
-      };
-      const committed = await store.commitMessages(client, {
-        sessionId: run.session_id!,
-        runId: run.id,
-        agentId: run.agent_id,
-        messages: outcome.state.messages,
-        ...(Object.keys(finalAssistantMetadata).length > 0 ? { finalAssistantMetadata } : {}),
-      });
-
-      const previousCompaction = session.compaction ?? undefined;
-      const nextCompaction = outcome.state.compaction;
-      let compaction: typeof nextCompaction;
-      let compactionSequence: number | undefined;
-      if (nextCompaction && nextCompaction.sourceHash !== previousCompaction?.sourceHash) {
-        const boundary = await store.resolveCompactionBoundary(
-          client,
-          run.session_id!,
-          {
-            toMessageId: nextCompaction.toMessageId,
-            messages: outcome.state.messages,
-            ...(previousCompaction ? { previous: previousCompaction } : {}),
-          },
-        );
-        // A summary with no durable boundary cannot be replayed safely.
-        if (boundary !== undefined && (boundary > 0 || previousCompaction)) {
-          compaction = nextCompaction;
-          compactionSequence = boundary;
-        }
-      } else if (previousCompaction) {
-        // Repair a corrupt sequence cache even when the summary is unchanged.
-        const boundary = await store.resolveCompactionBoundary(
-          client,
-          run.session_id!,
-          {
-            toMessageId: previousCompaction.toMessageId,
-            messages: outcome.state.messages,
-            previous: previousCompaction,
-          },
-        );
-        if (
-          boundary !== undefined &&
-          boundary !== Number(session.compaction_sequence)
-        ) {
-          compactionSequence = boundary;
-        }
-      }
-
-      await store.saveCheckpoint(client, run.session_id!, {
-        ...(compaction ? { compaction, compactionSequence } : {}),
-        ...(!compaction && compactionSequence !== undefined
-          ? { compactionSequence }
-          : {}),
-        loadedTools: outcome.state.loadedTools ?? [],
-        approvalDecisions: outcome.state.approvalDecisions ?? {},
-        activeAgentId:
-          outcome.status === "Handoff" ? outcome.toAgentId : run.agent_id,
-      });
-      if (compaction && compactionSequence !== undefined) {
-        const keep = await client.query<{ message_id: string }>(
-          `select message_id from session_transcript
-           where session_id = $1 and sequence > $2
-           order by sequence asc limit 1`,
-          [run.session_id!, compactionSequence],
-        );
-        await store.saveCheckpointRecord(client, {
-          sessionId: run.session_id!,
-          runId: run.id,
-          compaction,
-          boundarySequence: compactionSequence,
-          ...(keep.rows[0]?.message_id
-            ? { keepFromMessageId: keep.rows[0].message_id }
-            : {}),
-        });
-      }
-      await client.query(
-        `update runs set committed_sequence = $2 where id = $1`,
-        [run.id, committed.headSequence],
-      );
-    });
+  ): Promise<boolean> {
+    return commitRunTranscript(this.options.db, run, store, outcome);
   }
 
   private async sessionInput(
