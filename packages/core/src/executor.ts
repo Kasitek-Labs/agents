@@ -137,7 +137,10 @@ interface ExecutorOptions {
   config: ServerConfig;
   modelFactory: ModelFactory;
   tracer?: ServerTracer;
-  logger?: { info(obj: Record<string, unknown>, message?: string): void };
+  logger?: {
+    info(obj: Record<string, unknown>, message?: string): void;
+    warn?(obj: Record<string, unknown>, message?: string): void;
+  };
   runSource?: RunSource;
   knowledge?: KnowledgeService;
   mcp?: McpConnectionService;
@@ -939,11 +942,19 @@ function transcriptText(value: unknown): string {
 }
 
 function normalizeSessionTitle(text: string): string {
-  const cleaned = text
-    .replace(/^```[\w-]*\s*/i, "")
-    .replace(/```$/g, "")
+  const withoutThink = text.replace(/<think>[\s\S]*?<\/think>/gi, "");
+  if (/<think>/i.test(withoutThink)) return "";
+  const unfenced = withoutThink
+    .replace(/^\s*```[\w-]*\s*/i, "")
+    .replace(/\s*```\s*$/g, "");
+  const firstLine = unfenced
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  if (!firstLine) return "";
+  const cleaned = firstLine
     .replace(/^title\s*[:-]\s*/i, "")
-    .replace(/^[\s"'`]+|[\s"'`]+$/g, "")
+    .replace(/^[#*\s"'`]+|[*_\s"'`]+$/g, "")
     .replace(/[.!?]+$/g, "")
     .replace(/\s+/g, " ")
     .trim();
@@ -2649,24 +2660,70 @@ export class LocalRunExecutor implements RunExecutor {
     }
     // Greeting-only exchanges stay pending: the next meaningful turn retries.
     if (!candidate) return;
-    const assistant =
-      (await db.one<{ payload: { content?: unknown } }>(
-        `select payload from session_transcript
-         where session_id = $1 and role = 'assistant' and sequence > $2
-         order by sequence asc limit 1`,
-        [run.session_id, candidate.sequence],
-      )) ??
-      (await db.one<{ payload: { content?: unknown } }>(
+    const nextUser = await db.one<{ sequence: string | number }>(
+      `select sequence from session_transcript
+       where session_id = $1 and role = 'user' and sequence > $2
+       order by sequence asc limit 1`,
+      [run.session_id, candidate.sequence],
+    );
+    const turnAssistants = nextUser
+      ? await db.query<{ payload: { content?: unknown } }>(
+          `select payload from session_transcript
+           where session_id = $1 and role = 'assistant'
+             and sequence > $2 and sequence < $3
+           order by sequence desc limit 20`,
+          [run.session_id, candidate.sequence, nextUser.sequence],
+        )
+      : await db.query<{ payload: { content?: unknown } }>(
+          `select payload from session_transcript
+           where session_id = $1 and role = 'assistant'
+             and sequence > $2
+           order by sequence desc limit 20`,
+          [run.session_id, candidate.sequence],
+        );
+    let assistantText = "";
+    for (const row of turnAssistants) {
+      const text = transcriptText(row.payload.content).trim();
+      if (text) {
+        assistantText = text;
+        break;
+      }
+    }
+    if (!assistantText) {
+      const recentAssistants = await db.query<{ payload: { content?: unknown } }>(
         `select payload from session_transcript
          where session_id = $1 and role = 'assistant'
-         order by sequence desc limit 1`,
+         order by sequence desc limit 20`,
         [run.session_id],
-      ));
+      );
+      for (const row of recentAssistants) {
+        const text = transcriptText(row.payload.content).trim();
+        if (text) {
+          assistantText = text;
+          break;
+        }
+      }
+    }
+    if (!assistantText && outcome.status === "Completed" && typeof outcome.output === "string") {
+      assistantText = outcome.output.trim();
+    }
     const userText = candidate.text;
-    const assistantText = transcriptText(assistant?.payload.content);
     let title: string | null;
     try {
       const model = this.meterModel(await this.options.modelFactory(config, run.tenant_id), run.tenant_id);
+      const {
+        maxOutputTokens: _ignoredMaxOutput,
+        temperature: _ignoredTemperature,
+        reasoningEffort: _ignoredReasoningEffort,
+        ...titleModel
+      } = config.model;
+      const capMaxOutput =
+        typeof model.capabilities?.maxOutputTokens === "number" &&
+        Number.isFinite(model.capabilities.maxOutputTokens) &&
+        model.capabilities.maxOutputTokens > 0
+          ? Math.floor(model.capabilities.maxOutputTokens)
+          : undefined;
+      const titleMaxOutputTokens = capMaxOutput ? Math.min(1024, capMaxOutput) : 1024;
       const controller = new AbortController();
       const timer = setTimeout(
         () => controller.abort(new Error("title generation timeout")),
@@ -2680,10 +2737,10 @@ export class LocalRunExecutor implements RunExecutor {
           agent: {
             id: "session-title",
             instructions: systemInstructions,
-            model: config.model,
+            model: titleModel,
             context: config.contextPolicy ?? {},
           },
-          model: config.model,
+          model: titleModel,
           ...(model.capabilities ? { modelCapabilities: model.capabilities } : {}),
           instructions: systemInstructions,
           messages: [
@@ -2694,19 +2751,42 @@ export class LocalRunExecutor implements RunExecutor {
                 `Assistant reply:\n${assistantText.slice(0, 2000)}`,
             },
           ],
-          maxOutputTokens: 32,
-          temperature: 0.2,
+          maxOutputTokens: titleMaxOutputTokens,
           ...(model.prepareRequest
             ? { prepareRequest: (req) => model.prepareRequest!(req) }
             : {}),
         });
         const response = await model.generate(planned.request, { signal: controller.signal });
-        title = normalizeSessionTitle(response.content) || null;
+        title = response.finishReason === "length" ? null : normalizeSessionTitle(response.content) || null;
+        if (!title) {
+          (this.options.logger?.warn ?? this.options.logger?.info)?.call(
+            this.options.logger,
+            {
+              runId: run.id,
+              sessionId: run.session_id,
+              model: config.model.model,
+              finishReason: response.finishReason,
+              outputTokens: response.usage?.outputTokens ?? null,
+              reasoningTokens: response.usage?.reasoningTokens ?? null,
+            },
+            "session.title_empty",
+          );
+        }
       } finally {
         clearTimeout(timer);
       }
-    } catch {
+    } catch (error) {
       title = null;
+      (this.options.logger?.warn ?? this.options.logger?.info)?.call(
+        this.options.logger,
+        {
+          runId: run.id,
+          sessionId: run.session_id,
+          model: config.model.model,
+          error: redactSecrets(error instanceof Error ? error.message : String(error)),
+        },
+        "session.title_failed",
+      );
     }
     // Failures/timeouts keep auto_title_at null so a later completed turn retries;
     // the short first-message title remains visible meanwhile.
