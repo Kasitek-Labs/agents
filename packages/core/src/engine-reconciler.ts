@@ -1,5 +1,7 @@
 import type { Database } from "../../db/src/db.js";
 import { EngineApiError } from "./engine-client.js";
+import { releaseChannelSpendReservation } from "./channels/spend.js";
+import { recoverPendingChannelTranscripts } from "./channels/transcript-recovery.js";
 
 export interface EngineExecutionReader {
   get(id: string): Promise<{ status: string; error?: unknown }>;
@@ -30,6 +32,9 @@ export class EngineReconciler {
   }
 
   async runOnce(): Promise<number> {
+    let repaired = await recoverPendingChannelTranscripts(this.db, {
+      limit: this.batchSize,
+    }).catch(() => 0);
     const rows = await this.db.query<{
       id: string;
       status: string;
@@ -45,7 +50,6 @@ export class EngineReconciler {
       [this.batchSize],
     );
 
-    let repaired = 0;
     for (const row of rows) {
       let execution: { status: string } | undefined;
       try {
@@ -78,6 +82,7 @@ export class EngineReconciler {
            where id = $1 and status not in ('completed', 'failed', 'cancelled')`,
           [row.id],
         );
+        await releaseChannelSpendReservation(this.db, row.id).catch(() => undefined);
         repaired += 1;
       }
     }
@@ -102,5 +107,6 @@ export class EngineReconciler {
        where id = $1 and status not in ('completed', 'failed', 'cancelled')`,
       [id, JSON.stringify(error)],
     );
+    await releaseChannelSpendReservation(this.db, id).catch(() => undefined);
   }
 }

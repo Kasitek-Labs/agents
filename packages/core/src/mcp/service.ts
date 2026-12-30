@@ -6,6 +6,11 @@ import type { ToolConfig } from "../../../contracts/src/types.js";
 import type { ServerConfig } from "../config.js";
 import type { ServerTracer } from "../telemetry.js";
 import { resolveMcpConfig } from "../config.js";
+import {
+  generateChannelVerifyToken,
+  hashChannelVerifyToken,
+  normalizeChannelPublicBaseUrl,
+} from "../channels/contracts.js";
 import { secretsKeyFor } from "../providers.js";
 import { decryptUiSecret, encryptUiSecret } from "../ui-auth.js";
 import { catalogueEntry, CURATED_REGISTRY_MAPPINGS, MCP_CATALOGUE } from "./catalogue.js";
@@ -79,6 +84,7 @@ import type {
   McpToolExecution,
   McpToolRetryMode,
   McpTransportType,
+  ResolvedMetaOAuthApp,
 } from "./types.js";
 import { assertMcpUrlAllowed, createGuardedFetch } from "./url.js";
 
@@ -138,6 +144,16 @@ interface WorkspaceOAuthAppRow {
   provider: string;
   client_id: string;
   client_secret_encrypted: string;
+  config_json: Record<string, unknown> | null;
+  webhook_secret_hash: string | null;
+}
+
+const OAUTH_META_ID_PATTERN = /^[A-Za-z0-9_.-]{1,256}$/;
+
+function readEmbeddedSignupConfigId(configJson: unknown): string | null {
+  if (!configJson || typeof configJson !== "object" || Array.isArray(configJson)) return null;
+  const raw = (configJson as Record<string, unknown>).embeddedSignupConfigId;
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
 }
 
 type ResolvedOAuthClient =
@@ -575,7 +591,12 @@ export class McpConnectionService {
     }
   }
 
-  private deploymentOAuthApp(familyId: string): { clientId: string; clientSecret: string } | undefined {
+  private deploymentOAuthApp(familyId: string): {
+    clientId: string;
+    clientSecret: string;
+    embeddedSignupConfigId?: string;
+    webhookVerifyToken?: string;
+  } | undefined {
     const configured = this.cfg.oauthApps?.[familyId];
     if (!configured) return undefined;
     const clientId = typeof configured.clientId === "string" ? configured.clientId.trim() : "";
@@ -587,7 +608,30 @@ export class McpConnectionService {
         500,
       );
     }
-    return { clientId, clientSecret };
+    const embeddedSignupConfigId =
+      typeof configured.embeddedSignupConfigId === "string" &&
+      configured.embeddedSignupConfigId.trim().length > 0
+        ? configured.embeddedSignupConfigId.trim()
+        : undefined;
+    const webhookVerifyToken =
+      typeof configured.webhookVerifyToken === "string" &&
+      configured.webhookVerifyToken.trim().length > 0
+        ? configured.webhookVerifyToken.trim()
+        : undefined;
+    return {
+      clientId,
+      clientSecret,
+      ...(embeddedSignupConfigId ? { embeddedSignupConfigId } : {}),
+      ...(webhookVerifyToken ? { webhookVerifyToken } : {}),
+    };
+  }
+
+  private metaWebhookUrlFor(source: "deployment" | "workspace", tenantId?: string): string | null {
+    const base = normalizeChannelPublicBaseUrl(this.config.publicBaseUrl);
+    if (!base) return null;
+    if (source === "deployment") return `${base}/v1/webhooks/meta`;
+    if (!tenantId) return null;
+    return `${base}/v1/webhooks/meta/workspaces/${encodeURIComponent(tenantId)}`;
   }
 
   private async oauthAppViews(
@@ -595,7 +639,7 @@ export class McpConnectionService {
     includeClientId: boolean,
   ): Promise<Array<McpOAuthAppStatus | McpOAuthAppAdminView>> {
     const rows = await this.db.query<WorkspaceOAuthAppRow>(
-      `select tenant_id, provider, client_id, client_secret_encrypted
+      `select tenant_id, provider, client_id, client_secret_encrypted, config_json, webhook_secret_hash
        from mcp_oauth_apps where tenant_id = $1`,
       [tenantId],
     );
@@ -615,9 +659,32 @@ export class McpConnectionService {
         : deploymentConfigured
           ? "deployment"
           : "none";
+      const workspaceWebhookUrl = family.supportsWebhook
+        ? this.metaWebhookUrlFor("workspace", tenantId)
+        : undefined;
+      const webhookUrl = family.supportsWebhook
+        ? source === "deployment"
+          ? this.metaWebhookUrlFor("deployment")
+          : workspaceWebhookUrl ?? null
+        : undefined;
+      const embeddedSignupConfigId = family.supportsEmbeddedSignup
+        ? workspace
+          ? readEmbeddedSignupConfigId(workspace.config_json)
+          : deploymentConfigured
+            ? deployed?.embeddedSignupConfigId?.trim() || null
+            : null
+        : undefined;
+      const webhookSecretConfigured = family.supportsWebhook
+        ? workspace
+          ? Boolean(workspace.webhook_secret_hash)
+          : deploymentConfigured
+            ? Boolean(deployed?.webhookVerifyToken?.trim())
+            : false
+        : undefined;
       const status: McpOAuthAppStatus = {
         family: family.id,
         name: family.name,
+        category: family.category ?? "tools",
         description: family.description,
         setupNote: family.setupNote,
         docsUrl: family.docsUrl,
@@ -627,7 +694,26 @@ export class McpConnectionService {
         source,
         workspaceConfigured: Boolean(workspace),
         deploymentConfigured,
-        callbackUrl: mcpOAuthCallbackUrl(this.config),
+        callbackUrl:
+          family.id === "meta"
+            ? normalizeChannelPublicBaseUrl(this.config.publicBaseUrl)
+              ? `${normalizeChannelPublicBaseUrl(this.config.publicBaseUrl)}/v1/channels/meta/oauth/callback`
+              : mcpOAuthCallbackUrl(this.config)
+            : mcpOAuthCallbackUrl(this.config),
+        ...(family.supportsEmbeddedSignup
+          ? {
+              supportsEmbeddedSignup: true,
+              embeddedSignupConfigId: embeddedSignupConfigId ?? null,
+            }
+          : {}),
+        ...(family.supportsWebhook
+          ? {
+              supportsWebhook: true,
+              webhookUrl: webhookUrl ?? null,
+              workspaceWebhookUrl: workspaceWebhookUrl ?? null,
+              webhookSecretConfigured: Boolean(webhookSecretConfigured),
+            }
+          : {}),
       };
       if (!includeClientId) return status;
       return {
@@ -645,15 +731,98 @@ export class McpConnectionService {
     return (await this.oauthAppViews(tenantId, true)) as McpOAuthAppAdminView[];
   }
 
+  async resolveMetaOAuthAppBySource(
+    source: "deployment" | "workspace",
+    tenantId?: string,
+  ): Promise<ResolvedMetaOAuthApp | null> {
+    if (source === "workspace") {
+      if (!tenantId) return null;
+      const row = await this.db.one<WorkspaceOAuthAppRow>(
+        `select tenant_id, provider, client_id, client_secret_encrypted, config_json, webhook_secret_hash
+         from mcp_oauth_apps where tenant_id = $1 and provider = 'meta'`,
+        [tenantId],
+      );
+      if (!row) return null;
+      let appSecret: string;
+      try {
+        appSecret = decryptUiSecret(this.secret, row.client_secret_encrypted);
+      } catch {
+        return null;
+      }
+      if (!row.client_id.trim() || !appSecret.trim()) return null;
+      return {
+        source: "workspace",
+        appId: row.client_id.trim(),
+        appSecret,
+        embeddedSignupConfigId: readEmbeddedSignupConfigId(row.config_json),
+        webhookSecretHash: row.webhook_secret_hash ?? null,
+        webhookUrl: this.metaWebhookUrlFor("workspace", tenantId),
+      };
+    }
+    let deployed: ReturnType<McpConnectionService["deploymentOAuthApp"]>;
+    try {
+      deployed = this.deploymentOAuthApp("meta");
+    } catch {
+      return null;
+    }
+    if (!deployed) return null;
+    return {
+      source: "deployment",
+      appId: deployed.clientId,
+      appSecret: deployed.clientSecret,
+      embeddedSignupConfigId: deployed.embeddedSignupConfigId ?? null,
+      webhookSecretHash: deployed.webhookVerifyToken
+        ? hashChannelVerifyToken(deployed.webhookVerifyToken)
+        : null,
+      webhookUrl: this.metaWebhookUrlFor("deployment"),
+    };
+  }
+
+  async resolveMetaOAuthApp(tenantId: string): Promise<ResolvedMetaOAuthApp | null> {
+    const workspace = await this.db.one<{ provider: string }>(
+      `select provider from mcp_oauth_apps where tenant_id = $1 and provider = 'meta'`,
+      [tenantId],
+    );
+    if (workspace) return this.resolveMetaOAuthAppBySource("workspace", tenantId);
+    return this.resolveMetaOAuthAppBySource("deployment");
+  }
+
   async upsertOAuthApp(
     tenantId: string,
     provider: string,
-    input: { clientId?: string; clientSecret?: string },
+    input: {
+      clientId?: string;
+      clientSecret?: string;
+      embeddedSignupConfigId?: string | null;
+      webhookVerifyToken?: string;
+    },
     actor?: string,
-  ): Promise<{ app: McpOAuthAppAdminView; clientIdChanged: boolean; secretChanged: boolean }> {
+  ): Promise<{
+    app: McpOAuthAppAdminView;
+    clientIdChanged: boolean;
+    secretChanged: boolean;
+    webhookVerifyToken?: string;
+  }> {
     const family = oauthFamilyForProviderId(provider);
     if (!family) {
       throw new McpError("MCP_OAUTH_FAMILY_NOT_FOUND", "OAuth app provider family not found", 404);
+    }
+    if (
+      !family.supportsEmbeddedSignup &&
+      input.embeddedSignupConfigId !== undefined
+    ) {
+      throw new McpError(
+        "MCP_INVALID_OAUTH_APP",
+        `embeddedSignupConfigId is not supported for ${family.name}`,
+        400,
+      );
+    }
+    if (!family.supportsWebhook && input.webhookVerifyToken !== undefined) {
+      throw new McpError(
+        "MCP_INVALID_OAUTH_APP",
+        `webhookVerifyToken is not supported for ${family.name}`,
+        400,
+      );
     }
     const rawClientId = input.clientId;
     const clientIdProvided = typeof rawClientId === "string" && rawClientId.trim().length > 0;
@@ -665,8 +834,55 @@ export class McpConnectionService {
     if (rawClientSecret !== undefined && !secretProvided) {
       throw new McpError("MCP_INVALID_OAUTH_APP", "clientSecret must be a non-empty string", 400);
     }
+
+    let embeddedSignupPatch: string | null | undefined;
+    if (input.embeddedSignupConfigId !== undefined) {
+      if (input.embeddedSignupConfigId === null) {
+        embeddedSignupPatch = null;
+      } else if (typeof input.embeddedSignupConfigId !== "string") {
+        throw new McpError(
+          "MCP_INVALID_OAUTH_APP",
+          "embeddedSignupConfigId must be a string or null",
+          400,
+        );
+      } else {
+        const trimmed = input.embeddedSignupConfigId.trim();
+        if (!trimmed) {
+          embeddedSignupPatch = null;
+        } else if (!OAUTH_META_ID_PATTERN.test(trimmed)) {
+          throw new McpError(
+            "MCP_INVALID_OAUTH_APP",
+            "embeddedSignupConfigId must be 1-256 characters using letters, numbers, dot, underscore or hyphen",
+            400,
+          );
+        } else {
+          embeddedSignupPatch = trimmed;
+        }
+      }
+    }
+
+    let webhookVerifyTokenPatch: string | undefined;
+    if (input.webhookVerifyToken !== undefined) {
+      if (typeof input.webhookVerifyToken !== "string") {
+        throw new McpError(
+          "MCP_INVALID_OAUTH_APP",
+          "webhookVerifyToken must be a non-empty string",
+          400,
+        );
+      }
+      const trimmed = input.webhookVerifyToken.trim();
+      if (!OAUTH_META_ID_PATTERN.test(trimmed)) {
+        throw new McpError(
+          "MCP_INVALID_OAUTH_APP",
+          "webhookVerifyToken must be 1-256 characters using letters, numbers, dot, underscore or hyphen",
+          400,
+        );
+      }
+      webhookVerifyTokenPatch = trimmed;
+    }
+
     const existing = await this.db.one<WorkspaceOAuthAppRow>(
-      `select tenant_id, provider, client_id, client_secret_encrypted
+      `select tenant_id, provider, client_id, client_secret_encrypted, config_json, webhook_secret_hash
        from mcp_oauth_apps where tenant_id = $1 and provider = $2`,
       [tenantId, family.id],
     );
@@ -680,14 +896,42 @@ export class McpConnectionService {
       }
       const clientId = rawClientId!.trim();
       const encrypted = encryptUiSecret(this.secret, rawClientSecret!);
+      const configJson: Record<string, unknown> = {};
+      if (family.supportsEmbeddedSignup && embeddedSignupPatch) {
+        configJson.embeddedSignupConfigId = embeddedSignupPatch;
+      }
+      let webhookSecretHash: string | null = null;
+      let generatedVerifyToken: string | undefined;
+      if (family.supportsWebhook) {
+        if (webhookVerifyTokenPatch !== undefined) {
+          webhookSecretHash = hashChannelVerifyToken(webhookVerifyTokenPatch);
+        } else {
+          generatedVerifyToken = generateChannelVerifyToken();
+          webhookSecretHash = hashChannelVerifyToken(generatedVerifyToken);
+        }
+      }
       await this.db.query(
         `insert into mcp_oauth_apps(
-           tenant_id, provider, client_id, client_secret_encrypted, created_by, updated_by
-         ) values ($1, $2, $3, $4, $5, $5)`,
-        [tenantId, family.id, clientId, encrypted, actor ?? null],
+           tenant_id, provider, client_id, client_secret_encrypted,
+           config_json, webhook_secret_hash, created_by, updated_by
+         ) values ($1, $2, $3, $4, $5::jsonb, $6, $7, $7)`,
+        [
+          tenantId,
+          family.id,
+          clientId,
+          encrypted,
+          JSON.stringify(configJson),
+          webhookSecretHash,
+          actor ?? null,
+        ],
       );
       const app = (await this.listOAuthApps(tenantId)).find((entry) => entry.family === family.id)!;
-      return { app, clientIdChanged: true, secretChanged: true };
+      return {
+        app,
+        clientIdChanged: true,
+        secretChanged: true,
+        ...(generatedVerifyToken !== undefined ? { webhookVerifyToken: generatedVerifyToken } : {}),
+      };
     }
     const nextClientId = clientIdProvided ? rawClientId!.trim() : existing.client_id;
     const clientIdChanged = nextClientId !== existing.client_id;
@@ -703,23 +947,90 @@ export class McpConnectionService {
     if (secretProvided) {
       encryptedSecret = encryptUiSecret(this.secret, rawClientSecret!);
       secretChanged = true;
-    } else if (clientIdChanged) {
-      throw new McpError(
-        "MCP_INVALID_OAUTH_APP",
-        "A new clientSecret is required when changing clientId",
-        400,
-      );
     }
-    if (clientIdChanged || secretChanged) {
+    const existingConfig =
+      existing.config_json && typeof existing.config_json === "object" && !Array.isArray(existing.config_json)
+        ? { ...existing.config_json }
+        : {};
+    let configChanged = false;
+    if (family.supportsEmbeddedSignup && embeddedSignupPatch !== undefined) {
+      const prevConfigId = readEmbeddedSignupConfigId(existingConfig);
+      if (embeddedSignupPatch !== prevConfigId) {
+        if (embeddedSignupPatch === null) {
+          delete existingConfig.embeddedSignupConfigId;
+        } else {
+          existingConfig.embeddedSignupConfigId = embeddedSignupPatch;
+        }
+        configChanged = true;
+      }
+    }
+    let nextWebhookSecretHash = existing.webhook_secret_hash ?? null;
+    let webhookSecretChanged = false;
+    if (family.supportsWebhook && webhookVerifyTokenPatch !== undefined) {
+      const nextHash = hashChannelVerifyToken(webhookVerifyTokenPatch);
+      if (nextHash !== nextWebhookSecretHash) {
+        nextWebhookSecretHash = nextHash;
+        webhookSecretChanged = true;
+      }
+    }
+    if (clientIdChanged || secretChanged || configChanged || webhookSecretChanged) {
       await this.db.query(
         `update mcp_oauth_apps
-         set client_id = $3, client_secret_encrypted = $4, updated_by = $5, updated_at = now()
+         set client_id = $3,
+             client_secret_encrypted = $4,
+             config_json = $5::jsonb,
+             webhook_secret_hash = $6,
+             updated_by = $7,
+             updated_at = now()
          where tenant_id = $1 and provider = $2`,
-        [tenantId, family.id, nextClientId, encryptedSecret, actor ?? null],
+        [
+          tenantId,
+          family.id,
+          nextClientId,
+          encryptedSecret,
+          JSON.stringify(existingConfig),
+          nextWebhookSecretHash,
+          actor ?? null,
+        ],
       );
     }
     const app = (await this.listOAuthApps(tenantId)).find((entry) => entry.family === family.id)!;
     return { app, clientIdChanged, secretChanged };
+  }
+
+  async rotateOAuthAppWebhookSecret(
+    tenantId: string,
+    provider: string,
+    actor?: string,
+  ): Promise<{ app: McpOAuthAppAdminView; webhookVerifyToken: string }> {
+    const family = oauthFamilyForProviderId(provider);
+    if (!family) {
+      throw new McpError("MCP_OAUTH_FAMILY_NOT_FOUND", "OAuth app provider family not found", 404);
+    }
+    if (!family.supportsWebhook) {
+      throw new McpError(
+        "MCP_INVALID_OAUTH_APP",
+        `Webhook secret rotation is not supported for ${family.name}`,
+        400,
+      );
+    }
+    const generatedVerifyToken = generateChannelVerifyToken();
+    const updated = await this.db.one<{ provider: string }>(
+      `update mcp_oauth_apps
+       set webhook_secret_hash = $3, updated_by = $4, updated_at = now()
+       where tenant_id = $1 and provider = $2
+       returning provider`,
+      [tenantId, family.id, hashChannelVerifyToken(generatedVerifyToken), actor ?? null],
+    );
+    if (!updated) {
+      throw new McpError(
+        "MCP_OAUTH_APP_NOT_FOUND",
+        `Configure a workspace ${family.name} OAuth app before rotating its webhook verify token.`,
+        404,
+      );
+    }
+    const app = (await this.listOAuthApps(tenantId)).find((entry) => entry.family === family.id)!;
+    return { app, webhookVerifyToken: generatedVerifyToken };
   }
 
   async deleteOAuthApp(
@@ -754,7 +1065,7 @@ export class McpConnectionService {
       );
     }
     const workspace = await this.db.one<WorkspaceOAuthAppRow>(
-      `select tenant_id, provider, client_id, client_secret_encrypted
+      `select tenant_id, provider, client_id, client_secret_encrypted, config_json, webhook_secret_hash
        from mcp_oauth_apps where tenant_id = $1 and provider = $2`,
       [row.tenant_id, family.id],
     );
@@ -765,14 +1076,14 @@ export class McpConnectionService {
       } catch {
         throw new McpError(
           "MCP_OAUTH_APP_UNAVAILABLE",
-          `The workspace ${family.name} OAuth app could not be read. Update it in Settings → OAuth apps.`,
+          `The workspace ${family.name} OAuth app could not be read. Update it in Connections → OAuth apps.`,
           409,
         );
       }
       if (!workspace.client_id.trim() || !clientSecret.trim()) {
         throw new McpError(
           "MCP_OAUTH_APP_UNAVAILABLE",
-          `The workspace ${family.name} OAuth app is incomplete. Update it in Settings → OAuth apps.`,
+          `The workspace ${family.name} OAuth app is incomplete. Update it in Connections → OAuth apps.`,
           409,
         );
       }
@@ -801,7 +1112,7 @@ export class McpConnectionService {
       };
     }
     throw new McpClientRegistrationRequired(
-      `${family.name} OAuth isn’t configured. Add a ${family.name} OAuth app in Settings → OAuth apps or configure deployment credentials.`,
+      `${family.name} OAuth isn’t configured. Add a ${family.name} OAuth app in Connections → OAuth apps or configure deployment credentials.`,
       {
         provider: family.id,
         family: family.id,
@@ -844,7 +1155,7 @@ export class McpConnectionService {
     if (rawInput.clientId !== undefined || rawInput.clientSecret !== undefined) {
       throw new McpError(
         "MCP_LEGACY_OAUTH_CLIENT_FIELDS",
-        "OAuth app credentials are configured in Settings → OAuth apps or deployment configuration, not on a connection.",
+        "OAuth app credentials are configured in Connections → OAuth apps or deployment configuration, not on a connection.",
         400,
       );
     }

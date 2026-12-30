@@ -1,0 +1,81 @@
+{
+  "routing": { "kind": "whatsapp", "phoneNumberId": "123", "apiVersion": "v24.0" },
+  "webhook": {
+    "object": "whatsapp_business_account",
+    "entry": [
+      {
+        "id": "waba-1",
+        "changes": [
+          {
+            "field": "messages",
+            "value": {
+              "metadata": { "phone_number_id": "123" },
+              "messages": [
+                {
+                  "id": "wamid.in.1",
+                  "from": "27820000001",
+                  "timestamp": "1710000000",
+                  "type": "text",
+                  "text": { "body": "Hello 🌍" },
+                  "context": { "id": "wamid.prior" }
+                },
+                {
+                  "id": "wamid.in.2",
+                  "from": "27820000001",
+                  "timestamp": "1710000001",
+                  "type": "document",
+                  "document": {
+                    "id": "media-1",
+                    "mime_type": "application/pdf",
+                    "filename": "receipt.pdf",
+                    "caption": "Read this"
+                  }
+                },
+                {
+                  "id": "wamid.in.3",
+                  "from": "27820000001",
+                  "timestamp": "1710000002",
+                  "type": "interactive",
+                  "interactive": {
+                    "button_reply": { "id": "approve", "title": "Approve" }
+                  }
+                }
+              ],
+              "message_echoes": [
+                {
+                  "id": "wamid.echo.1",
+                  "from": "business",
+                  "to": "27820000001",
+                  "timestamp": "1710000003",
+                  "type": "text",
+                  "text": { "body": "Outbound echo" }
+                }
+              ],
+              "statuses": [
+                {
+                  "id": "wamid.out.1",
+                  "recipient_id": "27820000001",
+                  "status": "delivered",
+                  "timestamp": "1710000004"
+                },
+                {
+                  "id": "wamid.out.1",
+                  "recipient_id": "27820000001",
+                  "status": "read",
+                  "timestamp": "1710000005"
+                },
+                {
+                  "id": "wamid.out.2",
+                  "recipient_id": "27820000001",
+                  "status": "failed",
+                  "timestamp": "1710000006",
+                  "errors": [{ "code": 131047 }]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -3,8 +3,29 @@ import type { AuthContext } from "./auth.js";
 export interface ChatOwner {
   /** Stable, verified owner key stored on the session. Never a token or pairing id. */
   ownerPrincipalId: string;
-  ownerKind: "principal" | "paired-user" | "end-user" | "service-principal";
-  origin: "api" | "paired" | "embedded";
+  ownerKind: "principal" | "paired-user" | "end-user" | "service-principal" | "channel-visitor";
+  origin: "api" | "paired" | "embedded" | "channel";
+}
+
+/**
+ * Build a conversation owner after verifying channel and conversation membership.
+ * These identifiers come from server records, never from an unverified request.
+ * The owner is independent of visitor token rotation and execution credentials.
+ */
+export function channelChatOwner(input: {
+  tenantId: string;
+  channelId: string;
+  conversationId: string;
+}): ChatOwner {
+  const ids = [input.tenantId, input.channelId, input.conversationId];
+  if (ids.some((id) => !id || id.trim() !== id)) {
+    throw new Error("Channel ownership requires non-empty canonical identifiers");
+  }
+  return {
+    ownerPrincipalId: `channel:${JSON.stringify(ids)}`,
+    ownerKind: "channel-visitor",
+    origin: "channel",
+  };
 }
 
 /**
@@ -50,6 +71,24 @@ export function chatOwnerForAuth(
     ownerKind: "principal",
     origin: "api",
   };
+}
+
+/** Synthetic server-side principal for channel-origin execution (never a human/API identity). */
+export const CHANNEL_EXECUTION_PRINCIPAL_PREFIX = "channel-execution:";
+
+export function channelExecutionPrincipalId(channelId: string): string {
+  if (typeof channelId !== "string" || !channelId || channelId.trim() !== channelId) {
+    throw new Error("Channel execution identity requires a canonical channel id");
+  }
+  return `${CHANNEL_EXECUTION_PRINCIPAL_PREFIX}${channelId}`;
+}
+
+export function isChannelExecutionPrincipalId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.startsWith(CHANNEL_EXECUTION_PRINCIPAL_PREFIX) &&
+    value.length > CHANNEL_EXECUTION_PRINCIPAL_PREFIX.length
+  );
 }
 
 export function shortChatTitle(content: string, maxLength = 48): string {

@@ -37,6 +37,10 @@ import {
   type SystemHealthPort,
 } from "./runtime.js";
 import { isConversationalRun } from "./agent-definition.js";
+import {
+  CHANNEL_EXECUTION_PRINCIPAL_PREFIX,
+  isChannelExecutionPrincipalId,
+} from "./chat.js";
 import { createEngineClient } from "./engine-executor.js";
 import { EngineSessionPort } from "./engine-session.js";
 import type { AgentVersionConfig, RunRow, ToolConfig } from "../../contracts/src/types.js";
@@ -52,6 +56,15 @@ import type { ServerTracer } from "./telemetry.js";
 import { parseTraceparent } from "./telemetry.js";
 import { GenAiSpanTracker } from "./genai-observability.js";
 import { recordUsageCosts, type UsageCostRecordInput } from "./usage.js";
+import {
+  releaseChannelSpendReservation,
+  settleChannelSpendReservation,
+} from "./channels/spend.js";
+import {
+  channelRunNeedsTranscriptRecovery,
+  commitRunTranscript,
+  reconstructPersistedRunOutcome,
+} from "./channels/transcript-recovery.js";
 import {
   BudgetExhaustedError,
   assertTenantBudgetAvailable,
@@ -124,7 +137,10 @@ interface ExecutorOptions {
   config: ServerConfig;
   modelFactory: ModelFactory;
   tracer?: ServerTracer;
-  logger?: { info(obj: Record<string, unknown>, message?: string): void };
+  logger?: {
+    info(obj: Record<string, unknown>, message?: string): void;
+    warn?(obj: Record<string, unknown>, message?: string): void;
+  };
   runSource?: RunSource;
   knowledge?: KnowledgeService;
   mcp?: McpConnectionService;
@@ -587,7 +603,13 @@ export async function loadTools(
   config: AgentVersionConfig,
   agentVersionId?: string,
   mcp?: McpConnectionService,
-  options: { sandboxIsolation?: boolean; displays?: McpDisplays; config?: ServerConfig } = {},
+  options: {
+    sandboxIsolation?: boolean;
+    displays?: McpDisplays;
+    config?: ServerConfig;
+    /** Only use immutable agent_version_tools bindings (no latest-version fallback). */
+    immutableBindings?: boolean;
+  } = {},
 ): Promise<LoadedTools> {
   const sandboxIsolation = options.sandboxIsolation === true;
   const alwaysByName = new Map<string, ToolConfig>();
@@ -720,7 +742,7 @@ export async function loadTools(
         return finish();
       }
     }
-    if (!config.toolIds?.length) {
+    if (!config.toolIds?.length || options.immutableBindings === true) {
       return finish();
     }
     const rows = await db.query<ToolRow>(
@@ -740,6 +762,107 @@ export async function loadTools(
     await Promise.allSettled(closers.map((close) => close()));
     throw error;
   }
+}
+
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+}
+
+function configRequiredGrants(value: unknown): string[] | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as { requiredGrants?: unknown };
+  if (record.requiredGrants === undefined) return undefined;
+  return stringList(record.requiredGrants);
+}
+
+/**
+ * Apply the channel admission reservation as a per-run cost ceiling without
+ * mutating the immutable deployed version. Existing per-run limits still win
+ * when they are tighter than the remaining channel capacity.
+ */
+function applyRunSpendBudget(
+  config: AgentVersionConfig,
+  input: Record<string, unknown> | null | undefined,
+): AgentVersionConfig {
+  const raw = input && typeof input === "object" ? input.channelSpendBudgetUsd : undefined;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return config;
+  const limits = (config.limits ?? {}) as Record<string, unknown>;
+  const configured =
+    typeof limits.maxCostUsd === "number" && Number.isFinite(limits.maxCostUsd)
+      ? limits.maxCostUsd
+      : undefined;
+  const maxCostUsd = configured !== undefined ? Math.min(configured, raw) : raw;
+  return { ...config, limits: { ...limits, maxCostUsd } };
+}
+
+/**
+ * Restricted execution authority for a channel-origin run. The deployment
+ * (its version config and bound tools) is the sole source of grants; the
+ * creator's principal grants and personal credentials are never consulted.
+ */
+export async function channelExecutionGrants(
+  db: Database,
+  tenantId: string,
+  agentVersionId: string | undefined,
+  config: AgentVersionConfig,
+): Promise<string[]> {
+  const grants = new Set<string>();
+  const add = (entries: readonly string[] | undefined) => {
+    for (const entry of entries ?? []) {
+      const trimmed = entry.trim();
+      if (trimmed) grants.add(trimmed);
+    }
+  };
+  for (const tool of config.tools ?? []) {
+    add(stringList(tool.requiredGrants));
+    const mcpGrants = (tool as { mcp?: { requiredGrants?: unknown } }).mcp?.requiredGrants;
+    add(stringList(mcpGrants));
+  }
+  if (agentVersionId) {
+    const bound = await db.query<{ grants: unknown; config: unknown }>(
+      `select avt.grants, tv.config
+       from agent_version_tools avt
+       join tools t on t.id = avt.tool_id and t.tenant_id = $2
+       join tool_versions tv on tv.id = avt.tool_version_id
+       where avt.version_id = $1`,
+      [agentVersionId, tenantId],
+    );
+    for (const row of bound) {
+      const declared = configRequiredGrants(row.config);
+      add(declared !== undefined ? declared : stringList(row.grants));
+      const mcpGrants =
+        (row.config as { mcp?: { requiredGrants?: unknown } } | null)?.mcp?.requiredGrants;
+      add(stringList(mcpGrants));
+    }
+  }
+  // Unbound config.toolIds have no immutable tool-version snapshot. Do not
+  // consult the tenant's latest mutable version for deployment authority.
+  if (config.builtinTools?.includes("web_search") || config.builtinTools?.includes("web_fetch")) {
+    grants.add("web:search");
+  }
+  if (config.delegates?.length) grants.add("agents:delegate");
+  if (config.knowledgeBaseIds?.length) grants.add("knowledge:read");
+  if (config.memoryBindingId) grants.add("memory:read");
+  return [...grants].sort();
+}
+
+async function channelExecutionConversationExists(
+  db: Database,
+  run: Pick<RunRow, "tenant_id" | "principal_id" | "session_id">,
+  rootSessionId: string | null | undefined,
+): Promise<boolean> {
+  if (!isChannelExecutionPrincipalId(run.principal_id)) return true;
+  const channelId = run.principal_id.slice(CHANNEL_EXECUTION_PRINCIPAL_PREFIX.length);
+  const linked = await db.one<{ ok: number }>(
+    `select 1 as ok
+     from channel_conversations cc
+     join agent_channels c on c.id = cc.channel_id and c.tenant_id = cc.tenant_id
+     where cc.tenant_id = $1 and cc.channel_id = $2 and cc.session_id = $3
+     limit 1`,
+    [run.tenant_id, channelId, rootSessionId ?? run.session_id ?? ""],
+  );
+  return Boolean(linked);
 }
 
 async function checkEngineHealth(config: ServerConfig, tenantId: string): Promise<JsonObject> {
@@ -808,36 +931,6 @@ function createSystemHealthPort(options: {
   };
 }
 
-function collectWebSources(messages: readonly Message[]): Array<{ title?: string; url: string }> {
-  const byUrl = new Map<string, { title?: string; url: string }>();
-  for (const message of messages) {
-    if (message.role !== "tool") continue;
-    if (message.toolName !== "web_search" && message.toolName !== "web_fetch") continue;
-    const content = message.content;
-    if (!content || typeof content !== "object" || Array.isArray(content)) continue;
-    const record = content as Record<string, unknown>;
-    const sources = Array.isArray(record.sources) ? record.sources : [];
-    for (const source of sources) {
-      if (!source || typeof source !== "object" || Array.isArray(source)) continue;
-      const row = source as Record<string, unknown>;
-      const url = typeof row.url === "string" ? row.url : "";
-      if (!url) continue;
-      const title = typeof row.title === "string" ? row.title : undefined;
-      if (!byUrl.has(url)) byUrl.set(url, { ...(title ? { title } : {}), url });
-    }
-    const results = Array.isArray(record.results) ? record.results : [];
-    for (const result of results) {
-      if (!result || typeof result !== "object" || Array.isArray(result)) continue;
-      const row = result as Record<string, unknown>;
-      const url = typeof row.url === "string" ? row.url : "";
-      if (!url) continue;
-      const title = typeof row.title === "string" ? row.title : undefined;
-      if (!byUrl.has(url)) byUrl.set(url, { ...(title ? { title } : {}), url });
-    }
-  }
-  return [...byUrl.values()].slice(0, 20);
-}
-
 function transcriptText(value: unknown): string {
   if (typeof value === "string") return value;
   if (value === null || value === undefined) return "";
@@ -849,11 +942,19 @@ function transcriptText(value: unknown): string {
 }
 
 function normalizeSessionTitle(text: string): string {
-  const cleaned = text
-    .replace(/^```[\w-]*\s*/i, "")
-    .replace(/```$/g, "")
+  const withoutThink = text.replace(/<think>[\s\S]*?<\/think>/gi, "");
+  if (/<think>/i.test(withoutThink)) return "";
+  const unfenced = withoutThink
+    .replace(/^\s*```[\w-]*\s*/i, "")
+    .replace(/\s*```\s*$/g, "");
+  const firstLine = unfenced
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  if (!firstLine) return "";
+  const cleaned = firstLine
     .replace(/^title\s*[:-]\s*/i, "")
-    .replace(/^[\s"'`]+|[\s"'`]+$/g, "")
+    .replace(/^[#*\s"'`]+|[*_\s"'`]+$/g, "")
     .replace(/[.!?]+$/g, "")
     .replace(/\s+/g, " ")
     .trim();
@@ -1351,7 +1452,18 @@ export class LocalRunExecutor implements RunExecutor {
     const { db } = this.options;
     const run = await db.one<RunRow>(`select * from runs where id = $1`, [runId]);
     if (!run) throw new Error(`Unknown run ${runId}`);
-    if (["completed", "failed", "cancelled", "handoff"].includes(run.status)) return;
+    if (["completed", "failed", "cancelled", "handoff"].includes(run.status)) {
+      if (channelRunNeedsTranscriptRecovery(run)) {
+        const claim = options.claim;
+        if (claim && !(await this.claimValid(claim))) throw new RunClaimLostError(runId);
+        const outcome = reconstructPersistedRunOutcome(run);
+        if (outcome) {
+          const transcriptStore = new PgSessionTranscriptStore(db, run.tenant_id);
+          await this.commitTranscript(run, transcriptStore, outcome);
+        }
+      }
+      return;
+    }
     // AGT-73: sandbox evaluation turns run with local-only tools, no
     // knowledge/retrieval, no memory writes and no outbound notifications.
     const evaluationIsolated = evaluationIsolationRequested(run.input);
@@ -1406,12 +1518,51 @@ export class LocalRunExecutor implements RunExecutor {
         reasoningEffort: runReasoningEffort,
       };
     }
+    version.config = applyRunSpendBudget(version.config, run.input);
 
-    const principal = await db.one<{ grants: string[] }>(
-      `select grants from principals where id = $1`,
-      [run.principal_id],
-    );
-    const grants = principal?.grants ?? [];
+    const channelExecution = isChannelExecutionPrincipalId(run.principal_id);
+    const channelLinked = channelExecution
+      ? await channelExecutionConversationExists(
+          db,
+          run,
+          session.root_session_id ?? session.session_id,
+        )
+      : true;
+    // AGT-09: a run without a verified caller identity never falls back to a
+    // service identity. Fail before loading tools or calling the model.
+    if (!run.principal_id?.trim() || (channelExecution && !channelLinked)) {
+      await this.appendEvent(
+        run,
+        "access.denied",
+        { reasonCode: "MISSING_IDENTITY" },
+        claim,
+      ).catch(() => undefined);
+      await db.query(
+        `update runs set status = 'failed', error = $2::jsonb, updated_at = now() where id = $1`,
+        [
+          run.id,
+          JSON.stringify({ code: "ACCESS_DENIED", reasonCode: "MISSING_IDENTITY" }),
+        ],
+      );
+      if (this.options.config.executionMode === "inline") {
+        await releaseChannelSpendReservation(db, run.id).catch(() => undefined);
+      }
+      await this.appendEvent(
+        run,
+        "run.failed",
+        { message: "MISSING_IDENTITY: A verified caller identity is required." },
+        claim,
+      ).catch(() => undefined);
+      return;
+    }
+    const grants = channelExecution
+      ? await channelExecutionGrants(db, run.tenant_id, run.agent_version_id, version.config)
+      : (
+          await db.one<{ grants: string[] }>(
+            `select grants from principals where id = $1`,
+            [run.principal_id],
+          )
+        )?.grants ?? [];
     const memoryRuntime = await resolveManagedMemoryRuntime({
       db,
       memoryClients: this.memoryClients,
@@ -1428,31 +1579,8 @@ export class LocalRunExecutor implements RunExecutor {
           ? { type: session.memory_subject_type, id: session.memory_subject_id }
           : null,
       temporary: Boolean(session.memory_temporary),
+      channelExecution,
     });
-    // AGT-09: a run without a verified caller identity never falls back to a
-    // service identity. Fail before loading tools or calling the model.
-    if (!run.principal_id?.trim()) {
-      await this.appendEvent(
-        run,
-        "access.denied",
-        { reasonCode: "MISSING_IDENTITY" },
-        claim,
-      ).catch(() => undefined);
-      await db.query(
-        `update runs set status = 'failed', error = $2::jsonb, updated_at = now() where id = $1`,
-        [
-          run.id,
-          JSON.stringify({ code: "ACCESS_DENIED", reasonCode: "MISSING_IDENTITY" }),
-        ],
-      );
-      await this.appendEvent(
-        run,
-        "run.failed",
-        { message: "MISSING_IDENTITY: A verified caller identity is required." },
-        claim,
-      ).catch(() => undefined);
-      return;
-    }
     const accessControls = await resolveAccessControls(db, {
       tenantId: run.tenant_id,
       principalId: run.principal_id,
@@ -1573,7 +1701,12 @@ export class LocalRunExecutor implements RunExecutor {
         version.config,
         run.agent_version_id,
         this.options.mcp,
-        { sandboxIsolation: evaluationIsolated, displays, config: this.options.config },
+        {
+          sandboxIsolation: evaluationIsolated,
+          displays,
+          config: this.options.config,
+          immutableBindings: channelExecution,
+        },
       );
       toolClosers.push(loadedTools.close);
       const effectiveTools = evaluationIsolated
@@ -2056,8 +2189,11 @@ export class LocalRunExecutor implements RunExecutor {
       flushStreamText();
       await eventWriteChain.catch(() => undefined);
       await Promise.allSettled(pendingEvents);
-      await db.query(
-        `update runs set status = 'failed', error = $2::jsonb, updated_at = now() where id = $1`,
+      const failed = await db.query<{ id: string }>(
+        `update runs set status = 'failed', error = $2::jsonb, updated_at = now()
+         where id = $1
+           and status not in ('completed', 'failed', 'cancelled', 'handoff')
+         returning id`,
         [
           runId,
           JSON.stringify({
@@ -2075,20 +2211,25 @@ export class LocalRunExecutor implements RunExecutor {
           }),
         ],
       );
-      await this.appendEvent(run, "run.failed", {
-        message,
-        ...(providerError
-          ? {
-              code: providerError.code,
-              failureCategory: providerFailureCategory ?? providerError.code.toLowerCase(),
-              ...(typeof providerError.details.connectionId === "string"
-                ? { connectionId: providerError.details.connectionId }
-                : {}),
-            }
-          : mcpError
-            ? { code: mcpError.code }
-            : {}),
-      }, claim);
+      if (failed.length > 0) {
+        if (this.options.config.executionMode === "inline") {
+          await releaseChannelSpendReservation(db, run.id).catch(() => undefined);
+        }
+        await this.appendEvent(run, "run.failed", {
+          message,
+          ...(providerError
+            ? {
+                code: providerError.code,
+                failureCategory: providerFailureCategory ?? providerError.code.toLowerCase(),
+                ...(typeof providerError.details.connectionId === "string"
+                  ? { connectionId: providerError.details.connectionId }
+                  : {}),
+              }
+            : mcpError
+              ? { code: mcpError.code }
+              : {}),
+        }, claim);
+      }
     } finally {
       flushStreamReasoning();
       flushStreamText();
@@ -2155,14 +2296,20 @@ export class LocalRunExecutor implements RunExecutor {
         reasoningEffort: runReasoningEffort,
       };
     }
+    version.config = applyRunSpendBudget(version.config, run.input);
     const resumeIsolated = evaluationIsolationRequested(run.input);
+    const resumeChannelExecution = isChannelExecutionPrincipalId(run.principal_id);
     const loadedTools = await loadTools(
       db,
       run.tenant_id,
       version.config,
       run.agent_version_id,
       this.options.mcp,
-      { sandboxIsolation: resumeIsolated, config: this.options.config },
+      {
+        sandboxIsolation: resumeIsolated,
+        config: this.options.config,
+        immutableBindings: resumeChannelExecution,
+      },
     );
     const effectiveResumeTools = resumeIsolated
       ? filterLoadedToolsForIsolation(loadedTools)
@@ -2171,26 +2318,10 @@ export class LocalRunExecutor implements RunExecutor {
       // AGT-09: reauthorize at resume with live grants/policy/controls. A
       // revocation while waiting prevents the next operation; the wrapped
       // tool gate below enforces the same decision before any effect.
-      if (!run.principal_id?.trim()) {
-        await this.appendEvent(run, "access.denied", { reasonCode: "MISSING_IDENTITY" }).catch(
-          () => undefined,
-        );
-        await db.query(
-          `update runs set status = 'failed', error = $2::jsonb, updated_at = now() where id = $1`,
-          [run.id, JSON.stringify({ code: "ACCESS_DENIED", reasonCode: "MISSING_IDENTITY" })],
-        );
-        await this.appendEvent(run, "run.failed", {
-          message: "MISSING_IDENTITY: A verified caller identity is required.",
-        }).catch(() => undefined);
-        return;
-      }
-      const resumeGrants =
-        (await db.one<{ grants: string[] }>(`select grants from principals where id = $1`, [
-          run.principal_id,
-        ]))?.grants ?? [];
       const resumeSession = run.session_id
         ? await db.one<{
             deployment_id: string | null;
+            root_session_id: string | null;
             kind: string | null;
             mode: string | null;
             project_id: string | null;
@@ -2199,12 +2330,40 @@ export class LocalRunExecutor implements RunExecutor {
             memory_subject_id: string | null;
             memory_temporary: boolean;
           }>(
-            `select deployment_id, kind, mode, project_id, environment_id,
+            `select deployment_id, root_session_id, kind, mode, project_id, environment_id,
                     memory_subject_type, memory_subject_id, memory_temporary
              from sessions where session_id = $1 and tenant_id = $2`,
             [run.session_id, run.tenant_id],
           )
         : undefined;
+      const resumeChannelLinked = resumeChannelExecution
+        ? await channelExecutionConversationExists(
+            db,
+            run,
+            resumeSession?.root_session_id ?? run.session_id,
+          )
+        : true;
+      if (!run.principal_id?.trim() || (resumeChannelExecution && !resumeChannelLinked)) {
+        await this.appendEvent(run, "access.denied", { reasonCode: "MISSING_IDENTITY" }).catch(
+          () => undefined,
+        );
+        await db.query(
+          `update runs set status = 'failed', error = $2::jsonb, updated_at = now() where id = $1`,
+          [run.id, JSON.stringify({ code: "ACCESS_DENIED", reasonCode: "MISSING_IDENTITY" })],
+        );
+        if (this.options.config.executionMode === "inline") {
+          await releaseChannelSpendReservation(db, run.id).catch(() => undefined);
+        }
+        await this.appendEvent(run, "run.failed", {
+          message: "MISSING_IDENTITY: A verified caller identity is required.",
+        }).catch(() => undefined);
+        return;
+      }
+      const resumeGrants = resumeChannelExecution
+        ? await channelExecutionGrants(db, run.tenant_id, run.agent_version_id, version.config)
+        : (await db.one<{ grants: string[] }>(`select grants from principals where id = $1`, [
+            run.principal_id,
+          ]))?.grants ?? [];
       const resumeDeployment = resumeSession;
       const resumeAccessControls = await resolveAccessControls(db, {
         tenantId: run.tenant_id,
@@ -2268,6 +2427,7 @@ export class LocalRunExecutor implements RunExecutor {
             ? { type: resumeSession.memory_subject_type, id: resumeSession.memory_subject_id }
             : null,
         temporary: Boolean(resumeSession?.memory_temporary),
+        channelExecution: resumeChannelExecution,
       });
       const resumePolicy = await resolveApprovalPolicy(db, run.tenant_id, {
         agentId: run.agent_id,
@@ -2500,24 +2660,70 @@ export class LocalRunExecutor implements RunExecutor {
     }
     // Greeting-only exchanges stay pending: the next meaningful turn retries.
     if (!candidate) return;
-    const assistant =
-      (await db.one<{ payload: { content?: unknown } }>(
-        `select payload from session_transcript
-         where session_id = $1 and role = 'assistant' and sequence > $2
-         order by sequence asc limit 1`,
-        [run.session_id, candidate.sequence],
-      )) ??
-      (await db.one<{ payload: { content?: unknown } }>(
+    const nextUser = await db.one<{ sequence: string | number }>(
+      `select sequence from session_transcript
+       where session_id = $1 and role = 'user' and sequence > $2
+       order by sequence asc limit 1`,
+      [run.session_id, candidate.sequence],
+    );
+    const turnAssistants = nextUser
+      ? await db.query<{ payload: { content?: unknown } }>(
+          `select payload from session_transcript
+           where session_id = $1 and role = 'assistant'
+             and sequence > $2 and sequence < $3
+           order by sequence desc limit 20`,
+          [run.session_id, candidate.sequence, nextUser.sequence],
+        )
+      : await db.query<{ payload: { content?: unknown } }>(
+          `select payload from session_transcript
+           where session_id = $1 and role = 'assistant'
+             and sequence > $2
+           order by sequence desc limit 20`,
+          [run.session_id, candidate.sequence],
+        );
+    let assistantText = "";
+    for (const row of turnAssistants) {
+      const text = transcriptText(row.payload.content).trim();
+      if (text) {
+        assistantText = text;
+        break;
+      }
+    }
+    if (!assistantText) {
+      const recentAssistants = await db.query<{ payload: { content?: unknown } }>(
         `select payload from session_transcript
          where session_id = $1 and role = 'assistant'
-         order by sequence desc limit 1`,
+         order by sequence desc limit 20`,
         [run.session_id],
-      ));
+      );
+      for (const row of recentAssistants) {
+        const text = transcriptText(row.payload.content).trim();
+        if (text) {
+          assistantText = text;
+          break;
+        }
+      }
+    }
+    if (!assistantText && outcome.status === "Completed" && typeof outcome.output === "string") {
+      assistantText = outcome.output.trim();
+    }
     const userText = candidate.text;
-    const assistantText = transcriptText(assistant?.payload.content);
     let title: string | null;
     try {
       const model = this.meterModel(await this.options.modelFactory(config, run.tenant_id), run.tenant_id);
+      const {
+        maxOutputTokens: _ignoredMaxOutput,
+        temperature: _ignoredTemperature,
+        reasoningEffort: _ignoredReasoningEffort,
+        ...titleModel
+      } = config.model;
+      const capMaxOutput =
+        typeof model.capabilities?.maxOutputTokens === "number" &&
+        Number.isFinite(model.capabilities.maxOutputTokens) &&
+        model.capabilities.maxOutputTokens > 0
+          ? Math.floor(model.capabilities.maxOutputTokens)
+          : undefined;
+      const titleMaxOutputTokens = capMaxOutput ? Math.min(1024, capMaxOutput) : 1024;
       const controller = new AbortController();
       const timer = setTimeout(
         () => controller.abort(new Error("title generation timeout")),
@@ -2531,10 +2737,10 @@ export class LocalRunExecutor implements RunExecutor {
           agent: {
             id: "session-title",
             instructions: systemInstructions,
-            model: config.model,
+            model: titleModel,
             context: config.contextPolicy ?? {},
           },
-          model: config.model,
+          model: titleModel,
           ...(model.capabilities ? { modelCapabilities: model.capabilities } : {}),
           instructions: systemInstructions,
           messages: [
@@ -2545,19 +2751,42 @@ export class LocalRunExecutor implements RunExecutor {
                 `Assistant reply:\n${assistantText.slice(0, 2000)}`,
             },
           ],
-          maxOutputTokens: 32,
-          temperature: 0.2,
+          maxOutputTokens: titleMaxOutputTokens,
           ...(model.prepareRequest
             ? { prepareRequest: (req) => model.prepareRequest!(req) }
             : {}),
         });
         const response = await model.generate(planned.request, { signal: controller.signal });
-        title = normalizeSessionTitle(response.content) || null;
+        title = response.finishReason === "length" ? null : normalizeSessionTitle(response.content) || null;
+        if (!title) {
+          (this.options.logger?.warn ?? this.options.logger?.info)?.call(
+            this.options.logger,
+            {
+              runId: run.id,
+              sessionId: run.session_id,
+              model: config.model.model,
+              finishReason: response.finishReason,
+              outputTokens: response.usage?.outputTokens ?? null,
+              reasoningTokens: response.usage?.reasoningTokens ?? null,
+            },
+            "session.title_empty",
+          );
+        }
       } finally {
         clearTimeout(timer);
       }
-    } catch {
+    } catch (error) {
       title = null;
+      (this.options.logger?.warn ?? this.options.logger?.info)?.call(
+        this.options.logger,
+        {
+          runId: run.id,
+          sessionId: run.session_id,
+          model: config.model.model,
+          error: redactSecrets(error instanceof Error ? error.message : String(error)),
+        },
+        "session.title_failed",
+      );
     }
     // Failures/timeouts keep auto_title_at null so a later completed turn retries;
     // the short first-message title remains visible meanwhile.
@@ -2608,117 +2837,8 @@ export class LocalRunExecutor implements RunExecutor {
     run: RunRow,
     store: PgSessionTranscriptStore,
     outcome: RunOutcome,
-  ): Promise<void> {
-    if (!run.session_id) return;
-    const session = await store.getSession(run.session_id);
-    if (!session || session.deleted_at) return;
-    const { db } = this.options;
-    await db.tx(async (client) => {
-      // Lock the run row and re-read its terminal status. A client cancel can
-      // land between the outcome commit and this transaction; in that case the
-      // completed transcript must never be written over the cancellation.
-      const current = await client.query<{ status: string }>(
-        `select status from runs where id = $1 for update`,
-        [run.id],
-      );
-      const status = current.rows[0]?.status;
-      if (!status) return;
-      if (status === "cancelled" || status === "failed") {
-        await store.excludeFailedTurn(client, run.session_id!, run.id);
-        return;
-      }
-      if (status !== "completed" && status !== "handoff") return;
-      if (outcome.status !== "Completed" && outcome.status !== "Handoff") return;
-
-      const sources = collectWebSources(outcome.state.messages);
-      const finishReason = outcome.status === "Completed" ? outcome.finishReason : undefined;
-      // A provider length stop is persisted on the final assistant message so
-      // clients can offer a manual continuation after reload. The metadata is
-      // only consumed when that message has visible text and no pending tool
-      // calls (see commitMessages), which keeps it to genuine resumable text.
-      const finalAssistantMetadata = {
-        ...(sources.length > 0 ? { sources } : {}),
-        ...(finishReason ? { finishReason } : {}),
-        ...(finishReason === "max_tokens" ? { truncated: true, resumable: true } : {}),
-      };
-      const committed = await store.commitMessages(client, {
-        sessionId: run.session_id!,
-        runId: run.id,
-        agentId: run.agent_id,
-        messages: outcome.state.messages,
-        ...(Object.keys(finalAssistantMetadata).length > 0 ? { finalAssistantMetadata } : {}),
-      });
-
-      const previousCompaction = session.compaction ?? undefined;
-      const nextCompaction = outcome.state.compaction;
-      let compaction: typeof nextCompaction;
-      let compactionSequence: number | undefined;
-      if (nextCompaction && nextCompaction.sourceHash !== previousCompaction?.sourceHash) {
-        const boundary = await store.resolveCompactionBoundary(
-          client,
-          run.session_id!,
-          {
-            toMessageId: nextCompaction.toMessageId,
-            messages: outcome.state.messages,
-            ...(previousCompaction ? { previous: previousCompaction } : {}),
-          },
-        );
-        // A summary with no durable boundary cannot be replayed safely.
-        if (boundary !== undefined && (boundary > 0 || previousCompaction)) {
-          compaction = nextCompaction;
-          compactionSequence = boundary;
-        }
-      } else if (previousCompaction) {
-        // Repair a corrupt sequence cache even when the summary is unchanged.
-        const boundary = await store.resolveCompactionBoundary(
-          client,
-          run.session_id!,
-          {
-            toMessageId: previousCompaction.toMessageId,
-            messages: outcome.state.messages,
-            previous: previousCompaction,
-          },
-        );
-        if (
-          boundary !== undefined &&
-          boundary !== Number(session.compaction_sequence)
-        ) {
-          compactionSequence = boundary;
-        }
-      }
-
-      await store.saveCheckpoint(client, run.session_id!, {
-        ...(compaction ? { compaction, compactionSequence } : {}),
-        ...(!compaction && compactionSequence !== undefined
-          ? { compactionSequence }
-          : {}),
-        loadedTools: outcome.state.loadedTools ?? [],
-        approvalDecisions: outcome.state.approvalDecisions ?? {},
-        activeAgentId:
-          outcome.status === "Handoff" ? outcome.toAgentId : run.agent_id,
-      });
-      if (compaction && compactionSequence !== undefined) {
-        const keep = await client.query<{ message_id: string }>(
-          `select message_id from session_transcript
-           where session_id = $1 and sequence > $2
-           order by sequence asc limit 1`,
-          [run.session_id!, compactionSequence],
-        );
-        await store.saveCheckpointRecord(client, {
-          sessionId: run.session_id!,
-          runId: run.id,
-          compaction,
-          boundarySequence: compactionSequence,
-          ...(keep.rows[0]?.message_id
-            ? { keepFromMessageId: keep.rows[0].message_id }
-            : {}),
-        });
-      }
-      await client.query(
-        `update runs set committed_sequence = $2 where id = $1`,
-        [run.id, committed.headSequence],
-      );
-    });
+  ): Promise<boolean> {
+    return commitRunTranscript(this.options.db, run, store, outcome);
   }
 
   private async sessionInput(
@@ -2864,6 +2984,9 @@ export class LocalRunExecutor implements RunExecutor {
               }),
             ],
           );
+          if (this.options.config.executionMode === "inline") {
+            await releaseChannelSpendReservation(client, run.id);
+          }
           pendingApprovals.splice(0);
           return true;
         }
@@ -2920,6 +3043,19 @@ export class LocalRunExecutor implements RunExecutor {
            where run_id = $1 and status = 'pending'`,
           [run.id],
         );
+      }
+      const finalRun = await client.query<{ status: string }>(
+        `select status from runs where id = $1`,
+        [run.id],
+      );
+      const finalStatus = finalRun.rows[0]?.status;
+      if (finalStatus === "completed" || finalStatus === "handoff") {
+        await settleChannelSpendReservation(client, { runId: run.id, status: "settled" });
+      } else if (
+        this.options.config.executionMode === "inline" &&
+        (finalStatus === "failed" || finalStatus === "cancelled")
+      ) {
+        await settleChannelSpendReservation(client, { runId: run.id, status: "released" });
       }
       return true;
     });

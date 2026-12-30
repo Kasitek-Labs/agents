@@ -12,6 +12,7 @@ import { EngineDispatcher } from "../../../packages/core/src/engine-dispatcher.j
 import { EngineEventProjector } from "../../../packages/core/src/engine-event-projector.js";
 import { EngineReconciler } from "../../../packages/core/src/engine-reconciler.js";
 import { ApprovalDispatcher } from "../../../packages/core/src/approval-dispatcher.js";
+import { ChannelDeliveryRuntime } from "../../../packages/core/src/channels/delivery.js";
 import { WebhookDispatcher } from "../../../packages/core/src/webhooks.js";
 import { createKnowledgeService } from "../../../packages/core/src/knowledge/index.js";
 import { createMcpConnectionService } from "../../../packages/core/src/mcp/index.js";
@@ -72,6 +73,12 @@ const webhookDispatcher = new WebhookDispatcher(
   `${config.workerId}-webhooks`,
 );
 
+const channelDelivery = new ChannelDeliveryRuntime(db, {
+  secretsKey: secretsKeyFor(config),
+  workerId: `${config.workerId}-channels`,
+});
+const channelDeliveryDisabled = process.env.OUTBOUND_EFFECTS_DISABLED === "true";
+
 const controller = new AbortController();
 process.on("SIGINT", () => controller.abort());
 process.on("SIGTERM", () => controller.abort());
@@ -86,6 +93,7 @@ await Promise.all([
   reconciler.start(controller.signal),
   approvals.start(controller.signal),
   webhookDispatcher.start(controller.signal),
+  ...(channelDeliveryDisabled ? [] : [channelDelivery.start(controller.signal)]),
   ...(process.env.KNOWLEDGE_WORKER_INLINE === "false" ? [] : [knowledge.start(controller.signal)]),
 ]);
 await dispatcher.stop();

@@ -545,14 +545,23 @@ describe("AGT-09 reauthorization at dispatch and resume", () => {
     expect(child.status, JSON.stringify(child.body)).toBe(200);
     await pollUntil(async () => (await toolEffectCount()) >= 1);
     expect(await toolEffectCount()).toBeGreaterThanOrEqual(1);
-    // Wait for the asynchronous child session run to settle before teardown
-    // closes the database pool.
+    // Wait for the asynchronous child session run and handleOutcome message
+    // persistence to settle before teardown closes the database pool.
     await pollUntil(async () => {
       const row = await db.one<{ status: string | null }>(
         `select descriptor->>'status' as status from sessions where session_id = $1`,
         [child.body.sessionId],
       );
-      return ["completed", "failed", "cancelled", "closed"].includes(row?.status ?? "");
+      if (!["completed", "failed", "cancelled", "closed"].includes(row?.status ?? "")) {
+        return false;
+      }
+      const message = await db.one<{ ok: number }>(
+        `select 1 as ok from session_messages
+         where session_id = $1 and payload->>'type' in ('result', 'error')
+         limit 1`,
+        [child.body.sessionId],
+      );
+      return Boolean(message?.ok);
     });
   });
 });

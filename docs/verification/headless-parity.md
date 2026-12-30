@@ -16,8 +16,8 @@ This matrix records every route registered by `apps/api/src/app.ts` against the 
 
 | Measure | Count |
 |---|---:|
-| Unique registered method/path pairs (GET/POST/PUT/PATCH/DELETE) | 499 |
-| Documented OpenAPI operations | 477 |
+| Unique registered method/path pairs (GET/POST/PUT/PATCH/DELETE) | 505 |
+| Documented OpenAPI operations | 483 |
 | Reviewed non-public exceptions | 22 |
 | Registered public operations missing from OpenAPI | 0 |
 | Documented operations missing from the live router | 0 |
@@ -73,6 +73,8 @@ The contract test includes the review verification:
 The scoped shell adds and documents these public operations; the parity inventory keeps them in OpenAPI and the SDK:
 
 * `GET /v1/capabilities`, `GET /v1/readiness`, `POST /v1/access/preview`, `GET|POST /v1/applications`, `POST /v1/applications/validate`, `GET /v1/applications/{id}`, `POST /v1/applications/{id}/disable`
+* Channel management (Phase 1A): `GET /v1/channels/catalogue`, `GET /v1/channels/preview/widget.js` (authenticated isolated preview asset), `GET|POST /v1/agents/{id}/channels`, `GET|PATCH|DELETE /v1/channels/{channelId}`
+* Public website widget (Phases 1B–1C): `GET /v1/public/widgets/{publicKey}/config`, `POST /v1/public/widgets/{publicKey}/sessions`, `GET /v1/public/widgets/{publicKey}/sessions/{sessionId}`, `GET|POST /v1/public/widgets/{publicKey}/sessions/{sessionId}/messages`, `GET /v1/public/widgets/{publicKey}/sessions/{sessionId}/events/stream`, `GET /v1/public/widgets/{publicKey}/widget.js` (webhook execution routes are not registered yet)
 * `GET|POST /v1/projects`, `GET|PATCH /v1/projects/{id}`
 * `GET|POST /v1/environments`, `GET|PATCH /v1/environments/{id}`
 * `GET|POST /v1/operator-grants`, `POST /v1/operator-grants/{id}/revoke`

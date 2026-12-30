@@ -482,6 +482,120 @@ describe("agent server", () => {
     expect((await request("GET", `/v1/sessions/${sessionId}`)).body.session.titlePending).toBe(false);
   });
 
+  it("uses reasoning-safe request parameters and strips think blocks when naming a session", async () => {
+    const { model } = await start(
+      [
+        { content: "Vessel is a white-label platform for agencies." },
+        { content: "<think>Summarize the topic concisely.</think>\nVessel Platform Overview" },
+      ],
+      {},
+      undefined,
+      { generateSessionTitles: true },
+    );
+    const { deploymentId } = await createAgent("title-reasoning-agent", {
+      instructions: "Help.",
+      model: { model: "scripted", reasoningEffort: "high", temperature: 0.9 },
+    });
+    const sessionId = await createConversation(deploymentId);
+    const response = await request("POST", `/v1/sessions/${sessionId}/messages`, {
+      content: "Can you tell me about Vessel?",
+    });
+    expect(response.body.status).toBe("completed");
+    expect(model.calls).toHaveLength(2);
+    const titleRequest = model.calls[1]!;
+    expect(titleRequest.maxOutputTokens).toBe(1024);
+    expect(titleRequest.temperature).toBeUndefined();
+    expect(titleRequest.reasoningEffort).toBeUndefined();
+    const row = await db.one<{ title: string | null; auto_title_at: Date | null }>(
+      `select title, auto_title_at from sessions where session_id = $1`,
+      [sessionId],
+    );
+    expect(row?.title).toBe("Vessel Platform Overview");
+    expect(row?.auto_title_at).not.toBeNull();
+  });
+
+  it("passes the final assistant reply instead of an empty tool-call frame when naming a session", async () => {
+    const { model } = await start(
+      [
+        { toolCalls: [{ callId: "c1", name: "lookup_product", arguments: { value: "vessel" } }] },
+        { content: "Vessel is KasiTek's white-label agency platform." },
+        { content: "Vessel Agency Platform" },
+      ],
+      {},
+      undefined,
+      { generateSessionTitles: true },
+    );
+    const tool: ToolConfig = {
+      name: "lookup_product",
+      description: "Look up product details",
+      kind: "echo",
+      inputSchema: { type: "object", properties: { value: { type: "string" } } },
+    };
+    const { deploymentId } = await createAgent("title-tool-agent", {
+      instructions: "Use tools to answer.",
+      model: { model: "scripted" },
+      tools: [tool],
+    });
+    const sessionId = await createConversation(deploymentId);
+    const response = await request("POST", `/v1/sessions/${sessionId}/messages`, {
+      content: "Tell me about Vessel",
+    });
+    expect(response.body.status).toBe("completed");
+    expect(model.calls).toHaveLength(3);
+    const titlePrompt = JSON.stringify(model.calls[2]!.messages);
+    expect(titlePrompt).toContain("Vessel is KasiTek's white-label agency platform.");
+    const row = await db.one<{ title: string | null }>(
+      `select title from sessions where session_id = $1`,
+      [sessionId],
+    );
+    expect(row?.title).toBe("Vessel Agency Platform");
+  });
+
+  it("keeps truncated title responses pending and retries on a later turn", async () => {
+    const { model } = await start(
+      [
+        { content: "Vessel helps agencies manage clients." },
+        { content: "Vessl Kasi", finishReason: "length" },
+        { content: "It supports white-label portals." },
+        { content: "Vessel White-Label Portals", finishReason: "stop" },
+      ],
+      {},
+      undefined,
+      { generateSessionTitles: true },
+    );
+    const { deploymentId } = await createAgent("title-truncated-agent", {
+      instructions: "Help.",
+      model: { model: "scripted" },
+    });
+    const sessionId = await createConversation(deploymentId);
+
+    const first = await request("POST", `/v1/sessions/${sessionId}/messages`, {
+      content: "Tell me about Vessl",
+    });
+    expect(first.body.status).toBe("completed");
+    expect(model.calls).toHaveLength(2);
+    let row = await db.one<{ title: string | null; auto_title_at: Date | null }>(
+      `select title, auto_title_at from sessions where session_id = $1`,
+      [sessionId],
+    );
+    expect(row?.title).toBe("Tell me about Vessl");
+    expect(row?.auto_title_at).toBeNull();
+    expect((await request("GET", `/v1/sessions/${sessionId}`)).body.session.titlePending).toBe(true);
+
+    const second = await request("POST", `/v1/sessions/${sessionId}/messages`, {
+      content: "Does it support white-label portals?",
+    });
+    expect(second.body.status).toBe("completed");
+    expect(model.calls).toHaveLength(4);
+    row = await db.one<{ title: string | null; auto_title_at: Date | null }>(
+      `select title, auto_title_at from sessions where session_id = $1`,
+      [sessionId],
+    );
+    expect(row?.title).toBe("Vessel White-Label Portals");
+    expect(row?.auto_title_at).not.toBeNull();
+    expect((await request("GET", `/v1/sessions/${sessionId}`)).body.session.titlePending).toBe(false);
+  });
+
   it("forks a session at a transcript boundary", async () => {
     await start([{ content: "fork source reply" }, { content: "fork branch reply" }]);
     const { deploymentId } = await createAgent("fork-agent", {

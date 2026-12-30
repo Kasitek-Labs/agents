@@ -218,6 +218,8 @@ export type McpOAuthTokenEndpointAuthMethod = "client_secret_basic" | "client_se
 export interface McpOAuthAppConfig {
   clientId: string;
   clientSecret: string;
+  embeddedSignupConfigId?: string;
+  webhookVerifyToken?: string;
 }
 
 export interface McpResolvedOAuthApp {
@@ -228,9 +230,19 @@ export interface McpResolvedOAuthApp {
   tokenEndpointAuthMethod: McpOAuthTokenEndpointAuthMethod;
 }
 
+export interface ResolvedMetaOAuthApp {
+  source: McpOAuthClientSource;
+  appId: string;
+  appSecret: string;
+  embeddedSignupConfigId: string | null;
+  webhookSecretHash: string | null;
+  webhookUrl: string | null;
+}
+
 export interface McpOAuthAppStatus {
   family: string;
   name: string;
+  category: "tools" | "channels";
   description: string;
   setupNote: string;
   docsUrl: string;
@@ -241,6 +253,12 @@ export interface McpOAuthAppStatus {
   workspaceConfigured: boolean;
   deploymentConfigured: boolean;
   callbackUrl: string;
+  supportsEmbeddedSignup?: boolean;
+  supportsWebhook?: boolean;
+  embeddedSignupConfigId?: string | null;
+  webhookUrl?: string | null;
+  workspaceWebhookUrl?: string | null;
+  webhookSecretConfigured?: boolean;
 }
 
 export interface McpOAuthAppAdminView extends McpOAuthAppStatus {

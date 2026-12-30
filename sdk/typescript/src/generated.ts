@@ -2383,7 +2383,147 @@ export const openapiOperations = [
   },
   {
     "method": "GET",
+    "path": "/v1/channels/preview/widget.js",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/mcp/oauth-apps/{provider}/rotate-webhook-secret",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/channels",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agents/{id}/channels/whatsapp/embedded-signup",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agents/{id}/channels/meta/oauth/start",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/channels/meta/oauth/callback",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/channels/meta/oauth/sessions/{state}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/channels/meta/oauth/sessions/{state}/select",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/channels/catalogue",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/agents/{id}/channels",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/agents/{id}/channels",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/channels/{channelId}",
+    "description": null
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/channels/{channelId}",
+    "description": null
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/channels/{channelId}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/webhooks/channels/{channelId}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhooks/channels/{channelId}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/webhooks/meta",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhooks/meta",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/webhooks/meta/workspaces/{tenantId}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/webhooks/meta/workspaces/{tenantId}",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/channels/{channelId}/rotate-webhook-secret",
+    "description": null
+  },
+  {
+    "method": "GET",
     "path": "/v1/tools/builtin",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/public/widgets/{publicKey}/config",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/public/widgets/{publicKey}/sessions",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/public/widgets/{publicKey}/sessions/{sessionId}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/public/widgets/{publicKey}/sessions/{sessionId}/messages",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/public/widgets/{publicKey}/sessions/{sessionId}/messages",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/public/widgets/{publicKey}/sessions/{sessionId}/events/stream",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/public/widgets/{publicKey}/widget.js",
     "description": null
   }
 ] as const;

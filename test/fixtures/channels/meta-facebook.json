@@ -1,0 +1,57 @@
+{
+  "routing": { "kind": "facebook", "pageId": "page-1", "apiVersion": "v24.0" },
+  "webhook": {
+    "object": "page",
+    "entry": [
+      {
+        "id": "page-1",
+        "messaging": [
+          {
+            "sender": { "id": "customer-1" },
+            "recipient": { "id": "page-1" },
+            "timestamp": 1700000000000,
+            "message": {
+              "mid": "mid.in.1",
+              "text": "Hello Messenger",
+              "reply_to": { "mid": "mid.prior" },
+              "attachments": [
+                {
+                  "type": "image",
+                  "payload": {
+                    "id": "image-1",
+                    "url": "https://cdn.example.test/photo.jpg"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "sender": { "id": "page-1" },
+            "recipient": { "id": "customer-1" },
+            "timestamp": 1700000001000,
+            "message": {
+              "mid": "mid.echo.1",
+              "text": "Human reply",
+              "is_echo": true
+            }
+          },
+          {
+            "sender": { "id": "page-1" },
+            "recipient": { "id": "customer-1" },
+            "timestamp": 1700000002000,
+            "delivery": {
+              "mids": ["mid.out.1", "mid.out.1"],
+              "watermark": 1700000002000
+            }
+          },
+          {
+            "sender": { "id": "page-1" },
+            "recipient": { "id": "customer-1" },
+            "timestamp": 1700000003000,
+            "read": { "watermark": "1700000003000" }
+          }
+        ]
+      }
+    ]
+  }
+}

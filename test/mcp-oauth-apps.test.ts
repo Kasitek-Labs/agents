@@ -621,6 +621,7 @@ describe("OAuth app API and permissions", () => {
         "box",
         "github",
         "google",
+        "meta",
         "paypal",
         "slack",
       ]);
@@ -967,5 +968,112 @@ describe("official OAuth families and cleanup", () => {
       unchanged: 4,
     });
     expect((await db.query(`select count(*)::int as count from mcp_connections`))[0]?.count).toBe(6);
+  });
+
+  it("supports Meta deployment defaults, workspace override config ID, and webhook secret rotation", async () => {
+    await seedIdentity(db, {
+      tenantId: "tenant-a",
+      principalId: "manager-meta",
+      apiKey: "meta-manager-key",
+      role: "admin",
+    });
+    const app = buildApp({
+      db,
+      config: testConfig({
+        oauthApps: {
+          meta: {
+            clientId: "meta-deploy-id",
+            clientSecret: "meta-deploy-secret",
+            embeddedSignupConfigId: "cfg-deploy",
+            webhookVerifyToken: "verify-deploy",
+          } as unknown as { clientId: string; clientSecret: string },
+        },
+      }),
+      modelFactory: () => createScriptedModelAdapter([]),
+    });
+    await app.ready();
+    const headers = { authorization: "Bearer meta-manager-key" };
+    try {
+      const listed = await app.inject({ method: "GET", url: "/v1/mcp/oauth-apps", headers });
+      expect(listed.statusCode).toBe(200);
+      const meta = (listed.json().apps as Array<Record<string, unknown>>).find(
+        (entry) => entry.family === "meta",
+      );
+      expect(meta).toMatchObject({
+        family: "meta",
+        category: "channels",
+        source: "deployment",
+        configured: true,
+        clientId: "meta-deploy-id",
+        supportsEmbeddedSignup: true,
+        supportsWebhook: true,
+        embeddedSignupConfigId: "cfg-deploy",
+        webhookSecretConfigured: true,
+        webhookUrl: "http://localhost:3100/v1/webhooks/meta",
+        workspaceWebhookUrl: "http://localhost:3100/v1/webhooks/meta/workspaces/tenant-a",
+      });
+      expect(JSON.stringify(listed.json())).not.toContain("meta-deploy-secret");
+      expect(JSON.stringify(listed.json())).not.toContain("verify-deploy");
+
+      const created = await app.inject({
+        method: "PUT",
+        url: "/v1/mcp/oauth-apps/meta",
+        headers,
+        payload: {
+          clientId: "meta-ws-id",
+          clientSecret: "meta-ws-secret",
+          embeddedSignupConfigId: "cfg-ws",
+        },
+      });
+      expect(created.statusCode).toBe(200);
+      const createdJson = created.json() as {
+        webhookVerifyToken: string;
+        app: Record<string, unknown>;
+      };
+      expect(createdJson.webhookVerifyToken).toBeTruthy();
+      expect(createdJson.app).toMatchObject({
+        source: "workspace",
+        clientId: "meta-ws-id",
+        embeddedSignupConfigId: "cfg-ws",
+        webhookSecretConfigured: true,
+        webhookUrl: "http://localhost:3100/v1/webhooks/meta/workspaces/tenant-a",
+      });
+      expect(JSON.stringify(createdJson.app)).not.toContain("meta-ws-secret");
+      expect(JSON.stringify(createdJson.app)).not.toContain(createdJson.webhookVerifyToken);
+
+      // Updating embeddedSignupConfigId without changing clientId does not require clientSecret.
+      const patched = await app.inject({
+        method: "PUT",
+        url: "/v1/mcp/oauth-apps/meta",
+        headers,
+        payload: { clientId: "meta-ws-id", embeddedSignupConfigId: "cfg-ws-2" },
+      });
+      expect(patched.statusCode).toBe(200);
+      expect(patched.json().app).toMatchObject({ embeddedSignupConfigId: "cfg-ws-2" });
+
+      const rotated = await app.inject({
+        method: "POST",
+        url: "/v1/mcp/oauth-apps/meta/rotate-webhook-secret",
+        headers,
+      });
+      expect(rotated.statusCode).toBe(200);
+      expect(rotated.json().webhookVerifyToken).toBeTruthy();
+      expect(rotated.json().webhookVerifyToken).not.toBe(createdJson.webhookVerifyToken);
+
+      // Non-meta families reject Meta-only fields.
+      const rejected = await app.inject({
+        method: "PUT",
+        url: "/v1/mcp/oauth-apps/google",
+        headers,
+        payload: {
+          clientId: "g-id",
+          clientSecret: "g-secret",
+          embeddedSignupConfigId: "cfg-nope",
+        },
+      });
+      expect(rejected.statusCode).toBe(400);
+    } finally {
+      await app.close();
+    }
   });
 });

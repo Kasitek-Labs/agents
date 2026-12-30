@@ -498,6 +498,10 @@ export interface AgentServerError extends Error {
   body: unknown;
   code?: string;
   requestId?: string;
+  fieldPath?: string;
+  fieldErrors?: ChannelFieldError[];
+  details?: unknown;
+  retryable?: boolean;
 }
 
 export interface RequestOptions {
@@ -1111,7 +1115,249 @@ export interface ActivityEvent {
   createdAt: string;
 }
 
+export type ChannelKind = "website" | "whatsapp" | "facebook" | "instagram" | "telegram";
+
+export type ImplementedChannelKind = "website" | "whatsapp" | "facebook" | "instagram" | "telegram";
+
+export type MessagingChannelKind = "whatsapp" | "facebook" | "instagram" | "telegram";
+
+export type ChannelMessagingRouting =
+  | { kind: "whatsapp"; phoneNumberId: string; apiVersion?: string }
+  | { kind: "facebook"; pageId: string; mode?: "meta"; apiVersion?: string }
+  | {
+      kind: "instagram";
+      accountId: string;
+      mode?: "meta" | "instagram_login";
+      pageId?: string;
+      apiVersion?: string;
+    }
+  | { kind: "telegram"; botId: string };
+
+export interface MessagingCredentialField {
+  key: string;
+  label: string;
+  required: boolean;
+  secret: boolean;
+  aliases?: string[];
+}
+
+export type ChannelStatus = "active" | "paused";
+
+export type ChannelReadinessReason =
+  | "AGENT_NOT_DEPLOYED"
+  | "CHANNEL_PAUSED"
+  | "MISSING_CREDENTIALS"
+  | "MISSING_ORIGINS"
+  | "PUBLIC_URL_UNSET";
+
+export interface ChannelFieldError {
+  fieldPath: string;
+  message: string;
+}
+
+export interface WebsiteAppearance {
+  accent: string;
+  title: string;
+  subtitle: string;
+  theme: "light" | "dark";
+  greeting: string;
+  launcherLabel: string;
+  position: "bottom-right" | "bottom-left";
+  quickReplies: string[];
+  avatarUrl: string;
+  launcherSize: number;
+  windowWidth: number;
+  windowHeight: number;
+  borderRadius: number;
+  launcherOffset: number;
+  showBranding: boolean;
+}
+
+export type WebsiteAppearancePatch = Partial<WebsiteAppearance>;
+
+export interface ChannelUsageLimits {
+  requestsPerMinutePerIp: number;
+  requestsPerMinutePerKey: number;
+  maxVisitorMessagesPerConversation: number;
+  maxMessageChars: number;
+  maxConcurrentRuns: number;
+  monthlySpendCapUsd: number | null;
+}
+
+export type ChannelUsageLimitsPatch = Partial<ChannelUsageLimits>;
+
+export interface ChannelUsageLimitBound {
+  min: number;
+  max: number;
+  default: number | null;
+  nullable?: boolean;
+}
+
+export interface ChannelReadiness {
+  ready: boolean;
+  reason: ChannelReadinessReason | null;
+  credentialsConfigured: boolean;
+  lastEventAt: string | null;
+}
+
+export interface ChannelConfig {
+  appearance?: WebsiteAppearance;
+  allowedOrigins: string[];
+  limits: ChannelUsageLimits;
+  routing?: ChannelMessagingRouting;
+}
+
+export interface ChannelCapabilities {
+  inboundText: boolean;
+  inboundAttachments: string[];
+  outboundText: boolean;
+  outboundAttachments: string[];
+  receipts: string[];
+  templates: boolean;
+  callbacks: boolean;
+}
+
+export interface ChannelCatalogueEntry {
+  kind: ImplementedChannelKind;
+  name: string;
+  label: string;
+  description: string;
+  implemented: true;
+  setup: string;
+  assetLabel: string;
+  requiresCredentials: boolean;
+  requiresOrigins: boolean;
+  supportsAppearance: boolean;
+  capabilities: ChannelCapabilities;
+  restrictions: string[];
+  configurableLimits: Record<keyof ChannelUsageLimits, ChannelUsageLimitBound>;
+  credentialFields: MessagingCredentialField[];
+  requiresRouting: boolean;
+}
+
+export interface ChannelCatalogue {
+  kinds: ChannelCatalogueEntry[];
+  defaultWebsiteAppearance: WebsiteAppearance;
+  defaultAppearance: WebsiteAppearance;
+  defaultLimits: ChannelUsageLimits;
+  limits: {
+    defaults: ChannelUsageLimits;
+    bounds: Record<keyof ChannelUsageLimits, ChannelUsageLimitBound>;
+  };
+  allowedOrigins: {
+    max: number;
+    exactOnly: true;
+    schemes: string[];
+  };
+}
+
+export interface AgentChannel {
+  id: string;
+  tenantId: string;
+  projectId: string | null;
+  environmentId: string | null;
+  agentId: string;
+  kind: ChannelKind;
+  name: string;
+  status: ChannelStatus;
+  publicKey: string;
+  revision: number;
+  config: ChannelConfig;
+  credentialsConfigured: boolean;
+  webhookSecretConfigured: boolean;
+  credentialHints: Record<string, string>;
+  lastEventAt: string | null;
+  readiness: ChannelReadiness;
+  scriptUrl?: string;
+  embedSnippet?: string;
+  webhookUrl?: string;
+  webhookVerifyToken?: string;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface ChannelConfigInput {
+  appearance?: WebsiteAppearancePatch;
+  allowedOrigins?: string[];
+  limits?: ChannelUsageLimitsPatch;
+  routing?: ChannelMessagingRouting;
+}
+
+export interface CreateAgentChannelInput {
+  kind: ChannelKind;
+  name?: string;
+  status?: ChannelStatus;
+  config?: ChannelConfigInput;
+  appearance?: WebsiteAppearancePatch;
+  allowedOrigins?: string[];
+  limits?: ChannelUsageLimitsPatch;
+  routing?: ChannelMessagingRouting;
+  credentials?: Record<string, string>;
+}
+
+export interface UpdateChannelInput {
+  name?: string;
+  status?: ChannelStatus;
+  config?: ChannelConfigInput;
+  appearance?: WebsiteAppearancePatch;
+  allowedOrigins?: string[];
+  limits?: ChannelUsageLimitsPatch;
+  routing?: ChannelMessagingRouting;
+  credentials?: Record<string, string | null> | null;
+  rotateWebhookSecret?: boolean;
+  revision?: number;
+  expectedRevision?: number;
+}
+
+export interface RotateChannelWebhookSecretResponse {
+  channel: AgentChannel;
+  webhookVerifyToken: string;
+}
+
+export interface CreateAgentChannelResponse {
+  channel: AgentChannel;
+  webhookVerifyToken?: string;
+}
+
+export interface DeleteChannelResponse {
+  id: string;
+  deleted: true;
+}
+
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+function agentServerError(status: number, payload: unknown, message = `agent server ${status}`): AgentServerError {
+  const error = new Error(message) as AgentServerError;
+  error.status = status;
+  error.body = payload;
+  if (typeof payload === "object" && payload && "error" in payload) {
+    const detail = (payload as { error?: Record<string, unknown> }).error;
+    if (typeof detail?.code === "string") error.code = detail.code;
+    if (typeof detail?.requestId === "string") error.requestId = detail.requestId;
+    if (typeof detail?.fieldPath === "string") error.fieldPath = detail.fieldPath;
+    if (detail && "details" in detail) error.details = detail.details;
+    if (typeof detail?.retryable === "boolean") error.retryable = detail.retryable;
+    const fieldErrors = detail?.fieldErrors ??
+      (typeof detail?.details === "object" && detail.details && "fieldErrors" in detail.details
+        ? (detail.details as { fieldErrors?: unknown }).fieldErrors
+        : undefined);
+    if (Array.isArray(fieldErrors)) {
+      error.fieldErrors = fieldErrors
+        .filter(
+          (entry): entry is { fieldPath: string; message: string } =>
+            typeof entry === "object" &&
+            entry !== null &&
+            typeof (entry as { fieldPath?: unknown }).fieldPath === "string" &&
+            typeof (entry as { message?: unknown }).message === "string",
+        )
+        .map((entry) => ({ fieldPath: entry.fieldPath, message: entry.message }));
+      if (!error.fieldPath && error.fieldErrors?.[0]) {
+        error.fieldPath = error.fieldErrors[0].fieldPath;
+      }
+    }
+  }
+  return error;
+}
 
 export class AgentServerClient {
   private readonly baseUrl: string;
@@ -1188,18 +1434,7 @@ export class AgentServerClient {
         } catch {
           payload = null;
         }
-        const error = new Error(`agent server ${response.status}`) as AgentServerError;
-        error.status = response.status;
-        error.body = payload;
-        error.code =
-          typeof payload === "object" && payload && "error" in payload
-            ? ((payload as { error?: { code?: string } }).error?.code)
-            : undefined;
-        error.requestId =
-          typeof payload === "object" && payload && "error" in payload
-            ? ((payload as { error?: { requestId?: string } }).error?.requestId)
-            : undefined;
-        throw error;
+        throw agentServerError(response.status, payload);
       }
       const records = text
         .split("\n")
@@ -1238,17 +1473,7 @@ export class AgentServerClient {
         });
         const payload = await response.json().catch(() => null);
         if (response.ok) return payload as T;
-        const error = new Error(`agent server ${response.status}`) as AgentServerError;
-        error.status = response.status;
-        error.body = payload;
-        error.code =
-          typeof payload === "object" && payload && "error" in payload
-            ? ((payload as { error?: { code?: string } }).error?.code)
-            : undefined;
-        error.requestId =
-          typeof payload === "object" && payload && "error" in payload
-            ? ((payload as { error?: { requestId?: string } }).error?.requestId)
-            : undefined;
+        const error = agentServerError(response.status, payload);
         lastError = error;
         const retryable =
           (method === "GET" || method === "HEAD") &&
@@ -1740,6 +1965,118 @@ export class AgentServerClient {
     return this.request<{ deleted: boolean; disabled: boolean; references: number }>(
       "DELETE",
       `/v1/http-connections/${encodeURIComponent(id)}`,
+    );
+  }
+
+  getChannelCatalogue(scope: ScopeOptions = {}) {
+    return this.request<ChannelCatalogue>(
+      "GET",
+      "/v1/channels/catalogue",
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  listAgentChannels(agentId: string, scope: ScopeOptions = {}) {
+    return this.request<{ channels: AgentChannel[] }>(
+      "GET",
+      `/v1/agents/${encodeURIComponent(agentId)}/channels`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  createAgentChannel(
+    agentId: string,
+    input: CreateAgentChannelInput,
+    options: RequestOptions & ScopeOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
+    const headers = {
+      ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+      ...(requestOptions.headers ?? {}),
+    };
+    return this.request<CreateAgentChannelResponse>(
+      "POST",
+      `/v1/agents/${encodeURIComponent(agentId)}/channels`,
+      input,
+      {
+        ...requestOptions,
+        ...(Object.keys(headers).length ? { headers } : {}),
+      },
+    );
+  }
+
+  getChannel(channelId: string, scope: ScopeOptions = {}) {
+    return this.request<{ channel: AgentChannel }>(
+      "GET",
+      `/v1/channels/${encodeURIComponent(channelId)}`,
+      undefined,
+      { headers: this.scopeHeaders(scope) },
+    );
+  }
+
+  updateChannel(
+    channelId: string,
+    input: UpdateChannelInput,
+    options: RequestOptions & ScopeOptions & { ifMatch?: number | string } = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ifMatch, ...requestOptions } = options;
+    const headers = {
+      ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+      ...(ifMatch !== undefined ? { "if-match": String(ifMatch) } : {}),
+      ...(requestOptions.headers ?? {}),
+    };
+    return this.request<{ channel: AgentChannel }>(
+      "PATCH",
+      `/v1/channels/${encodeURIComponent(channelId)}`,
+      input,
+      {
+        ...requestOptions,
+        ...(Object.keys(headers).length ? { headers } : {}),
+      },
+    );
+  }
+
+  deleteChannel(
+    channelId: string,
+    options: RequestOptions & ScopeOptions = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ...requestOptions } = options;
+    const headers = {
+      ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+      ...(requestOptions.headers ?? {}),
+    };
+    return this.request<DeleteChannelResponse>(
+      "DELETE",
+      `/v1/channels/${encodeURIComponent(channelId)}`,
+      undefined,
+      {
+        ...requestOptions,
+        ...(Object.keys(headers).length ? { headers } : {}),
+      },
+    );
+  }
+
+  rotateChannelWebhookSecret(
+    channelId: string,
+    input: { revision?: number; expectedRevision?: number } = {},
+    options: RequestOptions & ScopeOptions & { ifMatch?: number | string } = {},
+  ) {
+    const { projectId, environmentId, workspaceTenantId, ifMatch, ...requestOptions } = options;
+    const headers = {
+      ...(this.scopeHeaders({ projectId, environmentId, workspaceTenantId }) ?? {}),
+      ...(ifMatch !== undefined ? { "if-match": String(ifMatch) } : {}),
+      ...(requestOptions.headers ?? {}),
+    };
+    return this.request<RotateChannelWebhookSecretResponse>(
+      "POST",
+      `/v1/channels/${encodeURIComponent(channelId)}/rotate-webhook-secret`,
+      input,
+      {
+        ...requestOptions,
+        ...(Object.keys(headers).length ? { headers } : {}),
+      },
     );
   }
 
@@ -4854,18 +5191,7 @@ export class AgentServerClient {
     });
     if (!response.ok || !response.body) {
       const payload = await response.json().catch(() => null);
-      const error = new Error(`agent server stream failed: HTTP ${response.status}`) as AgentServerError;
-      error.status = response.status;
-      error.body = payload;
-      error.code =
-        typeof payload === "object" && payload && "error" in payload
-          ? (payload as { error?: { code?: string } }).error?.code
-          : undefined;
-      error.requestId =
-        typeof payload === "object" && payload && "error" in payload
-          ? (payload as { error?: { requestId?: string } }).error?.requestId
-          : undefined;
-      throw error;
+      throw agentServerError(response.status, payload, `agent server stream failed: HTTP ${response.status}`);
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();

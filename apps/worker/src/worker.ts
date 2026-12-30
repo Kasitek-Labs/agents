@@ -1,5 +1,8 @@
 import type { Database } from "../../../packages/db/src/db.js";
 import type { LocalRunExecutor } from "../../../packages/core/src/executor.js";
+import { releaseChannelSpendReservation } from "../../../packages/core/src/channels/spend.js";
+import { processChannelRunReplies } from "../../../packages/core/src/channels/delivery.js";
+import { recoverPendingChannelTranscripts } from "../../../packages/core/src/channels/transcript-recovery.js";
 import {
   createTraceparent,
   parseTraceparent,
@@ -72,6 +75,12 @@ export class LocalWorker {
 
   private async doRunOnce(): Promise<boolean> {
     await this.reclaimExpiredLeases();
+    const recovered = await recoverPendingChannelTranscripts(this.db, {
+      limit: 20,
+      onRecovered: async (run) => {
+        await processChannelRunReplies(this.db, { runId: run.id }).catch(() => undefined);
+      },
+    }).catch(() => 0);
     const job = await this.db.one<{ id: string; run_id: string; attempts: number }>(
       `with ready as (
          select j.id from outbox_jobs j
@@ -99,7 +108,7 @@ export class LocalWorker {
        returning j.id, j.run_id, j.attempts`,
       [this.workerId],
     );
-    if (!job) return false;
+    if (!job) return recovered > 0;
     this.activeJobId = job.id;
     const trace = await this.db.one<{ traceparent: string | null }>(
       `select input->>'traceparent' as traceparent from runs where id = $1`,
@@ -153,6 +162,7 @@ export class LocalWorker {
         signal: controller.signal,
         ...(span ? { traceparent: createTraceparent(span.traceId, span.spanId) } : {}),
       });
+      await processChannelRunReplies(this.db, { runId: job.run_id }).catch(() => undefined);
       if (!(await ownsClaim())) return true;
       const run = await this.db.one<{ status: string }>(`select status from runs where id = $1`, [job.run_id]);
       if (run?.status === "failed" && job.attempts < 3) {
@@ -234,6 +244,7 @@ export class LocalWorker {
        where id = $1 and status not in ('completed', 'failed', 'cancelled')`,
       [runId, JSON.stringify({ code: "DEAD_LETTER", message })],
     );
+    await releaseChannelSpendReservation(this.db, runId).catch(() => undefined);
     await this.db.query(
       `insert into run_events(tenant_id, run_id, session_id, type, data)
        select tenant_id, id, session_id, 'run.dead_letter',

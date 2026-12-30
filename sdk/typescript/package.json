@@ -24,6 +24,10 @@
     "./ag-ui": {
       "types": "./dist/ag-ui.d.ts",
       "default": "./dist/ag-ui.js"
+    },
+    "./public": {
+      "types": "./dist/public-client.d.ts",
+      "default": "./dist/public-client.js"
     }
   },
   "scripts": {
