@@ -594,6 +594,18 @@ describe("Nexus Agent Server pairing", () => {
     expect(meB.json().role).toBe("user");
     expect(meB.json().grants).toEqual(["agents:read", "runs:read"]);
 
+    // Channels use the same delegated read/author permissions as agents.
+    const channelCatalogue = await pairedRequest(tokenB, browser, "GET", "/v1/channels/catalogue");
+    expect(channelCatalogue.statusCode).toBe(200);
+    expect(channelCatalogue.json().kinds.some((kind: { kind: string }) => kind.kind === "website")).toBe(true);
+    const channelPreview = await pairedRequest(tokenB, browser, "GET", "/v1/channels/preview/widget.js");
+    expect(channelPreview.statusCode).toBe(200);
+    const deniedChannelWrite = await pairedRequest(tokenB, browser, "PATCH", "/v1/channels/missing", {
+      payload: { revision: 1, status: "paused" },
+    });
+    expect(deniedChannelWrite.statusCode).toBe(403);
+    expect(deniedChannelWrite.json().error.code).toBe("MISSING_PERMISSION");
+
     // Existing standalone SDK bearer auth still works untouched.
     const sdk = await app.inject({
       method: "GET",

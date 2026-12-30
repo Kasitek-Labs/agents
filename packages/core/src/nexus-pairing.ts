@@ -2403,6 +2403,21 @@ function pairedPermissionCandidates(method: string, pathname: string): readonly 
     case "workflows":
     case "workflow-triggers":
       return agentRoutePermissions(read, pathname);
+    case "channels":
+      if (read && (
+        pathname === "/v1/channels/catalogue" ||
+        pathname === "/v1/channels/preview/widget.js" ||
+        /^\/v1\/channels\/[^/]+$/.test(pathname)
+      )) return ["agents:read"];
+      if (
+        (method === "PATCH" || method === "DELETE") &&
+        /^\/v1\/channels\/[^/]+$/.test(pathname)
+      ) return ["agents:author", "agents:write"];
+      if (
+        method === "POST" &&
+        /^\/v1\/channels\/[^/]+\/rotate-webhook-secret$/.test(pathname)
+      ) return ["agents:author", "agents:write"];
+      return [];
     case "deployments":
       return read ? ["agents:read"] : ["agents:deploy", "agents:write"];
     case "activity":
