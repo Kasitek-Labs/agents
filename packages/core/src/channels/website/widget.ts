@@ -292,6 +292,13 @@ export function websiteWidgetScript(
     return{id:typeof source.id==='string'?source.id:typeof source.messageId==='string'?source.messageId:'',authorKind,displayKind:typeof source.displayKind==='string'?source.displayKind:authorKind,body,createdAt:typeof source.createdAt==='string'?source.createdAt:undefined,responseDurationMs:typeof source.responseDurationMs==='number'&&Number.isFinite(source.responseDurationMs)?source.responseDurationMs:undefined,cursor:typeof source.cursor==='string'?source.cursor:undefined};
   }
   function sameMessage(left,right){if(!left||!right||left.authorKind!==right.authorKind)return false;if(left.id&&right.id&&left.id===right.id)return true;return left.body===right.body}
+  function optimisticInMessages(opt){
+    if(!opt)return false;
+    if(opt.messageId&&messages.some(message=>message.id&&message.id===opt.messageId))return true;
+    const start=typeof opt.baseCount==='number'&&opt.baseCount>=0?opt.baseCount:0;
+    for(let i=start;i<messages.length;i++){const message=messages[i];if(message&&message.authorKind==='visitor'&&message.body===opt.body)return true}
+    return false;
+  }
   function rememberCompletedAssistant(message){if(!message||message.authorKind!=='assistant'||(!message.id&&!message.body))return;if(!retainedCompleted.some(item=>sameMessage(item,message)))retainedCompleted.push(message);if(retainedCompleted.length>50)retainedCompleted=retainedCompleted.slice(-50)}
   function rememberTerminalRun(runId){if(typeof runId!=='string'||!runId)return;terminalRunIds.add(runId);if(terminalRunIds.size>100){const oldest=terminalRunIds.values().next().value;if(oldest)terminalRunIds.delete(oldest)}}
   function displayBody(body){return String(body).replace(/\[E(?:[a-f0-9]{32}|[0-9]+)\]/g,'').replace(/[ \t]+([.,;:!?])/g,'$1').replace(/([^ \t\n])[ \t]{2,}/g,'$1 ').trim()}
@@ -306,9 +313,15 @@ export function websiteWidgetScript(
   }
   function renderLog(){
     log.replaceChildren();
-    for(const message of messages)appendMessageElement(message);
+    const showOptimistic=!!(optimistic&&!optimisticInMessages(optimistic));
+    const optimisticIndex=showOptimistic?Math.min(typeof optimistic.baseCount==='number'&&optimistic.baseCount>=0?optimistic.baseCount:messages.length,messages.length):-1;
+    let optimisticRendered=false;
+    for(let i=0;i<messages.length;i++){
+      if(showOptimistic&&i===optimisticIndex){appendMessageElement({id:'',authorKind:'visitor',body:optimistic.body},{pending:!optimistic.accepted});optimisticRendered=true}
+      appendMessageElement(messages[i]);
+    }
+    if(showOptimistic&&!optimisticRendered)appendMessageElement({id:'',authorKind:'visitor',body:optimistic.body},{pending:!optimistic.accepted});
     if(streaming&&streaming.body&&!messages.some(message=>message.id&&streaming.id&&message.id===streaming.id))appendMessageElement({id:streaming.id||'',authorKind:'assistant',body:streaming.body},{streaming:true});
-    if(optimistic&&!messages.some(message=>message.id&&optimistic.messageId&&message.id===optimistic.messageId))appendMessageElement({id:'',authorKind:'visitor',body:optimistic.body},{pending:!optimistic.accepted});
     if(!messages.length&&!streaming&&!optimistic&&typeof appearance.greeting==='string'&&appearance.greeting.trim()){const greeting=doc.createElement('p');greeting.className='greeting';greeting.textContent=appearance.greeting.trim();log.append(greeting)}
     suggestions.hidden=!ready||messages.length>0||!!streaming||!!optimistic||!available||expired||limitReached;
     log.scrollTop=log.scrollHeight;
@@ -463,7 +476,7 @@ export function websiteWidgetScript(
     expiresAt=typeof data.expiresAt==='string'?data.expiresAt:typeof session.expiresAt==='string'?session.expiresAt:null;
     cursor=typeof data.cursor==='string'?data.cursor:null;lastEventId=cursor;
     if(!sessionId||!visitorToken)throw new Error('Could not start chat.');
-    messages=[];retainedCompleted=[];terminalRunIds=new Set();streaming=null;optimistic=pending?{body:pending.body,clientRequestId:pending.clientRequestId,accepted:false}:null;seenIds=new Set();seenOrder=[];
+    messages=[];retainedCompleted=[];terminalRunIds=new Set();streaming=null;optimistic=pending?{body:pending.body,clientRequestId:pending.clientRequestId,accepted:false,baseCount:0}:null;seenIds=new Set();seenOrder=[];
     activeRunId=null;responseStatus=null;respondingSince=null;expired=false;limitReached=false;sessionStatus='active';ready=true;sendFailure=null;
     save();
   }
@@ -488,7 +501,7 @@ export function websiteWidgetScript(
     retainedCompleted=stillRetained;
     messages=merged;
     if(streaming&&streaming.id&&messages.some(message=>message.id===streaming.id))streaming=null;
-    if(optimistic&&optimistic.accepted){const lastVisitor=[...messages].reverse().find(message=>message.authorKind==='visitor');if(lastVisitor&&(lastVisitor.body===optimistic.body||(optimistic.messageId&&lastVisitor.id===optimistic.messageId)))optimistic=null}
+    if(optimistic&&optimisticInMessages(optimistic))optimistic=null;
     renderLog();controls();
   }
   async function refreshHistory(){
@@ -528,10 +541,11 @@ export function websiteWidgetScript(
       if(kind==='unavailable'){const rejected=pending?pending.body:'';pending=null;optimistic=null;input.value=rejected;sendFailure={body:rejected,message};save();markUnavailable(error);return}
       sendFailure={body:pending.body,message};save();controls();return
     }}
-    sending=true;sendFailure=null;optimistic={body:pending.body,clientRequestId:pending.clientRequestId,accepted:false};input.value='';save();renderLog();controls();
+    const sentSessionId=sessionId,sentBody=pending.body,sentRequestId=pending.clientRequestId,sentBaseCount=messages.length;
+    sending=true;sendFailure=null;optimistic={body:sentBody,clientRequestId:sentRequestId,accepted:false,baseCount:sentBaseCount};input.value='';save();renderLog();controls();
     try{
       let accepted;
-      try{accepted=await request('/sessions/'+encodeURIComponent(sessionId)+'/messages',{method:'POST',auth:true,body:{text:pending.body,clientRequestId:pending.clientRequestId}})}
+      try{accepted=await request('/sessions/'+encodeURIComponent(sentSessionId)+'/messages',{method:'POST',auth:true,body:{text:sentBody,clientRequestId:sentRequestId}})}
       catch(error){
         const kind=classifyError(error);
         if(kind==='expired'){expireSession(true);return}
@@ -549,7 +563,12 @@ export function websiteWidgetScript(
       }
       const messageId=typeof accepted.messageId==='string'?accepted.messageId:accepted.message&&typeof accepted.message.id==='string'?accepted.message.id:null;
       const acceptedRunId=typeof accepted.runId==='string'?accepted.runId:null;
-      pending=null;optimistic={body:optimistic.body,clientRequestId:optimistic.clientRequestId,accepted:true,messageId:messageId||undefined,runId:acceptedRunId||undefined};
+      if(sessionId!==sentSessionId)return;
+      const acceptedOpt={body:sentBody,clientRequestId:sentRequestId,accepted:true,baseCount:sentBaseCount,messageId:messageId||undefined,runId:acceptedRunId||undefined};
+      pending=null;
+      if(optimisticInMessages(acceptedOpt)){optimistic=null}
+      else if(messageId){const insertAt=Math.min(sentBaseCount,messages.length);messages.splice(insertAt,0,{id:messageId,authorKind:'visitor',displayKind:'visitor',body:sentBody});optimistic=null}
+      else{optimistic=acceptedOpt}
       if(!acceptedRunId||!terminalRunIds.has(acceptedRunId)){activeRunId=acceptedRunId||activeRunId;responseStatus='working';respondingSince=Date.now();}
       sendFailure=null;save();renderLog();controls();startStream();
     }finally{sending=false;controls();if(!pending&&panelOpen&&!input.disabled)input.focus()}
