@@ -82,6 +82,23 @@ describe("headless Nexus server retirement", () => {
     expect(oauth.headers["content-type"]).toContain("text/html");
     expect(oauth.body).toContain("Connect Spectra");
     expect(oauth.body).not.toContain("href=\"/ui\"");
+
+    const spectraCallback = encodeURIComponent(
+      "http://localhost:4170/api/workspaces/11111111-1111-4111-8111-111111111111/connections/oauth/callback",
+    );
+    const allowed = await app.inject({
+      method: "GET",
+      url: `/ui/oauth/authorize?client_id=evals&response_type=code&code_challenge=abc&code_challenge_method=S256&redirect_uri=${spectraCallback}`,
+    });
+    expect(allowed.statusCode).toBe(200);
+    expect(allowed.body).toContain("Connect Spectra");
+
+    const rejected = await app.inject({
+      method: "GET",
+      url: `/ui/oauth/authorize?client_id=evals&response_type=code&code_challenge=abc&code_challenge_method=S256&redirect_uri=${encodeURIComponent("https://evil.example/oauth/callback")}`,
+    });
+    expect(rejected.statusCode).toBe(400);
+    expect(rejected.body).toContain("redirect_uri is not allowed");
   });
 
   it("advertises server capabilities metadata for hosted connection checks", async () => {

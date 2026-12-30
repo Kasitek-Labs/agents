@@ -2323,6 +2323,28 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return oauthLoginScript;
   });
 
+  const oauthAllowedOrigins = new Set(
+    (deps.config.corsAllowedOrigins ?? []).map((origin) => origin.trim().replace(/\/+$/, "")).filter(Boolean),
+  );
+  const oauthRedirectAllowed = (raw: string): boolean => {
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      return false;
+    }
+    if (url.username || url.password || url.search || url.hash) return false;
+    if (
+      url.protocol === "http:" &&
+      (url.hostname === "127.0.0.1" || url.hostname === "localhost") &&
+      url.port &&
+      url.pathname === "/oauth/callback"
+    ) {
+      return true;
+    }
+    return (url.protocol === "http:" || url.protocol === "https:") && oauthAllowedOrigins.has(url.origin) && url.pathname.endsWith("/oauth/callback");
+  };
+
   app.get("/ui/oauth/authorize", async (request, reply) => {
     applyUiSecurityHeaders(reply);
     const query = request.query as Record<string, string | undefined>;
@@ -2334,8 +2356,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (clientId !== "evals") return reply.code(400).type("text/plain").send("unknown oauth client");
     if (responseType !== "code") return reply.code(400).type("text/plain").send("response_type must be code");
     if (method !== "S256" || !challenge) return reply.code(400).type("text/plain").send("PKCE S256 is required");
-    if (!/^http:\/\/(127\.0\.0\.1|localhost):\d+\/oauth\/callback$/.test(redirectUri)) {
-      return reply.code(400).type("text/plain").send("redirect_uri must be a loopback callback");
+    if (!oauthRedirectAllowed(redirectUri)) {
+      return reply.code(400).type("text/plain").send("redirect_uri is not allowed");
     }
     const token = parseCookies(request.headers.cookie)[sessionCookieName()];
     const session = token ? await uiSessions.verify(token) : undefined;
