@@ -8,6 +8,17 @@ import type {
 } from "@kasitek/runtime";
 import type { Database } from "../../db/src/db.js";
 
+const sessionUpdateChains = new WeakMap<Database, Map<string, Promise<void>>>();
+
+function sessionUpdateMap(db: Database): Map<string, Promise<void>> {
+  let map = sessionUpdateChains.get(db);
+  if (!map) {
+    map = new Map();
+    sessionUpdateChains.set(db, map);
+  }
+  return map;
+}
+
 export class PgAgentSessionStore implements AgentSessionStore {
   constructor(
     private readonly db: Database,
@@ -65,13 +76,31 @@ export class PgAgentSessionStore implements AgentSessionStore {
     return row?.descriptor;
   }
 
-  async update(descriptor: AgentSessionDescriptor): Promise<void> {
-    await this.db.query(
-      `update sessions set descriptor = $3::jsonb, updated_at = now()
-       where session_id = $1 and tenant_id = $2
-         and (descriptor->>'status' <> 'cancelled' or $3::jsonb->>'status' = 'cancelled')`,
-      [descriptor.sessionId, this.tenantId, JSON.stringify(descriptor)],
+  update(descriptor: AgentSessionDescriptor): Promise<void> {
+    const payload = JSON.stringify(descriptor);
+    const key = `${this.tenantId}:${descriptor.sessionId}`;
+    const chains = sessionUpdateMap(this.db);
+    const previous = chains.get(key) ?? Promise.resolve();
+    const next = previous
+      .catch(() => undefined)
+      .then(async () => {
+        await this.db.query(
+          `update sessions set descriptor = $3::jsonb, updated_at = now()
+           where session_id = $1 and tenant_id = $2
+             and (descriptor->>'status' <> 'cancelled' or $3::jsonb->>'status' = 'cancelled')`,
+          [descriptor.sessionId, this.tenantId, payload],
+        );
+      });
+    const tail = next.then(
+      () => {
+        if (chains.get(key) === tail) chains.delete(key);
+      },
+      () => {
+        if (chains.get(key) === tail) chains.delete(key);
+      },
     );
+    chains.set(key, tail);
+    return next;
   }
 
   async appendMessage(sessionId: string, message: AgentMessage): Promise<void> {
