@@ -45,3 +45,11 @@ Existing consumers keep their v1 behaviour during the compatibility window. The 
 | Tools, knowledge, MCP, approvals, provider and tenant admin routes | Existing request/response shapes and error codes are unchanged; new rule adoption is additive and documented per operation |
 
 Adding a new management operation requires the helpers above unless it explicitly documents a compatibility exception here.
+
+## Model cost provenance
+
+The bundled runtime preserves provider-reported model costs across supported
+HTTP model protocols, including streamed usage. Model completion events and ATIF
+trajectories carry that amount with its provider source. When only token counts
+are available, configured model pricing supplies an estimate. Missing pricing
+remains unavailable. Historical events with no captured cost are not backfilled.
