@@ -1,3 +1,4 @@
+import { RequestSlots } from "./request-slots.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { z } from "zod";
@@ -1806,7 +1807,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   );
   const approvalDecisionLimiter = new FixedWindowRateLimiter();
   const maxConcurrentRequests = deps.config.maxConcurrentRequests ?? 200;
-  let activeRequests = 0;
+  const requestSlots = new RequestSlots(maxConcurrentRequests);
   const metrics = {
     requests: 0,
     errors: 0,
@@ -1823,15 +1824,13 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.addHook("onRequest", async (request, reply) => {
     metrics.requests += 1;
     reply.header("x-request-id", request.id);
-    if (activeRequests >= maxConcurrentRequests) {
+    if (!requestSlots.acquire(reply.raw)) {
       metrics.busy += 1;
       reply.code(503).send({
         error: { code: "SERVER_BUSY", message: "Too many concurrent requests" },
       });
       return;
     }
-    activeRequests += 1;
-    (request as unknown as { activeCounted?: boolean }).activeCounted = true;
     const incoming = typeof request.headers.traceparent === "string"
       ? parseTraceparent(request.headers.traceparent)
       : undefined;
@@ -1845,9 +1844,6 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (span) requestSpans.set(request, span);
   });
   app.addHook("onResponse", async (request, reply) => {
-    if ((request as unknown as { activeCounted?: boolean }).activeCounted) {
-      activeRequests = Math.max(0, activeRequests - 1);
-    }
     metrics.durationMs += reply.elapsedTime;
     if (reply.statusCode >= 400) metrics.errors += 1;
     const span = requestSpans.get(request);
@@ -2323,6 +2319,28 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     return oauthLoginScript;
   });
 
+  const oauthAllowedOrigins = new Set(
+    (deps.config.corsAllowedOrigins ?? []).map((origin) => origin.trim().replace(/\/+$/, "")).filter(Boolean),
+  );
+  const oauthRedirectAllowed = (raw: string): boolean => {
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      return false;
+    }
+    if (url.username || url.password || url.search || url.hash) return false;
+    if (
+      url.protocol === "http:" &&
+      (url.hostname === "127.0.0.1" || url.hostname === "localhost") &&
+      url.port &&
+      url.pathname === "/oauth/callback"
+    ) {
+      return true;
+    }
+    return (url.protocol === "http:" || url.protocol === "https:") && oauthAllowedOrigins.has(url.origin) && url.pathname.endsWith("/oauth/callback");
+  };
+
   app.get("/ui/oauth/authorize", async (request, reply) => {
     applyUiSecurityHeaders(reply);
     const query = request.query as Record<string, string | undefined>;
@@ -2334,8 +2352,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (clientId !== "evals") return reply.code(400).type("text/plain").send("unknown oauth client");
     if (responseType !== "code") return reply.code(400).type("text/plain").send("response_type must be code");
     if (method !== "S256" || !challenge) return reply.code(400).type("text/plain").send("PKCE S256 is required");
-    if (!/^http:\/\/(127\.0\.0\.1|localhost):\d+\/oauth\/callback$/.test(redirectUri)) {
-      return reply.code(400).type("text/plain").send("redirect_uri must be a loopback callback");
+    if (!oauthRedirectAllowed(redirectUri)) {
+      return reply.code(400).type("text/plain").send("redirect_uri is not allowed");
     }
     const token = parseCookies(request.headers.cookie)[sessionCookieName()];
     const session = token ? await uiSessions.verify(token) : undefined;
@@ -3014,7 +3032,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         kasitek_http_rate_limited_total: metrics.rateLimited,
         kasitek_http_quota_rejected_total: metrics.quotaRejected,
         kasitek_http_busy_total: metrics.busy,
-        kasitek_http_active_requests: activeRequests,
+        kasitek_http_active_requests: requestSlots.activeCount,
         kasitek_http_duration_ms_sum: metrics.durationMs,
         kasitek_sse_connections: metrics.sseConnections,
         kasitek_root_sessions: Number(sessionCounts?.root_sessions ?? 0),

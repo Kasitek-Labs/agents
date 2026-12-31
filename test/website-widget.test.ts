@@ -1128,4 +1128,145 @@ describe("website widget race regressions", () => {
     expect(configCalls).toBe(1);
     expect(widget.shadow.querySelector(".greeting")?.textContent).toBe("Updated greeting from config");
   });
+
+  it("keeps the visitor bubble above streaming replies and avoids duplicates when history refreshes before POST resolves", async () => {
+    let streamController!: ReturnType<typeof sseResponse>;
+    let releasePost!: () => void;
+    const postGate = new Promise<void>((resolve) => {
+      releasePost = resolve;
+    });
+    const history: JsonRecord[] = [];
+    const fetch = async (url: string, init: RequestInit = {}) => {
+      if (url.endsWith("/config")) {
+        return jsonResponse({ appearance: { title: "Support" }, available: true });
+      }
+      if (url.endsWith("/sessions") && init.method === "POST") {
+        return jsonResponse(
+          { sessionId: "s1", visitorToken: "wvt_1", expiresAt: new Date(Date.now() + 60_000).toISOString() },
+          201,
+        );
+      }
+      if (url.includes("/sessions/s1/messages") && (!init.method || init.method === "GET")) {
+        return jsonResponse({ messages: history.slice(), hasMore: false });
+      }
+      if (url.endsWith("/sessions/s1/messages") && init.method === "POST") {
+        await postGate;
+        return jsonResponse({ sessionId: "s1", runId: "run1", messageId: "m-user-1", status: "completed" }, 200);
+      }
+      if (url.includes("/events/stream")) {
+        streamController = sseResponse([], { keepOpen: true });
+        return streamController.response;
+      }
+      throw new Error(`Unexpected request ${url}`);
+    };
+
+    const widget = mountWidget({ script: websiteWidgetScript("wk_test"), fetch: fetch as any });
+    await settle();
+    widget.launcher.onclick();
+    await settle(16);
+
+    widget.input.value = "What time is it in Johannesburg?";
+    widget.form.onsubmit({ preventDefault() {} });
+    await settle(8);
+
+    streamController.push(
+      sseEvent("1", "text.delta", { runId: "run1", messageId: "m-asst-1", delta: "It is 19:09." }),
+    );
+    await settle(8);
+    let nodes = [...widget.log().querySelectorAll(".message")] as any[];
+    expect(nodes.map((node) => node.dataset.author)).toEqual(["visitor", "assistant"]);
+
+    history.push(
+      { id: "m-user-1", authorKind: "visitor", body: "What time is it in Johannesburg?" },
+      { id: "m-asst-1", authorKind: "assistant", body: "It is 19:09." },
+    );
+    streamController.push(
+      sseEvent("2", "message.completed", {
+        runId: "run1",
+        id: "m-asst-1",
+        role: "assistant",
+        content: "It is 19:09.",
+      }),
+    );
+    streamController.push(sseEvent("3", "run.completed", { runId: "run1" }));
+    await settle(16);
+
+    nodes = [...widget.log().querySelectorAll(".message")] as any[];
+    expect(nodes.map((node) => node.dataset.author)).toEqual(["visitor", "assistant"]);
+    expect(nodes[0].textContent).toContain("What time is it in Johannesburg?");
+    expect(nodes[1].textContent).toContain("It is 19:09.");
+
+    releasePost();
+    await settle(16);
+
+    nodes = [...widget.log().querySelectorAll(".message")] as any[];
+    expect(nodes.map((node) => node.dataset.author)).toEqual(["visitor", "assistant"]);
+    expect(nodes).toHaveLength(2);
+    streamController.close();
+  });
+
+  it("still renders a repeated identical visitor message optimistically above the second turn's streaming reply", async () => {
+    let streamController!: ReturnType<typeof sseResponse>;
+    let releasePost!: () => void;
+    const postGate = new Promise<void>((resolve) => {
+      releasePost = resolve;
+    });
+    const history: JsonRecord[] = [
+      { id: "m-user-1", authorKind: "visitor", body: "Hi" },
+      { id: "m-asst-1", authorKind: "assistant", body: "Hello!" },
+    ];
+    const fetch = async (url: string, init: RequestInit = {}) => {
+      if (url.endsWith("/config")) {
+        return jsonResponse({ appearance: { title: "Support" }, available: true });
+      }
+      if (url.endsWith("/sessions") && init.method === "POST") {
+        return jsonResponse(
+          { sessionId: "s1", visitorToken: "wvt_1", expiresAt: new Date(Date.now() + 60_000).toISOString() },
+          201,
+        );
+      }
+      if (url.includes("/sessions/s1/messages") && (!init.method || init.method === "GET")) {
+        return jsonResponse({ messages: history.slice(), hasMore: false });
+      }
+      if (url.endsWith("/sessions/s1/messages") && init.method === "POST") {
+        await postGate;
+        return jsonResponse({ sessionId: "s1", runId: "run2", messageId: "m-user-2", status: "completed" }, 200);
+      }
+      if (url.includes("/events/stream")) {
+        streamController = sseResponse([], { keepOpen: true });
+        return streamController.response;
+      }
+      throw new Error(`Unexpected request ${url}`);
+    };
+
+    const widget = mountWidget({ script: websiteWidgetScript("wk_test"), fetch: fetch as any });
+    await settle();
+    widget.launcher.onclick();
+    await settle(16);
+
+    widget.input.value = "Hi";
+    widget.form.onsubmit({ preventDefault() {} });
+    await settle(8);
+
+    streamController.push(
+      sseEvent("1", "text.delta", { runId: "run2", messageId: "m-asst-2", delta: "Second reply" }),
+    );
+    await settle(8);
+
+    const nodes = [...widget.log().querySelectorAll(".message")] as any[];
+    expect(nodes.map((node) => node.dataset.author)).toEqual([
+      "visitor",
+      "assistant",
+      "visitor",
+      "assistant",
+    ]);
+    expect(nodes[0].textContent).toContain("Hi");
+    expect(nodes[1].textContent).toContain("Hello!");
+    expect(nodes[2].textContent).toContain("Hi");
+    expect(nodes[3].textContent).toContain("Second reply");
+
+    releasePost();
+    await settle(16);
+    streamController.close();
+  });
 });
