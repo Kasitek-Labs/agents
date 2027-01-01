@@ -470,10 +470,11 @@ async function seedConversations() {
     deliveryKey: "channel:chan-tg:run:run-tg-2:part:0",
     payload: { assetId: "12345", recipientId: "888", text: "You're welcome!" },
     status: "delivered",
-    attempts: 1,
+    attempts: 2,
     createdAt: secondsAfter(t10, 3),
     sentAt: secondsAfter(t10, 3),
     deliveredAt: secondsAfter(t10, 4),
+    failedAt: secondsAfter(t10, 2),
   });
   // Duplicate provider receipt event must not create another transcript message.
   await seedDeliveryEvent({
@@ -1006,7 +1007,8 @@ describe("conversation list and detail API", () => {
     expect(deliveredMessages.body!.messages[1].delivery).toMatchObject({
       status: "delivered",
       evidence: "delivery_events",
-      attempts: 1,
+      attempts: 2,
+      failedAt: expect.any(String),
     });
 
     const firstPage = await request(

@@ -114,6 +114,22 @@ recorded run cost and how many runs have cost records.
   `conversation.flag`, `conversation.review`, `conversation.archive` and
   `conversation.restore`.
 
+## Rollout and rollback
+
+1. Apply additive migration `0084_conversation_management`.
+2. Deploy the Agent Server API with the `/v1/conversations` routes.
+3. Deploy the Nexus UI that exposes Conversations.
+
+Older Nexus clients ignore the additive columns and routes. Older Agent Servers
+return 404 for the conversation routes; Nexus surfaces a clear server-upgrade
+message instead of negotiating a separate compatibility protocol.
+
+Roll back Nexus UI exposure first if needed. The API and migration are additive,
+so they can remain while the UI is rolled back. Preserve conversation messages,
+review state and audit history; dropping the additive columns is a later
+destructive decision and is not part of a normal rollback. Production
+deployment remains a separate release action.
+
 ## Known limitations
 
 - Analytics is evaluated on the selected Agent Server only; federated search
