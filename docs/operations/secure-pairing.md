@@ -156,7 +156,11 @@ plaintext; the persistent server signing key is encrypted at rest with `SECRETS_
 - Every Cloud subject maps to its own local principal in `principals`
   (`role = "user"`) and `nexus_pairing_identities`. Individual grants are the
   intersection of token permissions and the local ceiling; paired users are never
-  mapped to the shared administrator principal.
+  mapped to the shared administrator principal. When `KASITEK_SEARCH_URL` is
+  configured, paired managers with `web_search:manage` can provision or rotate
+  the managed `remote` search credential using a scoped workspace grant; Cloud
+  proxy pairing may do this automatically without exposing the upstream search
+  key. See [Managed web search opt-in](managed-web-search.md).
 - Permission-scoped route enforcement applies to `/v1` and the `/ui` SSE protocol
   endpoints. The matched route determines the permission, while the proof binds
   to the actual request URL. Unknown route families are denied. Agent readers

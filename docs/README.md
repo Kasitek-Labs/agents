@@ -28,6 +28,7 @@ Start with system context and component architecture, then the execution flow an
 
 - [Model provider connections and agent bindings](providers.md)
 - [Nexus Default managed inference opt-in](operations/managed-inference.md)
+- [Managed web search opt-in](operations/managed-web-search.md)
 - [Secure Nexus server pairing](operations/secure-pairing.md)
 - [MCP OAuth apps](operations/mcp-oauth-apps.md)
 - [MCP catalogue integration for Nexus](integration/mcp-catalogue-nexus.md)

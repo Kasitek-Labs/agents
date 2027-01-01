@@ -29,6 +29,7 @@ export interface MaskedWebSearchCredential {
   provider: WebSearchProviderId;
   hasApiKey: boolean;
   baseUrl?: string;
+  managed?: boolean;
 }
 
 export interface WebSearchProviderCapabilities {
@@ -100,6 +101,8 @@ export interface WebSearchServiceOptions {
   now?: () => number;
   extraction?: (html: string, url: string) => Promise<{ title?: string; content: string }>;
   fetchPage?: typeof import("./fetch.js").fetchPage;
+  /** Operator-fixed Cloud search endpoint for the managed remote provider. */
+  managedSearchEndpoint?: string;
 }
 
 export interface WebSearchToolOptions {

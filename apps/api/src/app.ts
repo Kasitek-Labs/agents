@@ -1761,7 +1761,12 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   (app as unknown as { knowledge: KnowledgeService }).knowledge = knowledge;
   (app as unknown as { mcp: McpConnectionService }).mcp = mcp;
   const webSearch =
-    deps.webSearch ?? new WebSearchService(deps.db, secretsKeyFor(deps.config));
+    deps.webSearch ??
+    new WebSearchService(deps.db, secretsKeyFor(deps.config), {
+      ...(deps.config.managedSearch?.endpointUrl
+        ? { managedSearchEndpoint: deps.config.managedSearch.endpointUrl }
+        : {}),
+    });
   const executor = new LocalRunExecutor({
     db: deps.db,
     config: deps.config,
@@ -3489,6 +3494,10 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       },
       webSearch: {
         canManage: canManageWebSearch(auth),
+        managedSearch: {
+          configured: Boolean(deps.config.managedSearch?.endpointUrl),
+          provider: "remote",
+        },
       },
       tools: {
         httpConnections: true,
@@ -20533,7 +20542,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { error: { code: "FORBIDDEN", message: "web_search:manage permission or admin role required" } };
     }
     const view = await webSearch.masked(auth.tenantId);
-    return { ...view.settings, providers: view.providers, usage: view.usage };
+    return { ...view.settings, providers: view.providers, usage: view.usage, managedSearch: view.managedSearch };
   });
 
   app.put("/v1/web-search", async (request, reply) => {
@@ -20549,7 +20558,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         provider: view.settings.provider,
         enabled: view.settings.enabled,
       });
-      return { ...view.settings, providers: view.providers, usage: view.usage };
+      return { ...view.settings, providers: view.providers, usage: view.usage, managedSearch: view.managedSearch };
     } catch (error) {
       reply.code(400);
       return {
@@ -20597,7 +20606,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { error: { code: "FORBIDDEN", message: "web_search:manage permission or admin role required" } };
     }
     const view = await webSearch.masked(auth.tenantId);
-    return { usage: view.usage, settings: view.settings };
+    return { usage: view.usage, settings: view.settings, managedSearch: view.managedSearch };
   });
 
   app.delete("/v1/web-search/credentials/:provider", async (request, reply) => {
@@ -20612,7 +20621,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       await audit(deps.db, auth, "web_search.credential.delete", "tenant", auth.tenantId, {
         provider,
       });
-      return { ...view.settings, providers: view.providers, usage: view.usage };
+      return { ...view.settings, providers: view.providers, usage: view.usage, managedSearch: view.managedSearch };
     } catch (error) {
       reply.code(400);
       return {

@@ -15,7 +15,7 @@ Nexus provides the headless control plane and operational layer around agent exe
 - **Agent versioning & deployments:** Author drafts, publish immutable versions, and pin deployments cleanly.
 - **Sessions & streaming:** Manage root and child session trees, transcripts, steering, resume, and live SSE event streams.
 - **Tools & MCP:** Register PostgreSQL-backed tools, bind them per agent, and connect external MCP servers.
-- **Knowledge & web search:** Ingest documents (PDF, DOCX, PPTX, Markdown, HTML, CSV, JSON) for hybrid retrieval with citations, plus Tavily, Brave, and Exa web search.
+- **Knowledge & web search:** Ingest documents (PDF, DOCX, PPTX, Markdown, HTML, CSV, JSON) for hybrid retrieval with citations, plus Tavily, Brave, and Exa web search and optional KasiTek managed search grants.
 - **Human in the loop:** Configure approval policies, inspect pending requests, and record approve or deny decisions.
 - **Flexible execution modes:** Run agents `inline` in the API process, through a PostgreSQL `queue` worker, or via `engine` mode for step-level crash recovery.
 - **Multi-tenant operations:** Tenant isolation, scoped API keys, quotas, rate limits, Prometheus metrics, and audit logs.

@@ -395,6 +395,12 @@ back to Web Search. If searches fail, check the provider key, daily quota,
 and the provider’s status page. Cache entries are tenant-scoped and expire
 automatically; no manual purge is normally needed.
 
+Managed web search is an explicit self-hosted opt-in: set `KASITEK_SEARCH_URL`
+to the Cloud `POST /v1/search` endpoint and configure the `remote` provider
+with a scoped workspace grant from hosted Nexus. No Tavily, Brave or Exa key
+enters the Agent Server. Existing BYOK search credentials remain independent.
+See [Managed web search opt-in](managed-web-search.md).
+
 ## Evaluation governance and worker operations
 
 - **Capture evidence:** `POST /v1/evaluations/captures` stores a sanitized transform before persistence; `POST /v1/evaluations/captures/:id/withdraw` purges sanitized content and invalidates dependent suite evidence/runs. Reviewers with `evaluations:review` approve controls via `POST .../review`; destination suite drafts are never auto-published.

@@ -49,6 +49,30 @@ export interface SaveWebSearchSettingsInput {
   fetchCacheTtlSeconds?: number;
 }
 
+export const MANAGED_WEB_SEARCH_PROVIDER = "remote" as const;
+export const MANAGED_WEB_SEARCH_NAME = "Nexus Search";
+
+export function normalizeWebSearchEndpoint(raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    throw new Error("Managed web search endpoint must be a valid URL");
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw new Error("Managed web search endpoint must use http or https");
+  }
+  if (url.username || url.password) {
+    throw new Error("Managed web search endpoint must not include credentials");
+  }
+  if (url.search || url.hash) {
+    throw new Error("Managed web search endpoint must not include a query or fragment");
+  }
+  const pathname = url.pathname.replace(/\/+$/, "");
+  url.pathname = pathname || "/";
+  return url.toString().replace(/\/+$/, "");
+}
+
 export const DEFAULT_WEB_SEARCH_SETTINGS: Omit<WebSearchSettings, "tenantId"> = {
   provider: "tavily",
   enabled: false,
@@ -154,14 +178,26 @@ export async function listWebSearchCredentials(
     [tenantId],
   );
   const byProvider = new Map(rows.map((row) => [row.provider, row]));
-  return (Object.keys(WEB_SEARCH_PROVIDER_PRESETS) as WebSearchProviderId[]).map((provider) => {
-    const row = byProvider.get(provider);
-    return {
-      provider,
-      hasApiKey: Boolean(row),
-      ...(row?.base_url ? { baseUrl: row.base_url } : {}),
-    };
-  });
+  const providers = (Object.keys(WEB_SEARCH_PROVIDER_PRESETS) as WebSearchProviderId[]).map(
+    (provider): MaskedWebSearchCredential => {
+      const row = byProvider.get(provider);
+      return {
+        provider,
+        hasApiKey: Boolean(row),
+        ...(row?.base_url ? { baseUrl: row.base_url } : {}),
+      };
+    },
+  );
+  const remoteRow = byProvider.get(MANAGED_WEB_SEARCH_PROVIDER);
+  if (remoteRow) {
+    providers.push({
+      provider: MANAGED_WEB_SEARCH_PROVIDER,
+      hasApiKey: true,
+      ...(remoteRow.base_url ? { baseUrl: remoteRow.base_url } : {}),
+      managed: true,
+    });
+  }
+  return providers;
 }
 
 export async function saveWebSearchSettings(
@@ -169,6 +205,7 @@ export async function saveWebSearchSettings(
   tenantId: string,
   input: SaveWebSearchSettingsInput,
   secret: string,
+  options: { managedSearchEndpoint?: string } = {},
 ): Promise<WebSearchSettings> {
   const existing = await getWebSearchSettings(db, tenantId);
   const provider = input.provider ?? existing.provider;
@@ -184,26 +221,46 @@ export async function saveWebSearchSettings(
   if (!existingCredential && !apiKey) {
     throw new Error(`WEB_SEARCH_CREDENTIAL_MISSING: add an API key for ${provider}`);
   }
+  const requestedBaseUrl = input.baseUrl?.trim() || null;
+  let storedBaseUrl: string | null = requestedBaseUrl;
+  if (provider === MANAGED_WEB_SEARCH_PROVIDER) {
+    const managedEndpoint = options.managedSearchEndpoint?.trim();
+    if (!managedEndpoint) {
+      throw new Error(
+        "MANAGED_SEARCH_NOT_CONFIGURED: managed web search is not enabled on this Agent Server. Set KASITEK_SEARCH_URL.",
+      );
+    }
+    const fixedEndpoint = normalizeWebSearchEndpoint(managedEndpoint);
+    if (requestedBaseUrl && normalizeWebSearchEndpoint(requestedBaseUrl) !== fixedEndpoint) {
+      throw new Error(
+        "ENDPOINT_NOT_ALLOWED: managed web search uses the endpoint fixed by Agent Server operator configuration",
+      );
+    }
+    // Never persist a caller-supplied destination for the managed provider.
+    storedBaseUrl = null;
+  } else if (storedBaseUrl === null) {
+    storedBaseUrl = existingCredential?.base_url ?? null;
+  }
   if (apiKey) {
     await db.query(
       `insert into web_search_credentials(tenant_id, provider, encrypted_api_key, base_url)
        values ($1, $2, $3, $4)
        on conflict (tenant_id, provider) do update
          set encrypted_api_key = excluded.encrypted_api_key,
-             base_url = coalesce(excluded.base_url, web_search_credentials.base_url),
+             base_url = excluded.base_url,
              updated_at = now()`,
       [
         tenantId,
         provider,
         encryptUiSecret(secret, apiKey),
-        input.baseUrl === undefined ? null : input.baseUrl?.trim() || null,
+        storedBaseUrl,
       ],
     );
-  } else if (input.baseUrl !== undefined) {
+  } else if (provider !== MANAGED_WEB_SEARCH_PROVIDER && input.baseUrl !== undefined) {
     await db.query(
       `update web_search_credentials set base_url = $3, updated_at = now()
        where tenant_id = $1 and provider = $2`,
-      [tenantId, provider, input.baseUrl?.trim() || null],
+      [tenantId, provider, requestedBaseUrl],
     );
   }
 
