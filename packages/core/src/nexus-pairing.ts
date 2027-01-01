@@ -2384,12 +2384,18 @@ export async function createNexusEntitlementAssertion(
     );
   }
   const expected = input.endpointOrigin?.replace(/\/+$/, "");
-  const row =
-    (expected &&
-      rows.find(
+  const row = expected
+    ? rows.find(
         (entry) => entry.cloud_issuer.replace(/\/+$/, "") === expected,
-      )) ||
-    rows[0]!;
+      )
+    : rows[0];
+  if (!row) {
+    throw new PairingError(
+      409,
+      "PAIRING_REQUIRED",
+      "No active Nexus Cloud pairing matches the configured entitlement origin",
+    );
+  }
   const identity = await loadServerIdentity(db, config);
   if (identity.serverId !== row.server_id) {
     throw new PairingError(

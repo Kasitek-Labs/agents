@@ -236,6 +236,7 @@ describe("managed web search remote provider", () => {
     const base = {
       DATABASE_URL: databaseUrl,
       SECRETS_KEY: SECRETS_KEY,
+      KASITEK_ENTITLEMENTS_URL: "https://cloud.example.test",
     };
     expect(() => configFromEnv({ ...base, KASITEK_SEARCH_URL: "http://search.example.com/v1/search" })).toThrow(
       /https, or http on loopback/,

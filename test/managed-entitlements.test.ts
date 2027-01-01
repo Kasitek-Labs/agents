@@ -13,6 +13,11 @@ import {
 import { LocalRunExecutor } from "../packages/core/src/executor.js";
 import { encryptUiSecret } from "../packages/core/src/ui-auth.js";
 import {
+  EntitlementError,
+  managedLimit,
+  type ManagedEntitlementSnapshot,
+} from "../packages/core/src/managed-entitlements.js";
+import {
   defaultChannelUsageLimits,
   dispatchDueChannelOutboundDeliveries,
   processDueChannelInboundEvents,
@@ -55,7 +60,7 @@ function makeSnapshot(overrides: Partial<MockSnapshot> = {}): MockSnapshot {
     version: 1,
     accountId: "acct-1",
     product: "agents",
-    tenantId: TENANT_ID,
+    tenantId: WORKSPACE_ID,
     revision: `rev-${now.getTime()}`,
     access: "active",
     plan: { key: "kasitek-pro", name: "Pro", version: 1 },
@@ -85,6 +90,9 @@ function makeSnapshot(overrides: Partial<MockSnapshot> = {}): MockSnapshot {
 interface MockCloud {
   baseUrl: string;
   snapshot: MockSnapshot;
+  configured: boolean;
+  managed: boolean;
+  workspaceId: string;
   calls: Array<{ path: string; authorization: string | null; payload: Record<string, unknown> }>;
   close: () => Promise<void>;
 }
@@ -98,6 +106,9 @@ async function startMockCloud(): Promise<MockCloud> {
   const state: MockCloud = {
     baseUrl: "",
     snapshot: makeSnapshot(),
+    configured: true,
+    managed: true,
+    workspaceId: WORKSPACE_ID,
     calls: [],
     close: async () => undefined,
   };
@@ -105,7 +116,7 @@ async function startMockCloud(): Promise<MockCloud> {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk as Buffer));
     const raw = Buffer.concat(chunks).toString("utf8");
-    let payload: Record<string, unknown> = {};
+    let payload: Record<string, unknown>;
     try {
       payload = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
     } catch {
@@ -124,9 +135,9 @@ async function startMockCloud(): Promise<MockCloud> {
     response.writeHead(200, { "content-type": "application/json" });
     response.end(
       JSON.stringify({
-        configured: true,
-        managed: true,
-        workspaceId: WORKSPACE_ID,
+        configured: state.configured,
+        managed: state.managed,
+        workspaceId: state.workspaceId,
         snapshot: state.snapshot,
         token: "header.payload.signature",
       }),
@@ -498,6 +509,106 @@ describe("Nexus managed entitlements", () => {
     expect(restored.json.appearance.showBranding).toBe(false);
   });
 
+  it("fails closed when configured is false, snapshots are stale or identity does not match", async () => {
+    cloud!.configured = false;
+    const notConfigured = await api("POST", "/v1/agents", {
+      name: "Configured false agent",
+      config: { instructions: "Help.", model: { model: "scripted" } },
+    });
+    expect(notConfigured.status).toBe(503);
+    expect(notConfigured.json.error.code).toBe("ENTITLEMENTS_NOT_CONFIGURED");
+    const afterNotConfigured = await db.one<{ count: string }>(
+      `select count(*)::text as count from agents where tenant_id = $1`,
+      [TENANT_ID],
+    );
+    expect(afterNotConfigured?.count).toBe("0");
+
+    cloud!.configured = true;
+    cloud!.snapshot = makeSnapshot({
+      expiresAt: new Date(Date.now() - 1_000).toISOString(),
+    });
+    const stale = await api("POST", "/v1/agents", {
+      name: "Stale agent",
+      config: { instructions: "Help.", model: { model: "scripted" } },
+    });
+    expect(stale.status).toBe(503);
+    expect(stale.json.error.code).toBe("ENTITLEMENTS_STALE");
+
+    cloud!.snapshot = makeSnapshot({ tenantId: "ws-another-workspace" });
+    const wrongTenant = await api("POST", "/v1/agents", {
+      name: "Wrong tenant agent",
+      config: { instructions: "Help.", model: { model: "scripted" } },
+    });
+    expect(wrongTenant.status).toBe(503);
+    expect(wrongTenant.json.error.code).toBe("ENTITLEMENTS_INVALID");
+
+    cloud!.snapshot = makeSnapshot({ product: "growth" });
+    const wrongProduct = await api("POST", "/v1/agents", {
+      name: "Wrong product agent",
+      config: { instructions: "Help.", model: { model: "scripted" } },
+    });
+    expect(wrongProduct.status).toBe(503);
+    expect(wrongProduct.json.error.code).toBe("ENTITLEMENTS_INVALID");
+
+    cloud!.snapshot = makeSnapshot();
+    cloud!.workspaceId = "ws-other-envelope";
+    const wrongWorkspace = await api("POST", "/v1/agents", {
+      name: "Wrong workspace agent",
+      config: { instructions: "Help.", model: { model: "scripted" } },
+    });
+    expect(wrongWorkspace.status).toBe(503);
+    expect(wrongWorkspace.json.error.code).toBe("ENTITLEMENTS_INVALID");
+    const finalCount = await db.one<{ count: string }>(
+      `select count(*)::text as count from agents where tenant_id = $1`,
+      [TENANT_ID],
+    );
+    expect(finalCount?.count).toBe("0");
+  });
+
+  it("treats a missing hard limit as invalid, an explicit null as unlimited and zero as zero", async () => {
+    const base = makeSnapshot();
+    const missingLimits = { ...base.limits };
+    delete missingLimits["limit.agent_count"];
+    cloud!.snapshot = makeSnapshot({ limits: missingLimits });
+    const missing = await api("POST", "/v1/agents", {
+      name: "Missing limit agent",
+      config: { instructions: "Help.", model: { model: "scripted" } },
+    });
+    expect(missing.status).toBe(503);
+    expect(missing.json.error.code).toBe("ENTITLEMENTS_INVALID");
+    expect(missing.json.error.details).toMatchObject({ limitKey: "limit.agent_count" });
+
+    const snapshot = base as unknown as ManagedEntitlementSnapshot;
+    expect(() => managedLimit(snapshot, "limit.agent_count_missing")).toThrow(EntitlementError);
+    expect(managedLimit({ ...snapshot, limits: { ...snapshot.limits, "limit.agent_count": null } }, "limit.agent_count")).toBeNull();
+    expect(managedLimit({ ...snapshot, limits: { ...snapshot.limits, "limit.agent_count": 0 } }, "limit.agent_count")).toBe(0);
+
+    cloud!.snapshot = makeSnapshot({
+      limits: { ...makeSnapshot().limits, "limit.agent_count": null },
+    });
+    const unlimited = await api("POST", "/v1/agents", {
+      name: "Unlimited agent",
+      config: { instructions: "Help.", model: { model: "scripted" } },
+    });
+    expect(unlimited.status).toBe(200);
+
+    cloud!.snapshot = makeSnapshot({
+      limits: { ...makeSnapshot().limits, "limit.agent_count": 0 },
+    });
+    const zero = await api("POST", "/v1/agents", {
+      name: "Zero limit agent",
+      config: { instructions: "Help.", model: { model: "scripted" } },
+    });
+    expect(zero.status).toBe(403);
+    expect(zero.json.error.code).toBe("BILLING_LIMIT_REACHED");
+    expect(zero.json.error.details).toMatchObject({ limit: 0 });
+    const count = await db.one<{ count: string }>(
+      `select count(*)::text as count from agents where tenant_id = $1`,
+      [TENANT_ID],
+    );
+    expect(count?.count).toBe("1");
+  });
+
   it("gates connected channel inbound/outbound work and worker execution after downgrade", async () => {
     const projectId = "project-channel-ent";
     const environmentId = "env-channel-ent";
@@ -689,6 +800,50 @@ describe("Nexus managed entitlements", () => {
 });
 
 describe("managed entitlement config", () => {
+  it("requires KASITEK_ENTITLEMENTS_URL on managed paths while keeping standalone and BYOK explicit", () => {
+    const base = {
+      DATABASE_URL: databaseUrl,
+      API_KEY: API_KEY,
+    };
+    expect(() =>
+      configFromEnv({
+        ...base,
+        KASITEK_INFERENCE_URL: "http://127.0.0.1:4160/v1/inference",
+      }),
+    ).toThrow(/KASITEK_ENTITLEMENTS_URL is required/);
+    expect(() =>
+      configFromEnv({
+        ...base,
+        KASITEK_SEARCH_URL: "http://127.0.0.1:4160/v1/search",
+      }),
+    ).toThrow(/KASITEK_ENTITLEMENTS_URL is required/);
+    expect(() =>
+      configFromEnv({
+        ...base,
+        NEXUS_ENROLL_TOKEN: `nxe_${"a".repeat(40)}`,
+        NEXUS_ENROLL_ISSUER: "https://cloud.example.test",
+      }),
+    ).toThrow(/KASITEK_ENTITLEMENTS_URL is required/);
+
+    const managed = configFromEnv({
+      ...base,
+      KASITEK_INFERENCE_URL: "https://cloud.example.test/v1/inference",
+      KASITEK_SEARCH_URL: "https://cloud.example.test/v1/search",
+      KASITEK_ENTITLEMENTS_URL: "https://cloud.example.test",
+    });
+    expect(managed.managedInference).toEqual({ endpointUrl: "https://cloud.example.test/v1/inference" });
+    expect(managed.managedSearch).toEqual({ endpointUrl: "https://cloud.example.test/v1/search" });
+    expect(managed.managedEntitlements).toEqual({ endpointUrl: "https://cloud.example.test" });
+
+    const standalone = configFromEnv({
+      ...base,
+      OPENAI_API_KEY: "sk-byok-explicit",
+    });
+    expect(standalone.managedEntitlements).toBeUndefined();
+    expect(standalone.managedInference).toBeUndefined();
+    expect(standalone.managedSearch).toBeUndefined();
+  });
+
   it("parses KASITEK_ENTITLEMENTS_URL as an explicit opt-in", () => {
     const parsed = configFromEnv({
       DATABASE_URL: databaseUrl,

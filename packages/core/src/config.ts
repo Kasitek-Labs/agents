@@ -512,6 +512,14 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
   if (parsed.NEXUS_ENROLL_PERMISSIONS && (!enrollPermissions || enrollPermissions.length === 0)) {
     throw new Error("NEXUS_ENROLL_PERMISSIONS must include at least one permission");
   }
+  if (
+    (parsed.KASITEK_INFERENCE_URL || parsed.KASITEK_SEARCH_URL || enrollToken) &&
+    !parsed.KASITEK_ENTITLEMENTS_URL
+  ) {
+    throw new Error(
+      "KASITEK_ENTITLEMENTS_URL is required when managed inference, managed search or Nexus enrollment is configured",
+    );
+  }
   const baseUrl =
     parsed.OPENAI_BASE_URL ??
     (parsed.OPENROUTER_API_KEY ? "https://openrouter.ai/api/v1" : undefined);

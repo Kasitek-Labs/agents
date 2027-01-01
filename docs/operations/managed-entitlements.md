@@ -2,12 +2,19 @@
 
 Status: current as of 2027-01-01.
 
-The Agent Server can enforce Nexus Cloud product entitlements when it is paired
-to a Cloud workspace and the operator explicitly sets `KASITEK_ENTITLEMENTS_URL`.
-Without that setting the server remains in standalone/BYOK mode: no entitlement
-fetch, no Cloud dependency and no change to existing model, search or tool
-configuration. The URL is the paired Cloud origin; HTTP is allowed only for
-loopback development addresses.
+The Agent Server enforces Nexus Cloud product entitlements when it is paired to
+a Cloud workspace and `KASITEK_ENTITLEMENTS_URL` is configured. A server with no
+managed path configured remains in standalone/BYOK mode without that setting: no
+entitlement fetch, no Cloud dependency and no change to existing BYOK model,
+search or tool configuration. The URL is the paired Cloud origin; HTTP is allowed
+only for loopback development addresses.
+
+`KASITEK_ENTITLEMENTS_URL` is required whenever a managed path is configured:
+`KASITEK_INFERENCE_URL`, `KASITEK_SEARCH_URL` or startup Nexus enrollment
+(`NEXUS_ENROLL_TOKEN`/`NEXUS_ENROLL_ISSUER`). Startup fails instead of running a
+managed server without the entitlement gate. Cloud enrollment setup output
+includes `KASITEK_ENTITLEMENTS_URL=<Cloud issuer>` with the enrollment token so
+provisioned hosts receive both settings.
 
 ## Snapshot fetch
 
@@ -29,9 +36,22 @@ Billing snapshot plus its signed token:
 }
 ```
 
-`configured: false` keeps enforcement dormant. Missing pairing, unavailable
-Cloud, invalid snapshots and unresolved keys fail closed with `503`/`403`
-rather than falling back to unbounded managed operation.
+Because the deployment explicitly enabled managed enforcement,
+`configured: false` fails closed with `503 ENTITLEMENTS_NOT_CONFIGURED` rather
+than falling back to ungated operation. Missing pairing, unavailable Cloud,
+missing limits, invalid or mismatched snapshots and expired snapshots also fail
+closed with `503`/`403`.
+
+The Agent Server validates the response identity itself: `workspaceId` must match
+the paired workspace carried in its assertion, the snapshot `product` must be
+`agents`, `tenantId` must match that Cloud workspace, and `issuedAt`/`expiresAt`
+must be valid with an unexpired freshness window. It does not verify the Billing
+signature token on the returned snapshot. Cloud verifies the Billing snapshot
+through the real Billing client before returning it, while the Agent Server
+trusts the JSON returned over its authenticated request to the configured Cloud
+origin (HTTPS, except loopback HTTP for local development). This is Cloud-service
+trust backed by transport security and the Agent Server assertion, not
+independent cryptographic verification of the Billing token on the Agent host.
 
 Access states follow the approved policy:
 
@@ -43,7 +63,9 @@ Access states follow the approved policy:
 ## Enforced boundaries
 
 All checks use the existing Billing snapshot limits/features; there is no
-parallel counter or accounting store in the Agent Server.
+parallel counter or accounting store in the Agent Server. An explicit `null`
+limit means unlimited; a missing sold hard-limit key is an invalid snapshot and
+fails closed instead of becoming unlimited.
 
 | Capability | Enforcement |
 | --- | --- |
@@ -59,7 +81,10 @@ The server does not retry entitlement denials as transient provider failures.
 ## Catalog gaps
 
 The current Agent Server has no implementation for these catalog capabilities,
-so they are not invented or silently mapped to unrelated behavior:
+so they are not invented or silently mapped to unrelated behavior. The commercial
+catalog currently offers these entries as implemented/hard-limit entitlements;
+that conflict needs an owner decision on either implementing the capability or
+removing/adjusting the sold offer:
 
 - `agents.feature.handoff` (human shared-inbox handoff): only agent-to-agent
   handoff configuration and conversation `paused_handoff` status exist; there
@@ -75,7 +100,8 @@ so they are not invented or silently mapped to unrelated behavior:
 1. Pair the Agent Server to the Cloud workspace and confirm the pairing is
    active.
 2. Set `KASITEK_ENTITLEMENTS_URL` to the paired Cloud origin (for local
-   development, for example `http://127.0.0.1:4160`).
+   development, for example `http://127.0.0.1:4160`). This is required whenever
+   managed inference, managed search or startup enrollment is enabled.
 3. Start the API and workers. All processes that execute runs or deliver
    channel/workflow work must receive the same setting.
 4. Verify with a direct API request: denial after setting the workspace to a

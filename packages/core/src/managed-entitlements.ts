@@ -75,18 +75,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function parseSnapshot(value: unknown): ManagedEntitlementSnapshot {
-  if (!isRecord(value)) {
-    throw new EntitlementError(
-      503,
-      "ENTITLEMENTS_INVALID",
-      "Managed entitlement snapshot is invalid",
-    );
-  }
+const NEXUS_ENTITLEMENT_PRODUCT = "agents";
+const MAX_FUTURE_ISSUE_SKEW_MS = 60_000;
+
+function invalidSnapshot(message = "Managed entitlement snapshot is invalid"): never {
+  throw new EntitlementError(503, "ENTITLEMENTS_INVALID", message);
+}
+
+function parseSnapshot(
+  value: unknown,
+  expected: { workspaceId: string; now?: number },
+): ManagedEntitlementSnapshot {
+  if (!isRecord(value)) invalidSnapshot();
   const access = value.access;
   if (
     value.version !== 1 ||
     typeof value.accountId !== "string" ||
+    value.accountId.trim().length === 0 ||
     typeof value.product !== "string" ||
     typeof value.tenantId !== "string" ||
     typeof value.revision !== "string" ||
@@ -99,11 +104,44 @@ function parseSnapshot(value: unknown): ManagedEntitlementSnapshot {
     typeof value.issuedAt !== "string" ||
     typeof value.expiresAt !== "string"
   ) {
+    invalidSnapshot();
+  }
+  if (value.product !== NEXUS_ENTITLEMENT_PRODUCT) {
+    invalidSnapshot("Managed entitlement snapshot product does not match Nexus");
+  }
+  if (value.tenantId !== expected.workspaceId) {
+    invalidSnapshot("Managed entitlement snapshot workspace does not match the paired workspace");
+  }
+  for (const [key, raw] of Object.entries(value.limits)) {
+    if (
+      raw !== null &&
+      typeof raw !== "number" &&
+      (typeof raw !== "string" || !Number.isFinite(Number(raw.trim())))
+    ) {
+      invalidSnapshot(`Managed entitlement limit ${key} is invalid`);
+    }
+    if (typeof raw === "number" && (!Number.isFinite(raw) || raw < 0)) {
+      invalidSnapshot(`Managed entitlement limit ${key} is invalid`);
+    }
+  }
+  const now = expected.now ?? Date.now();
+  const issuedAt = Date.parse(value.issuedAt);
+  const expiresAt = Date.parse(value.expiresAt);
+  if (!Number.isFinite(issuedAt) || !Number.isFinite(expiresAt)) {
+    invalidSnapshot("Managed entitlement snapshot validity is invalid");
+  }
+  if (issuedAt > now + MAX_FUTURE_ISSUE_SKEW_MS) {
+    invalidSnapshot("Managed entitlement snapshot issuedAt is in the future");
+  }
+  if (expiresAt <= now) {
     throw new EntitlementError(
       503,
-      "ENTITLEMENTS_INVALID",
-      "Managed entitlement snapshot is invalid",
+      "ENTITLEMENTS_STALE",
+      "Managed entitlement snapshot has expired",
     );
+  }
+  if (expiresAt <= issuedAt) {
+    invalidSnapshot("Managed entitlement snapshot validity is invalid");
   }
   return value as unknown as ManagedEntitlementSnapshot;
 }
@@ -162,8 +200,18 @@ export function managedLimit(
   snapshot: ManagedEntitlementSnapshot,
   key: string,
 ): number | null {
+  if (!Object.prototype.hasOwnProperty.call(snapshot.limits, key) || snapshot.limits[key] === undefined) {
+    throw new EntitlementError(
+      503,
+      "ENTITLEMENTS_INVALID",
+      `Managed entitlement snapshot is missing limit ${key}`,
+      { limitKey: key },
+    );
+  }
   const raw = snapshot.limits[key];
-  if (raw === null || raw === undefined) return null;
+  // An explicit null is the catalog's unlimited value. A missing key is not
+  // unlimited: the snapshot did not prove the sold hard limit.
+  if (raw === null) return null;
   const parsed =
     typeof raw === "number" ? raw : Number(String(raw).trim());
   if (!Number.isFinite(parsed) || parsed < 0) return 0;
@@ -270,15 +318,31 @@ export class ManagedEntitlements {
         "Managed entitlement response is invalid",
       );
     }
-    if (payload.configured === false) return null;
-    if (payload.configured !== true) {
+    if (payload.configured === false) {
+      // KASITEK_ENTITLEMENTS_URL was explicitly configured on this deployment.
+      // A Cloud workspace without billing configured must not turn that explicit
+      // managed gate back into standalone/unenforced operation.
+      throw new EntitlementError(
+        503,
+        "ENTITLEMENTS_NOT_CONFIGURED",
+        "Managed entitlement enforcement is configured but billing is not configured for this workspace",
+      );
+    }
+    if (payload.configured !== true || payload.managed !== true) {
       throw new EntitlementError(
         503,
         "ENTITLEMENTS_INVALID",
         "Managed entitlement response is invalid",
       );
     }
-    return parseSnapshot(payload.snapshot);
+    if (typeof payload.workspaceId !== "string" || payload.workspaceId !== assertion.workspaceId) {
+      throw new EntitlementError(
+        503,
+        "ENTITLEMENTS_INVALID",
+        "Managed entitlement response workspace does not match the paired workspace",
+      );
+    }
+    return parseSnapshot(payload.snapshot, { workspaceId: assertion.workspaceId });
   }
 
   async requireFeatures(
