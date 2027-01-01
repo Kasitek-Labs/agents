@@ -1420,14 +1420,14 @@ export async function getConversationAnalytics(
       and u.created_at < ${ctx.toP}::timestamptz
   ),
   trend_new as (
-    select date_trunc(${groupUnitP}::text, co.created_at) as bucket, count(*)::int as count
+    select date_trunc(${groupUnitP}::text, co.created_at at time zone 'UTC') at time zone 'UTC' as bucket, count(*)::int as count
     from cohort co
     where co.created_at >= ${ctx.fromP}::timestamptz
       and co.created_at < ${ctx.toP}::timestamptz
     group by 1
   ),
   trend_messages as (
-    select date_trunc(${groupUnitP}::text, t.created_at) as bucket, count(*)::int as count
+    select date_trunc(${groupUnitP}::text, t.created_at at time zone 'UTC') at time zone 'UTC' as bucket, count(*)::int as count
     from session_transcript t
     join cohort co on co.session_id = t.session_id
     where t.ui_visible = true
@@ -1489,7 +1489,7 @@ export async function getConversationAnalytics(
     left join agent_messages am on am.agent_id = ast.agent_id
   ),
   busy_weekday as (
-    select extract(dow from t.created_at)::int as weekday, count(*)::int as messages
+    select extract(dow from (t.created_at at time zone 'UTC'))::int as weekday, count(*)::int as messages
     from session_transcript t
     join cohort co on co.session_id = t.session_id
     where t.ui_visible = true
@@ -1500,7 +1500,7 @@ export async function getConversationAnalytics(
     group by 1
   ),
   busy_hour as (
-    select extract(hour from t.created_at)::int as hour, count(*)::int as messages
+    select extract(hour from (t.created_at at time zone 'UTC'))::int as hour, count(*)::int as messages
     from session_transcript t
     join cohort co on co.session_id = t.session_id
     where t.ui_visible = true
