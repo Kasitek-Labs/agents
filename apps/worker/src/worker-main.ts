@@ -48,6 +48,7 @@ const webhookDispatcher = new WebhookDispatcher(
 const channelDelivery = new ChannelDeliveryRuntime(db, {
   secretsKey: secretsKeyFor(config),
   workerId: `${config.workerId}-channels`,
+  config,
 });
 async function startEvaluationReconciler(signal: AbortSignal, intervalMs = 30_000): Promise<void> {
   while (!signal.aborted) {

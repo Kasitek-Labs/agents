@@ -119,6 +119,11 @@ import type { WebSearchServicePort } from "./web-search/contracts.js";
 import { isToolSandboxSafe } from "./evaluations/isolation.js";
 import { assertOutboundEffectsAllowed } from "./quarantine.js";
 import {
+  EntitlementError,
+  createManagedEntitlements,
+  type ManagedEntitlements,
+} from "./managed-entitlements.js";
+import {
   createAgentsMemoryClientFactory,
   type AgentsMemoryClientFactory,
 } from "./memory/client.js";
@@ -150,6 +155,7 @@ interface ExecutorOptions {
   webSearch?: WebSearchServicePort;
   memoryClients?: AgentsMemoryClientFactory;
   productTelemetry?: ProductTelemetryClient;
+  managedEntitlements?: ManagedEntitlements;
 }
 
 interface AgentKnowledgeResolution {
@@ -1124,9 +1130,45 @@ export class LocalRunExecutor implements RunExecutor {
   private readonly sessionLocks = new Map<string, Promise<void>>();
 
   private readonly memoryClients: AgentsMemoryClientFactory;
+  private readonly managedEntitlements: ManagedEntitlements;
 
   constructor(private readonly options: ExecutorOptions) {
     this.memoryClients = options.memoryClients ?? createAgentsMemoryClientFactory(options.db);
+    this.managedEntitlements =
+      options.managedEntitlements ?? createManagedEntitlements(options.db, options.config);
+  }
+
+  private async failRunForEntitlement(
+    run: RunRow,
+    error: EntitlementError,
+    claim?: RunClaim,
+  ): Promise<void> {
+    const { db } = this.options;
+    await db.query(
+      `update runs set status = 'failed', error = $2::jsonb, updated_at = now()
+       where id = $1 and status not in ('completed', 'failed', 'cancelled', 'handoff')`,
+      [
+        run.id,
+        JSON.stringify({
+          code: error.code,
+          message: error.message,
+          ...(error.details ? { details: error.details } : {}),
+        }),
+      ],
+    );
+    await releaseChannelSpendReservation(db, run.id).catch(() => undefined);
+    await this.appendEvent(
+      run,
+      "access.denied",
+      { reasonCode: error.code, code: error.code },
+      claim,
+    ).catch(() => undefined);
+    await this.appendEvent(
+      run,
+      "run.failed",
+      { message: error.message, code: error.code },
+      claim,
+    ).catch(() => undefined);
   }
 
   private accessDecisionFor(
@@ -1469,6 +1511,16 @@ export class LocalRunExecutor implements RunExecutor {
     const evaluationIsolated = evaluationIsolationRequested(run.input);
     const claim = options.claim;
     if (claim && !(await this.claimValid(claim))) throw new RunClaimLostError(runId);
+
+    try {
+      await this.managedEntitlements.requireExecution(run.tenant_id);
+    } catch (error) {
+      if (error instanceof EntitlementError) {
+        await this.failRunForEntitlement(run, error, claim);
+        return;
+      }
+      throw error;
+    }
 
     const sessionId = run.session_id;
     if (!sessionId) throw new Error(`Run ${run.id} has no session`);

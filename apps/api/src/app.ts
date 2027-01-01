@@ -54,6 +54,14 @@ import {
   type IntegrationPackageScope,
 } from "../../../packages/core/src/integration-packages.js";
 import { outboundEffectsDisabled } from "../../../packages/core/src/quarantine.js";
+import {
+  EntitlementError,
+  assertManagedLimit,
+  createManagedEntitlements,
+  hasManagedFeature,
+  type ManagedEntitlementSnapshot,
+  type ManagedEntitlements,
+} from "../../../packages/core/src/managed-entitlements.js";
 import { registerEvaluationTestScopeRoutes } from "./evaluation-test-scopes.js";
 import { registerConversationRoutes } from "./conversation-routes.js";
 import {
@@ -1637,6 +1645,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(error.statusCode).send(apiErrorResponse(reply, error));
       return;
     }
+    if (error instanceof EntitlementError) {
+      reply.code(error.statusCode).send({
+        error: {
+          code: error.code,
+          message: redactSecrets(error.message),
+          ...(error.details ? { details: error.details } : {}),
+          retryable: error.retryable,
+          requestId: request.id,
+        },
+      });
+      return;
+    }
     if (error instanceof PairingError) {
       reply.code(error.statusCode).send({
         error: { code: error.code, message: error.message, requestId: request.id },
@@ -1768,6 +1788,28 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         ? { managedSearchEndpoint: deps.config.managedSearch.endpointUrl }
         : {}),
     });
+  const managedEntitlements = createManagedEntitlements(deps.db, deps.config);
+  const assertManagedAgentCapacity = async (
+    client: Pick<PoolClient, "query">,
+    snapshot: ManagedEntitlementSnapshot,
+    tenantId: string,
+    increment = 1,
+  ): Promise<void> => {
+    await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [
+      `nexus:agent_count:${tenantId}`,
+    ]);
+    const count = await client.query<{ count: string }>(
+      `select count(*)::text as count from agents where tenant_id = $1`,
+      [tenantId],
+    );
+    assertManagedLimit(
+      snapshot,
+      "limit.agent_count",
+      Number(count.rows[0]?.count ?? 0),
+      increment,
+      "agents",
+    );
+  };
   const executor = new LocalRunExecutor({
     db: deps.db,
     config: deps.config,
@@ -1777,6 +1819,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     knowledge,
     mcp,
     memoryClients,
+    managedEntitlements,
     ...(deps.approvalClassifier ? { approvalClassifier: deps.approvalClassifier } : {}),
     ...(deps.generateSessionTitles ? { generateSessionTitles: true } : {}),
     productTelemetry,
@@ -5839,6 +5882,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
     requireWorkspaceAdmin(auth, scope.tenantId);
+    const managedSnapshot = await managedEntitlements.requireExecution(scope.tenantId);
     const body = (request.body ?? {}) as Record<string, unknown>;
     const result = await installIntegrationPackage(deps.db, {
       scope: integrationPackageScopeOf(scope),
@@ -5848,6 +5892,13 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       ...(body.acceptedTools !== undefined ? { acceptedTools: body.acceptedTools } : {}),
       ...(body.acceptedPermissions !== undefined ? { acceptedPermissions: body.acceptedPermissions } : {}),
       ...(body.previewDigest !== undefined ? { previewDigest: body.previewDigest } : {}),
+      ...(managedSnapshot
+        ? {
+            admitNewAgent: async (client: PoolClient) => {
+              await assertManagedAgentCapacity(client, managedSnapshot, scope.tenantId, 1);
+            },
+          }
+        : {}),
     }).catch(integrationPackageError);
     await audit(deps.db, auth, "integration_package.install", "integration_package_install", String(result.install.id), {
       packageName: result.install.package && (result.install.package as Record<string, unknown>).name,
@@ -5898,10 +5949,14 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       parsed.data as AgentVersionConfig,
       { requireActive: true, autoBind: deps.config.model.mode !== "deterministic" },
     );
+    const managedSnapshot = await managedEntitlements.requireExecution(scope.tenantId);
     const agentId = randomUUID();
     const versionId = randomUUID();
     try {
       await deps.db.tx(async (client) => {
+        if (managedSnapshot) {
+          await assertManagedAgentCapacity(client, managedSnapshot, scope.tenantId, 1);
+        }
         await client.query(
           `insert into agents(id, tenant_id, name, project_id, environment_id)
            values ($1, $2, $3, $4, $5)`,
@@ -5928,7 +5983,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         });
       });
     } catch (error) {
-      if (error instanceof ApiHttpError) throw error;
+      if (error instanceof ApiHttpError || error instanceof EntitlementError) throw error;
       return { error: { code: "INVALID_TOOL_REFERENCE", message: error instanceof Error ? error.message : String(error) } };
     }
     return {
@@ -6723,6 +6778,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         retryable: false,
       });
     }
+    await managedEntitlements.requireExecution(scope.tenantId);
     await assertBudgetAvailable(scope);
     const draft = await deps.db.one<Record<string, unknown>>(
       `select * from agent_drafts where id = $1 and tenant_id = $2`,
@@ -10787,6 +10843,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/workflow-runs", async (request, reply) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    await managedEntitlements.requireExecution(scope.tenantId);
     await assertBudgetAvailable(scope);
     const body = (request.body ?? {}) as Record<string, unknown>;
     if (typeof body.workflowId !== "string" || !body.workflowId) {
@@ -11380,6 +11437,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/workflow-triggers/tick", async (request) => {
     const auth = request.auth!;
     const scope = await resolveScope(deps.db, auth, "agents:write", requestedScope(request));
+    await managedEntitlements.requireExecution(scope.tenantId);
     const body = (request.body ?? {}) as Record<string, unknown>;
     let now = new Date();
     if (body.now !== undefined) {
@@ -12536,6 +12594,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       if (error instanceof QuotaExceededError) return quotaRejected(reply, error);
       throw error;
     }
+    const managedSnapshot = await managedEntitlements.requireExecution(auth.tenantId);
     const agentId = randomUUID();
     const versionId = randomUUID();
     const draftId = randomUUID();
@@ -12547,6 +12606,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         const target = await buildWorkspaceCreateScope(client, auth, targetProjectId);
         createdProjectId = target.agentProjectId;
         createdScope = target.scope;
+        if (managedSnapshot) {
+          await assertManagedAgentCapacity(client, managedSnapshot, auth.tenantId, 1);
+        }
         await client.query(
           `insert into agents(
              id, tenant_id, name, project_id, environment_id, lifecycle_mode, created_via
@@ -12608,7 +12670,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         });
       });
     } catch (error) {
-      if (error instanceof ApiHttpError) throw error;
+      if (error instanceof ApiHttpError || error instanceof EntitlementError) throw error;
       throw new ApiHttpError(
         400,
         "INVALID_TOOL_REFERENCE",
@@ -17202,6 +17264,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(404);
       return { error: { code: "NOT_FOUND", message: "session not found" } };
     }
+    await managedEntitlements.requireExecution(parentAccess.scope.tenantId);
     await assertBudgetAvailable({ tenantId: auth.tenantId });
     try {
       await checkQuota(deps.db, auth.tenantId, "sessions");
@@ -17703,6 +17766,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (!content) {
       throw new ApiHttpError(400, "INVALID_MESSAGE", "content is required", { retryable: false });
     }
+    await managedEntitlements.requireExecution(scope.tenantId);
     const sessionId = String(session.session_id);
     const owner = input.owner ?? chatOwnerForAuth(auth);
     const mode: "live" | "draft" = session.mode === "draft" ? "draft" : "live";
@@ -18321,6 +18385,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   app.post("/v1/sessions", async (request, reply) => {
     const auth = request.auth!;
     let scope = await resolveScope(deps.db, auth, "sessions:write", requestedScope(request));
+    await managedEntitlements.requireExecution(scope.tenantId);
     const body = (request.body ?? {}) as Record<string, any>;
     const mode: "live" | "draft" = body.mode === "draft" ? "draft" : "live";
     if (body.pinned !== undefined && typeof body.pinned !== "boolean") {
@@ -19473,6 +19538,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { error: { code: "INVALID_MESSAGE", message: "content is required" } };
     }
     if (session.kind !== "root" && session.kind !== "fork") {
+      await managedEntitlements.requireExecution(scope.tenantId);
       const loaded = await sessionHandle(
         { db: deps.db, config: deps.config, modelFactory: deps.modelFactory, knowledge, webSearch },
         effectiveAuth,
@@ -19725,6 +19791,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(400);
       return { error: { code: "INVALID_MESSAGE", message: "content is required" } };
     }
+    await managedEntitlements.requireExecution(access.scope.tenantId);
     const loaded = await sessionHandle({ db: deps.db, config: deps.config, modelFactory: deps.modelFactory, knowledge, webSearch }, auth, id);
     if (!loaded) {
       reply.code(404);
@@ -19753,6 +19820,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(400);
       return { error: { code: "INVALID_QUESTION", message: "question is required" } };
     }
+    await managedEntitlements.requireExecution(access.scope.tenantId);
     const loaded = await sessionHandle({ db: deps.db, config: deps.config, modelFactory: deps.modelFactory, knowledge, webSearch }, auth, id);
     if (!loaded) {
       reply.code(404);
@@ -19808,6 +19876,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       reply.code(400);
       return { error: { code: "INVALID_DECISION", message: "approved must be boolean" } };
     }
+    await managedEntitlements.requireExecution(access.scope.tenantId);
     const loaded = await sessionHandle({ db: deps.db, config: deps.config, modelFactory: deps.modelFactory, knowledge, webSearch }, auth, id);
     if (!loaded) {
       reply.code(404);
@@ -25591,18 +25660,39 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       );
       const paused = loaded.channel.status === "paused";
       const live = paused ? false : await publicChannelHasLiveDeployment(loaded.channel);
+      const managedSnapshot = await managedEntitlements.snapshotFor(loaded.channel.tenant_id);
+      const billingReason = !managedSnapshot
+        ? null
+        : managedSnapshot.access === "read_only"
+          ? "BILLING_READ_ONLY"
+          : managedSnapshot.access === "none"
+            ? "BILLING_REQUIRED"
+            : managedSnapshot.features["agents.feature.manage"] !== true
+              ? "BILLING_PLAN_REQUIRED"
+              : null;
+      const appearance = loaded.config.appearance
+        ? {
+            ...loaded.config.appearance,
+            showBranding:
+              managedSnapshot && !hasManagedFeature(managedSnapshot, "agents.feature.branding")
+                ? true
+                : loaded.config.appearance.showBranding,
+          }
+        : loaded.config.appearance;
       const reason = paused
         ? "CHANNEL_PAUSED"
         : !live
           ? "AGENT_NOT_DEPLOYED"
-          : loaded.config.allowedOrigins.length === 0
-            ? "MISSING_ORIGINS"
-            : null;
+          : billingReason
+            ? billingReason
+            : loaded.config.allowedOrigins.length === 0
+              ? "MISSING_ORIGINS"
+              : null;
       const available = reason === null;
       reply.header("cache-control", "no-store");
       return {
         publicKey: loaded.channel.public_key,
-        appearance: loaded.config.appearance,
+        appearance,
         available,
         paused,
         status: loaded.channel.status,
@@ -25629,6 +25719,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
         loaded.config.limits,
       );
       plainPublicBody(request.body, new Set());
+      await managedEntitlements.requireExecution(loaded.channel.tenant_id);
       await assertChannelTurnAvailable(loaded.channel.tenant_id, loaded.channel.id);
       try {
         await checkQuota(deps.db, loaded.channel.tenant_id, "sessions");

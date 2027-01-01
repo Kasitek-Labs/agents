@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import type { Database } from "../../../db/src/db.js";
+import type { ServerConfig } from "../config.js";
+import {
+  EntitlementError,
+  createManagedEntitlements,
+  type ManagedEntitlements,
+} from "../managed-entitlements.js";
 import { channelChatOwner, channelExecutionPrincipalId, ACTIVE_RUN_STATUSES, shortChatTitle } from "../chat.js";
 import { redactSecrets } from "../security.js";
 import { PgSessionTranscriptStore } from "../session-transcript.js";
@@ -752,6 +758,8 @@ export interface ProcessInboundOptions {
   workerId?: string;
   baseBackoffMs?: number;
   maxBackoffMs?: number;
+  config?: ServerConfig;
+  managedEntitlements?: ManagedEntitlements;
 }
 
 export interface InboundProcessSummary {
@@ -979,6 +987,19 @@ async function processClaimedInboundEvent(
         kind: "skipped",
         row: await markInboundSkipped(client, event, "CHANNEL_PAUSED", now),
       };
+    }
+    if (options.managedEntitlements?.enabled) {
+      try {
+        await options.managedEntitlements.requireExecution(channel.tenant_id);
+      } catch (error) {
+        if (error instanceof EntitlementError) {
+          return {
+            kind: "skipped",
+            row: await markInboundSkipped(client, event, error.code, now),
+          };
+        }
+        throw error;
+      }
     }
 
     let config: DeliveryChannelConfig;
@@ -1408,6 +1429,9 @@ export async function processDueChannelInboundEvents(
   options: ProcessInboundOptions = {},
 ): Promise<InboundProcessSummary> {
   const limit = Math.min(Math.max(Math.trunc(options.limit ?? 20), 1), 200);
+  const managedEntitlements =
+    options.managedEntitlements ??
+    (options.config ? createManagedEntitlements(db, options.config) : undefined);
   const summary: InboundProcessSummary = {
     processed: 0,
     queued: 0,
@@ -1422,7 +1446,10 @@ export async function processDueChannelInboundEvents(
     if (!claimed) break;
     summary.processed += 1;
     try {
-      const outcome = await processClaimedInboundEvent(db, claimed, options);
+      const outcome = await processClaimedInboundEvent(db, claimed, {
+        ...options,
+        ...(managedEntitlements ? { managedEntitlements } : {}),
+      });
       summary.events.push(serializeChannelDeliveryEvent(outcome.row));
       if (outcome.kind === "queued") summary.queued += 1;
       else if (outcome.kind === "skipped") summary.skipped += 1;
@@ -1671,6 +1698,8 @@ export interface ChannelDeliveryRuntimeOptions {
   maxAttempts?: number;
   outboundEffectsDisabled?: boolean;
   now?: () => Date;
+  config?: ServerConfig;
+  managedEntitlements?: ManagedEntitlements;
 }
 
 export interface ProcessOutboundOptions extends Omit<ChannelDeliveryRuntimeOptions, "now"> {
@@ -1945,6 +1974,20 @@ async function prepareOutboundAttempt(
         now,
       );
       return { kind: "cancelled", row };
+    }
+    const managedEntitlements =
+      options.managedEntitlements ??
+      (options.config ? createManagedEntitlements(db, options.config) : undefined);
+    if (managedEntitlements?.enabled) {
+      try {
+        await managedEntitlements.requireExecution(channel.tenant_id);
+      } catch (error) {
+        if (error instanceof EntitlementError) {
+          const row = await cancelOutboundBeforeSend(client, lockedEvent, error.code, now);
+          return { kind: "cancelled", row };
+        }
+        throw error;
+      }
     }
 
     let config: DeliveryChannelConfig;
@@ -2342,6 +2385,8 @@ export async function runChannelDeliveryTick(
     ...(options.workerId ? { workerId: options.workerId } : {}),
     ...(options.baseBackoffMs !== undefined ? { baseBackoffMs: options.baseBackoffMs } : {}),
     ...(options.maxBackoffMs !== undefined ? { maxBackoffMs: options.maxBackoffMs } : {}),
+    ...(options.config ? { config: options.config } : {}),
+    ...(options.managedEntitlements ? { managedEntitlements: options.managedEntitlements } : {}),
   });
   const outbound = await dispatchDueChannelOutboundDeliveries(db, {
     ...options,
