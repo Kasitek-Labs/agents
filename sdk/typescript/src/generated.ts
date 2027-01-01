@@ -2525,6 +2525,41 @@ export const openapiOperations = [
     "method": "GET",
     "path": "/v1/public/widgets/{publicKey}/widget.js",
     "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/conversations",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/conversations/analytics",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/conversations/{id}",
+    "description": null
+  },
+  {
+    "method": "GET",
+    "path": "/v1/conversations/{id}/messages",
+    "description": null
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/conversations/{id}/review",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/conversations/{id}/archive",
+    "description": null
+  },
+  {
+    "method": "POST",
+    "path": "/v1/conversations/{id}/restore",
+    "description": null
   }
 ] as const;
 

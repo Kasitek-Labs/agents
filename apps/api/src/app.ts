@@ -55,6 +55,7 @@ import {
 } from "../../../packages/core/src/integration-packages.js";
 import { outboundEffectsDisabled } from "../../../packages/core/src/quarantine.js";
 import { registerEvaluationTestScopeRoutes } from "./evaluation-test-scopes.js";
+import { registerConversationRoutes } from "./conversation-routes.js";
 import {
   BudgetExhaustedError,
   assertTenantBudgetAvailable,
@@ -1892,6 +1893,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
   const isoOrNullValue = (value: unknown): string | null =>
     value instanceof Date ? value.toISOString() : typeof value === "string" ? value : value ? String(value) : null;
 
+  registerConversationRoutes(app, { db: deps.db, auditScoped });
+
   const serializeChatSession = (
     row: Record<string, any>,
     extras: Record<string, unknown> = {},
@@ -2253,6 +2256,7 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     if (path === "/v1/auth/me") return undefined;
     if (path.startsWith("/v1/agents")) return method === "GET" ? "agents:read" : "agents:write";
     if (path.startsWith("/v1/channels")) return method === "GET" ? "agents:read" : "agents:write";
+    if (path.startsWith("/v1/conversations")) return method === "GET" ? "runs:read" : "sessions:write";
     if (path.startsWith("/v1/tools")) return method === "GET" ? "tools:read" : "tools:write";
     if (path.startsWith("/v1/knowledge")) return method === "GET" ? "knowledge:read" : "knowledge:write";
     if (path.startsWith("/v1/memory")) return method === "GET" ? "memory:read" : "memory:write";

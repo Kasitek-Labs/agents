@@ -63,6 +63,15 @@ export interface ChannelConversationRow {
   visitor_token_expires_at: Date | string | null;
   status: ChannelConversationStatus;
   last_message_at: Date | string | null;
+  flagged: boolean;
+  flagged_at: Date | string | null;
+  flagged_by: string | null;
+  reviewed_at: Date | string | null;
+  reviewed_by: string | null;
+  reviewed_through_message_id: string | null;
+  reviewed_through_sequence: string | number | null;
+  archived_at: Date | string | null;
+  archived_by: string | null;
   created_at: Date | string | null;
   updated_at: Date | string | null;
 }

@@ -2427,6 +2427,13 @@ function pairedPermissionCandidates(method: string, pathname: string): readonly 
         /^\/v1\/channels\/[^/]+\/rotate-webhook-secret$/.test(pathname)
       ) return ["agents:author", "agents:write"];
       return [];
+    case "conversations":
+      if (read) return ["sessions:read", "sessions:write"];
+      if (
+        (method === "PATCH" || method === "POST") &&
+        /^\/v1\/conversations\/[^/]+\/(review|archive|restore)$/.test(pathname)
+      ) return ["sessions:write"];
+      return [];
     case "deployments":
       return read ? ["agents:read"] : ["agents:deploy", "agents:write"];
     case "activity":
