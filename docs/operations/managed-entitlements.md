@@ -80,20 +80,16 @@ The server does not retry entitlement denials as transient provider failures.
 
 ## Catalog gaps
 
-The current Agent Server has no implementation for these catalog capabilities,
-so they are not invented or silently mapped to unrelated behavior. The commercial
-catalog currently offers these entries as implemented/hard-limit entitlements;
-that conflict needs an owner decision on either implementing the capability or
-removing/adjusting the sold offer:
-
-- `agents.feature.handoff` (human shared-inbox handoff): only agent-to-agent
-  handoff configuration and conversation `paused_handoff` status exist; there
-  is no human handoff tool, inbox route or staff handoff operation.
-- `agents.feature.assignment` and `agents.feature.analytics`: no inbox
-  assignment or inbox analytics routes exist.
-- `limit.crawl_pages`: no website crawler or crawl admission route exists.
-- Managed web search (`agents.feature.web_search` / `limit.web_search_monthly`)
-  remains owned by the existing Cloud search and settlement paths.
+Per the 2027-01-01 owner decision, Nexus human shared-inbox handoff,
+inbox assignment, inbox analytics and website crawl-page allowances are
+unavailable for this rollout. No missing APIs were invented or silently mapped
+to unrelated behavior. Billing seed marks those capability rows
+`product_pending` and customer-hidden, and Billing migration
+`020_nexus_unavailable_capabilities.sql` rolls active plan versions forward
+without them while preserving historical plan versions, price codes and pinned
+subscriptions/invoices. `agents.feature.manage`, agent/channel limits, branding
+and managed web search (owned by the existing Cloud search and settlement
+paths) remain offered and enforced.
 
 ## Local setup
 
