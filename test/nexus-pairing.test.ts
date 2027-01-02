@@ -2455,6 +2455,7 @@ describe("Nexus cloud-initiated server enrollment", () => {
       NEXUS_ENROLL_TOKEN: enrollment.token,
       NEXUS_ENROLL_ISSUER: enrollIssuer,
       NEXUS_ENROLL_PRESET: "readonly",
+      KASITEK_ENTITLEMENTS_URL: "http://127.0.0.1:3100/internal/entitlements",
     });
     expect(envConfig.enrollment).toEqual({
       token: enrollment.token,
@@ -2469,6 +2470,13 @@ describe("Nexus cloud-initiated server enrollment", () => {
         NEXUS_ENROLL_TOKEN: enrollment.token,
       }),
     ).toThrow(/NEXUS_ENROLL_TOKEN and NEXUS_ENROLL_ISSUER/);
+    expect(() =>
+      configFromEnv({
+        DATABASE_URL: databaseUrl,
+        NEXUS_ENROLL_TOKEN: enrollment.token,
+        NEXUS_ENROLL_ISSUER: enrollIssuer,
+      }),
+    ).toThrow(/KASITEK_ENTITLEMENTS_URL is required/);
 
     const first = await runStartupEnrollment(db, envConfig);
     expect(first.status).toBe("claimed");
