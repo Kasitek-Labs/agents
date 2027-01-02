@@ -28,3 +28,26 @@ it("allows channel readers and authors while rejecting unknown channel routes", 
   }
   expect(() => assertPairedRoutePermission(caller(["*"]), "POST", "/v1/channels/internal/action")).toThrow();
 });
+
+it("allows conversation readers and managers while rejecting unapproved conversation mutations", () => {
+  for (const path of [
+    "/v1/conversations",
+    "/v1/conversations/analytics",
+    "/v1/conversations/:id",
+    "/v1/conversations/:id/messages",
+  ]) {
+    expect(() => assertPairedRoutePermission(caller(["sessions:read"]), "GET", path)).not.toThrow();
+    expect(() => assertPairedRoutePermission(caller(["sessions:write"]), "GET", path)).not.toThrow();
+    expect(() => assertPairedRoutePermission(caller(["agents:read"]), "GET", path)).toThrow();
+  }
+  for (const [method, path] of [
+    ["PATCH", "/v1/conversations/:id/review"],
+    ["POST", "/v1/conversations/:id/archive"],
+    ["POST", "/v1/conversations/:id/restore"],
+  ] as const) {
+    expect(() => assertPairedRoutePermission(caller(["sessions:write"]), method, path)).not.toThrow();
+    expect(() => assertPairedRoutePermission(caller(["sessions:read"]), method, path)).toThrow();
+    expect(() => assertPairedRoutePermission(caller(["agents:write"]), method, path)).toThrow();
+  }
+  expect(() => assertPairedRoutePermission(caller(["*"]), "POST", "/v1/conversations/:id/delete")).toThrow();
+});

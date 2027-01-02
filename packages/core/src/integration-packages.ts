@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { PoolClient } from "pg";
 import type { ApplicationManifest } from "../../contracts/src/types.js";
 import type { Database } from "../../db/src/db.js";
 import {
@@ -1237,6 +1238,7 @@ export async function installIntegrationPackage(
     acceptedTools?: unknown;
     acceptedPermissions?: unknown;
     previewDigest?: unknown;
+    admitNewAgent?: (client: PoolClient) => Promise<void>;
   },
 ): Promise<IntegrationPackageInstallResult> {
   const { package: pkg, digest } = requireValidPackage(input.package);
@@ -1604,6 +1606,7 @@ export async function installIntegrationPackage(
         await client.query(`update agents set updated_at = now() where id = $1`, [agentId]);
       } else {
         created = true;
+        if (input.admitNewAgent) await input.admitNewAgent(client);
         agentId = randomUUID();
         nextVersion = 1;
         versionId = randomUUID();

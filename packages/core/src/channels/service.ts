@@ -4,6 +4,13 @@ import type { ServerConfig } from "../config.js";
 import { workspacePermissions } from "../access.js";
 import { decryptUiSecret, encryptUiSecret } from "../ui-auth.js";
 import {
+  assertManagedFeature,
+  assertManagedLimit,
+  createManagedEntitlements,
+  type ManagedEntitlementSnapshot,
+  type ManagedEntitlements,
+} from "../managed-entitlements.js";
+import {
   ChannelAdapterError,
   messagingRoutingConfigSchema,
   type MessagingChannelKind,
@@ -92,7 +99,9 @@ export interface MetaOAuthAppResolver {
   ): Promise<ResolvedMetaOAuthAppContext | null>;
 }
 
-export type ChannelServiceConfig = Partial<Pick<ServerConfig, "secretsKey" | "ui">> & {
+export type ChannelServiceConfig = Partial<
+  Pick<ServerConfig, "secretsKey" | "ui" | "managedEntitlements">
+> & {
   publicBaseUrl?: string | null;
 };
 
@@ -105,6 +114,8 @@ export interface ChannelServiceOptions {
   metaOAuthAppResolver?: MetaOAuthAppResolver;
   /** Optional injectable fetch for Meta Graph API calls (tests). */
   metaFetch?: typeof fetch;
+  /** Optional managed entitlement client (built from config when omitted). */
+  managedEntitlements?: ManagedEntitlements;
 }
 
 export interface ChannelCaller {
@@ -688,6 +699,7 @@ export class ChannelService {
   private readonly publicBaseUrl: string | undefined;
   private readonly metaOAuthAppResolver: MetaOAuthAppResolver | undefined;
   private readonly metaFetch: typeof fetch;
+  private readonly managedEntitlements: ManagedEntitlements | undefined;
 
   constructor(
     db: ChannelServiceDatabase,
@@ -705,6 +717,68 @@ export class ChannelService {
     this.publicBaseUrl = normalizeChannelPublicBaseUrl(rawPublicBaseUrl);
     this.metaOAuthAppResolver = options.metaOAuthAppResolver;
     this.metaFetch = options.metaFetch ?? fetch;
+    this.managedEntitlements =
+      options.managedEntitlements ??
+      (config.managedEntitlements
+        ? createManagedEntitlements(db, {
+            managedEntitlements: config.managedEntitlements,
+            ...(config.secretsKey !== undefined ? { secretsKey: config.secretsKey } : {}),
+            ...(config.ui !== undefined ? { ui: config.ui } : {}),
+          })
+        : undefined);
+  }
+
+  private async requireManagedWrite(
+    tenantId: string,
+    appearance?: WebsiteAppearance,
+  ): Promise<ManagedEntitlementSnapshot | null> {
+    const snapshot = (await this.managedEntitlements?.requireExecution(tenantId)) ?? null;
+    if (snapshot && appearance?.showBranding === false) {
+      assertManagedFeature(snapshot, "agents.feature.branding", "Custom branding");
+    }
+    return snapshot;
+  }
+
+  private async preflightChannelCapacity(
+    tenantId: string,
+    snapshot: ManagedEntitlementSnapshot | null,
+  ): Promise<void> {
+    if (!snapshot) return;
+    const row = await this.db.one<{ count: string }>(
+      `select count(*)::text as count from agent_channels where tenant_id = $1`,
+      [tenantId],
+    );
+    assertManagedLimit(
+      snapshot,
+      "limit.agent_channels",
+      Number(row?.count ?? 0),
+      1,
+      "connected channels",
+    );
+  }
+
+  private async insertManagedChannelRow(
+    input: Parameters<typeof insertAgentChannelRow>[1],
+    snapshot: ManagedEntitlementSnapshot | null,
+  ): Promise<AgentChannelRow> {
+    if (!snapshot) return insertAgentChannelRow(this.db, input);
+    return this.db.tx(async (client) => {
+      await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [
+        `nexus:agent_channels:${input.tenantId}`,
+      ]);
+      const row = await client.query<{ count: string }>(
+        `select count(*)::text as count from agent_channels where tenant_id = $1`,
+        [input.tenantId],
+      );
+      assertManagedLimit(
+        snapshot,
+        "limit.agent_channels",
+        Number(row.rows[0]?.count ?? 0),
+        1,
+        "connected channels",
+      );
+      return insertAgentChannelRow(executorForClient(client), input);
+    });
   }
 
   catalogue(): ChannelCatalogue {
@@ -1146,6 +1220,7 @@ export class ChannelService {
     if (!kind || !name || !status || !limits || !allowedOrigins) {
       throw new ChannelError(400, "INVALID_CHANNEL_REQUEST", "Channel request is invalid.");
     }
+    const managedSnapshot = await this.requireManagedWrite(agent.tenant_id, appearance);
     if (isMessagingChannelKind(kind) && !routing) {
       throw new ChannelError(400, "INVALID_CHANNEL_CONFIG", "Channel config is invalid.", {
         fieldPath: "routing",
@@ -1171,7 +1246,7 @@ export class ChannelService {
 
     for (let attempt = 0; attempt < 4; attempt += 1) {
       try {
-        const row = await insertAgentChannelRow(this.db, {
+        const row = await this.insertManagedChannelRow({
           id: generateChannelId(),
           tenantId: agent.tenant_id,
           projectId: agent.project_id ?? null,
@@ -1184,7 +1259,7 @@ export class ChannelService {
           config,
           credentialsEncrypted,
           webhookSecretHash,
-        });
+        }, managedSnapshot);
         return await this.serializeChannel(
           row,
           this.db,
@@ -1222,6 +1297,7 @@ export class ChannelService {
       throw new ChannelError(400, "INVALID_CHANNEL_REQUEST", "Request body must be an object.");
     }
 
+    const managedSnapshot = (await this.managedEntitlements?.requireExecution(caller.tenantId)) ?? null;
     const updatedResult = await this.db.tx(async (client) => {
       const exec = executorForClient(client);
       const row = await getAgentChannelRow(exec, caller.tenantId, channelId, { forUpdate: true });
@@ -1395,6 +1471,9 @@ export class ChannelService {
       if (!name || !status || !limits || !allowedOrigins) {
         throw new ChannelError(400, "INVALID_CHANNEL_REQUEST", "Channel request is invalid.");
       }
+      if (managedSnapshot && appearance?.showBranding === false) {
+        assertManagedFeature(managedSnapshot, "agents.feature.branding", "Custom branding");
+      }
 
       const config: ChannelConfigView = {
         ...(row.kind === "website" && appearance ? { appearance } : {}),
@@ -1461,6 +1540,7 @@ export class ChannelService {
     caller: ChannelCaller,
     channelId: string,
   ): Promise<{ id: string; deleted: true }> {
+    await this.managedEntitlements?.requireExecution(caller.tenantId);
     return this.db.tx(async (client) => {
       const exec = executorForClient(client);
       const row = await getAgentChannelRow(exec, caller.tenantId, channelId, { forUpdate: true });
@@ -1490,6 +1570,7 @@ export class ChannelService {
       throw new ChannelError(400, "INVALID_CHANNEL_REQUEST", "Request body must be an object.");
     }
     collector.throwIfAny();
+    await this.managedEntitlements?.requireExecution(caller.tenantId);
     const generatedVerifyToken = generateChannelVerifyToken();
     const updated = await this.db.tx(async (client) => {
       const exec = executorForClient(client);
@@ -1786,6 +1867,8 @@ export class ChannelService {
       typeof input.name === "string" && input.name.trim().length > 0
         ? input.name.trim().slice(0, 120)
         : undefined;
+    const managedSnapshot = (await this.managedEntitlements?.requireExecution(agent.tenant_id)) ?? null;
+    await this.preflightChannelCapacity(agent.tenant_id, managedSnapshot);
 
     const metaApp =
       (await this.metaOAuthAppResolver?.resolveMetaOAuthApp(agent.tenant_id)) ?? null;
@@ -1926,7 +2009,7 @@ export class ChannelService {
 
     for (let attempt = 0; attempt < 4; attempt += 1) {
       try {
-        const row = await insertAgentChannelRow(this.db, {
+        const row = await this.insertManagedChannelRow({
           id: generateChannelId(),
           tenantId: agent.tenant_id,
           projectId: agent.project_id ?? null,
@@ -1940,7 +2023,7 @@ export class ChannelService {
           credentialsEncrypted,
           webhookSecretHash: null,
           oauthAppSource: metaApp.source,
-        });
+        }, managedSnapshot);
         return await this.serializeChannel(row);
       } catch (error) {
         if (isUniqueViolation(error)) {
@@ -2326,6 +2409,8 @@ export class ChannelService {
     if (!candidate) {
       throw new ChannelError(404, "NOT_FOUND", "Selected account was not found in this login session.");
     }
+    const managedSnapshot = (await this.managedEntitlements?.requireExecution(agent.tenant_id)) ?? null;
+    await this.preflightChannelCapacity(agent.tenant_id, managedSnapshot);
 
     const subscribedFields =
       session.kind === "facebook"
@@ -2365,7 +2450,7 @@ export class ChannelService {
     let createdRow: AgentChannelRow | undefined;
     for (let attempt = 0; attempt < 4; attempt += 1) {
       try {
-        createdRow = await insertAgentChannelRow(this.db, {
+        createdRow = await this.insertManagedChannelRow({
           id: generateChannelId(),
           tenantId: agent.tenant_id,
           projectId: agent.project_id ?? null,
@@ -2379,7 +2464,7 @@ export class ChannelService {
           credentialsEncrypted,
           webhookSecretHash: null,
           oauthAppSource: session.oauth_app_source,
-        });
+        }, managedSnapshot);
         break;
       } catch (error) {
         if (isUniqueViolation(error)) {

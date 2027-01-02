@@ -14,10 +14,13 @@ import type {
 import { createWebSearchProvider } from "./providers.js";
 import { isWebSearchProviderId, WEB_SEARCH_PROVIDER_PRESETS } from "./presets.js";
 import {
+  MANAGED_WEB_SEARCH_NAME,
+  MANAGED_WEB_SEARCH_PROVIDER,
   deleteWebSearchCredential,
   getWebSearchCredential,
   getWebSearchSettings,
   listWebSearchCredentials,
+  normalizeWebSearchEndpoint,
   saveWebSearchSettings,
   webSearchUsageToday,
   type SaveWebSearchSettingsInput,
@@ -58,8 +61,15 @@ export interface WebSearchMaskedView {
     baseUrl?: string;
     hasApiKey: boolean;
     capabilities: WebSearchProviderCapabilities;
+    managed?: boolean;
   }>;
   usage: { searches: number; fetches: number; bytesFetched: number };
+  managedSearch: {
+    configured: boolean;
+    provider: "remote";
+    name: string;
+    hasApiKey: boolean;
+  };
 }
 
 function hashKey(value: unknown): string {
@@ -98,6 +108,7 @@ export class WebSearchService implements WebSearchServicePort {
   private readonly fetchImpl: typeof fetch;
   private readonly fetchPageImpl: typeof fetchPage;
   private readonly now: () => number;
+  private readonly managedSearchEndpoint: string | null;
 
   constructor(
     private readonly db: Database,
@@ -107,6 +118,32 @@ export class WebSearchService implements WebSearchServicePort {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.fetchPageImpl = options.fetchPage ?? fetchPage;
     this.now = options.now ?? Date.now;
+    this.managedSearchEndpoint = options.managedSearchEndpoint
+      ? normalizeWebSearchEndpoint(options.managedSearchEndpoint)
+      : null;
+  }
+
+  private managedEndpointOrThrow(): string {
+    if (!this.managedSearchEndpoint) {
+      throw new WebSearchError(
+        "Managed web search is not enabled on this Agent Server. Set KASITEK_SEARCH_URL.",
+        "WEB_SEARCH_NOT_CONFIGURED",
+      );
+    }
+    return this.managedSearchEndpoint;
+  }
+
+  private remoteBaseUrl(requestedBaseUrl: string | null | undefined): string {
+    const endpoint = this.managedEndpointOrThrow();
+    if (requestedBaseUrl?.trim()) {
+      if (normalizeWebSearchEndpoint(requestedBaseUrl) !== endpoint) {
+        throw new WebSearchError(
+          "Managed web search uses the endpoint fixed by Agent Server operator configuration",
+          "WEB_SEARCH_BAD_REQUEST",
+        );
+      }
+    }
+    return endpoint;
   }
 
   private provider(id: WebSearchProviderId): WebSearchProvider {
@@ -118,30 +155,54 @@ export class WebSearchService implements WebSearchServicePort {
     const credentials = await listWebSearchCredentials(this.db, tenantId);
     const usage = await webSearchUsageToday(this.db, tenantId);
     const byProvider = new Map(credentials.map((credential) => [credential.provider, credential]));
+    const providers: WebSearchMaskedView["providers"] = (
+      Object.keys(WEB_SEARCH_PROVIDER_PRESETS) as Array<Exclude<WebSearchProviderId, "remote">>
+    ).map((id) => {
+      const preset = WEB_SEARCH_PROVIDER_PRESETS[id];
+      const credential = byProvider.get(id);
+      return {
+        id,
+        name: preset.name,
+        defaultBaseUrl: preset.defaultBaseUrl,
+        ...(credential?.baseUrl ? { baseUrl: credential.baseUrl } : {}),
+        hasApiKey: Boolean(credential?.hasApiKey),
+        capabilities: preset.capabilities,
+      };
+    });
+    const remoteCredential = byProvider.get(MANAGED_WEB_SEARCH_PROVIDER);
+    if (this.managedSearchEndpoint || remoteCredential) {
+      providers.push({
+        id: MANAGED_WEB_SEARCH_PROVIDER,
+        name: MANAGED_WEB_SEARCH_NAME,
+        defaultBaseUrl: "",
+        hasApiKey: Boolean(remoteCredential?.hasApiKey),
+        capabilities: {
+          safeSearch: true,
+          freshness: false,
+          domainFilters: true,
+          richSnippets: true,
+          tokenBudgetedContext: false,
+        },
+        managed: true,
+      });
+    }
     return {
       settings,
-      providers: (
-        Object.keys(WEB_SEARCH_PROVIDER_PRESETS) as Array<
-          Exclude<WebSearchProviderId, "remote">
-        >
-      ).map((id) => {
-        const preset = WEB_SEARCH_PROVIDER_PRESETS[id];
-        const credential = byProvider.get(id);
-        return {
-          id,
-          name: preset.name,
-          defaultBaseUrl: preset.defaultBaseUrl,
-          ...(credential?.baseUrl ? { baseUrl: credential.baseUrl } : {}),
-          hasApiKey: Boolean(credential?.hasApiKey),
-          capabilities: preset.capabilities,
-        };
-      }),
+      providers,
       usage,
+      managedSearch: {
+        configured: Boolean(this.managedSearchEndpoint),
+        provider: MANAGED_WEB_SEARCH_PROVIDER,
+        name: MANAGED_WEB_SEARCH_NAME,
+        hasApiKey: Boolean(remoteCredential?.hasApiKey),
+      },
     };
   }
 
   async save(tenantId: string, input: SaveWebSearchSettingsInput): Promise<WebSearchMaskedView> {
-    await saveWebSearchSettings(this.db, tenantId, input, this.secret);
+    await saveWebSearchSettings(this.db, tenantId, input, this.secret, {
+      ...(this.managedSearchEndpoint ? { managedSearchEndpoint: this.managedSearchEndpoint } : {}),
+    });
     return this.masked(tenantId);
   }
 
@@ -167,7 +228,10 @@ export class WebSearchService implements WebSearchServicePort {
         "WEB_SEARCH_CREDENTIAL_MISSING",
       );
     }
-    const baseUrl = input.baseUrl?.trim() || saved?.baseUrl;
+    const baseUrl =
+      providerId === MANAGED_WEB_SEARCH_PROVIDER
+        ? this.remoteBaseUrl(input.baseUrl?.trim() || saved?.baseUrl)
+        : input.baseUrl?.trim() || saved?.baseUrl;
     const result = await this.provider(providerId).test(
       providerConfig(settings, apiKey, baseUrl),
     );
@@ -255,6 +319,10 @@ export class WebSearchService implements WebSearchServicePort {
         "WEB_SEARCH_CREDENTIAL_MISSING",
       );
     }
+    const credentialBaseUrl =
+      providerId === MANAGED_WEB_SEARCH_PROVIDER
+        ? this.remoteBaseUrl(credential.baseUrl)
+        : credential.baseUrl;
     const query = input.query.trim();
     if (!query) throw new WebSearchError("query is required", "WEB_SEARCH_BAD_REQUEST");
     const limit = Math.min(
@@ -310,7 +378,7 @@ export class WebSearchService implements WebSearchServicePort {
       try {
         result = await this.provider(providerId).search(
           searchInput,
-          providerConfig(settings, credential.apiKey, credential.baseUrl),
+          providerConfig(settings, credential.apiKey, credentialBaseUrl),
         );
         lastError = undefined;
         break;

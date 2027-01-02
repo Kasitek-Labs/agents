@@ -76,6 +76,7 @@ const webhookDispatcher = new WebhookDispatcher(
 const channelDelivery = new ChannelDeliveryRuntime(db, {
   secretsKey: secretsKeyFor(config),
   workerId: `${config.workerId}-channels`,
+  config,
 });
 const channelDeliveryDisabled = process.env.OUTBOUND_EFFECTS_DISABLED === "true";
 

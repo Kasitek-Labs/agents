@@ -500,12 +500,18 @@ function parsePinnedJwks(value: unknown): JWK[] {
   return [];
 }
 
-function pairingSecretFor(config: ServerConfig, db: Database): string {
+function pairingSecretFor(
+  config: Pick<ServerConfig, "secretsKey" | "ui">,
+  db: Pick<Database, "query" | "one">,
+): string {
   void db;
   return secretsKeyFor(config);
 }
 
-async function loadServerIdentity(db: Database, config: ServerConfig): Promise<ServerIdentity> {
+async function loadServerIdentity(
+  db: Pick<Database, "query" | "one">,
+  config: Pick<ServerConfig, "secretsKey" | "ui">,
+): Promise<ServerIdentity> {
   const existing = await db.one<ServerIdentityRow>(
     `select id, server_id, kid, public_jwk, private_jwk_encrypted, previous_public_jwks, created_at, rotated_at
      from nexus_server_identity where id = 'default'`,
@@ -2359,6 +2365,70 @@ export async function pairedReauthorize(db: Database, auth: AuthContext): Promis
   return identity?.status === "active";
 }
 
+export async function createNexusEntitlementAssertion(
+  db: Pick<Database, "query" | "one">,
+  config: Pick<ServerConfig, "secretsKey" | "ui">,
+  input: { tenantId: string; endpointOrigin?: string },
+): Promise<{ assertion: string; workspaceId: string; pairingId: string }> {
+  const rows = await db.query<PairingRow>(
+    `select * from nexus_pairings
+      where tenant_id = $1 and status = 'active'
+      order by coalesce(activated_at, created_at) desc, created_at desc`,
+    [input.tenantId],
+  );
+  if (rows.length === 0) {
+    throw new PairingError(
+      409,
+      "PAIRING_REQUIRED",
+      "An active Nexus Cloud pairing is required for managed entitlements",
+    );
+  }
+  const expected = input.endpointOrigin?.replace(/\/+$/, "");
+  const row = expected
+    ? rows.find(
+        (entry) => entry.cloud_issuer.replace(/\/+$/, "") === expected,
+      )
+    : rows[0];
+  if (!row) {
+    throw new PairingError(
+      409,
+      "PAIRING_REQUIRED",
+      "No active Nexus Cloud pairing matches the configured entitlement origin",
+    );
+  }
+  const identity = await loadServerIdentity(db, config);
+  if (identity.serverId !== row.server_id) {
+    throw new PairingError(
+      409,
+      "PAIRING_SERVER_MISMATCH",
+      "Active pairing belongs to another Agent Server identity",
+    );
+  }
+  const iat = nowSeconds();
+  const assertion = await signServerJwt(
+    identity,
+    {
+      iss: identity.serverId,
+      aud: row.cloud_issuer,
+      type: "nexus-entitlement-request",
+      pairingId: row.id,
+      serverId: identity.serverId,
+      cloudIssuer: row.cloud_issuer,
+      cloudWorkspaceId: row.cloud_workspace_id,
+      product: NEXUS_PRODUCT,
+      iat,
+      exp: iat + 60,
+      jti: randomUUID(),
+    },
+    "JWT",
+  );
+  return {
+    assertion,
+    workspaceId: row.cloud_workspace_id,
+    pairingId: row.id,
+  };
+}
+
 export {
   signServerJwt as signNexusServerAssertion,
   verifyServerJwt as verifyNexusServerAssertion,
@@ -2426,6 +2496,13 @@ function pairedPermissionCandidates(method: string, pathname: string): readonly 
         method === "POST" &&
         /^\/v1\/channels\/[^/]+\/rotate-webhook-secret$/.test(pathname)
       ) return ["agents:author", "agents:write"];
+      return [];
+    case "conversations":
+      if (read) return ["sessions:read", "sessions:write"];
+      if (
+        (method === "PATCH" || method === "POST") &&
+        /^\/v1\/conversations\/[^/]+\/(review|archive|restore)$/.test(pathname)
+      ) return ["sessions:write"];
       return [];
     case "deployments":
       return read ? ["agents:read"] : ["agents:deploy", "agents:write"];

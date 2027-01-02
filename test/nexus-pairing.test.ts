@@ -56,6 +56,7 @@ let pairingId = "";
 let adminHeaders: Record<string, string>;
 let pairingCode = "";
 let accessPairingId = "";
+const managedSearchCalls: Array<{ authorization: string | null; body: Record<string, unknown> }> = [];
 
 function b64url(value: string): string {
   return createHash("sha256").update(value).digest("base64url");
@@ -252,6 +253,7 @@ function config(): ServerConfig {
     dbPoolMax: 10,
     registrationMode: "invite",
     secretsKey: "test-secrets-key-with-at-least-32-chars",
+    ...(cloudIssuer ? { managedSearch: { endpointUrl: `${cloudIssuer}/v1/search` } } : {}),
     mcp: {
       enabled: true,
       catalogueEnabled: true,
@@ -301,7 +303,33 @@ beforeAll(async () => {
   await migrate(db);
   cloudKey = await makeCloudKey();
   cloudJwks = { keys: [{ ...cloudKey.publicJwk, kid: cloudKey.kid, alg: "ES256", use: "sig" }] };
-  cloudServer = createServer((request, response) => {
+  cloudServer = createServer(async (request, response) => {
+    if (request.url === "/v1/search") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk as Buffer));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      let body: Record<string, unknown>;
+      try {
+        body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      } catch {
+        body = {};
+      }
+      managedSearchCalls.push({ authorization: request.headers.authorization ?? null, body });
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(
+        JSON.stringify({
+          requestId: "paired-search-1",
+          results: [
+            {
+              title: "Paired managed search",
+              url: "https://example.com/paired-search",
+              snippet: "Paired search fixture",
+            },
+          ],
+        }),
+      );
+      return;
+    }
     if (request.url === "/.well-known/nexus/jwks.json") {
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify(cloudJwks));
@@ -323,6 +351,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   // Reset legacy keys before each test; the Cloud test server keeps its key.
   cloudKey = cloudKey ?? (await makeCloudKey());
+  managedSearchCalls.length = 0;
   await setupApp();
 });
 
@@ -869,6 +898,63 @@ describe("Nexus Agent Server pairing", () => {
     });
     expect(savedWebSearch.statusCode).toBe(200);
     expect(savedWebSearch.json().enabled).toBe(false);
+
+    // Paired manager can provision the managed remote search provider using a
+    // scoped workspace grant, rotate it, test through Cloud and revoke it while
+    // preserving the explicit BYOK credential.
+    const managedGrant = "ksi_paired_managed_search_grant";
+    const savedManaged = await pairedRequest(managerToken, browser, "PUT", "/v1/web-search", {
+      payload: {
+        provider: "remote",
+        enabled: true,
+        defaultLimit: 2,
+        apiKey: managedGrant,
+      },
+    });
+    expect(savedManaged.statusCode).toBe(200);
+    expect(savedManaged.json().provider).toBe("remote");
+    expect(savedManaged.json().defaultLimit).toBe(2);
+    expect(
+      savedManaged.json().providers.find((provider: { id: string }) => provider.id === "remote"),
+    ).toMatchObject({ hasApiKey: true, managed: true });
+    expect(
+      savedManaged.json().providers.find((provider: { id: string }) => provider.id === "tavily"),
+    ).toMatchObject({ hasApiKey: true });
+    expect(JSON.stringify(savedManaged.json())).not.toContain(managedGrant);
+    const testedManaged = await pairedRequest(managerToken, browser, "POST", "/v1/web-search/test", {
+      payload: { provider: "remote" },
+    });
+    expect(testedManaged.statusCode).toBe(200);
+    expect(testedManaged.json()).toMatchObject({
+      ok: true,
+      provider: "remote",
+      resultCount: 1,
+    });
+    expect(managedSearchCalls.at(-1)?.authorization).toBe(`Bearer ${managedGrant}`);
+    expect(managedSearchCalls.at(-1)?.body.query).toBe("Kasitek");
+    const rotatedManaged = await pairedRequest(managerToken, browser, "PUT", "/v1/web-search", {
+      payload: { provider: "remote", apiKey: "ksi_paired_managed_search_grant_2" },
+    });
+    expect(rotatedManaged.statusCode).toBe(200);
+    expect(rotatedManaged.json().defaultLimit).toBe(2);
+    expect(rotatedManaged.json().enabled).toBe(true);
+    expect(
+      rotatedManaged.json().providers.find((provider: { id: string }) => provider.id === "tavily"),
+    ).toMatchObject({ hasApiKey: true });
+    const revokedManaged = await pairedRequest(
+      managerToken,
+      browser,
+      "DELETE",
+      "/v1/web-search/credentials/remote",
+    );
+    expect(revokedManaged.statusCode).toBe(200);
+    expect(
+      revokedManaged.json().providers.find((provider: { id: string }) => provider.id === "remote"),
+    ).toMatchObject({ hasApiKey: false });
+    expect(
+      revokedManaged.json().providers.find((provider: { id: string }) => provider.id === "tavily"),
+    ).toMatchObject({ hasApiKey: true });
+    expect(revokedManaged.json().enabled).toBe(false);
 
     // Approval screens may read the organization policy, but only local admin
     // sessions can change it.
@@ -2369,6 +2455,7 @@ describe("Nexus cloud-initiated server enrollment", () => {
       NEXUS_ENROLL_TOKEN: enrollment.token,
       NEXUS_ENROLL_ISSUER: enrollIssuer,
       NEXUS_ENROLL_PRESET: "readonly",
+      KASITEK_ENTITLEMENTS_URL: "http://127.0.0.1:3100/internal/entitlements",
     });
     expect(envConfig.enrollment).toEqual({
       token: enrollment.token,
@@ -2383,6 +2470,13 @@ describe("Nexus cloud-initiated server enrollment", () => {
         NEXUS_ENROLL_TOKEN: enrollment.token,
       }),
     ).toThrow(/NEXUS_ENROLL_TOKEN and NEXUS_ENROLL_ISSUER/);
+    expect(() =>
+      configFromEnv({
+        DATABASE_URL: databaseUrl,
+        NEXUS_ENROLL_TOKEN: enrollment.token,
+        NEXUS_ENROLL_ISSUER: enrollIssuer,
+      }),
+    ).toThrow(/KASITEK_ENTITLEMENTS_URL is required/);
 
     const first = await runStartupEnrollment(db, envConfig);
     expect(first.status).toBe("claimed");

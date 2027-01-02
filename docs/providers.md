@@ -340,6 +340,12 @@ Existing agents, defaults, legacy credentials and BYOK connections are never
 silently redirected, and standalone operation without `KASITEK_INFERENCE_URL`
 is unchanged.
 
+Managed web search uses the same scoped workspace grant model through the
+`remote` search provider. Set `KASITEK_SEARCH_URL` on the Agent Server; the
+endpoint is fixed by operator configuration and the upstream search provider
+key stays in Cloud. BYOK Tavily, Brave and Exa credentials are preserved. See
+[Managed web search opt-in](operations/managed-web-search.md).
+
 Local presets require `PROVIDER_ALLOW_LOCAL_ENDPOINTS=true` on the Agent Server
 (or an operator-approved reachable network endpoint). Azure deployment names and
 optional `apiVersion` are validated as bounded non-secret settings; manual model

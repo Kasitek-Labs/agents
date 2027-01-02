@@ -164,8 +164,17 @@ export class LocalWorker {
       });
       await processChannelRunReplies(this.db, { runId: job.run_id }).catch(() => undefined);
       if (!(await ownsClaim())) return true;
-      const run = await this.db.one<{ status: string }>(`select status from runs where id = $1`, [job.run_id]);
-      if (run?.status === "failed" && job.attempts < 3) {
+      const run = await this.db.one<{ status: string; error: { code?: string } | null }>(
+        `select status, error from runs where id = $1`,
+        [job.run_id],
+      );
+      const entitlementCode = run?.error?.code;
+      const entitlementDenied =
+        entitlementCode === "BILLING_REQUIRED" ||
+        entitlementCode === "BILLING_READ_ONLY" ||
+        entitlementCode === "BILLING_PLAN_REQUIRED" ||
+        entitlementCode === "BILLING_LIMIT_REACHED";
+      if (run?.status === "failed" && !entitlementDenied && job.attempts < 3) {
         await this.db.query(
           `update runs set status = 'retrying', error = null, updated_at = now() where id = $1`,
           [job.run_id],
@@ -183,6 +192,14 @@ export class LocalWorker {
              available_at = now() + ($2 || ' seconds')::interval, updated_at = now()
            where id = $1 and lease_owner = $3 and attempts = $4`,
           [job.id, job.attempts, this.workerId, job.attempts],
+        );
+      } else if (run?.status === "failed" && entitlementDenied) {
+        await this.db.query(
+          `update outbox_jobs
+           set status = 'dead', lease_owner = null, lease_expires_at = null,
+               last_error = $4, updated_at = now()
+           where id = $1 and lease_owner = $2 and attempts = $3 and status = 'running'`,
+          [job.id, this.workerId, job.attempts, entitlementCode],
         );
       } else if (run?.status === "failed") {
         await this.markDead(job.id, job.run_id, job.attempts, "retry_exhausted");

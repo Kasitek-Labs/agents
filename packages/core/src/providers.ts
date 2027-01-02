@@ -91,7 +91,9 @@ export function listProviderPresets(): ProviderPresetView[] {
     .map((preset) => legacyPresetView(preset));
 }
 
-export function secretsKeyFor(config: ServerConfig): string {
+export function secretsKeyFor(
+  config: Pick<ServerConfig, "secretsKey" | "ui">,
+): string {
   return config.secretsKey ?? config.ui?.sessionSecret ?? "dev-secrets-key-change-me";
 }
 

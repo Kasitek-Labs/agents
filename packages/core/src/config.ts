@@ -168,6 +168,24 @@ export interface ServerConfig {
   managedInference?: {
     endpointUrl: string;
   };
+  /**
+   * Explicit self-hosted opt-in for KasiTek-hosted managed web search. Absent
+   * means the managed remote search provider is unavailable and standalone
+   * BYOK operation is unchanged. Only a scoped workspace grant is stored.
+   */
+  managedSearch?: {
+    endpointUrl: string;
+  };
+  /**
+   * Explicit self-hosted opt-in for Nexus Cloud product entitlement
+   * enforcement. When configured, paired tenants fetch the signed product
+   * snapshot from the paired Cloud API and enforce agent/channel/feature
+   * limits at API and execution boundaries. Absent means standalone operation
+   * is unchanged.
+   */
+  managedEntitlements?: {
+    endpointUrl: string;
+  };
   /** Optional one-time startup cloud enrollment configuration. */
   enrollment?: {
     token: string;
@@ -351,6 +369,14 @@ const envSchema = z.object({
     emptyToUndefined,
     z.string().url().optional(),
   ),
+  KASITEK_SEARCH_URL: z.preprocess(
+    emptyToUndefined,
+    z.string().url().optional(),
+  ),
+  KASITEK_ENTITLEMENTS_URL: z.preprocess(
+    emptyToUndefined,
+    z.string().url().optional(),
+  ),
   PROVIDER_MODEL_DISCOVERY_CACHE_TTL_MS: z.coerce.number().int().nonnegative().default(300_000),
   PROVIDER_MODEL_DISCOVERY_MAX_MODELS: z.coerce.number().int().positive().max(10_000).default(2_000),
   NEXUS_BUILD_ID: z.preprocess(emptyToUndefined, z.string().min(1).optional()),
@@ -392,6 +418,66 @@ const envSchema = z.object({
   ),
 });
 
+function normalizeManagedSearchEndpoint(raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    throw new Error("KASITEK_SEARCH_URL must be a valid URL");
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw new Error("KASITEK_SEARCH_URL must use https or http");
+  }
+  if (url.username || url.password) {
+    throw new Error("KASITEK_SEARCH_URL must not include credentials");
+  }
+  if (url.search || url.hash) {
+    throw new Error("KASITEK_SEARCH_URL must not include a query or fragment");
+  }
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const loopback =
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "::1" ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  if (url.protocol === "http:" && !loopback) {
+    throw new Error("KASITEK_SEARCH_URL must use https, or http on loopback");
+  }
+  const pathname = url.pathname.replace(/\/+$/, "");
+  url.pathname = pathname || "/";
+  return url.toString().replace(/\/+$/, "");
+}
+
+function normalizeManagedEntitlementsEndpoint(raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    throw new Error("KASITEK_ENTITLEMENTS_URL must be a valid URL");
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw new Error("KASITEK_ENTITLEMENTS_URL must use https or http");
+  }
+  if (url.username || url.password) {
+    throw new Error("KASITEK_ENTITLEMENTS_URL must not include credentials");
+  }
+  if (url.search || url.hash) {
+    throw new Error("KASITEK_ENTITLEMENTS_URL must not include a query or fragment");
+  }
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const loopback =
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "::1" ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  if (url.protocol === "http:" && !loopback) {
+    throw new Error("KASITEK_ENTITLEMENTS_URL must use https, or http on loopback");
+  }
+  const pathname = url.pathname.replace(/\/+$/, "");
+  url.pathname = pathname || "/";
+  return url.toString().replace(/\/+$/, "");
+}
+
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const parsed = envSchema.parse(env);
   // Fail closed in production: never silently run on development defaults.
@@ -425,6 +511,14 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
     .filter(Boolean);
   if (parsed.NEXUS_ENROLL_PERMISSIONS && (!enrollPermissions || enrollPermissions.length === 0)) {
     throw new Error("NEXUS_ENROLL_PERMISSIONS must include at least one permission");
+  }
+  if (
+    (parsed.KASITEK_INFERENCE_URL || parsed.KASITEK_SEARCH_URL || enrollToken) &&
+    !parsed.KASITEK_ENTITLEMENTS_URL
+  ) {
+    throw new Error(
+      "KASITEK_ENTITLEMENTS_URL is required when managed inference, managed search or Nexus enrollment is configured",
+    );
   }
   const baseUrl =
     parsed.OPENAI_BASE_URL ??
@@ -679,6 +773,16 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfi
     },
     ...(parsed.KASITEK_INFERENCE_URL
       ? { managedInference: { endpointUrl: parsed.KASITEK_INFERENCE_URL.replace(/\/+$/, "") } }
+      : {}),
+    ...(parsed.KASITEK_SEARCH_URL
+      ? { managedSearch: { endpointUrl: normalizeManagedSearchEndpoint(parsed.KASITEK_SEARCH_URL) } }
+      : {}),
+    ...(parsed.KASITEK_ENTITLEMENTS_URL
+      ? {
+          managedEntitlements: {
+            endpointUrl: normalizeManagedEntitlementsEndpoint(parsed.KASITEK_ENTITLEMENTS_URL),
+          },
+        }
       : {}),
     mcp: {
       enabled: parsed.MCP_CONNECTIONS_ENABLED === "true",

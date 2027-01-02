@@ -9,6 +9,10 @@ import {
   BudgetExhaustedError,
   assertTenantBudgetAvailable,
 } from "../operations.js";
+import {
+  EntitlementError,
+  createManagedEntitlements,
+} from "../managed-entitlements.js";
 import type { AgentVersionConfig } from "../../../contracts/src/types.js";
 import { executionModeCapabilities } from "../engine-executor.js";
 import { PgToolEffectStore } from "../tool-effects.js";
@@ -602,6 +606,7 @@ export async function runWorkflowWorker(ctx: WorkflowWorkerContext, runId: strin
 async function doRunWorkflowWorker(ctx: WorkflowWorkerContext, runId: string, leaseOwner: string): Promise<void> {
   const controller = new AbortController();
   workflowAbortControllers.set(runId, controller);
+  const managedEntitlements = createManagedEntitlements(ctx.db, ctx.config);
   for (let iteration = 0; iteration < 200; iteration += 1) {
     if (!(await renewWorkflowRunLease(ctx.db, runId, leaseOwner))) {
       return;
@@ -611,6 +616,15 @@ async function doRunWorkflowWorker(ctx: WorkflowWorkerContext, runId: string, le
     if (["completed", "failed", "cancelled"].includes(run.status) || run.cancelled_at) {
       await reconcileTerminalOutbox(ctx.db, runId);
       return;
+    }
+    try {
+      await managedEntitlements.requireExecution(run.tenant_id);
+    } catch (error) {
+      if (error instanceof EntitlementError) {
+        await failWorkflowRun(ctx.db, runId, error);
+        return;
+      }
+      throw error;
     }
     if (controller.signal.aborted) return;
     const definition = run.definition;

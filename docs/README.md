@@ -14,6 +14,7 @@ Start with system context and component architecture, then the execution flow an
 - [Data ownership](architecture/data-ownership.md)
 - [Security and trust boundaries](architecture/security.md)
 - [Persistent agent chat](architecture/persistent-chat.md)
+- [Customer conversations (operator observability)](conversations.md)
 - [Agent answer style and tool-detail disclosure](architecture/communication-rule.md)
 - [Persistent chat rollout and rollback](operations/persistent-chat-rollout.md)
 
@@ -28,6 +29,7 @@ Start with system context and component architecture, then the execution flow an
 
 - [Model provider connections and agent bindings](providers.md)
 - [Nexus Default managed inference opt-in](operations/managed-inference.md)
+- [Managed web search opt-in](operations/managed-web-search.md)
 - [Secure Nexus server pairing](operations/secure-pairing.md)
 - [MCP OAuth apps](operations/mcp-oauth-apps.md)
 - [MCP catalogue integration for Nexus](integration/mcp-catalogue-nexus.md)
