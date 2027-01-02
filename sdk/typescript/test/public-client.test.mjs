@@ -561,7 +561,7 @@ test("handles the server's flat SSE payloads, resync marker and send/error envel
       return json({
         sessionId: "s1",
         visitorToken: token,
-        expiresAt: "2027-01-01T00:00:00.000Z",
+        expiresAt: "2099-01-01T00:00:00.000Z",
         cursor: null,
         status: "active",
       });
